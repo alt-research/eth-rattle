@@ -449,8 +449,8 @@ fn keeps_contracts_in_frames() {
 }
 
 /// A signature for the precompiled contract, by the private key 1.
-fn recoverable() -> Vec<u8> {
-    let hash = keccak256(b"a message");
+fn recoverable(message: &[u8]) -> Vec<u8> {
+    let hash = keccak256(message);
     let (is_odd, signature) = sign(&hash);
     let mut out = hash.to_vec();
     out.extend_from_slice(&[0; 31]);
@@ -472,7 +472,7 @@ fn vouches_for_signatures() {
     // Stores 1 for the key that is in the data.
     let vouch = hex("60015f35a500");
     let old_way = hex("60015f355d00");
-    let signature = recoverable();
+    let signature = recoverable(b"a message");
     let key = keccak256(&signature).to_vec();
     let mut other = key.clone();
     other[31] ^= 1;
@@ -519,6 +519,86 @@ fn vouches_for_signatures() {
     assert_eq!(slot(&mut state, &ONE, 1), cheap + 200);
 }
 
+/// Calls a contract with all the data, and keeps the result plus one.
+fn passes_on(op: u8, to: &Address) -> Vec<u8> {
+    let mut out = hex("365f5f375f5f365f");
+    if op == 0xf1 || op == 0xf2 {
+        out.push(0x5f);
+    }
+    out.push(0x73);
+    out.extend_from_slice(to);
+    out.extend_from_slice(&[0x61, 0xff, 0xff, op]);
+    out.extend(hex("60010160ff5500"));
+    out
+}
+
+/// An account vouches with its own code, which can come from a library, and not
+/// in a static call.
+#[test]
+fn vouches_only_for_itself() {
+    let signature = recoverable(b"a message");
+    let key = keccak256(&signature).to_vec();
+    let vouch = hex("60015f35a500");
+    let try_with = |op: u8, code: Vec<u8>, input: &[u8]| {
+        let mut state = accounts(&[
+            (signer(), passes_on(op, &THREE)),
+            (THREE, code),
+            (ONE, recovers()),
+        ]);
+        let first = call(&signer(), &key);
+        let frames = [approve(), first, call(&ONE, input)];
+        let done = run(&mut state, &encode(&WALLET, 0, &frames));
+        assert_eq!(done[1].status, SUCCESS);
+        let found = state.slot(&ONE, &U256::from_u64(0)).to_address();
+        (slot(&mut state, &signer(), 255) - 1, found == signer())
+    };
+    assert_eq!(try_with(0xf4, vouch.clone(), &signature), (1, true));
+    assert_eq!(try_with(0xf2, vouch.clone(), &signature), (1, true));
+    assert_eq!(try_with(0xf1, vouch.clone(), &signature), (1, false));
+    assert_eq!(try_with(0xfa, vouch.clone(), &signature), (0, false));
+    // It can be taken back, and is undone if the call fails.
+    let back = hex("60015f35a55f5f35a500");
+    assert_eq!(try_with(0xf4, back, &signature), (1, false));
+    let reverts = hex("60015f35a55f5ffd");
+    assert_eq!(try_with(0xf4, reverts, &signature), (0, false));
+    // Any value but zero will do.
+    let large = hex("5f195f35a500");
+    assert_eq!(try_with(0xf4, large, &signature), (1, true));
+    // It is for this signature only.
+    let mut other = signature.clone();
+    other[0] ^= 1;
+    assert_eq!(try_with(0xf4, vouch, &other), (1, false));
+}
+
+/// What ecRecover reads beyond the data is zero, and it ignores what is too much.
+#[test]
+fn vouches_for_the_bytes_that_count() {
+    // ecRecover with all of the data, whose answer is kept.
+    let recover = hex("365f5f376020610100365f60015afa50610100515f5500");
+    // A signature that ends with a zero.
+    let mut message = 0u64;
+    let signature = loop {
+        let signature = recoverable(&message.to_be_bytes());
+        if signature[127] == 0 {
+            break signature;
+        }
+        message += 1;
+    };
+    let key = keccak256(&signature).to_vec();
+    let mut long = signature.clone();
+    long.push(7);
+    for input in [&signature[..127], &signature, &long] {
+        let mut state = accounts(&[(signer(), hex("60015f35a500")), (ONE, recover.clone())]);
+        let mut frames = vec![approve(), call(&ONE, input)];
+        run(&mut state, &encode(&WALLET, 0, &frames));
+        assert!(state.slot(&ONE, &U256::from_u64(0)).is_zero());
+        frames.insert(1, call(&signer(), &key));
+        run(&mut state, &encode(&WALLET, 1, &frames));
+        let found = state.slot(&ONE, &U256::from_u64(0)).to_address();
+        assert_eq!(found, signer());
+    }
+}
+
 /// Code that delegates from within, and the same for a contract's creation.
 fn delegates_to(target: &Address) -> Vec<u8> {
     let mut out = vec![0x73];
@@ -533,7 +613,7 @@ fn keyless_delegation(target: &Address) -> Vec<u8> {
     out
 }
 
-/// Creates a contract from up to 32 bytes of code, and keeps its address.
+/// Creates a contract from some code, and keeps its address.
 fn creates(code: &[u8]) -> Vec<u8> {
     let mut out = puts(code);
     out.extend_from_slice(&[0x60, code.len() as u8]);
@@ -571,6 +651,19 @@ fn creates_delegated_accounts() {
     ));
     assert_eq!(creator(&library, &Rules::BOGOTA1), expected);
     assert_eq!(creator(&through, &Rules::BOGOTA1), expected);
+    // The last word counts, and only its last 20 bytes.
+    let mut twice = delegates_to(&TWO);
+    twice[0] = 0x74;
+    twice.insert(1, 1);
+    let mut again = hex("5f5f5f5f73");
+    again.extend_from_slice(&TWO);
+    again.extend(hex("5af450"));
+    again.extend(twice);
+    assert_eq!(again.len(), 51);
+    assert_eq!(
+        creator(&again, &Rules::BOGOTA1).map(|found| found.0),
+        Some(keyless_delegation(&TWO))
+    );
     // Not if there is other code to store.
     assert_eq!(creator(&with_code, &Rules::BOGOTA1), None);
     assert_eq!(creator(&library, &Rules::BOGOTA), None);
@@ -775,6 +868,58 @@ fn pays_with_frames() {
     assert_eq!((done[2].gas, done[2].state_gas), (100, 0));
     assert_eq!((done[3].gas, done[3].status), (100, FAILURE));
     assert_eq!((done[1].logs.len(), done[3].logs.len()), (1, 0));
+}
+
+/// The block's access list has the slots with the key, and never the address
+/// that stands for an account without code.
+#[test]
+fn lists_what_keys_touch() {
+    let me = signer();
+    let mut state = accounts(&[(ONE, hex("00"))]);
+    let mut list = |raw: &[u8]| {
+        state.start_accesses();
+        state.end_part();
+        run(&mut state, raw);
+        state.end_part();
+        let accesses = state.take_accesses();
+        assert!(!accesses.accounts.contains_key(&protocol_address(0x41)));
+        assert!(!accesses.accounts.contains_key(&protocol_address(0xa1)));
+        assert!(accesses.accounts.contains_key(&TRUSTING));
+        accesses.accounts[&me].clone()
+    };
+    let first = trusted(&[5; 32], &[0; 40]);
+    let second = trusted(&[6; 64], &[0; 40]);
+    let mine = list(&encode_signed(
+        0,
+        &[first.clone(), approve(), set_key(&[5; 32])],
+    ));
+    assert_eq!(mine.slots.len(), 2);
+    assert_eq!(mine.slots[&key_slot(0)].len(), 1);
+    assert_eq!(mine.slots[&key_slot(1)].len(), 1);
+    let expected = keyless_delegation(&protocol_address(0x41));
+    assert_eq!(mine.codes, [(1, expected)]);
+    assert_eq!(mine.nonces, [(1, 1)]);
+
+    // It reads two slots, and only looks at the third to write it.
+    let frames = [first, second.clone(), approve(), set_key(&[6; 64])];
+    let mine = list(&encode(&me, 1, &frames));
+    assert_eq!(mine.slots.len(), 3);
+    assert!(mine.slots.values().all(|changes| changes.len() == 1));
+    assert!(mine.codes.is_empty());
+    let mine = list(&encode(&me, 2, &[second, approve()]));
+    assert_eq!(mine.slots.len(), 3);
+    assert!(mine.slots.values().all(Vec::is_empty));
+
+    // Vouching leaves no trace.
+    let mut state = accounts(&[(ONE, hex("60015f35a500"))]);
+    state.start_accesses();
+    run(
+        &mut state,
+        &encode(&WALLET, 0, &[approve(), call(&ONE, &[])]),
+    );
+    state.end_part();
+    let accesses = state.take_accesses();
+    assert!(accesses.accounts[&ONE].slots.is_empty());
 }
 
 /// A batch whose second frame fails skips the rest.
