@@ -11,9 +11,9 @@
 use hashes::sha256;
 
 use crate::InvalidInput;
-use crate::bls12381::{Bls12381, ORDER};
+use crate::bls12381::{Bls12381, SCALARS};
 use crate::constants::KZG_S_G2;
-use crate::field::{Arithmetic, FE_ZERO, Fe, Field, from_be_bytes};
+use crate::field::{Arithmetic, Fe, Field, SHORT_ZERO, Short, from_be_bytes};
 use crate::point::Affine;
 use crate::setup::{POWERS_G1, S64_G2};
 
@@ -39,7 +39,7 @@ pub struct Cell {
 }
 
 /// A sum of products of points and numbers.
-type Terms = Vec<(Affine<Fe>, Fe)>;
+type Terms = Vec<(Affine<Fe>, Short)>;
 
 /// Whether e(left, power) = e(right, G2), where each side is a sum.
 fn are_equal(curves: &Bls12381, left: &Terms, power: &[[Fe; 2]; 2], right: &Terms) -> bool {
@@ -63,7 +63,7 @@ pub fn verify_kzg_proof(
         return Err(InvalidInput);
     }
     let curves = Bls12381::new();
-    let f = Field::new(4, ORDER);
+    let f = SCALARS;
     let commitment = curves.read_compressed(commitment)?;
     let proof = curves.read_compressed(proof)?;
     let z = f.read(z).ok_or(InvalidInput)?;
@@ -82,9 +82,9 @@ struct Kzg {
     curves: Bls12381,
     /// The numbers that are the values in blobs, and by which points are
     /// multiplied.
-    scalars: Field,
+    scalars: Field<4>,
     /// The powers of a root of unity of order 8192.
-    roots: Vec<Fe>,
+    roots: Vec<Short>,
 }
 
 /// The lowest bits of a number in reverse.
@@ -98,10 +98,10 @@ fn put_number(message: &mut Vec<u8>, value: usize) {
 
 impl Kzg {
     fn new() -> Kzg {
-        let scalars = Field::new(4, ORDER);
+        let scalars = SCALARS;
         // Seven generates the field's group, whose order is the modulus minus
         // one. 8192 divides that.
-        let root = scalars.pow(&scalars.small(7), &scalars.exponent(-1, 13)[..4]);
+        let root = scalars.pow(&scalars.small(7), &scalars.exponent(-1, 13));
         let mut roots = Vec::with_capacity(ROOTS);
         let mut power = scalars.one();
         while roots.len() < ROOTS {
@@ -117,7 +117,7 @@ impl Kzg {
 
     /// Turns the values of a polynomial at the roots of unity, in the order that
     /// blobs have, into its coefficients.
-    fn interpolate(&self, values: &mut [Fe]) {
+    fn interpolate(&self, values: &mut [Short]) {
         let f = &self.scalars;
         let count = values.len();
         let mut half = 1;
@@ -145,7 +145,7 @@ impl Kzg {
     }
 
     /// The reverse of `interpolate`.
-    fn evaluate(&self, values: &mut [Fe]) {
+    fn evaluate(&self, values: &mut [Short]) {
         let f = &self.scalars;
         let count = values.len();
         let mut half = count / 2;
@@ -168,7 +168,7 @@ impl Kzg {
     }
 
     /// Reads this many values, which all have to be below the modulus.
-    fn read_values(&self, bytes: &[u8], count: usize) -> Result<Vec<Fe>, InvalidInput> {
+    fn read_values(&self, bytes: &[u8], count: usize) -> Result<Vec<Short>, InvalidInput> {
         if bytes.len() != 32 * count {
             return Err(InvalidInput);
         }
@@ -188,24 +188,24 @@ impl Kzg {
     }
 
     /// The coefficients of a blob's polynomial.
-    fn coefficients(&self, blob: &[u8]) -> Result<Vec<Fe>, InvalidInput> {
+    fn coefficients(&self, blob: &[u8]) -> Result<Vec<Short>, InvalidInput> {
         let mut values = self.read_values(blob, BLOB_VALUES)?;
         self.interpolate(&mut values);
         Ok(values)
     }
 
-    fn hash_to_scalar(&self, message: &[u8]) -> Fe {
+    fn hash_to_scalar(&self, message: &[u8]) -> Short {
         self.scalars.reduced(&from_be_bytes(&sha256(message)))
     }
 
-    fn put_scalar(&self, message: &mut Vec<u8>, value: &Fe) {
+    fn put_scalar(&self, message: &mut Vec<u8>, value: &Short) {
         let mut bytes = [0u8; 32];
         self.scalars.write(value, &mut bytes);
         message.extend_from_slice(&bytes);
     }
 
     /// The place where a blob's only proof says what its value is.
-    fn place(&self, blob: &[u8], commitment: &[u8]) -> Fe {
+    fn place(&self, blob: &[u8], commitment: &[u8]) -> Short {
         let mut message = b"FSBLOBVERIFY_V1_".to_vec();
         put_number(&mut message, 0);
         put_number(&mut message, BLOB_VALUES);
@@ -215,7 +215,7 @@ impl Kzg {
     }
 
     /// A number that nobody can choose who makes cells and proofs.
-    fn challenge(&self, commitments: &[Vec<u8>], cells: &[Cell]) -> Fe {
+    fn challenge(&self, commitments: &[Vec<u8>], cells: &[Cell]) -> Short {
         let mut message = b"RCKZGCBATCH__V1_".to_vec();
         put_number(&mut message, BLOB_VALUES);
         put_number(&mut message, CELL_VALUES);
@@ -250,7 +250,7 @@ impl Kzg {
         while i < blobs.len() {
             let coefficients = self.coefficients(&blobs[i])?;
             let place = self.place(&blobs[i], &commitments[i]);
-            let mut value = FE_ZERO;
+            let mut value = SHORT_ZERO;
             for coefficient in coefficients.iter().rev() {
                 value = f.add(&f.mul(&value, &place), coefficient);
             }
@@ -267,7 +267,7 @@ impl Kzg {
         let challenge = self.hash_to_scalar(&message);
         let (mut left, mut right) = (Terms::new(), Terms::new());
         let mut power = f.one();
-        let mut sum = FE_ZERO;
+        let mut sum = SHORT_ZERO;
         i = 0;
         while i < found.len() {
             let (place, value) = &found[i];
@@ -285,7 +285,7 @@ impl Kzg {
     /// The cells of a blob with its extension.
     fn cells(&self, blob: &[u8]) -> Result<Vec<Vec<u8>>, InvalidInput> {
         let mut values = self.coefficients(blob)?;
-        values.resize(ROOTS, FE_ZERO);
+        values.resize(ROOTS, SHORT_ZERO);
         self.evaluate(&mut values);
         let mut out = Vec::with_capacity(CELLS);
         for part in values.chunks(CELL_VALUES) {
@@ -308,8 +308,8 @@ impl Kzg {
         // These are added up, each times another power of the challenge. Values in
         // the same column can be added before they are interpolated.
         let (mut left, mut right) = (Terms::new(), Terms::new());
-        let mut weights = vec![FE_ZERO; commitments.len()];
-        let mut columns: Vec<Vec<Fe>> = vec![Vec::new(); CELLS];
+        let mut weights = vec![SHORT_ZERO; commitments.len()];
+        let mut columns: Vec<Vec<Short>> = vec![Vec::new(); CELLS];
         let mut power = f.one();
         for cell in cells {
             if cell.blob >= commitments.len() || cell.column >= CELLS {
@@ -322,7 +322,7 @@ impl Kzg {
             right.push((proof, f.value(&f.mul(&power, root))));
             weights[cell.blob] = f.add(&weights[cell.blob], &power);
             let sums = &mut columns[cell.column];
-            sums.resize(CELL_VALUES, FE_ZERO);
+            sums.resize(CELL_VALUES, SHORT_ZERO);
             let mut i = 0;
             while i < CELL_VALUES {
                 sums[i] = f.add(&sums[i], &f.mul(&values[i], &power));
@@ -347,9 +347,9 @@ impl Kzg {
 
     /// The coefficients of the sum of the polynomials that have the values of
     /// each column. A column without any has none.
-    fn sum_of_columns(&self, columns: &mut [Vec<Fe>]) -> Vec<Fe> {
+    fn sum_of_columns(&self, columns: &mut [Vec<Short>]) -> Vec<Short> {
         let f = &self.scalars;
-        let mut sum = vec![FE_ZERO; CELL_VALUES];
+        let mut sum = vec![SHORT_ZERO; CELL_VALUES];
         for (column, values) in columns.iter_mut().enumerate() {
             if values.is_empty() {
                 continue;
@@ -462,7 +462,7 @@ mod tests {
     }
 
     fn powers(base: u64) -> Vec<u8> {
-        let f = Field::new(4, ORDER);
+        let f = SCALARS;
         let base = f.small(base);
         let mut power = f.pow(&base, &[256]);
         let mut out = vec![0; BLOB_SIZE];
@@ -527,7 +527,7 @@ mod tests {
         bytes.iter().map(|byte| format!("{byte:02x}")).collect()
     }
 
-    fn scalar(kzg: &Kzg, value: &Fe) -> String {
+    fn scalar(kzg: &Kzg, value: &Short) -> String {
         let mut out = Vec::new();
         kzg.put_scalar(&mut out, value);
         digits(&out)
@@ -659,7 +659,7 @@ mod tests {
     #[test]
     fn has_the_powers_of_the_setup() {
         let curves = Bls12381::new();
-        let one = [1, 0, 0, 0, 0, 0];
+        let one = [1, 0, 0, 0];
         let points = POWERS_G1.map(|point| curves.read_compressed(&point).unwrap());
         assert_eq!(points[0], Some(curves.generator1()));
         for i in 1..CELL_VALUES {
@@ -682,7 +682,7 @@ mod tests {
         let curves = Bls12381::new();
         let curve = curves.g1();
         let points = POWERS_G1.map(|point| curves.read_compressed(&point).unwrap());
-        let mut number = [u64::MAX, u64::MAX, u64::MAX, u64::MAX, 0, 0];
+        let mut number = [u64::MAX; 4];
         let mut terms = vec![(None, number)];
         let mut sum = curve.infinity();
         assert!(curve.is_infinity(&curve.sum_of_products(&terms)));
@@ -690,7 +690,7 @@ mod tests {
             // Some points come twice with the same number.
             let point = points[i * 2 / 3 % 64];
             terms.push((point, number));
-            let product = curve.mul(&curve.jacobian(&point), &number[..4]);
+            let product = curve.mul(&curve.jacobian(&point), &number);
             sum = curve.add(&sum, &product);
             let found = curve.affine(&curve.sum_of_products(&terms));
             assert_eq!(found, curve.affine(&sum), "{i}");

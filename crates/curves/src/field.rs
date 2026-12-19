@@ -1,14 +1,22 @@
-// Prime fields of up to 384 bits, in Montgomery form, and their quadratic
-// extensions.
+// Prime fields in Montgomery form, and their quadratic extensions.
+//
+// The number of limbs is fixed when the code is compiled, so that the compiler can
+// unroll the loops. There are only two: six for BLS12-381, and four for the rest.
 
-/// An element: six limbs, least significant first, below the modulus. Fields
-/// of 256 bits leave the top two at zero.
+use crate::inverse::inverse;
+
+/// An element of the field below BLS12-381, or a number of that size: six limbs,
+/// least significant first.
 pub type Fe = [u64; 6];
+/// The same for fields of 256 bits or a little less.
+pub type Short = [u64; 4];
 
 /// `c0 + c1 * u`, where `u * u` is minus one.
-pub type Fe2 = [Fe; 2];
+pub type Pair<const N: usize> = [[u64; N]; 2];
+pub type Fe2 = Pair<6>;
 
 pub const FE_ZERO: Fe = [0; 6];
+pub const SHORT_ZERO: Short = [0; 4];
 
 /// What point arithmetic needs of a field.
 pub trait Arithmetic {
@@ -19,6 +27,7 @@ pub trait Arithmetic {
     fn add(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
     fn sub(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
     fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
+    fn square(&self, a: &Self::Element) -> Self::Element;
     fn neg(&self, a: &Self::Element) -> Self::Element;
     /// The inverse, or zero for zero.
     fn invert(&self, a: &Self::Element) -> Self::Element;
@@ -27,23 +36,60 @@ pub trait Arithmetic {
     /// The sign of RFC 9380: the parity of the first coordinate that isn't
     /// zero.
     fn is_odd(&self, a: &Self::Element) -> bool;
+
+    /// `a` to the power of a little-endian number. It takes up to four bits at a
+    /// time, of which the last is a one, so that it needs only odd powers.
+    fn pow(&self, a: &Self::Element, exponent: &[u64]) -> Self::Element {
+        let is_set = |i: usize| (exponent[i / 64] >> (i % 64)) & 1 == 1;
+        let square = self.square(a);
+        let mut powers = [*a; 8];
+        let mut i = 1;
+        while i < 8 {
+            powers[i] = self.mul(&powers[i - 1], &square);
+            i += 1;
+        }
+        let mut result = self.one();
+        let mut above = 64 * exponent.len();
+        while above > 0 && !is_set(above - 1) {
+            above -= 1;
+        }
+        while above > 0 {
+            if !is_set(above - 1) {
+                result = self.square(&result);
+                above -= 1;
+                continue;
+            }
+            let mut at = above.saturating_sub(4);
+            while !is_set(at) {
+                at += 1;
+            }
+            let mut digit = 0;
+            while above > at {
+                above -= 1;
+                digit = 2 * digit + is_set(above) as usize;
+                result = self.square(&result);
+            }
+            result = self.mul(&result, &powers[digit / 2]);
+        }
+        result
+    }
 }
 
+/// A field of an odd prime with at most `64 * N` bits. Its elements are below the
+/// modulus.
 #[derive(Clone, Copy)]
-pub struct Field {
-    /// How many limbs are in use.
-    size: usize,
-    modulus: Fe,
+pub struct Field<const N: usize> {
+    pub modulus: [u64; N],
     /// Minus the inverse of the modulus, modulo 2^64.
-    factor: u64,
+    pub factor: u64,
     /// One, in Montgomery form.
-    one: Fe,
+    pub one: [u64; N],
     /// The square of the Montgomery radix, which converts into that form.
-    radix_squared: Fe,
+    pub radix_squared: [u64; N],
 }
 
-fn is_at_least(a: &Fe, b: &Fe) -> bool {
-    let mut i = 6;
+pub fn is_at_least<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
+    let mut i = N;
     while i > 0 {
         i -= 1;
         if a[i] != b[i] {
@@ -53,69 +99,46 @@ fn is_at_least(a: &Fe, b: &Fe) -> bool {
     true
 }
 
-fn raw_add(a: &Fe, b: &Fe) -> (Fe, bool) {
-    let mut out = FE_ZERO;
-    let mut carry = 0u128;
+pub fn raw_add<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
+    let mut out = [0; N];
+    let mut carry = false;
     let mut i = 0;
-    while i < 6 {
-        let sum = a[i] as u128 + b[i] as u128 + carry;
-        out[i] = sum as u64;
-        carry = sum >> 64;
+    while i < N {
+        (out[i], carry) = a[i].carrying_add(b[i], carry);
         i += 1;
     }
-    (out, carry != 0)
+    (out, carry)
 }
 
-fn raw_sub(a: &Fe, b: &Fe) -> (Fe, bool) {
-    let mut out = FE_ZERO;
+pub fn raw_sub<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
+    let mut out = [0; N];
     let mut borrow = false;
     let mut i = 0;
-    while i < 6 {
-        let (first, under) = a[i].overflowing_sub(b[i]);
-        let (second, under_again) = first.overflowing_sub(borrow as u64);
-        out[i] = second;
-        borrow = under || under_again;
+    while i < N {
+        (out[i], borrow) = a[i].borrowing_sub(b[i], borrow);
         i += 1;
     }
     (out, borrow)
 }
 
-impl Field {
-    /// The field of an odd prime that leaves the top bit of its last limb
-    /// clear, or has at most 256 bits.
-    pub fn new(size: usize, modulus: Fe) -> Field {
-        // Newton's iteration doubles the number of correct bits each time.
-        let mut inverse = 1u64;
+impl<const N: usize> Field<N> {
+    /// Takes the modulus away from a number below twice the modulus, if it isn't
+    /// below the modulus. `is_over` says that 2^(64 N) is missing from it.
+    fn reduce(&self, a: &[u64; N], is_over: bool) -> [u64; N] {
+        let (less, borrow) = raw_sub(a, &self.modulus);
+        let is_below = borrow && !is_over;
+        let mut out = [0; N];
         let mut i = 0;
-        while i < 6 {
-            let error = modulus[0].wrapping_mul(inverse);
-            inverse = inverse.wrapping_mul(2u64.wrapping_sub(error));
+        while i < N {
+            // Which one it is can't be predicted, so this shouldn't be a jump.
+            out[i] = if is_below { a[i] } else { less[i] };
             i += 1;
         }
-        let mut field = Field {
-            size,
-            modulus,
-            factor: inverse.wrapping_neg(),
-            one: FE_ZERO,
-            radix_squared: FE_ZERO,
-        };
-        // Double one until it is the radix, and then its square.
-        let mut power = FE_ZERO;
-        power[0] = 1;
-        i = 0;
-        while i < 128 * size {
-            if i == 64 * size {
-                field.one = power;
-            }
-            power = field.add(&power, &power);
-            i += 1;
-        }
-        field.radix_squared = power;
-        field
+        out
     }
 
     /// Converts a number into Montgomery form, if it is below the modulus.
-    pub fn element(&self, value: &Fe) -> Option<Fe> {
+    pub fn element(&self, value: &[u64; N]) -> Option<[u64; N]> {
         if is_at_least(value, &self.modulus) {
             None
         } else {
@@ -123,32 +146,32 @@ impl Field {
         }
     }
 
-    /// Converts any number of `size` limbs into Montgomery form.
-    pub fn reduced(&self, value: &Fe) -> Fe {
+    /// Converts any number of `N` limbs into Montgomery form.
+    pub fn reduced(&self, value: &[u64; N]) -> [u64; N] {
         self.mul(value, &self.radix_squared)
     }
 
-    pub fn small(&self, value: u64) -> Fe {
-        self.reduced(&[value, 0, 0, 0, 0, 0])
+    pub fn small(&self, value: u64) -> [u64; N] {
+        self.reduced(&from_u64(value))
     }
 
     /// The number that an element stands for.
-    pub fn value(&self, a: &Fe) -> Fe {
-        self.mul(a, &[1, 0, 0, 0, 0, 0])
+    pub fn value(&self, a: &[u64; N]) -> [u64; N] {
+        self.mul(a, &from_u64(1))
     }
 
     /// Reads a big-endian number, if it is below the modulus.
-    pub fn read(&self, bytes: &[u8]) -> Option<Fe> {
+    pub fn read(&self, bytes: &[u8]) -> Option<[u64; N]> {
         self.element(&from_be_bytes(bytes))
     }
 
     /// Writes an element as a big-endian number that fills `out`.
-    pub fn write(&self, a: &Fe, out: &mut [u8]) {
+    pub fn write(&self, a: &[u64; N], out: &mut [u8]) {
         let value = self.value(a);
         let count = out.len();
         let mut i = 0;
         while i < count {
-            out[count - 1 - i] = if i < 48 {
+            out[count - 1 - i] = if i < 8 * N {
                 (value[i / 8] >> (8 * (i % 8))) as u8
             } else {
                 0
@@ -157,33 +180,10 @@ impl Field {
         }
     }
 
-    pub fn square(&self, a: &Fe) -> Fe {
-        self.mul(a, a)
-    }
-
-    /// `a` to the power of a little-endian number.
-    pub fn pow(&self, a: &Fe, exponent: &[u64]) -> Fe {
-        let mut result = self.one;
-        let mut limbs = exponent.len();
-        while limbs > 0 && exponent[limbs - 1] == 0 {
-            limbs -= 1;
-        }
-        let mut i = 64 * limbs;
-        while i > 0 {
-            i -= 1;
-            result = self.mul(&result, &result);
-            if (exponent[i / 64] >> (i % 64)) & 1 == 1 {
-                result = self.mul(&result, a);
-            }
-        }
-        result
-    }
-
     /// `(modulus + add) / 2^shift`, for exponents.
-    pub fn exponent(&self, add: i64, shift: u32) -> Fe {
-        let mut small = FE_ZERO;
-        small[0] = add.unsigned_abs();
-        // No modulus here is within four of 2^384.
+    pub fn exponent(&self, add: i64, shift: u32) -> [u64; N] {
+        let small = from_u64(add.unsigned_abs());
+        // No modulus here is within four of 2^(64 N).
         let mut value = if add < 0 {
             raw_sub(&self.modulus, &small).0
         } else {
@@ -192,8 +192,8 @@ impl Field {
         let mut step = 0;
         while step < shift {
             let mut i = 0;
-            while i < 6 {
-                let above = if i < 5 { value[i + 1] << 63 } else { 0 };
+            while i < N {
+                let above = if i < N - 1 { value[i + 1] << 63 } else { 0 };
                 value[i] = value[i] >> 1 | above;
                 i += 1;
             }
@@ -203,99 +203,82 @@ impl Field {
     }
 
     /// Whether the number is more than half of the modulus.
-    pub fn is_large(&self, a: &Fe) -> bool {
+    pub fn is_large(&self, a: &[u64; N]) -> bool {
         let half = self.exponent(1, 1);
         is_at_least(&self.value(a), &half)
     }
 }
 
-impl Arithmetic for Field {
-    type Element = Fe;
+impl<const N: usize> Arithmetic for Field<N> {
+    type Element = [u64; N];
 
-    fn zero(&self) -> Fe {
-        FE_ZERO
+    fn zero(&self) -> [u64; N] {
+        [0; N]
     }
 
-    fn one(&self) -> Fe {
+    fn one(&self) -> [u64; N] {
         self.one
     }
 
-    fn add(&self, a: &Fe, b: &Fe) -> Fe {
-        // Six limbs hold the sum of any two elements.
-        let sum = raw_add(a, b).0;
-        if is_at_least(&sum, &self.modulus) {
-            raw_sub(&sum, &self.modulus).0
-        } else {
-            sum
-        }
+    fn add(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let (sum, is_over) = raw_add(a, b);
+        self.reduce(&sum, is_over)
     }
 
-    fn sub(&self, a: &Fe, b: &Fe) -> Fe {
+    fn sub(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let (difference, borrow) = raw_sub(a, b);
-        if borrow {
-            raw_add(&difference, &self.modulus).0
-        } else {
-            difference
-        }
-    }
-
-    /// Montgomery multiplication, one limb of `b` at a time.
-    fn mul(&self, a: &Fe, b: &Fe) -> Fe {
-        let n = self.size;
-        let mut t = [0u64; 8];
+        let mut missing = [0; N];
         let mut i = 0;
-        while i < n {
-            let mut carry = 0u64;
-            let mut j = 0;
-            while j < n {
-                let term = a[j] as u128 * b[i] as u128 + t[j] as u128 + carry as u128;
-                t[j] = term as u64;
-                carry = (term >> 64) as u64;
-                j += 1;
-            }
-            let sum = t[n] as u128 + carry as u128;
-            t[n] = sum as u64;
-            t[n + 1] = (sum >> 64) as u64;
-
-            let scale = t[0].wrapping_mul(self.factor);
-            let first = scale as u128 * self.modulus[0] as u128 + t[0] as u128;
-            carry = (first >> 64) as u64;
-            j = 1;
-            while j < n {
-                let term = scale as u128 * self.modulus[j] as u128 + t[j] as u128 + carry as u128;
-                t[j - 1] = term as u64;
-                carry = (term >> 64) as u64;
-                j += 1;
-            }
-            let last = t[n] as u128 + carry as u128;
-            t[n - 1] = last as u64;
-            t[n] = t[n + 1] + (last >> 64) as u64;
+        while i < N {
+            missing[i] = if borrow { self.modulus[i] } else { 0 };
             i += 1;
         }
-        // With four limbs the fifth may hold a carry, which is still below
-        // the six of an element. With six there is none.
-        let mut out = FE_ZERO;
-        i = 0;
-        while i < 6 && i <= n {
-            out[i] = t[i];
+        raw_add(&difference, &missing).0
+    }
+
+    /// Montgomery multiplication. For each limb of `b`, it adds the product with `a`
+    /// and the multiple of the modulus that makes the lowest limb zero, and drops
+    /// that limb.
+    ///
+    /// If `b` is below the modulus p and `a` below R = 2^(64 N), the sum ends below
+    /// (a b + R p) / R, and so below 2 p.
+    fn mul(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
+        let p = &self.modulus;
+        let mut sum = [0u64; N];
+        let mut is_over = false;
+        let mut i = 0;
+        while i < N {
+            let (low, mut carry) = a[0].carrying_mul_add(b[i], sum[0], 0);
+            let scale = low.wrapping_mul(self.factor);
+            let (_, mut other_carry) = scale.carrying_mul_add(p[0], low, 0);
+            let mut j = 1;
+            while j < N {
+                let limb;
+                (limb, carry) = a[j].carrying_mul_add(b[i], sum[j], carry);
+                (sum[j - 1], other_carry) = scale.carrying_mul_add(p[j], limb, other_carry);
+                j += 1;
+            }
+            // Before each step the sum is below a + p, so one more bit holds it.
+            (sum[N - 1], is_over) = carry.carrying_add(other_carry, is_over);
             i += 1;
         }
-        if is_at_least(&out, &self.modulus) {
-            raw_sub(&out, &self.modulus).0
-        } else {
-            out
-        }
+        self.reduce(&sum, is_over)
     }
 
-    fn neg(&self, a: &Fe) -> Fe {
-        self.sub(&FE_ZERO, a)
+    fn square(&self, a: &[u64; N]) -> [u64; N] {
+        self.mul(a, a)
     }
 
-    fn invert(&self, a: &Fe) -> Fe {
-        self.pow(a, &self.exponent(-2, 0))
+    fn neg(&self, a: &[u64; N]) -> [u64; N] {
+        self.sub(&[0; N], a)
     }
 
-    fn sqrt(&self, a: &Fe) -> Option<Fe> {
+    fn invert(&self, a: &[u64; N]) -> [u64; N] {
+        // The inverse of a R, times R^2, is the inverse of a in Montgomery form.
+        inverse(a, &self.modulus, self.factor, &self.radix_squared)
+    }
+
+    fn sqrt(&self, a: &[u64; N]) -> Option<[u64; N]> {
         let root = self.pow(a, &self.exponent(1, 2));
         if self.square(&root) == *a {
             Some(root)
@@ -304,17 +287,23 @@ impl Arithmetic for Field {
         }
     }
 
-    fn is_odd(&self, a: &Fe) -> bool {
+    fn is_odd(&self, a: &[u64; N]) -> bool {
         self.value(a)[0] & 1 == 1
     }
 }
 
-/// Reads a big-endian number of at most 48 bytes. Any before those are
+fn from_u64<const N: usize>(value: u64) -> [u64; N] {
+    let mut out = [0; N];
+    out[0] = value;
+    out
+}
+
+/// Reads a big-endian number of at most `8 * N` bytes. Any before those are
 /// ignored.
-pub fn from_be_bytes(bytes: &[u8]) -> Fe {
-    let mut out = FE_ZERO;
+pub fn from_be_bytes<const N: usize>(bytes: &[u8]) -> [u64; N] {
+    let mut out = [0; N];
     let mut i = 0;
-    while i < 48 && i < bytes.len() {
+    while i < 8 * N && i < bytes.len() {
         out[i / 8] |= (bytes[bytes.len() - 1 - i] as u64) << (8 * (i % 8));
         i += 1;
     }
@@ -324,57 +313,44 @@ pub fn from_be_bytes(bytes: &[u8]) -> Fe {
 /// The extension of a field whose modulus is 3 modulo 4 by a root of minus
 /// one.
 #[derive(Clone, Copy)]
-pub struct Extension {
-    pub base: Field,
+pub struct Extension<const N: usize> {
+    pub base: Field<N>,
 }
 
-impl Extension {
-    pub fn conjugate(&self, a: &Fe2) -> Fe2 {
+impl<const N: usize> Extension<N> {
+    pub fn conjugate(&self, a: &Pair<N>) -> Pair<N> {
         [a[0], self.base.neg(&a[1])]
     }
 
-    pub fn scale(&self, a: &Fe2, by: &Fe) -> Fe2 {
+    pub fn scale(&self, a: &Pair<N>, by: &[u64; N]) -> Pair<N> {
         [self.base.mul(&a[0], by), self.base.mul(&a[1], by)]
     }
 
-    pub fn small(&self, c0: u64, c1: u64) -> Fe2 {
+    pub fn small(&self, c0: u64, c1: u64) -> Pair<N> {
         [self.base.small(c0), self.base.small(c1)]
-    }
-
-    pub fn pow(&self, a: &Fe2, exponent: &[u64]) -> Fe2 {
-        let mut result = self.one();
-        let mut i = 64 * exponent.len();
-        while i > 0 {
-            i -= 1;
-            result = self.mul(&result, &result);
-            if (exponent[i / 64] >> (i % 64)) & 1 == 1 {
-                result = self.mul(&result, a);
-            }
-        }
-        result
     }
 }
 
-impl Arithmetic for Extension {
-    type Element = Fe2;
+impl<const N: usize> Arithmetic for Extension<N> {
+    type Element = Pair<N>;
 
-    fn zero(&self) -> Fe2 {
-        [FE_ZERO, FE_ZERO]
+    fn zero(&self) -> Pair<N> {
+        [[0; N], [0; N]]
     }
 
-    fn one(&self) -> Fe2 {
-        [self.base.one(), FE_ZERO]
+    fn one(&self) -> Pair<N> {
+        [self.base.one, [0; N]]
     }
 
-    fn add(&self, a: &Fe2, b: &Fe2) -> Fe2 {
+    fn add(&self, a: &Pair<N>, b: &Pair<N>) -> Pair<N> {
         [self.base.add(&a[0], &b[0]), self.base.add(&a[1], &b[1])]
     }
 
-    fn sub(&self, a: &Fe2, b: &Fe2) -> Fe2 {
+    fn sub(&self, a: &Pair<N>, b: &Pair<N>) -> Pair<N> {
         [self.base.sub(&a[0], &b[0]), self.base.sub(&a[1], &b[1])]
     }
 
-    fn mul(&self, a: &Fe2, b: &Fe2) -> Fe2 {
+    fn mul(&self, a: &Pair<N>, b: &Pair<N>) -> Pair<N> {
         let f = &self.base;
         let low = f.mul(&a[0], &b[0]);
         let high = f.mul(&a[1], &b[1]);
@@ -382,43 +358,207 @@ impl Arithmetic for Extension {
         [f.sub(&low, &high), f.sub(&f.sub(&cross, &low), &high)]
     }
 
-    fn invert(&self, a: &Fe2) -> Fe2 {
+    fn square(&self, a: &Pair<N>) -> Pair<N> {
+        // (a0 + a1) (a0 - a1) is a0^2 - a1^2.
+        let f = &self.base;
+        let product = f.mul(&a[0], &a[1]);
+        [
+            f.mul(&f.add(&a[0], &a[1]), &f.sub(&a[0], &a[1])),
+            f.add(&product, &product),
+        ]
+    }
+
+    fn invert(&self, a: &Pair<N>) -> Pair<N> {
         let f = &self.base;
         let norm = f.add(&f.square(&a[0]), &f.square(&a[1]));
         let inverse = f.invert(&norm);
         [f.mul(&a[0], &inverse), f.neg(&f.mul(&a[1], &inverse))]
     }
 
-    fn neg(&self, a: &Fe2) -> Fe2 {
+    fn neg(&self, a: &Pair<N>) -> Pair<N> {
         [self.base.neg(&a[0]), self.base.neg(&a[1])]
     }
 
     // A square root, by algorithm 9 of Adj and Rodriguez-Henriquez, "Square
     // root computation over even extension fields".
-    fn sqrt(&self, a: &Fe2) -> Option<Fe2> {
+    fn sqrt(&self, a: &Pair<N>) -> Option<Pair<N>> {
         let base = &self.base;
         let power = self.pow(a, &base.exponent(-3, 2));
         let start = self.mul(&power, a);
         let alpha = self.mul(&power, &start);
-        let minus_one = [base.neg(&base.one()), FE_ZERO];
+        let minus_one = [base.neg(&base.one), [0; N]];
         let root = if alpha == minus_one {
             [base.neg(&start[1]), start[0]]
         } else {
             let shifted = self.add(&self.one(), &alpha);
             self.mul(&self.pow(&shifted, &base.exponent(-1, 1)), &start)
         };
-        if self.mul(&root, &root) == *a {
+        if self.square(&root) == *a {
             Some(root)
         } else {
             None
         }
     }
 
-    fn is_odd(&self, a: &Fe2) -> bool {
-        if a[0] == FE_ZERO {
+    fn is_odd(&self, a: &Pair<N>) -> bool {
+        if a[0] == [0; N] {
             self.base.is_odd(&a[1])
         } else {
             self.base.is_odd(&a[0])
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{base, bls12381, bn254, secp256k1, secp256r1};
+
+    impl<const N: usize> Field<N> {
+        /// Works out the constants of a field.
+        pub fn new(modulus: [u64; N]) -> Field<N> {
+            // Newton's iteration doubles the number of correct bits each time.
+            let mut inverse = 1u64;
+            for _ in 0..6 {
+                let error = modulus[0].wrapping_mul(inverse);
+                inverse = inverse.wrapping_mul(2u64.wrapping_sub(error));
+            }
+            let mut field = Field {
+                modulus,
+                factor: inverse.wrapping_neg(),
+                one: [0; N],
+                radix_squared: [0; N],
+            };
+            // Double one until it is the radix, and then its square.
+            let mut power = from_u64(1);
+            for i in 0..128 * N {
+                if i == 64 * N {
+                    field.one = power;
+                }
+                power = field.add(&power, &power);
+            }
+            field.radix_squared = power;
+            field
+        }
+    }
+
+    /// Numbers to test with: those at the edges, and others.
+    fn numbers<const N: usize>(modulus: &[u64; N], count: usize) -> Vec<[u64; N]> {
+        let mut out = vec![[0; N], from_u64(1), from_u64(2), from_u64(u64::MAX)];
+        for less in [1, 2, 3] {
+            out.push(raw_sub(modulus, &from_u64(less)).0);
+        }
+        let mut half = *modulus;
+        half[N - 1] >>= 1;
+        out.push(half);
+        for i in 0..N {
+            let mut power = [0; N];
+            power[i] = 1 << 40;
+            out.push(power);
+            out.push(raw_sub(modulus, &power).0);
+        }
+        let mut seed = 5u64;
+        while out.len() < count {
+            let mut number = [0; N];
+            for limb in number.iter_mut() {
+                seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+                *limb = seed ^ seed >> 31;
+                // Some limbs are full or empty, where carries are most likely to go wrong.
+                if seed >> 60 == 1 {
+                    *limb = 0;
+                } else if seed >> 60 == 2 {
+                    *limb = u64::MAX;
+                }
+            }
+            if !is_at_least(&number, modulus) {
+                out.push(number);
+            }
+        }
+        out
+    }
+
+    /// `a * b` modulo the modulus, by doubling and adding in plain numbers.
+    fn slow_product<const N: usize>(a: &[u64; N], b: &[u64; N], modulus: &[u64; N]) -> [u64; N] {
+        let twice_or_add = |a: &[u64; N], b: &[u64; N]| {
+            let (sum, is_over) = raw_add(a, b);
+            if is_over || is_at_least(&sum, modulus) {
+                raw_sub(&sum, modulus).0
+            } else {
+                sum
+            }
+        };
+        let mut out = [0; N];
+        for i in (0..64 * N).rev() {
+            out = twice_or_add(&out, &out);
+            if (b[i / 64] >> (i % 64)) & 1 == 1 {
+                out = twice_or_add(&out, a);
+            }
+        }
+        out
+    }
+
+    fn check<const N: usize>(field: &Field<N>) {
+        let right = Field::new(field.modulus);
+        assert_eq!(field.factor, right.factor);
+        assert_eq!(field.one, right.one);
+        assert_eq!(field.radix_squared, right.radix_squared);
+
+        let p = &field.modulus;
+        let numbers = numbers(p, 120);
+        for a in &numbers {
+            let wide = field.element(a).unwrap();
+            assert_eq!(field.value(&wide), *a);
+            assert_eq!(field.value(&field.square(&wide)), slow_product(a, a, p));
+            // Fermat's little theorem gives the inverse too.
+            let inverse = field.invert(&wide);
+            assert_eq!(inverse, field.pow(&wide, &field.exponent(-2, 0)));
+            assert_eq!(field.mul(&inverse, &wide) == field.one, *a != [0; N]);
+            assert_eq!(field.add(&wide, &field.neg(&wide)), [0; N]);
+            for b in &numbers {
+                let other = field.element(b).unwrap();
+                let product = field.mul(&wide, &other);
+                assert_eq!(field.value(&product), slow_product(a, b, p));
+                let sum = field.add(&wide, &other);
+                assert!(!is_at_least(&sum, p));
+                assert_eq!(field.sub(&sum, &other), wide);
+                assert_eq!(field.add(&field.sub(&wide, &other), &other), wide);
+            }
+        }
+        // Any number may be reduced.
+        let top = [u64::MAX; N];
+        let mut rest = top;
+        while is_at_least(&rest, p) {
+            rest = raw_sub(&rest, p).0;
+        }
+        assert_eq!(field.value(&field.reduced(&top)), rest);
+        assert_eq!(field.element(p), None);
+        assert_eq!(field.element(&top), None);
+    }
+
+    #[test]
+    fn fields_are_right() {
+        check(&bls12381::FIELD);
+        check(&bls12381::SCALARS);
+        check(&bn254::FIELD);
+        check(&secp256k1::SCALARS);
+        check(&secp256r1::FIELD);
+        check(&secp256r1::SCALARS);
+        check(&Field::new(base::MODULUS));
+    }
+
+    #[test]
+    fn powers_are_right() {
+        let field = &bls12381::FIELD;
+        let a = field.small(7);
+        let mut power = field.one;
+        for i in 0..600u64 {
+            assert_eq!(field.pow(&a, &[i]), power, "{i}");
+            power = field.mul(&power, &a);
+        }
+        assert_eq!(field.pow(&a, &[]), field.one);
+        assert_eq!(
+            field.pow(&a, &[0, 1, 0]),
+            field.pow(&field.pow(&a, &[1 << 32]), &[1 << 32])
+        );
     }
 }

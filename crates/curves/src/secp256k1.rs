@@ -2,17 +2,31 @@
 // secrets that two keys share.
 
 use crate::base::{Base, Element};
-use crate::field::{Arithmetic, FE_ZERO, Fe, Field, from_be_bytes};
+use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
 use crate::point::{Curve, Jacobian};
 
-const N: Fe = [
-    0xbfd25e8cd0364141,
-    0xbaaedce6af48a03b,
-    0xfffffffffffffffe,
-    0xffffffffffffffff,
-    0,
-    0,
-];
+/// The numbers modulo the group's order.
+pub(crate) const SCALARS: Field<4> = Field {
+    modulus: [
+        0xbfd25e8cd0364141,
+        0xbaaedce6af48a03b,
+        0xfffffffffffffffe,
+        0xffffffffffffffff,
+    ],
+    factor: 0x4b0dff665588b13f,
+    one: [
+        0x402da1732fc9bebf,
+        0x4551231950b75fc4,
+        0x0000000000000001,
+        0x0000000000000000,
+    ],
+    radix_squared: [
+        0x896cf21467d7d140,
+        0x741496c20e7cf878,
+        0xe697f5e45bcd07c6,
+        0x9d671cd581c69bc5,
+    ],
+};
 /// The generator.
 const G: (Element, Element) = (
     [
@@ -33,13 +47,11 @@ const G: (Element, Element) = (
 // in two with half as many bits, where the second one is for that other point. The
 // other constants find the two: they come from a short basis of all pairs (a, b)
 // for which a + LAMBDA b is a multiple of the order.
-const LAMBDA: Fe = [
+const LAMBDA: Short = [
     0xdf02967c1b23bd72,
     0x122e22ea20816678,
     0xa5261c028812645a,
     0x5363ad4cc05c30e0,
-    0,
-    0,
 ];
 const BETA: Element = [
     0xc1396c28719501ee,
@@ -61,22 +73,20 @@ const SHARES: [[u64; 4]; 2] = [
         0xe4437ed6010e8828,
     ],
 ];
-const SECONDS: [Fe; 2] = [
-    [0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0, 0, 0],
+const SECONDS: [Short; 2] = [
+    [0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0],
     [
         0xd765cda83db1562c,
         0x8a280ac50774346d,
         0xfffffffffffffffe,
         0xffffffffffffffff,
-        0,
-        0,
     ],
 ];
 
 /// Whether `s` is at most half of the group's order, as a transaction's must
 /// be.
 pub fn is_low_s(s: &[u8; 32]) -> bool {
-    let scalars = Field::new(4, N);
+    let scalars = &SCALARS;
     match scalars.read(s) {
         Some(value) => !scalars.is_large(&value),
         None => false,
@@ -94,10 +104,10 @@ const CURVE: Curve<'static, Base> = Curve {
 /// `odd` is the parity of the y coordinate of the signature's point. Its x
 /// coordinate is taken to be `r`, as Ethereum has no way to say otherwise.
 pub fn recover(hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], odd: bool) -> Option<[u8; 64]> {
-    let scalars = Field::new(4, N);
+    let scalars = &SCALARS;
     let r_scalar = scalars.read(r)?;
     let s_scalar = scalars.read(s)?;
-    if r_scalar == FE_ZERO || s_scalar == FE_ZERO {
+    if r_scalar == SHORT_ZERO || s_scalar == SHORT_ZERO {
         return None;
     }
     let x = Base.read(r)?;
@@ -111,7 +121,7 @@ pub fn recover(hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], odd: bool) -> Option
     let hash_scalar = scalars.reduced(&from_be_bytes(hash));
     let u1 = scalars.neg(&scalars.mul(&hash_scalar, &inverse));
     let u2 = scalars.mul(&s_scalar, &inverse);
-    write_point(&add_multiples(&scalars, &G, &u1, &(x, y), &u2))
+    write_point(&add_multiples(scalars, &G, &u1, &(x, y), &u2))
 }
 
 fn write_point(point: &Jacobian<Element>) -> Option<[u8; 64]> {
@@ -123,7 +133,7 @@ fn write_point(point: &Jacobian<Element>) -> Option<[u8; 64]> {
 }
 
 /// The upper half of `a * b`, divided by 2^128 and rounded.
-fn share(a: &Fe, b: &[u64; 4]) -> Fe {
+fn share(a: &Short, b: &[u64; 4]) -> Short {
     let mut wide = [0u64; 8];
     let mut i = 0;
     while i < 4 {
@@ -140,13 +150,13 @@ fn share(a: &Fe, b: &[u64; 4]) -> Fe {
     }
     let rounded = (wide[7] as u128) << 64 | wide[6] as u128;
     let rounded = rounded.wrapping_add((wide[5] >> 63) as u128);
-    [rounded as u64, (rounded >> 64) as u64, 0, 0, 0, 0]
+    [rounded as u64, (rounded >> 64) as u64, 0, 0]
 }
 
 /// Splits a number into `a + LAMBDA b` with short ones.
-fn split(scalars: &Field, scalar: &Fe) -> [Fe; 2] {
+fn split(scalars: &Field<4>, scalar: &Short) -> [Short; 2] {
     let value = scalars.value(scalar);
-    let mut second = FE_ZERO;
+    let mut second = SHORT_ZERO;
     for (part, factor) in SHARES.iter().zip(&SECONDS) {
         let part = scalars.reduced(&share(&value, part));
         second = scalars.add(&second, &scalars.mul(&part, &scalars.reduced(factor)));
@@ -162,7 +172,7 @@ struct Digits {
     count: usize,
 }
 
-fn digits(scalars: &Field, scalar: &Fe) -> Digits {
+fn digits(scalars: &Field<4>, scalar: &Short) -> Digits {
     // The negative of a large number is short.
     let is_negative = scalars.is_large(scalar);
     let mut value = if is_negative {
@@ -175,8 +185,9 @@ fn digits(scalars: &Field, scalar: &Fe) -> Digits {
         count: 0,
     };
     let mut at = 0;
-    // The fifth limb is empty, so that nothing is lost when a digit is taken away.
-    while at < 260 && value != FE_ZERO {
+    // The number is at most half of the order, so nothing is lost when a digit is taken
+    // away.
+    while at < 260 && value != SHORT_ZERO {
         if value[0] & 1 == 1 {
             let low = (value[0] & 31) as i8;
             let digit = if low > 16 { low - 32 } else { low };
@@ -184,7 +195,7 @@ fn digits(scalars: &Field, scalar: &Fe) -> Digits {
             if digit < 0 {
                 let mut carry = 32;
                 let mut i = 0;
-                while i < 5 {
+                while i < 4 {
                     let (sum, is_over) = value[i].overflowing_add(carry);
                     value[i] = sum;
                     carry = is_over as u64;
@@ -195,8 +206,9 @@ fn digits(scalars: &Field, scalar: &Fe) -> Digits {
             out.count = at + 1;
         }
         let mut i = 0;
-        while i < 5 {
-            value[i] = value[i] >> 1 | value[i + 1] << 63;
+        while i < 4 {
+            let above = if i < 3 { value[i + 1] << 63 } else { 0 };
+            value[i] = value[i] >> 1 | above;
             i += 1;
         }
         at += 1;
@@ -206,11 +218,11 @@ fn digits(scalars: &Field, scalar: &Fe) -> Digits {
 
 /// `p * a + q * b`.
 fn add_multiples(
-    scalars: &Field,
+    scalars: &Field<4>,
     p: &(Element, Element),
-    a: &Fe,
+    a: &Short,
     q: &(Element, Element),
-    b: &Fe,
+    b: &Short,
 ) -> Jacobian<Element> {
     let mut numbers = Vec::with_capacity(4);
     let mut tables = Vec::with_capacity(4);
@@ -258,9 +270,9 @@ fn add_multiples(
 /// A secret number times a point. The secret is split in two random parts, so
 /// that the time says nothing about it.
 fn multiply(
-    scalars: &Field,
+    scalars: &Field<4>,
     point: &(Element, Element),
-    secret: &Fe,
+    secret: &Short,
     random: &[u8; 32],
 ) -> Jacobian<Element> {
     let one = scalars.reduced(&from_be_bytes(random));
@@ -269,9 +281,9 @@ fn multiply(
 }
 
 /// Reads a secret key, which is a number from 1 to the group's order.
-fn read_secret(scalars: &Field, secret: &[u8; 32]) -> Option<Fe> {
+fn read_secret(scalars: &Field<4>, secret: &[u8; 32]) -> Option<Short> {
     let secret = scalars.read(secret)?;
-    if secret == FE_ZERO {
+    if secret == SHORT_ZERO {
         None
     } else {
         Some(secret)
@@ -280,16 +292,16 @@ fn read_secret(scalars: &Field, secret: &[u8; 32]) -> Option<Fe> {
 
 /// The public key, as x and y, of a secret one.
 pub fn public_key(secret: &[u8; 32], random: &[u8; 32]) -> Option<[u8; 64]> {
-    let scalars = Field::new(4, N);
-    let secret = read_secret(&scalars, secret)?;
-    write_point(&multiply(&scalars, &G, &secret, random))
+    let scalars = &SCALARS;
+    let secret = read_secret(scalars, secret)?;
+    write_point(&multiply(scalars, &G, &secret, random))
 }
 
 /// What both can compute who have one of the two secret keys: their product with
 /// the generator, as x and y.
 pub fn shared_point(secret: &[u8; 32], public: &[u8; 64], random: &[u8; 32]) -> Option<[u8; 64]> {
-    let scalars = Field::new(4, N);
-    let secret = read_secret(&scalars, secret)?;
+    let scalars = &SCALARS;
+    let secret = read_secret(scalars, secret)?;
     let mut half = [0u8; 32];
     half.copy_from_slice(&public[..32]);
     let x = Base.read(&half)?;
@@ -298,7 +310,7 @@ pub fn shared_point(secret: &[u8; 32], public: &[u8; 64], random: &[u8; 32]) -> 
     if !CURVE.contains(&x, &y) {
         return None;
     }
-    write_point(&multiply(&scalars, &(x, y), &secret, random))
+    write_point(&multiply(scalars, &(x, y), &secret, random))
 }
 
 /// A signature from which `recover` can find the key.
@@ -317,18 +329,22 @@ pub fn sign(
     nonce: &[u8; 32],
     random: &[u8; 32],
 ) -> Option<Signature> {
-    let scalars = Field::new(4, N);
-    let secret = read_secret(&scalars, secret)?;
-    let nonce = read_secret(&scalars, nonce)?;
-    let point = write_point(&multiply(&scalars, &G, &nonce, random))?;
+    let scalars = &SCALARS;
+    let secret = read_secret(scalars, secret)?;
+    let nonce = read_secret(scalars, nonce)?;
+    let point = write_point(&multiply(scalars, &G, &nonce, random))?;
     let mut r = [0u8; 32];
     r.copy_from_slice(&point[..32]);
-    let r_scalar = read_secret(&scalars, &r)?;
+    let r_scalar = read_secret(scalars, &r)?;
 
     let hash_scalar = scalars.reduced(&from_be_bytes(hash));
     let sum = scalars.add(&hash_scalar, &scalars.mul(&r_scalar, &secret));
-    let mut s_scalar = scalars.mul(&sum, &scalars.invert(&nonce));
-    if s_scalar == FE_ZERO {
+    // How long an inverse takes depends on the number, and whoever knows the nonce has
+    // the key. So this inverts a random multiple of it.
+    let blind = scalars.reduced(&from_be_bytes(random));
+    let inverse = scalars.mul(&blind, &scalars.invert(&scalars.mul(&nonce, &blind)));
+    let mut s_scalar = scalars.mul(&sum, &inverse);
+    if s_scalar == SHORT_ZERO {
         return None;
     }
     let mut odd = point[63] & 1 == 1;
@@ -376,20 +392,20 @@ mod tests {
     /// The split and the digits give what doubling and adding bit by bit gives.
     #[test]
     fn multiples_are_right() {
-        let scalars = Field::new(4, N);
+        let scalars = &SCALARS;
         let g = CURVE.jacobian(&Some(G));
         let mut seed = 5u64;
         let mut random = || {
-            let mut number = FE_ZERO;
+            let mut number = SHORT_ZERO;
             for limb in number.iter_mut().take(4) {
                 seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
                 *limb = seed ^ seed >> 31;
             }
             number
         };
-        let mut numbers = vec![FE_ZERO, [1, 0, 0, 0, 0, 0], [16, 0, 0, 0, 0, 0], LAMBDA];
+        let mut numbers = vec![SHORT_ZERO, [1, 0, 0, 0], [16, 0, 0, 0], LAMBDA];
         for change in [1, 2, 16, 17] {
-            let mut number = N;
+            let mut number = SCALARS.modulus;
             number[0] -= change;
             numbers.push(number);
         }
@@ -399,14 +415,14 @@ mod tests {
         for (i, a) in numbers.iter().enumerate() {
             let a = scalars.reduced(a);
             let b = scalars.reduced(&numbers[(i * 7 + 3) % numbers.len()]);
-            for part in split(&scalars, &a) {
-                assert!(digits(&scalars, &part).count < 131);
+            for part in split(scalars, &a) {
+                assert!(digits(scalars, &part).count < 131);
             }
             let q = CURVE.mul(&g, &random()[..4]);
             let point = CURVE.affine(&q).unwrap();
             let (u, v) = (scalars.value(&a), scalars.value(&b));
             let slow = CURVE.mul_two(&g, &u, &q, &v);
-            let fast = add_multiples(&scalars, &G, &a, &point, &b);
+            let fast = add_multiples(scalars, &G, &a, &point, &b);
             assert_eq!(write_point(&fast), write_point(&slow));
         }
     }

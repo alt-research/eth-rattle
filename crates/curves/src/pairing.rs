@@ -4,9 +4,9 @@
 // An element of the top field is a polynomial in w of degree five over the
 // quadratic extension, where w^6 is a fixed non-residue xi.
 
-use crate::field::{Arithmetic, Extension, FE_ZERO, Fe, Fe2};
+use crate::field::{Arithmetic, Extension, Pair};
 
-pub type Fe12 = [Fe2; 6];
+pub type Fe12<const N: usize> = [Pair<N>; 6];
 
 /// Which power of w maps the twist to the curve.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -17,29 +17,29 @@ pub enum Twist {
     Multiplied,
 }
 
-pub struct Tower {
-    pub ext: Extension,
+pub struct Tower<const N: usize> {
+    pub ext: Extension<N>,
     pub twist: Twist,
-    xi: Fe2,
+    xi: Pair<N>,
     /// Powers of xi^((p - 1) / 6), from the zeroth.
-    pub gamma: [Fe2; 6],
+    pub gamma: [Pair<N>; 6],
 }
 
 /// A point of the twist, not at infinity.
-pub type TwistPoint = (Fe2, Fe2);
+pub type TwistPoint<const N: usize> = (Pair<N>, Pair<N>);
 
 /// Three coefficients of w and their places.
-struct Line {
+struct Line<const N: usize> {
     places: [usize; 3],
-    values: [Fe2; 3],
+    values: [Pair<N>; 3],
 }
 
-impl Tower {
-    pub fn new(ext: Extension, twist: Twist, xi: Fe2) -> Tower {
+impl<const N: usize> Tower<N> {
+    pub fn new(ext: Extension<N>, twist: Twist, xi: Pair<N>) -> Tower<N> {
         // (p - 1) / 6, by dividing (p - 1) / 2 by three from the top.
         let mut exponent = ext.base.exponent(-1, 1);
         let mut rest = 0u128;
-        let mut i = 6;
+        let mut i = N;
         while i > 0 {
             i -= 1;
             let current = rest << 64 | exponent[i] as u128;
@@ -61,14 +61,14 @@ impl Tower {
         }
     }
 
-    pub fn one(&self) -> Fe12 {
+    pub fn one(&self) -> Fe12<N> {
         let mut out = [self.ext.zero(); 6];
         out[0] = self.ext.one();
         out
     }
 
     /// Replaces w^6 and the powers above it.
-    fn fold(&self, wide: &[Fe2; 11]) -> Fe12 {
+    fn fold(&self, wide: &[Pair<N>; 11]) -> Fe12<N> {
         let e = &self.ext;
         let mut out = [e.zero(); 6];
         let mut i = 0;
@@ -82,7 +82,7 @@ impl Tower {
         out
     }
 
-    pub fn mul(&self, a: &Fe12, b: &Fe12) -> Fe12 {
+    pub fn mul(&self, a: &Fe12<N>, b: &Fe12<N>) -> Fe12<N> {
         let e = &self.ext;
         let mut wide = [e.zero(); 11];
         let mut i = 0;
@@ -97,7 +97,7 @@ impl Tower {
         self.fold(&wide)
     }
 
-    fn square(&self, a: &Fe12) -> Fe12 {
+    fn square(&self, a: &Fe12<N>) -> Fe12<N> {
         let e = &self.ext;
         let mut wide = [e.zero(); 11];
         let mut i = 0;
@@ -114,7 +114,7 @@ impl Tower {
         self.fold(&wide)
     }
 
-    fn mul_line(&self, a: &Fe12, line: &Line) -> Fe12 {
+    fn mul_line(&self, a: &Fe12<N>, line: &Line<N>) -> Fe12<N> {
         let e = &self.ext;
         let mut wide = [e.zero(); 11];
         let mut i = 0;
@@ -131,7 +131,7 @@ impl Tower {
     }
 
     /// The power p^6, which negates w.
-    pub fn conjugate(&self, a: &Fe12) -> Fe12 {
+    pub fn conjugate(&self, a: &Fe12<N>) -> Fe12<N> {
         let mut out = *a;
         let mut i = 1;
         while i < 6 {
@@ -142,7 +142,7 @@ impl Tower {
     }
 
     /// The power p.
-    pub fn frobenius(&self, a: &Fe12) -> Fe12 {
+    pub fn frobenius(&self, a: &Fe12<N>) -> Fe12<N> {
         let e = &self.ext;
         let mut out = *a;
         let mut i = 0;
@@ -153,7 +153,7 @@ impl Tower {
         out
     }
 
-    fn invert(&self, a: &Fe12) -> Fe12 {
+    fn invert(&self, a: &Fe12<N>) -> Fe12<N> {
         let e = &self.ext;
         // The product has only even powers of w, so it is x + y v + z v^2
         // where v is w^2.
@@ -178,7 +178,7 @@ impl Tower {
     }
 
     /// `a` to the power of a little-endian number.
-    pub fn pow(&self, a: &Fe12, exponent: &[u64]) -> Fe12 {
+    pub fn pow(&self, a: &Fe12<N>, exponent: &[u64]) -> Fe12<N> {
         let mut result = self.one();
         let mut i = 64 * exponent.len();
         while i > 0 {
@@ -192,18 +192,18 @@ impl Tower {
     }
 
     /// The power (p^6 - 1) (p^2 + 1). After it, conjugation inverts.
-    pub fn easy_power(&self, a: &Fe12) -> Fe12 {
+    pub fn easy_power(&self, a: &Fe12<N>) -> Fe12<N> {
         let first = self.mul(&self.conjugate(a), &self.invert(a));
         self.mul(&self.frobenius(&self.frobenius(&first)), &first)
     }
 
     /// The line through `t` of the given slope, at the curve's point `p`, up
     /// to a factor that the final exponentiation removes.
-    fn line(&self, t: &TwistPoint, slope: &Fe2, p: &(Fe, Fe)) -> Line {
+    fn line(&self, t: &TwistPoint<N>, slope: &Pair<N>, p: &([u64; N], [u64; N])) -> Line<N> {
         let e = &self.ext;
         let constant = e.sub(&e.mul(slope, &t.0), &t.1);
         let linear = e.neg(&e.scale(slope, &p.0));
-        let height = [p.1, FE_ZERO];
+        let height = [p.1, [0; N]];
         match self.twist {
             Twist::Divided => Line {
                 places: [0, 1, 3],
@@ -217,7 +217,7 @@ impl Tower {
     }
 
     /// The point whose line of that slope meets both `t` and `q`.
-    fn third(&self, t: &TwistPoint, q: &TwistPoint, slope: &Fe2) -> TwistPoint {
+    fn third(&self, t: &TwistPoint<N>, q: &TwistPoint<N>, slope: &Pair<N>) -> TwistPoint<N> {
         let e = &self.ext;
         let x = e.sub(&e.sub(&e.mul(slope, slope), &t.0), &q.0);
         let y = e.sub(&e.mul(slope, &e.sub(&t.0, &x)), &t.1);
@@ -225,7 +225,12 @@ impl Tower {
     }
 
     /// Multiplies `f` by the tangent at `t`, and doubles `t`.
-    pub fn double_step(&self, f: &Fe12, t: &mut TwistPoint, p: &(Fe, Fe)) -> Fe12 {
+    pub fn double_step(
+        &self,
+        f: &Fe12<N>,
+        t: &mut TwistPoint<N>,
+        p: &([u64; N], [u64; N]),
+    ) -> Fe12<N> {
         let e = &self.ext;
         let square = e.mul(&t.0, &t.0);
         let triple = e.add(&e.add(&square, &square), &square);
@@ -236,7 +241,13 @@ impl Tower {
     }
 
     /// Multiplies `f` by the line through `t` and `q`, and adds `q` to `t`.
-    pub fn add_step(&self, f: &Fe12, t: &mut TwistPoint, q: &TwistPoint, p: &(Fe, Fe)) -> Fe12 {
+    pub fn add_step(
+        &self,
+        f: &Fe12<N>,
+        t: &mut TwistPoint<N>,
+        q: &TwistPoint<N>,
+        p: &([u64; N], [u64; N]),
+    ) -> Fe12<N> {
         let e = &self.ext;
         let slope = e.mul(&e.sub(&q.1, &t.1), &e.invert(&e.sub(&q.0, &t.0)));
         let line = self.line(t, &slope, p);
@@ -248,7 +259,12 @@ impl Tower {
     ///
     /// Both points must be of the pairing's order, so that no step meets
     /// infinity.
-    pub fn miller_loop(&self, count: u128, q: &TwistPoint, p: &(Fe, Fe)) -> (Fe12, TwistPoint) {
+    pub fn miller_loop(
+        &self,
+        count: u128,
+        q: &TwistPoint<N>,
+        p: &([u64; N], [u64; N]),
+    ) -> (Fe12<N>, TwistPoint<N>) {
         let mut f = self.one();
         let mut t = *q;
         let mut i = 127 - count.leading_zeros();

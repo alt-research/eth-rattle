@@ -5,8 +5,10 @@
 // and the Rattle Rust dialect.
 
 mod limbs;
+mod powers;
 
 pub use limbs::{bit_len, div_rem, mul_limbs};
+pub use powers::pow_mod;
 
 use std::cmp::Ordering;
 

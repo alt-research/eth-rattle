@@ -10,6 +10,7 @@ mod bls12381;
 mod bn254;
 mod constants;
 mod field;
+mod inverse;
 mod kzg;
 mod mapping;
 mod pairing;

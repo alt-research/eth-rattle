@@ -1,6 +1,6 @@
 // Points of short Weierstrass curves, y^2 = x^3 + a x + b, over any field.
 
-use crate::field::{Arithmetic, Fe};
+use crate::field::{Arithmetic, Short};
 
 /// A point in affine coordinates, or `None` at infinity.
 pub type Affine<E> = Option<(E, E)>;
@@ -21,10 +21,10 @@ pub struct Curve<'a, F: Arithmetic> {
 }
 
 /// Some bits of a number from bit `at` on. There are fewer than 64.
-fn bits(number: &Fe, at: usize, count: usize) -> usize {
+fn bits(number: &Short, at: usize, count: usize) -> usize {
     let (limb, shift) = (at / 64, at % 64);
     let mut value = number[limb] >> shift;
-    if shift > 0 && limb < 5 {
+    if shift > 0 && limb < 3 {
         value |= number[limb + 1] << (64 - shift);
     }
     value as usize & ((1 << count) - 1)
@@ -192,7 +192,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
     /// The sum of products of points and numbers of 256 bits, by Pippenger's
     /// method. From the top, it takes a few bits of all numbers at a time, and
     /// first adds up the points that have the same bits there.
-    pub fn sum_of_products(&self, terms: &[(Affine<F::Element>, Fe)]) -> Jacobian<F::Element> {
+    pub fn sum_of_products(&self, terms: &[(Affine<F::Element>, Short)]) -> Jacobian<F::Element> {
         let mut width = 2;
         while width < 12 && terms.len() >> (width + 3) > 0 {
             width += 1;

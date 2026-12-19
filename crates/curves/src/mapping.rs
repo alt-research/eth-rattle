@@ -74,7 +74,7 @@ fn isogeny<F: Arithmetic>(
     Some((new_x, f.mul(y, &new_y)))
 }
 
-pub fn map_to_g1(f: &Field, u: &Fe) -> Affine<Fe> {
+pub fn map_to_g1(f: &Field<6>, u: &Fe) -> Affine<Fe> {
     let (x, y) = simplified_swu(
         f,
         &f.reduced(&G1_SSWU_A),
@@ -101,7 +101,7 @@ pub fn map_to_g1(f: &Field, u: &Fe) -> Affine<Fe> {
     isogeny(f, &maps, &x, &y)
 }
 
-pub fn map_to_g2(e: &Extension, u: &Fe2) -> Affine<Fe2> {
+pub fn map_to_g2(e: &Extension<6>, u: &Fe2) -> Affine<Fe2> {
     let f = &e.base;
     let (x, y) = simplified_swu(
         e,
