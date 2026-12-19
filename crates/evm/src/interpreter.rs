@@ -1,0 +1,540 @@
+// The instructions, apart from those about calls.
+
+use hashes::keccak256;
+use u256::U256;
+
+use crate::calls::{Call, Create, Evm};
+use crate::env::Fork;
+use crate::frame::{Frame, Region, copy_padded, cost_of_words};
+use crate::state::Log;
+use crate::{Halt, gas};
+
+/// What a frame leaves to its caller.
+#[derive(Debug)]
+pub enum Action {
+    Return(Vec<u8>),
+    Revert(Vec<u8>),
+    Halt,
+    Call(Call),
+    Create(Create),
+}
+
+/// What to do after an instruction.
+enum Flow {
+    Next,
+    Leave(Action),
+}
+
+impl<'a> Evm<'a> {
+    /// Runs until the frame ends or makes a call. `depth` is the number of
+    /// frames that wait for this one.
+    pub fn run_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
+        loop {
+            let code = &self.state.code(frame.code).bytes;
+            if frame.pc >= code.len() {
+                return Action::Return(Vec::new());
+            }
+            let op = code[frame.pc];
+            frame.pc += 1;
+            match self.step(frame, op, depth) {
+                Ok(Flow::Next) => {}
+                Ok(Flow::Leave(action)) => return action,
+                Err(Halt) => return Action::Halt,
+            }
+        }
+    }
+
+    fn step(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
+        match op >> 4 {
+            0x0 | 0x1 => {
+                if op == 0x00 {
+                    return Ok(Flow::Leave(Action::Return(Vec::new())));
+                }
+                self.compute(frame, op)?;
+            }
+            0x2 => hash(frame, op)?,
+            0x3 => self.surroundings(frame, op)?,
+            0x4 => self.block_values(frame, op)?,
+            0x5 => {
+                if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
+                    self.storage(frame, op)?;
+                } else {
+                    self.memory_and_flow(frame, op)?;
+                }
+            }
+            0x6 | 0x7 => self.push_constant(frame, op as usize - 0x5f)?,
+            0x8 => duplicate(frame, op as usize - 0x7f)?,
+            0x9 => swap(frame, op as usize - 0x8f)?,
+            0xa => self.log(frame, op as usize - 0xa0)?,
+            0xf => return self.system(frame, op, depth),
+            _ => return Err(Halt),
+        }
+        Ok(Flow::Next)
+    }
+
+    /// Arithmetic, comparisons and bits.
+    fn compute(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        // ISZERO, NOT and CLZ take one argument.
+        if op == 0x15 || op == 0x19 || op == 0x1e {
+            if op == 0x1e && self.fork < Fork::Osaka {
+                return Err(Halt);
+            }
+            frame.charge(if op == 0x1e { gas::LOW } else { gas::VERY_LOW })?;
+            let a = frame.pop()?;
+            return frame.push(match op {
+                0x15 => U256::from_bool(a.is_zero()),
+                0x19 => a.not(),
+                _ => U256::from_u64(256 - a.bits() as u64),
+            });
+        }
+        // ADDMOD and MULMOD take three.
+        if op == 0x08 || op == 0x09 {
+            frame.charge(gas::MID)?;
+            let a = frame.pop()?;
+            let b = frame.pop()?;
+            let modulus = frame.pop()?;
+            return frame.push(if op == 0x08 {
+                a.add_mod(&b, &modulus)
+            } else {
+                a.mul_mod(&b, &modulus)
+            });
+        }
+        let cost = match op {
+            0x01 | 0x03 | 0x10..=0x14 | 0x16..=0x18 | 0x1a..=0x1d => gas::VERY_LOW,
+            0x02 | 0x04..=0x07 | 0x0b => gas::LOW,
+            0x0a => gas::HIGH,
+            _ => return Err(Halt),
+        };
+        frame.charge(cost)?;
+        let a = frame.pop()?;
+        let b = frame.pop()?;
+        let result = match op {
+            0x01 => a.wrapping_add(&b),
+            0x02 => a.wrapping_mul(&b),
+            0x03 => a.wrapping_sub(&b),
+            0x04 => a.div(&b),
+            0x05 => a.signed_div(&b),
+            0x06 => a.rem(&b),
+            0x07 => a.signed_rem(&b),
+            0x0a => {
+                let bytes = (b.bits() as u64).div_ceil(8);
+                frame.charge(gas::EXP_BYTE * bytes)?;
+                a.wrapping_pow(&b)
+            }
+            0x0b => b.sign_extend(&a),
+            0x10 => U256::from_bool(a < b),
+            0x11 => U256::from_bool(a > b),
+            0x12 => U256::from_bool(a.signed_less(&b)),
+            0x13 => U256::from_bool(b.signed_less(&a)),
+            0x14 => U256::from_bool(a == b),
+            0x16 => a.and(&b),
+            0x17 => a.or(&b),
+            0x18 => a.xor(&b),
+            0x1a => b.byte(&a),
+            0x1b => b.shl(shift_amount(&a)),
+            0x1c => b.shr(shift_amount(&a)),
+            _ => b.sar(shift_amount(&a)),
+        };
+        frame.push(result)
+    }
+
+    /// The call's own values, its code, and other accounts.
+    fn surroundings(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        match op {
+            0x31 | 0x3b | 0x3f => {
+                let address = frame.pop()?.to_address();
+                let is_warm = self.state.warm_address(&address);
+                frame.charge(access_cost(is_warm))?;
+                let value = if op == 0x31 {
+                    self.state.balance(&address)
+                } else if op == 0x3b {
+                    let code = self.state.code_of(&address);
+                    U256::from_u64(self.state.code(code).bytes.len() as u64)
+                } else if self.state.is_alive(&address) {
+                    U256::from_be_slice(&self.state.code_hash(&address))
+                } else {
+                    u256::ZERO
+                };
+                frame.push(value)
+            }
+            0x35 => {
+                frame.charge(gas::VERY_LOW)?;
+                let offset = frame.pop()?;
+                let mut word = [0u8; 32];
+                let whole = Region { start: 0, size: 32 };
+                copy_padded(&mut word, whole, &frame.input, &offset);
+                frame.push(U256::from_be_slice(&word))
+            }
+            0x37 | 0x39 | 0x3c | 0x3e => self.copy(frame, op),
+            _ => {
+                frame.charge(gas::BASE)?;
+                let value = match op {
+                    0x30 => U256::from_be_slice(&frame.address),
+                    0x32 => U256::from_be_slice(&self.transaction.origin),
+                    0x33 => U256::from_be_slice(&frame.caller),
+                    0x34 => frame.value,
+                    0x36 => U256::from_u64(frame.input.len() as u64),
+                    0x38 => U256::from_u64(self.state.code(frame.code).bytes.len() as u64),
+                    0x3a => self.transaction.gas_price,
+                    _ => U256::from_u64(frame.returned.len() as u64),
+                };
+                frame.push(value)
+            }
+        }
+    }
+
+    /// CALLDATACOPY, CODECOPY, EXTCODECOPY and RETURNDATACOPY.
+    fn copy(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        let mut cost = gas::VERY_LOW;
+        let mut other = None;
+        if op == 0x3c {
+            let address = frame.pop()?.to_address();
+            cost = access_cost(self.state.warm_address(&address));
+            other = Some(address);
+        }
+        let to = frame.pop()?;
+        let from = frame.pop()?;
+        let size = frame.pop()?;
+        cost += cost_of_words(&size, gas::COPY_WORD)?;
+        let region = frame.region(&to, &size, cost)?;
+        if op == 0x37 {
+            copy_padded(&mut frame.memory, region, &frame.input, &from);
+        } else if op == 0x3e {
+            // Unlike the others, this can't read past the end.
+            let end = from.checked_add(&size).ok_or(Halt)?;
+            if end > U256::from_u64(frame.returned.len() as u64) {
+                return Err(Halt);
+            }
+            copy_padded(&mut frame.memory, region, &frame.returned, &from);
+        } else {
+            let code = match other {
+                Some(address) => self.state.code_of(&address),
+                None => frame.code,
+            };
+            frame.copy_in(region, &self.state.code(code).bytes, &from);
+        }
+        Ok(())
+    }
+
+    fn block_values(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        if op == 0x40 {
+            frame.charge(gas::BLOCK_HASH)?;
+            let number = frame.pop()?;
+            let hash = match self.block.hash_of(&number) {
+                Ok(hash) => hash,
+                Err(unknown) => {
+                    self.state.note(unknown);
+                    u256::ZERO
+                }
+            };
+            return frame.push(hash);
+        }
+        if op == 0x49 && self.fork >= Fork::Cancun {
+            frame.charge(gas::VERY_LOW)?;
+            let index = frame.pop()?.saturating_u64();
+            let hashes = &self.transaction.blob_hashes;
+            return frame.push(if index < hashes.len() as u64 {
+                U256::from_be_slice(&hashes[index as usize])
+            } else {
+                u256::ZERO
+            });
+        }
+        let value = match op {
+            0x41 => U256::from_be_slice(&self.block.coinbase),
+            0x42 => U256::from_u64(self.block.timestamp),
+            0x43 => U256::from_u64(self.block.number),
+            0x44 => U256::from_be_slice(&self.block.prev_randao),
+            0x45 => U256::from_u64(self.block.gas_limit),
+            0x46 => U256::from_u64(self.block.chain_id),
+            0x47 => {
+                frame.charge(gas::LOW - gas::BASE)?;
+                self.state.balance(&frame.address)
+            }
+            0x48 => self.block.base_fee,
+            0x4a if self.fork >= Fork::Cancun => self.block.blob_base_fee,
+            _ => return Err(Halt),
+        };
+        frame.charge(gas::BASE)?;
+        frame.push(value)
+    }
+
+    fn memory_and_flow(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        match op {
+            // POP
+            0x50 => {
+                frame.charge(gas::BASE)?;
+                frame.pop()?;
+                Ok(())
+            }
+            // MLOAD
+            0x51 => {
+                let offset = frame.pop()?;
+                let region = frame.region(&offset, &U256::from_u64(32), gas::VERY_LOW)?;
+                let value = U256::from_be_slice(frame.read(region));
+                frame.push(value)
+            }
+            // MSTORE
+            0x52 => {
+                let offset = frame.pop()?;
+                let value = frame.pop()?;
+                let region = frame.region(&offset, &U256::from_u64(32), gas::VERY_LOW)?;
+                frame.copy_in(region, &value.to_be_bytes(), &u256::ZERO);
+                Ok(())
+            }
+            // MSTORE8
+            0x53 => {
+                let offset = frame.pop()?;
+                let value = frame.pop()?;
+                let region = frame.region(&offset, &u256::ONE, gas::VERY_LOW)?;
+                frame.memory[region.start] = value.limbs[0] as u8;
+                Ok(())
+            }
+            // JUMP
+            0x56 => {
+                frame.charge(gas::MID)?;
+                let to = frame.pop()?;
+                self.jump(frame, &to)
+            }
+            // JUMPI
+            0x57 => {
+                frame.charge(gas::HIGH)?;
+                let to = frame.pop()?;
+                let condition = frame.pop()?;
+                if condition.is_zero() {
+                    Ok(())
+                } else {
+                    self.jump(frame, &to)
+                }
+            }
+            // PC, MSIZE and GAS
+            0x58 => {
+                frame.charge(gas::BASE)?;
+                frame.push(U256::from_u64(frame.pc as u64 - 1))
+            }
+            0x59 => {
+                frame.charge(gas::BASE)?;
+                frame.push(U256::from_u64(frame.memory.len() as u64))
+            }
+            0x5a => {
+                frame.charge(gas::BASE)?;
+                frame.push(U256::from_u64(frame.gas))
+            }
+            // JUMPDEST
+            0x5b => frame.charge(gas::JUMPDEST),
+            // MCOPY
+            0x5e if self.fork >= Fork::Cancun => {
+                let to = frame.pop()?;
+                let from = frame.pop()?;
+                let size = frame.pop()?;
+                frame.charge(gas::VERY_LOW + cost_of_words(&size, gas::COPY_WORD)?)?;
+                let (source, target) = frame.two_regions((&from, &size), (&to, &size))?;
+                frame
+                    .memory
+                    .copy_within(source.start..source.start + source.size, target.start);
+                Ok(())
+            }
+            // PUSH0
+            0x5f if self.fork >= Fork::Shanghai => {
+                frame.charge(gas::BASE)?;
+                frame.push(u256::ZERO)
+            }
+            _ => Err(Halt),
+        }
+    }
+
+    fn jump(&self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {
+        let to = to.to_u64().ok_or(Halt)? as usize;
+        if !self.state.code(frame.code).is_destination(to) {
+            return Err(Halt);
+        }
+        frame.pc = to;
+        Ok(())
+    }
+
+    /// Permanent storage, and the transient one of EIP-1153.
+    fn storage(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        let address = frame.address;
+        let key = frame.pop()?;
+        if op == 0x54 {
+            let is_warm = self.state.warm_slot(&address, &key);
+            frame.charge(if is_warm {
+                gas::WARM_ACCESS
+            } else {
+                gas::COLD_SLOT
+            })?;
+            return frame.push(self.state.slot(&address, &key));
+        }
+        if op == 0x55 {
+            let value = frame.pop()?;
+            return self.store(frame, key, value);
+        }
+        if self.fork < Fork::Cancun {
+            return Err(Halt);
+        }
+        frame.charge(gas::WARM_ACCESS)?;
+        if op == 0x5c {
+            return frame.push(self.state.transient(&address, &key));
+        }
+        let value = frame.pop()?;
+        if frame.is_static {
+            return Err(Halt);
+        }
+        self.state.set_transient(&address, key, value);
+        Ok(())
+    }
+
+    /// SSTORE, with the prices and refunds of EIP-2200, 2929 and 3529.
+    fn store(&mut self, frame: &mut Frame, key: U256, value: U256) -> Result<(), Halt> {
+        if frame.is_static || frame.gas <= gas::CALL_STIPEND {
+            return Err(Halt);
+        }
+        let address = frame.address;
+        let mut cost = 0;
+        if !self.state.warm_slot(&address, &key) {
+            cost = gas::COLD_SLOT;
+        }
+        let original = self.state.original_slot(&address, &key);
+        let current = self.state.slot(&address, &key);
+        let undo = if original.is_zero() {
+            gas::SLOT_SET
+        } else {
+            gas::SLOT_RESET
+        };
+        if original == current && current != value {
+            cost += undo;
+        } else {
+            cost += gas::WARM_ACCESS;
+        }
+        frame.charge(cost)?;
+        if current != value {
+            if !original.is_zero() {
+                if current.is_zero() {
+                    self.state.add_refund(-gas::SLOT_CLEAR_REFUND);
+                } else if value.is_zero() {
+                    self.state.add_refund(gas::SLOT_CLEAR_REFUND);
+                }
+            }
+            if original == value {
+                self.state.add_refund((undo - gas::WARM_ACCESS) as i64);
+            }
+        }
+        self.state.set_slot(&address, key, value);
+        Ok(())
+    }
+
+    fn push_constant(&mut self, frame: &mut Frame, size: usize) -> Result<(), Halt> {
+        frame.charge(gas::VERY_LOW)?;
+        let code = &self.state.code(frame.code).bytes;
+        let start = frame.pc;
+        let end = start + size;
+        let value = if end <= code.len() {
+            U256::from_be_slice(&code[start..end])
+        } else {
+            // The code ends early, as if zeros followed it.
+            let missing = end - code.len();
+            U256::from_be_slice(&code[start..]).shl(8 * missing)
+        };
+        frame.pc = end;
+        frame.push(value)
+    }
+
+    fn log(&mut self, frame: &mut Frame, count: usize) -> Result<(), Halt> {
+        if count > 4 {
+            return Err(Halt);
+        }
+        let offset = frame.pop()?;
+        let size = frame.pop()?;
+        let mut topics = Vec::new();
+        while topics.len() < count {
+            topics.push(frame.pop()?.to_be_bytes());
+        }
+        let region = frame.region(&offset, &size, gas::LOG + gas::LOG_TOPIC * count as u64)?;
+        frame.charge(gas::LOG_BYTE * region.size as u64)?;
+        if frame.is_static {
+            return Err(Halt);
+        }
+        self.state.add_log(Log {
+            address: frame.address,
+            topics,
+            data: frame.read(region).to_vec(),
+        });
+        Ok(())
+    }
+
+    fn system(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
+        match op {
+            0xf0 | 0xf5 => Ok(match self.prepare_create(frame, op, depth)? {
+                Some(create) => Flow::Leave(Action::Create(create)),
+                None => Flow::Next,
+            }),
+            0xf1 | 0xf2 | 0xf4 | 0xfa => Ok(match self.prepare_call(frame, op, depth)? {
+                Some(call) => Flow::Leave(Action::Call(call)),
+                None => Flow::Next,
+            }),
+            0xf3 | 0xfd => {
+                let offset = frame.pop()?;
+                let size = frame.pop()?;
+                let region = frame.region(&offset, &size, 0)?;
+                let output = frame.read(region).to_vec();
+                Ok(Flow::Leave(if op == 0xf3 {
+                    Action::Return(output)
+                } else {
+                    Action::Revert(output)
+                }))
+            }
+            0xff => {
+                self.self_destruct(frame)?;
+                Ok(Flow::Leave(Action::Return(Vec::new())))
+            }
+            _ => Err(Halt),
+        }
+    }
+}
+
+fn access_cost(is_warm: bool) -> u64 {
+    if is_warm {
+        gas::WARM_ACCESS
+    } else {
+        gas::COLD_ACCOUNT
+    }
+}
+
+/// A number of bits to shift by, where any from 256 on are the same.
+fn shift_amount(by: &U256) -> usize {
+    match by.to_u64() {
+        Some(amount) if amount < 256 => amount as usize,
+        _ => 256,
+    }
+}
+
+/// KECCAK256, which is alone in its row.
+fn hash(frame: &mut Frame, op: u8) -> Result<(), Halt> {
+    if op != 0x20 {
+        return Err(Halt);
+    }
+    let offset = frame.pop()?;
+    let size = frame.pop()?;
+    let cost = gas::KECCAK + cost_of_words(&size, gas::KECCAK_WORD)?;
+    let region = frame.region(&offset, &size, cost)?;
+    let digest = keccak256(frame.read(region));
+    frame.push(U256::from_be_slice(&digest))
+}
+
+fn duplicate(frame: &mut Frame, from_top: usize) -> Result<(), Halt> {
+    frame.charge(gas::VERY_LOW)?;
+    let size = frame.stack.len();
+    if size < from_top {
+        return Err(Halt);
+    }
+    frame.push(frame.stack[size - from_top])
+}
+
+fn swap(frame: &mut Frame, from_top: usize) -> Result<(), Halt> {
+    frame.charge(gas::VERY_LOW)?;
+    let size = frame.stack.len();
+    if size <= from_top {
+        return Err(Halt);
+    }
+    frame.stack.swap(size - 1, size - 1 - from_top);
+    Ok(())
+}

@@ -1,0 +1,10 @@
+{
+  "name": "eth-rattle",
+  "version": "0.1.0",
+  "description": "Check Ethereum blocks with a second, independent client, check its proofs, run the official tests, and add EIPs",
+  "author": { "name": "the eth-rattle authors" },
+  "homepage": "https://github.com/jiayaoqijia/eth-rattle",
+  "repository": "https://github.com/jiayaoqijia/eth-rattle",
+  "license": "GPL-3.0-only",
+  "keywords": ["ethereum", "evm", "formal-verification", "rattle"]
+}

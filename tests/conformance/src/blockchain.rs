@@ -1,0 +1,88 @@
+// Blockchain tests: blocks on top of a first one, some of which aren't valid.
+
+use std::collections::BTreeMap;
+
+use chain::{Config, Error, Head, Header, execute_block};
+use evm::Hash;
+use json::Json;
+use rlp::Reader;
+
+use crate::fixture::{bytes, chain_id, config, hash, state};
+use crate::reasons;
+use crate::report::{Report, to_hex};
+
+/// The hash of an encoded block's parent.
+fn parent_of(block: &[u8]) -> Result<Hash, Error> {
+    let mut header = Reader::of_list(block)?.list()?;
+    Ok(header.hash()?)
+}
+
+fn import(config: &Config, heads: &BTreeMap<Hash, Head>, block: &[u8]) -> Result<Head, Error> {
+    match heads.get(&parent_of(block)?) {
+        Some(parent) => execute_block(config, parent, block),
+        None => Err(Error::ParentHash),
+    }
+}
+
+fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
+    config.chain_id = chain_id(test)?;
+    let mut state = state(test.get("pre").ok_or("no pre")?)?;
+    let genesis = bytes(test, "genesisRLP")?;
+    let raw = Reader::of_list(&genesis)
+        .and_then(|mut reader| reader.raw())
+        .map_err(|error| format!("the first block has {error:?}"))?;
+    let (header, _) =
+        Header::decode(raw, &config).map_err(|error| format!("the first block has {error:?}"))?;
+    let root = state.commit().map_err(|error| format!("{error:?}"))?;
+    if root != header.state_root {
+        return Err(format!("the first state root is {}", to_hex(&root)));
+    }
+
+    let mut last = header.hash;
+    let mut heads = BTreeMap::new();
+    heads.insert(header.hash, Head::new(header, state));
+    for (i, entry) in test
+        .get("blocks")
+        .ok_or("no blocks")?
+        .items()
+        .iter()
+        .enumerate()
+    {
+        let block = bytes(entry, "rlp")?;
+        let expected = entry.get("expectException").and_then(Json::text);
+        match (import(&config, &heads, &block), expected) {
+            (Ok(_), Some(reason)) => {
+                return Err(format!("block {i} is valid, but expected {reason}"));
+            }
+            (Err(error), None) => return Err(format!("block {i} is invalid by {error:?}")),
+            (Ok(head), None) => {
+                last = head.header.hash;
+                heads.insert(last, head);
+            }
+            (Err(error), Some(reason)) => {
+                reasons::check(reason, &error).map_err(|why| format!("block {i} is {why}"))?;
+            }
+        }
+    }
+    let wanted = hash(test, "lastblockhash")?;
+    if last != wanted && !heads.contains_key(&wanted) {
+        return Err(format!("the last block is {}", to_hex(&last)));
+    }
+    Ok(())
+}
+
+pub fn run(contents: &Json, report: &mut Report) {
+    for (name, test) in contents.members() {
+        let network = match (test.get("network"), test.get("blocks")) {
+            (Some(Json::Text(network)), Some(_)) => network,
+            _ => {
+                report.skip("not a blockchain test");
+                continue;
+            }
+        };
+        match config(test, network) {
+            Some(config) => report.check(name, run_one(test, config)),
+            None => report.skip(&format!("network {network}")),
+        }
+    }
+}

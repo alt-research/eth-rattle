@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "conformance",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "@rattle//library/std",
+        "//crates/chain",
+        "//crates/engine",
+        "//crates/evm",
+        "//crates/hashes",
+        "//crates/json",
+        "//crates/rlp",
+        "//crates/u256",
+    ],
+)

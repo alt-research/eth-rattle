@@ -1,0 +1,15 @@
+[package]
+name = "import"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chain = { path = "../../crates/chain" }
+genesis = { path = "../../crates/genesis" }
+rlp = { path = "../../crates/rlp" }
+json = { path = "../../crates/json" }

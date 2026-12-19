@@ -1,0 +1,52 @@
+// What the EVM can see of the block and the transaction.
+
+use u256::U256;
+
+use crate::{Address, Hash, Unknown};
+
+/// The rules in force, from the oldest to the newest.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Fork {
+    Paris,
+    Shanghai,
+    Cancun,
+    Prague,
+    Osaka,
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub chain_id: u64,
+    pub number: u64,
+    pub timestamp: u64,
+    pub coinbase: Address,
+    pub gas_limit: u64,
+    pub base_fee: U256,
+    pub prev_randao: Hash,
+    pub blob_base_fee: U256,
+    /// Hashes of earlier blocks, with their numbers.
+    pub hashes: Vec<(u64, Hash)>,
+}
+
+impl Block {
+    /// The hash of one of the last 256 blocks, or zero for any other block.
+    pub fn hash_of(&self, number: &U256) -> Result<U256, Unknown> {
+        let number = match number.to_u64() {
+            Some(number) if number < self.number && self.number - number <= 256 => number,
+            _ => return Ok(u256::ZERO),
+        };
+        for (known, hash) in &self.hashes {
+            if *known == number {
+                return Ok(U256::from_be_slice(hash));
+            }
+        }
+        Err(Unknown::BlockHash(number))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Transaction {
+    pub origin: Address,
+    pub gas_price: U256,
+    pub blob_hashes: Vec<Hash>,
+}

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a vulnerability
+    url: https://github.com/jiayaoqijia/eth-rattle/security/advisories/new
+    about: Please report security problems here, in private, and not in an issue. A block that is judged wrongly is one.
+  - name: A problem in Rattle itself
+    url: https://github.com/anthropics/rattle
+    about: Bugs in the language, its compiler or its proof checker belong to its own repository.

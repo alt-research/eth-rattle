@@ -1,0 +1,392 @@
+<p align="center">
+  <img src="docs/images/logo.svg" width="120" alt="">
+</p>
+
+<h1 align="center">eth-rattle</h1>
+
+<p align="center">
+  <strong>An Ethereum execution core, proved to have no undefined behavior, down to its executable</strong>
+</p>
+
+<p align="center">
+  <a href="#formal-verification"><img src="https://img.shields.io/badge/no_undefined_behavior-proved-brightgreen.svg" alt="No undefined behavior: proved"></a>
+  <a href="#security"><img src="https://img.shields.io/badge/status-research%2C_unaudited-orange.svg" alt="Status: research, unaudited"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
+  <br>
+  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Paris_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Paris to BPO2"></a>
+  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-186%2C450_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 186,450 passed"></a>
+  <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
+  <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
+  <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
+</p>
+
+<p align="center">
+  <a href="#quickstart">Quickstart</a> &middot;
+  <a href="#how-it-works">How it works</a> &middot;
+  <a href="#usage">Usage</a> &middot;
+  <a href="#formal-verification">Formal verification</a> &middot;
+  <a href="#tests">Tests</a> &middot;
+  <a href="#benchmarks">Benchmarks</a> &middot;
+  <a href="#design">Design</a> &middot;
+  <a href="#questions">Questions</a> &middot;
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
+
+---
+
+eth-rattle runs Ethereum blocks and checks them against their headers, under the
+rules of every fork from the merge (Paris) to Osaka with BPO1 and BPO2. It is written
+in the Rust dialect of [Rattle][Rattle], a language whose compiler can prove the
+programs that it builds.
+
+> [!WARNING]
+> This is a research project that nobody has audited, and Rattle is a research preview
+> with known holes. Do not run a validator or keep money with it.
+
+| Claim | Basis |
+|---|---|
+| No run has undefined behavior, whatever its input | **Proved** by Rattle, for whole programs |
+| It follows Ethereum's rules | **Tested** with the official suite and 620 blocks of mainnet. Not proved. |
+| It never crashes on a bad block | **Tested** by fuzzing. Not proved. |
+
+## Features
+
+- ⚙️ **The whole EVM**, with gas, all precompiled contracts, and transactions of types
+  0 to 4.
+- 📦 **Whole blocks**: headers, fees, receipts, withdrawals, requests and state roots.
+- 🔍 **Single blocks of mainnet**, with only the part of the state that each one needs.
+  Every piece is checked by its hash.
+- 🔐 **Its own cryptography**: secp256k1, P-256, BN254, BLS12-381 with pairings, KZG
+  proofs, and all hashes.
+- 🛡️ **No dependencies, `unsafe`, axioms or foreign code**: the proofs rest on Rattle
+  alone.
+
+## Quickstart
+
+With [stable Rust](https://rustup.rs), on x86-64 Linux or macOS arm64:
+
+```sh
+git clone https://github.com/jiayaoqijia/eth-rattle.git
+cd eth-rattle
+cargo build --release
+
+# Fetch two new blocks of mainnet with their state, and check them. URL is a node
+# that has geth's debug_executionWitness.
+python3 tools/fetch_blocks.py URL blocks 2
+target/release/stateless blocks/*.json
+
+# Compare their hashes with another node's, which shows that they are in the chain
+target/release/stateless blocks/*.json | python3 tools/compare_hashes.py OTHER_URL
+```
+
+```text
+26664417 0xd16455f42d3b5967613281bba363f77b950688a93513c48ead65eed784ab51c4 is valid, with 59983871 gas
+26664418 0x236d0b040dc087cf2569acefd1ca27601fce7bda2ff5052565f8cf7f20e116bd is valid, with 53024608 gas
+```
+
+What Cargo builds has no proof. For that, see [Checking the proofs](#checking-the-proofs).
+
+### With an AI agent
+
+The repository has [skills](skills) for coding agents. In Claude Code, install them with:
+
+```text
+/plugin install eth-rattle --marketplace jiayaoqijia/eth-rattle
+```
+
+Then ask in your own words, or name a skill. In a checkout of this repository they load
+without that.
+
+| Skill | Ask for, as an example |
+|---|---|
+| 🔍 [`check-blocks`](skills/check-blocks/SKILL.md) | "Check the last 5 blocks of mainnet with eth-rattle" |
+| 🛡️ [`check-proofs`](skills/check-proofs/SKILL.md) | "Build eth-rattle and check its proofs" |
+| ✅ [`run-tests`](skills/run-tests/SKILL.md) | "Run the official tests for EIP-7702" |
+| 🧩 [`add-eip`](skills/add-eip/SKILL.md) | "Add EIP-7928 to eth-rattle" |
+
+## How it works
+
+```mermaid
+flowchart LR
+    block["Block"] --> decode["Decode, and check<br/>the header"]
+    witness["Witness<br/>headers, state, code"] --> hashes{"Do all hashes lead<br/>to the parent?"}
+    hashes -- "yes" --> run["Run every<br/>transaction"]
+    decode --> run
+    run --> compare{"Same state root,<br/>receipts, gas, ..?"}
+    compare -- "yes" --> valid(["valid"])
+    compare -- "no" --> invalid(["isn't valid"])
+    hashes -- "something is missing" --> unknown(["can't be checked"])
+    run -- "something is missing" --> unknown
+    classDef good fill:#2ea44f,stroke:#1a7f37,color:#ffffff
+    classDef bad fill:#cf222e,stroke:#a40e26,color:#ffffff
+    classDef maybe fill:#9a6700,stroke:#7d4e00,color:#ffffff
+    class valid good
+    class invalid bad
+    class unknown maybe
+```
+
+This is `stateless`, which checks one block at a time. `import` does the same for a
+chain of blocks, and keeps the whole state in memory.
+
+### What is in the core
+
+| | Part of an execution client | Here |
+|---|---|---|
+| ✅ | EVM, gas, precompiled contracts | All of it |
+| ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
+| 🟡 | State | In memory, from a genesis file or a witness |
+| 🟡 | Consensus interface | The checks of `engine_newPayload`, versions 1 to 4, as a library |
+| ❌ | Database | |
+| ❌ | Engine API server, fork choice, payload building | |
+| ❌ | Networking and sync | |
+| ❌ | Transaction pool and JSON-RPC | |
+| ❌ | Forks before the merge, and Amsterdam and later | |
+
+So eth-rattle can't follow the chain by itself. Something else has to bring the
+blocks, and say which of them are in the chain.
+
+**Being worked on now:** the rules of Amsterdam and Bogota, and a server for the Engine
+API, so that it can join a test network of the Hegotá upgrade.
+
+## Usage
+
+```sh
+target/release/stateless BLOCK.json...           # single blocks with a witness
+target/release/import GENESIS.json CHAIN.rlp     # a chain from its first state
+target/release/conformance blockchain PATH...    # official tests
+```
+
+As a library, `execute_block` runs one block on top of its parent:
+
+```rust
+use chain::{Config, Head, execute_block};
+
+let config = Config::mainnet();
+// The parent's header, with the nodes and codes that the block needs
+let parent = Head::from_witness(headers, nodes, codes).ok_or("a gap in the headers")?;
+match execute_block(&config, &parent, &block) {
+    Ok(head) => println!("valid, with {} gas", head.header.gas_used),
+    Err(error) => println!("{error:?}"),
+}
+```
+
+## Formal verification
+
+| Code | Property | Tool | Caveats |
+|---|---|---|---|
+| `stateless`, `import` and `conformance`, with all crates and library code in them | No undefined behavior, for any input | Rattle, at commit [`3237c1496`][commit] | Trust, Panics, Resources, Build |
+
+Caveats:
+
+- **Trust**: a proof is as good as what it takes on trust, such as the proof checker
+  and the model of the processor.
+- **Panics**: an integer overflow or a bad index stops the program, which counts as
+  defined behavior. Nothing proves that this never happens.
+- **Resources**: a program can still run out of stack or memory.
+- **Build**: this is about executables that Bazel built with proofs. One that Cargo
+  built has none.
+
+```mermaid
+flowchart LR
+    source["Sources<br/>crates, bin, tests"] --> front["Rattle's front end"]
+    front --> middle["Program in<br/>Rattle's logic"]
+    middle --> proofs["Proofs"]
+    middle --> backend["Backend,<br/>itself verified"]
+    backend --> exe["Executable"]
+    proofs --> checker["AnTT's<br/>proof checker"]
+    exe --> checker
+    checker --> verdict(["Verdict: no<br/>undefined behavior"])
+    classDef trusted stroke:#d29922,stroke-width:3px,stroke-dasharray:6 4
+    classDef good fill:#2ea44f,stroke:#1a7f37,color:#ffffff
+    class front,checker trusted
+    class verdict good
+```
+
+The parts with a dashed edge are trusted. So are the models of the language, the
+processor and Linux, Rattle's own executable, and the build. No proof in this repository
+was written by hand: Rattle found all of them.
+
+**What is not proved** is that any result is right. No contracts have been written for
+the EVM, the cryptography or the tries. [SOUNDNESS.md](SOUNDNESS.md) goes through the
+scope, the assumptions and the risks, and Rattle's [threat model][threat] applies to all
+of this too.
+
+### Checking the proofs
+
+You need x86-64 Linux, about 16 GiB of memory,
+[Bazelisk](https://github.com/bazelbuild/bazelisk), and Rattle beside this repository:
+
+```sh
+git clone https://github.com/anthropics/rattle.git ../rattle
+git -C ../rattle checkout 3237c1496bb7566637d2bacf51c67d8c984d4e56
+```
+
+Build its compiler as [its README][building] says, which takes several hours once. Then
+this builds everything and checks all proofs, with those of Rattle's library:
+
+```sh
+bazel build //...
+```
+
+From nothing, that took 14 minutes on 8 vCPUs of a 2.2 GHz Xeon, and the machine used up
+to 13.6 GiB of memory. It ends with:
+
+```text
+INFO: Found 26 targets...
+INFO: Build completed successfully
+```
+
+The build fails unless every proof checks. Next to each program is the executable that
+its verdict is about, which has to be the same file:
+
+```sh
+cmp bazel-bin/bin/stateless/stateless bazel-bin/bin/stateless/stateless.verdict
+```
+
+## Tests
+
+All of these were run with the programs built with proofs:
+
+| | Tests | Forks | Passed |
+|---|---|---|---|
+| ✅ | Official state tests[^EEST] | Paris to Osaka | 58,542 of 58,542 |
+| ✅ | Official blockchain tests | Paris to Osaka, few for BPO1 and BPO2 | 63,882 of 63,882 |
+| ✅ | Official tests of the Engine API, mostly the blockchain tests again | The same | 63,920 of 63,920 |
+| ✅ | [600 blocks of mainnet](docs/mainnet-blocks.csv) in a row, from December 2026 | BPO2 | 600 of 600 |
+| ✅ | 20 older blocks of mainnet. One more [couldn't be checked](docs/TESTS.md#blocks-of-mainnet). | Paris to BPO2 | 20 of 20 |
+| ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,682 of 5,682 |
+
+The official tests are `fixtures_develop.tar.gz` of release v5.4.0, without those for
+forks before the merge:
+
+```sh
+bazel-bin/tests/conformance/conformance state fixtures/state_tests
+bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
+bazel-bin/tests/conformance/conformance engine fixtures/blockchain_tests_engine
+```
+
+- [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few
+  samples that don't pass, and the controls with altered tests and blocks.
+- [docs/EIPS.md](docs/EIPS.md): each EIP since the merge, with its code and its tests.
+
+## Benchmarks
+
+20 blocks of mainnet (26664172 to 26664191, with 621 million gas), on one thread:
+
+| Build | CPU time | Gas per second |
+|---|---|---|
+| Rattle, with proofs | 9.8 s | 63 million |
+| Stable rustc 1.98 | 10.6 s | 58 million |
+
+This is the fastest of five runs of `stateless` on a shared 2.2 GHz Xeon, where the
+slowest took about 1.5 times as long. It includes reading the JSON files and checking
+every witness. Both builds stop at an integer overflow, and rustc's has no link-time
+optimization. The numbers say nothing about a full node, which also has a database, and
+weren't compared with other clients.
+
+## Design
+
+```mermaid
+flowchart TD
+    stateless["bin/stateless"] --> chain
+    import["bin/import"] --> genesis["genesis"] --> chain
+    conformance["tests/conformance"] --> engine["engine<br/>engine_newPayload"] --> chain
+    chain["chain<br/>blocks, transactions, receipts"] --> evm
+    evm["evm<br/>interpreter, state, precompiled contracts"] --> curves["curves<br/>signatures, pairings, KZG"]
+    evm --> trie["trie"] --> rlp["rlp"]
+    evm --> hashes["hashes"]
+    evm --> u256["u256"]
+```
+
+The arrows show the main dependencies. Outside this repository there is only Rattle's
+standard library.
+
+| Path | Contents |
+|---|---|
+| [`crates/evm`](crates/evm) | The EVM, its state with a journal, and all precompiled contracts |
+| [`crates/chain`](crates/chain) | Transactions, headers, fees, receipts, withdrawals, requests, and whole blocks |
+| [`crates/engine`](crates/engine) | What `engine_newPayload` checks |
+| [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
+| [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
+| [`crates/hashes`](crates/hashes), [`crates/u256`](crates/u256) | Keccak-256, SHA-256, RIPEMD-160, BLAKE2b's compression, and 256-bit integers |
+| [`crates/json`](crates/json), [`crates/genesis`](crates/genesis) | JSON, and genesis files in geth's format |
+| [`bin/`](bin) | `stateless` and `import` |
+| [`tests/conformance`](tests/conformance) | Runs the test vectors that clients share |
+| [`tools/`](tools) | Scripts that fetch, compare and alter blocks, count tests, made the curves' constants, and build without proofs |
+| [`skills/`](skills) | Instructions for coding agents |
+
+## Security
+
+**Bugs that remain possible.** It could call a wrong block valid, or a right one
+invalid. It could stop with a panic, or run out of memory. The proofs rule out
+none of these, so the tests look for them.
+
+**Side channels.** Nothing here runs in constant time. That is fine for checking blocks,
+which are public, but never sign with this code.
+
+**Reporting.** Please report security problems in private, as
+[SECURITY.md](SECURITY.md) says.
+
+## Questions
+
+### Is it production-ready?
+
+No. It is no full node, nobody has audited it, and its results are tested and not proved.
+If you need an execution client, use one of the
+[established ones](https://ethereum.org/en/developers/docs/nodes-and-clients/).
+
+### What does "no undefined behavior" give me that safe Rust doesn't?
+
+Safe Rust rests on rustc, LLVM and the `unsafe` code in its standard library. Here, the
+standard library and the compiler's backend are proved too, so the claim is about the
+executable: a made-up block, witness or contract can't corrupt its memory. In return, you
+trust Rattle's front end, its proof checker and its models, which are much younger.
+
+### Do I have to trust the witness of a block?
+
+No. Every piece of it is checked by its hash, starting from the block's parent. But only
+its hash can tell whether the block is in the real chain, so compare that with a source
+that you trust.
+
+### Do I need Rattle to use it?
+
+No. With Cargo it builds and runs like any other Rust program, but without the proofs.
+
+### How does it relate to the other clients?
+
+It learns from all of them, and its code is written anew. The rules follow the execution
+specs[^EELS], and many test vectors are from the repositories of go-ethereum, nimbus-eth1,
+ethrex, erigon, nethermind, besu, revm (reth's EVM) and phant.
+
+## Contributing
+
+Issues and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has the checks to
+run and the rules that keep the claims above true. `main` changes only through pull
+requests.
+
+## License and credits
+
+Copyright (C) 2026 the eth-rattle authors. This is free software under the
+[GNU General Public License, version 3](LICENSE), and comes with no warranty.
+
+[THIRD_PARTY.md](THIRD_PARTY.md) lists what comes from elsewhere, with its license.
+
+- The rules are from the [execution specs](https://github.com/ethereum/execution-specs),
+  which are in the public domain (CC0).
+- The constants of the curves are from RFC 9380[^RFC9380] and the KZG ceremony[^KZG].
+- Building at O3 as a whole program is a tip from
+  [Sidewinder](https://github.com/BrianBland/sidewinder), a node and block builder for Base
+  in Rattle.
+- The table of EIPs follows [eth2030](https://github.com/alt-research/eth2030), and the
+  layout of this page also owes much to
+  [mlkem-native](https://github.com/pq-code-package/mlkem-native).
+
+[Rattle]: https://github.com/anthropics/rattle
+[commit]: https://github.com/anthropics/rattle/commit/3237c1496bb7566637d2bacf51c67d8c984d4e56
+[threat]: https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md
+[building]: https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source
+
+[^EEST]: Ethereum Foundation: Ethereum Execution Spec Tests, release v5.4.0, <https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0>
+[^EELS]: Ethereum Foundation: Ethereum Execution Layer Specification, <https://github.com/ethereum/execution-specs>
+[^RFC9380]: Faz-Hernandez, Scott, Sullivan, Wahby, Wood: RFC 9380, Hashing to Elliptic Curves, <https://www.rfc-editor.org/rfc/rfc9380>
+[^KZG]: Ethereum Foundation: KZG Ceremony, <https://github.com/ethereum/kzg-ceremony>

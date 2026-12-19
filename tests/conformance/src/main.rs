@@ -1,0 +1,91 @@
+// Runs official test vectors and prints what fails.
+//
+//     conformance KIND PATH...
+//
+// KIND is `state`, `blockchain`, `engine` or `transaction`, for the tests that
+// Ethereum's clients share, or `opcodes` or `precompiles`, for the files in
+// geth's core/vm/testdata. A path can be a file or a folder.
+
+mod blockchain;
+mod fixture;
+mod opcodes;
+mod payloads;
+mod precompiles;
+mod reasons;
+mod report;
+mod state;
+mod transaction;
+
+use std::path::{Path, PathBuf};
+
+use json::{Json, parse};
+
+use crate::report::Report;
+
+/// All JSON files under a path, in order.
+fn find(path: &Path, found: &mut Vec<PathBuf>) {
+    if !path.is_dir() {
+        found.push(path.to_path_buf());
+        return;
+    }
+    let mut entries = Vec::new();
+    if let Ok(list) = std::fs::read_dir(path) {
+        for entry in list.flatten() {
+            entries.push(entry.path());
+        }
+    }
+    entries.sort();
+    for entry in entries {
+        if entry.is_dir() || entry.extension().is_some_and(|name| name == "json") {
+            find(&entry, found);
+        }
+    }
+}
+
+fn load(path: &Path) -> Result<Json, String> {
+    let text = match std::fs::read(path) {
+        Ok(text) => text,
+        Err(error) => return Err(format!("can't be read: {error}")),
+    };
+    parse(&text).map_err(|error| format!("isn't valid JSON at byte {}", error.0))
+}
+
+fn main() {
+    let arguments: Vec<String> = std::env::args().collect();
+    if arguments.len() < 3 {
+        eprintln!(
+            "usage: conformance state|blockchain|engine|transaction|opcodes|precompiles PATH..."
+        );
+        std::process::exit(2);
+    }
+    let mut files = Vec::new();
+    for path in &arguments[2..] {
+        find(Path::new(path), &mut files);
+    }
+    let mut report = Report::new();
+    for file in &files {
+        report.enter(file);
+        let contents = match load(file) {
+            Ok(contents) => contents,
+            Err(error) => {
+                report.fail("", &error);
+                continue;
+            }
+        };
+        match arguments[1].as_str() {
+            "state" => state::run(&contents, &mut report),
+            "blockchain" => blockchain::run(&contents, &mut report),
+            "engine" => payloads::run(&contents, &mut report),
+            "transaction" => transaction::run(&contents, &mut report),
+            "opcodes" => opcodes::run(file, &contents, &mut report),
+            "precompiles" => precompiles::run(file, &contents, &mut report),
+            _ => {
+                eprintln!("unknown kind: {}", arguments[1]);
+                std::process::exit(2);
+            }
+        }
+    }
+    if !report.finish() {
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,12 @@
+[package]
+name = "rlp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+u256 = { path = "../u256" }

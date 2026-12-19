@@ -1,0 +1,278 @@
+// What `engine_newPayload` checks, the call by which the consensus layer hands
+// over a block. The server around it is missing.
+
+use chain::{Config, Header, NO_OMMERS, Transaction, requests_hash};
+use evm::{Fork, Hash};
+use hashes::keccak256;
+use json::Json;
+use rlp::{put_bytes, put_list, put_u64};
+use trie::ordered_root;
+use u256::U256;
+
+/// Why a payload isn't taken, before its block is run.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PayloadError {
+    /// The parameters aren't those of this version of the method.
+    Parameters(&'static str),
+    /// This version of the method isn't for the fork at the payload's time.
+    UnsupportedFork,
+    /// The header that the payload stands for has another hash.
+    BlockHash,
+    /// The blobs aren't those that the consensus layer expects.
+    VersionedHashes,
+}
+
+impl PayloadError {
+    /// The code of the JSON-RPC error. The other reasons aren't errors of the
+    /// call, which says that the payload is invalid.
+    pub fn code(&self) -> Option<i64> {
+        match self {
+            PayloadError::Parameters(_) => Some(-32602),
+            PayloadError::UnsupportedFork => Some(-38005),
+            PayloadError::BlockHash | PayloadError::VersionedHashes => None,
+        }
+    }
+}
+
+/// A block from the consensus layer.
+#[derive(Clone, Debug)]
+pub struct Payload {
+    pub parent_hash: Hash,
+    /// The encoded block, for `chain::execute_block`.
+    pub block: Vec<u8>,
+}
+
+/// A member, where null is the same as missing.
+fn member<'a>(object: &'a Json, name: &str) -> Option<&'a Json> {
+    match object.get(name) {
+        Some(Json::Null) => None,
+        found => found,
+    }
+}
+
+fn bytes(object: &Json, name: &'static str) -> Result<Vec<u8>, PayloadError> {
+    let value = member(object, name).ok_or(PayloadError::Parameters(name))?;
+    value.bytes().ok_or(PayloadError::Parameters(name))
+}
+
+fn sized(object: &Json, name: &'static str, size: usize) -> Result<Vec<u8>, PayloadError> {
+    let value = bytes(object, name)?;
+    if value.len() != size {
+        return Err(PayloadError::Parameters(name));
+    }
+    Ok(value)
+}
+
+fn to_hash(value: &Json, name: &'static str) -> Result<Hash, PayloadError> {
+    let bytes = value.bytes().ok_or(PayloadError::Parameters(name))?;
+    if bytes.len() != 32 {
+        return Err(PayloadError::Parameters(name));
+    }
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&bytes);
+    Ok(out)
+}
+
+fn hash(object: &Json, name: &'static str) -> Result<Hash, PayloadError> {
+    let value = member(object, name).ok_or(PayloadError::Parameters(name))?;
+    to_hash(value, name)
+}
+
+fn number(object: &Json, name: &'static str) -> Result<U256, PayloadError> {
+    let value = bytes(object, name)?;
+    if value.is_empty() || value.len() > 32 {
+        return Err(PayloadError::Parameters(name));
+    }
+    Ok(U256::from_be_slice(&value))
+}
+
+fn small(object: &Json, name: &'static str) -> Result<u64, PayloadError> {
+    let value = number(object, name)?.to_u64();
+    value.ok_or(PayloadError::Parameters(name))
+}
+
+fn list<'a>(value: Option<&'a Json>, name: &'static str) -> Result<&'a [Json], PayloadError> {
+    match value {
+        Some(Json::List(items)) => Ok(items),
+        _ => Err(PayloadError::Parameters(name)),
+    }
+}
+
+fn list_of_bytes(value: Option<&Json>, name: &'static str) -> Result<Vec<Vec<u8>>, PayloadError> {
+    let mut out = Vec::new();
+    for item in list(value, name)? {
+        out.push(item.bytes().ok_or(PayloadError::Parameters(name))?);
+    }
+    Ok(out)
+}
+
+/// The encodings of the withdrawals.
+fn withdrawals(value: Option<&Json>) -> Result<Vec<Vec<u8>>, PayloadError> {
+    let mut out = Vec::new();
+    for item in list(value, "withdrawals")? {
+        let mut fields = Vec::new();
+        put_u64(&mut fields, small(item, "index")?);
+        put_u64(&mut fields, small(item, "validatorIndex")?);
+        put_bytes(&mut fields, &sized(item, "address", 20)?);
+        put_u64(&mut fields, small(item, "amount")?);
+        let mut whole = Vec::new();
+        put_list(&mut whole, &fields);
+        out.push(whole);
+    }
+    Ok(out)
+}
+
+/// Checks that the requests to the consensus layer have some data each, and
+/// are in the order of their types, with no type twice.
+fn check_requests(requests: &[Vec<u8>]) -> Result<(), PayloadError> {
+    let mut i = 0;
+    while i < requests.len() {
+        if requests[i].len() < 2 || (i > 0 && requests[i - 1][0] >= requests[i][0]) {
+            return Err(PayloadError::Parameters("executionRequests"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Checks the hashes of all blobs. A transaction that can't be read is left to
+/// the block's execution, which says what is wrong with it.
+fn check_blobs(transactions: &[Vec<u8>], expected: &[Json]) -> Result<(), PayloadError> {
+    let mut wanted = Vec::new();
+    for item in expected {
+        wanted.push(to_hash(item, "expectedBlobVersionedHashes")?);
+    }
+    let mut found = Vec::new();
+    for bytes in transactions {
+        if bytes.is_empty() || bytes[0] != 3 {
+            continue;
+        }
+        match Transaction::decode(bytes) {
+            Ok(transaction) => found.extend_from_slice(&transaction.blob_hashes),
+            Err(_) => return Ok(()),
+        }
+    }
+    if found != wanted {
+        return Err(PayloadError::VersionedHashes);
+    }
+    Ok(())
+}
+
+/// Whether a version of the method takes blocks of a fork.
+fn is_for(version: u64, fork: Fork) -> bool {
+    match fork {
+        Fork::Paris => version == 1 || version == 2,
+        Fork::Shanghai => version == 2,
+        Fork::Cancun => version == 3,
+        Fork::Prague | Fork::Osaka => version == 4,
+    }
+}
+
+/// Reads the parameters of a version of `engine_newPayload`, from 1 to 4, and
+/// checks what can be checked without the parent.
+pub fn read_payload(
+    config: &Config,
+    version: u64,
+    parameters: &[Json],
+) -> Result<Payload, PayloadError> {
+    let count = match version {
+        1 | 2 => 1,
+        3 => 3,
+        4 => 4,
+        _ => return Err(PayloadError::UnsupportedFork),
+    };
+    if parameters.len() != count {
+        return Err(PayloadError::Parameters("their number"));
+    }
+    let payload = &parameters[0];
+    let has_withdrawals = member(payload, "withdrawals").is_some();
+    let has_blobs = member(payload, "blobGasUsed").is_some();
+    if (version == 1 && has_withdrawals) || (version >= 3 && !has_withdrawals) {
+        return Err(PayloadError::Parameters("withdrawals"));
+    }
+    if has_blobs != (version >= 3) || member(payload, "excessBlobGas").is_some() != has_blobs {
+        return Err(PayloadError::Parameters("blobGasUsed or excessBlobGas"));
+    }
+
+    let transactions = list_of_bytes(member(payload, "transactions"), "transactions")?;
+    let mut header = Header {
+        hash: hash(payload, "blockHash")?,
+        parent_hash: hash(payload, "parentHash")?,
+        ommers_hash: NO_OMMERS,
+        coinbase: [0; 20],
+        state_root: hash(payload, "stateRoot")?,
+        transactions_root: ordered_root(transactions.clone()),
+        receipts_root: hash(payload, "receiptsRoot")?,
+        logs_bloom: sized(payload, "logsBloom", 256)?,
+        difficulty: u256::ZERO,
+        number: small(payload, "blockNumber")?,
+        gas_limit: small(payload, "gasLimit")?,
+        gas_used: small(payload, "gasUsed")?,
+        timestamp: small(payload, "timestamp")?,
+        extra_data: bytes(payload, "extraData")?,
+        prev_randao: hash(payload, "prevRandao")?,
+        nonce: vec![0; 8],
+        base_fee: number(payload, "baseFeePerGas")?,
+        withdrawals_root: [0; 32],
+        blob_gas_used: 0,
+        excess_blob_gas: 0,
+        parent_beacon_root: [0; 32],
+        requests_hash: [0; 32],
+    };
+    header
+        .coinbase
+        .copy_from_slice(&sized(payload, "feeRecipient", 20)?);
+    let mut paid = Vec::new();
+    if has_withdrawals {
+        paid = withdrawals(member(payload, "withdrawals"))?;
+        header.withdrawals_root = ordered_root(paid.clone());
+    }
+    if version >= 3 {
+        header.blob_gas_used = small(payload, "blobGasUsed")?;
+        header.excess_blob_gas = small(payload, "excessBlobGas")?;
+        header.parent_beacon_root = to_hash(&parameters[2], "parentBeaconBlockRoot")?;
+    }
+    if version >= 4 {
+        let requests = list_of_bytes(Some(&parameters[3]), "executionRequests")?;
+        check_requests(&requests)?;
+        header.requests_hash = requests_hash(&requests);
+    }
+
+    let fork = match config.rules_at(header.timestamp) {
+        Some(rules) if is_for(version, rules.fork) => rules.fork,
+        _ => return Err(PayloadError::UnsupportedFork),
+    };
+    if has_withdrawals != (fork >= Fork::Shanghai) {
+        return Err(PayloadError::Parameters("withdrawals"));
+    }
+    let mut fields = header.encode(fork);
+    if keccak256(&fields) != header.hash {
+        return Err(PayloadError::BlockHash);
+    }
+    if version >= 3 {
+        let expected = list(Some(&parameters[1]), "expectedBlobVersionedHashes")?;
+        check_blobs(&transactions, expected)?;
+    }
+
+    // A list goes in as it is, even if it isn't one whole transaction. Then the
+    // block has others than the header's root stands for, and gets refused.
+    let mut items = Vec::new();
+    for transaction in &transactions {
+        if !transaction.is_empty() && transaction[0] >= 0xc0 {
+            items.extend_from_slice(transaction);
+        } else {
+            put_bytes(&mut items, transaction);
+        }
+    }
+    put_list(&mut fields, &items);
+    put_list(&mut fields, &[]);
+    if has_withdrawals {
+        put_list(&mut fields, &paid.concat());
+    }
+    let mut block = Vec::new();
+    put_list(&mut block, &fields);
+    Ok(Payload {
+        parent_hash: header.parent_hash,
+        block,
+    })
+}

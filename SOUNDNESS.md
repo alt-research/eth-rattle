@@ -1,0 +1,120 @@
+# Formal verification in eth-rattle: scope, assumptions, risks
+
+This page says what the proofs are about, what they take for granted, and where
+they could mislead you. Its outline follows
+[mlkem-native's](https://github.com/pq-code-package/mlkem-native/blob/main/SOUNDNESS.md).
+
+If you find a way to get a false proof, please report it as
+[SECURITY.md](SECURITY.md) says.
+
+## Overview
+
+What you would like to know is: *this program accepts exactly the blocks that
+Ethereum does, whatever it is given.* What is proved is much less: *no run of this
+executable has undefined behavior.* Three gaps lie between the two.
+
+```
+   What you want                                  What is proved about it
+  ┌──────────────────────────┐      Gap A       ┌──────────────────────────┐
+  │ It follows Ethereum's    │<· · · · · · · · >│ It has no undefined      │
+  │ rules, and can't be      │  Is this what    │ behavior                 │
+  │ crashed or fooled        │  you wanted?     │                          │
+  └──────────────────────────┘                  └────────────▲─────────────┘
+                                                             │ Gap C
+                                                             │ Can the proof
+                                                             │ be wrong?
+  ┌──────────────────────────┐      Gap B       ┌────────────┴─────────────┐
+  │ The executable, on your  │<· · · · · · · · >│ A model of the program,  │
+  │ processor and Linux      │  Does it behave  │ of x86-64 and of Linux   │
+  │                          │  like this?      │                          │
+  └──────────────────────────┘                  └──────────────────────────┘
+```
+
+## Gap A: is this what you wanted?
+
+### What is covered
+
+Every crate, and every line of the three programs `bin/stateless`, `bin/import` and
+`tests/conformance`, with the parts of Rattle's library that they use. There are no
+unproved modules, no axioms, no foreign code and no `unsafe`. You can check that:
+
+```bash
+grep -rnE "proved|axioms|cc_deps" --include=BUILD.bazel bin crates tests
+grep -rnE "unsafe|extern" --include='*.rs' bin crates tests
+```
+
+Both print nothing.
+
+### What is not covered
+
+| Property | What there is instead |
+|---|---|
+| Results are right: gas, state roots, which blocks are valid | [Tests](docs/TESTS.md), and reading the code next to the specs |
+| The cryptography is right | Test vectors, and checks of the constants in `tools/gen_curve_constants.py` |
+| It never panics | Rattle's checks turn a panic into a clean stop. Reading and fuzzing have found some (see below). |
+| It ends | Running a contract uses up its gas, but nothing proves this |
+| It has enough stack and memory | Nothing. Calls between contracts don't use the program's own stack. |
+| It runs in constant time | Nothing, and it doesn't |
+| What Cargo builds | Nothing. Those programs rely on `rustc`, like any Rust program. |
+
+A panic matters more here than in most programs: in a validator, a block that stops
+the client is an attack on the network. Two such panics, on made-up witnesses, were found and
+fixed: one by reading the code (a leaf of a trie with a path of another length), and
+one by fuzzing (a parent header with more blob gas than can exist).
+
+### What "valid" means
+
+`stateless` says that a block is *valid* if it follows from its parent by the
+rules. It can't know whether the parent is in the real chain. A made-up block on a
+made-up parent can be valid too, so compare the block's hash with a source that you
+trust. If the witness lacks something that the block needs, the result is *can't be
+checked*, and never *valid* or *isn't valid*.
+
+The rules for mainnet end with BPO2, and the program doesn't know when the next fork
+starts. From then on it would call good blocks not valid.
+
+## Gap B: does the real system behave like the model?
+
+The proofs are about models of the language, of x86-64 and of Linux. They hold for a
+real run only as far as these match:
+
+- **The front end.** Rattle proves things about an intermediate form of the program.
+  A bug in how it reads the source could mean that it proves them about another
+  program than the one you read.
+- **The processor.** It has to be an x86-64-v3 one that the model covers, with no
+  bugs. The model is tested against real ones, and not proved to match.
+- **Linux.** The kernel has to behave as Linux 6.18 is meant to, with no debugger
+  attached, and with nobody writing to the program's memory.
+
+Nothing checks these at run time. Rattle's
+[threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md)
+has the full lists.
+
+## Gap C: can the proof be wrong?
+
+- **The proof checker.** AnTT's kernel is new, and nobody has read all of it. Rattle's
+  threat model lists known holes in Rattle, and points to those in AnTT.
+- **The compiler's executable.** The sources of Rattle's backend are verified, but
+  not the executable that you run, which comes out of a bootstrap.
+- **The build.** Bazel, its rules and its caches are trusted. AnTT has
+  accepted false statements because of stale files before, so for a result that
+  matters, build once more in a new folder:
+
+  ```bash
+  bazel --output_base=/tmp/fresh build //...
+  ```
+
+- **Hostile sources.** Rattle doesn't defend against sources, build files or a
+  machine that try to fool it.
+
+As a small test of the prover, it was once given a function that reads through a
+raw pointer without checking the index, and refused it.
+
+## What would narrow the gaps
+
+In the order in which it would help most:
+
+1. Contracts for what is small and has a clear specification: `u256`, RLP, Keccak,
+   and then the tries.
+2. Proofs that the programs never panic, for any block and witness.
+3. Contracts for single instructions of the EVM, against a formal specification.

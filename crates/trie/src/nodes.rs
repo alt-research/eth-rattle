@@ -1,0 +1,537 @@
+// Tries of which maybe only some nodes are known.
+//
+// The nodes are kept by their hashes, and a trie is named by its root. A change
+// adds the nodes of a new trie and leaves the old one as it is. Each node that
+// is on the way to a key has to be known, and also one next to it, if a removal
+// merges the two.
+//
+// All keys of a trie must have the same length, so no value sits in a branch.
+
+use std::collections::BTreeMap;
+
+use hashes::keccak256;
+use rlp::{Reader, RlpError, put_bytes};
+
+use crate::{Entry, compact, listed, nibbles};
+
+type Hash = [u8; 32];
+
+/// The root of a trie with no entries.
+pub const EMPTY_ROOT: Hash = [
+    0x56, 0xe8, 0x1f, 0x17, 0x1b, 0xcc, 0x55, 0xa6, 0xff, 0x83, 0x45, 0xe6, 0x92, 0xc0, 0xf8, 0x6e,
+    0x5b, 0x48, 0xe0, 0x1b, 0x99, 0x6c, 0xad, 0xc0, 0x01, 0x62, 0x2f, 0xb5, 0xe3, 0x63, 0xb4, 0x21,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TrieError {
+    /// The node with this hash is needed, but isn't known.
+    Missing(Hash),
+    /// A node isn't encoded as it should be.
+    Node,
+}
+
+impl From<RlpError> for TrieError {
+    fn from(_: RlpError) -> TrieError {
+        TrieError::Node
+    }
+}
+
+/// What a node has in the place of one below it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum Link {
+    Empty,
+    Hash(Hash),
+    /// The whole node, if its encoding is shorter than a hash.
+    Inline(Vec<u8>),
+}
+
+/// A node, with nibbles for paths.
+enum Node {
+    Leaf(Vec<u8>, Vec<u8>),
+    Extension(Vec<u8>, Link),
+    /// A link for each nibble.
+    Branch(Vec<Link>),
+}
+
+fn decode_link(raw: &[u8]) -> Result<Link, TrieError> {
+    if raw == [0x80] {
+        return Ok(Link::Empty);
+    }
+    if raw.len() == 33 && raw[0] == 0xa0 {
+        let mut hash = [0u8; 32];
+        hash.copy_from_slice(&raw[1..]);
+        return Ok(Link::Hash(hash));
+    }
+    if raw.len() < 32 && raw[0] >= 0xc0 {
+        return Ok(Link::Inline(raw.to_vec()));
+    }
+    Err(TrieError::Node)
+}
+
+fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
+    let mut reader = Reader::of_list(raw)?;
+    let mut items = Vec::new();
+    while !reader.is_empty() {
+        items.push(reader.raw()?);
+    }
+    if items.len() == 17 {
+        if items[16] != [0x80] {
+            return Err(TrieError::Node);
+        }
+        let mut links = Vec::with_capacity(16);
+        for item in &items[..16] {
+            links.push(decode_link(item)?);
+        }
+        return Ok(Node::Branch(links));
+    }
+    if items.len() != 2 {
+        return Err(TrieError::Node);
+    }
+    let packed = Reader::new(items[0]).bytes()?;
+    if packed.is_empty() || packed[0] >= 0x40 {
+        return Err(TrieError::Node);
+    }
+    let mut path = nibbles(packed);
+    let is_leaf = path[0] >= 2;
+    let skipped = if path[0] % 2 == 1 { 1 } else { 2 };
+    if skipped == 2 && path[1] != 0 {
+        return Err(TrieError::Node);
+    }
+    path = path[skipped..].to_vec();
+    if is_leaf {
+        return Ok(Node::Leaf(path, Reader::new(items[1]).bytes()?.to_vec()));
+    }
+    let link = decode_link(items[1])?;
+    if path.is_empty() || link == Link::Empty {
+        return Err(TrieError::Node);
+    }
+    Ok(Node::Extension(path, link))
+}
+
+fn put_link(out: &mut Vec<u8>, link: &Link) {
+    match link {
+        Link::Empty => put_bytes(out, &[]),
+        Link::Hash(hash) => put_bytes(out, hash),
+        Link::Inline(raw) => out.extend_from_slice(raw),
+    }
+}
+
+fn encode_node(node: &Node) -> Vec<u8> {
+    let mut payload = Vec::new();
+    match node {
+        Node::Leaf(path, value) => {
+            put_bytes(&mut payload, &compact(path, true));
+            put_bytes(&mut payload, value);
+        }
+        Node::Extension(path, link) => {
+            put_bytes(&mut payload, &compact(path, false));
+            put_link(&mut payload, link);
+        }
+        Node::Branch(links) => {
+            for link in links {
+                put_link(&mut payload, link);
+            }
+            put_bytes(&mut payload, &[]);
+        }
+    }
+    listed(&payload)
+}
+
+/// How many nibbles two paths share at their start.
+fn shared(a: &[u8], b: &[u8]) -> usize {
+    let mut count = 0;
+    while count < a.len() && count < b.len() && a[count] == b[count] {
+        count += 1;
+    }
+    count
+}
+
+fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
+    let mut out = a.to_vec();
+    out.extend_from_slice(b);
+    out
+}
+
+fn link_to(root: &Hash) -> Link {
+    if *root == EMPTY_ROOT {
+        Link::Empty
+    } else {
+        Link::Hash(*root)
+    }
+}
+
+/// Nodes of any number of tries.
+#[derive(Clone, Debug, Default)]
+pub struct Nodes {
+    encoded: BTreeMap<Hash, Vec<u8>>,
+}
+
+impl Nodes {
+    pub fn new() -> Nodes {
+        Nodes {
+            encoded: BTreeMap::new(),
+        }
+    }
+
+    /// Adds a node in its encoded form. Its hash says where it belongs, so it
+    /// does no harm if it belongs nowhere.
+    pub fn add(&mut self, raw: Vec<u8>) -> Hash {
+        let hash = keccak256(&raw);
+        self.encoded.insert(hash, raw);
+        hash
+    }
+
+    fn node(&self, link: &Link) -> Result<Option<Node>, TrieError> {
+        match link {
+            Link::Empty => Ok(None),
+            Link::Hash(hash) => match self.encoded.get(hash) {
+                Some(raw) => Ok(Some(decode_node(raw)?)),
+                None => Err(TrieError::Missing(*hash)),
+            },
+            Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
+        }
+    }
+
+    fn store(&mut self, node: &Node) -> Link {
+        let raw = encode_node(node);
+        if raw.len() < 32 {
+            Link::Inline(raw)
+        } else {
+            Link::Hash(self.add(raw))
+        }
+    }
+
+    /// The value at a key, if there is one.
+    pub fn get(&self, root: &Hash, key: &[u8]) -> Result<Option<Vec<u8>>, TrieError> {
+        let path = nibbles(key);
+        let mut at = 0;
+        let mut link = link_to(root);
+        loop {
+            match self.node(&link)? {
+                None => return Ok(None),
+                Some(Node::Leaf(rest, value)) => {
+                    if at + rest.len() != path.len() {
+                        return Err(TrieError::Node);
+                    }
+                    if rest != path[at..] {
+                        return Ok(None);
+                    }
+                    return Ok(Some(value));
+                }
+                Some(Node::Extension(part, next)) => {
+                    if shared(&part, &path[at..]) < part.len() {
+                        return Ok(None);
+                    }
+                    at += part.len();
+                    link = next;
+                }
+                Some(Node::Branch(links)) => {
+                    if at >= path.len() {
+                        return Err(TrieError::Node);
+                    }
+                    link = links[path[at] as usize].clone();
+                    at += 1;
+                }
+            }
+        }
+    }
+
+    /// Puts each value at its key, or removes what is there if the value is
+    /// empty. Returns the new root.
+    pub fn update(
+        &mut self,
+        root: &Hash,
+        changes: Vec<(Vec<u8>, Vec<u8>)>,
+    ) -> Result<Hash, TrieError> {
+        let mut sorted = BTreeMap::new();
+        for (key, value) in changes {
+            sorted.insert(nibbles(&key), value);
+        }
+        let mut entries = Vec::with_capacity(sorted.len());
+        for (path, value) in sorted {
+            entries.push(Entry { path, value });
+        }
+        match self.change(&link_to(root), &entries, 0)? {
+            Link::Empty => Ok(EMPTY_ROOT),
+            Link::Hash(hash) => Ok(hash),
+            Link::Inline(raw) => Ok(self.add(raw)),
+        }
+    }
+
+    /// Applies changes, which are sorted and agree on their first `depth`
+    /// nibbles, to the node that those lead to.
+    fn change(&mut self, link: &Link, changes: &[Entry], depth: usize) -> Result<Link, TrieError> {
+        if changes.is_empty() {
+            return Ok(link.clone());
+        }
+        if depth > changes[0].path.len() {
+            return Err(TrieError::Node);
+        }
+        match self.node(link)? {
+            None => {
+                let mut entries = Vec::new();
+                for change in changes {
+                    if !change.value.is_empty() {
+                        entries.push(change.clone());
+                    }
+                }
+                Ok(self.build(&entries, depth))
+            }
+            Some(Node::Leaf(rest, value)) => {
+                let path = joined(&changes[0].path[..depth], &rest);
+                if path.len() != changes[0].path.len() {
+                    return Err(TrieError::Node);
+                }
+                if changes.len() == 1 && changes[0].path == path && changes[0].value == value {
+                    return Ok(link.clone());
+                }
+                // Build anew from the leaf and the changes.
+                let mut sorted = BTreeMap::new();
+                sorted.insert(path, value);
+                for change in changes {
+                    sorted.insert(change.path.clone(), change.value.clone());
+                }
+                let mut entries = Vec::new();
+                for (path, value) in sorted {
+                    if !value.is_empty() {
+                        entries.push(Entry { path, value });
+                    }
+                }
+                Ok(self.build(&entries, depth))
+            }
+            Some(Node::Extension(path, next)) => {
+                let mut kept = Vec::new();
+                let mut agreed = path.len();
+                for change in changes {
+                    let count = shared(&path, &change.path[depth..]);
+                    if count < path.len() && change.value.is_empty() {
+                        // What it removes isn't there.
+                        continue;
+                    }
+                    if count < agreed {
+                        agreed = count;
+                    }
+                    kept.push(change.clone());
+                }
+                if kept.is_empty() {
+                    return Ok(link.clone());
+                }
+                if agreed == path.len() {
+                    let new = self.change(&next, &kept, depth + agreed)?;
+                    if new == next {
+                        return Ok(link.clone());
+                    }
+                    return self.prefixed(&path, &new);
+                }
+                // Some key leaves the path halfway, so a branch goes there.
+                let mut links = vec![Link::Empty; 16];
+                links[path[agreed] as usize] = if agreed + 1 == path.len() {
+                    next
+                } else {
+                    self.store(&Node::Extension(path[agreed + 1..].to_vec(), next))
+                };
+                let branch = self.change_branch(None, links, &kept, depth + agreed)?;
+                self.prefixed(&path[..agreed], &branch)
+            }
+            Some(Node::Branch(links)) => self.change_branch(Some(link), links, changes, depth),
+        }
+    }
+
+    /// The same for a branch, which `link` leads to if it isn't new.
+    fn change_branch(
+        &mut self,
+        link: Option<&Link>,
+        mut links: Vec<Link>,
+        changes: &[Entry],
+        depth: usize,
+    ) -> Result<Link, TrieError> {
+        let mut is_same = true;
+        let mut at = 0;
+        let mut count = 0;
+        let mut last = 0;
+        let mut nibble = 0;
+        while nibble < 16 {
+            let start = at;
+            while at < changes.len() {
+                if depth >= changes[at].path.len() {
+                    return Err(TrieError::Node);
+                }
+                if changes[at].path[depth] as usize != nibble {
+                    break;
+                }
+                at += 1;
+            }
+            if start < at {
+                let new = self.change(&links[nibble], &changes[start..at], depth + 1)?;
+                if new != links[nibble] {
+                    is_same = false;
+                    links[nibble] = new;
+                }
+            }
+            if links[nibble] != Link::Empty {
+                count += 1;
+                last = nibble;
+            }
+            nibble += 1;
+        }
+        if let (Some(link), true) = (link, is_same) {
+            return Ok(link.clone());
+        }
+        if count == 0 {
+            return Ok(Link::Empty);
+        }
+        if count == 1 {
+            return self.prefixed(&[last as u8], &links[last]);
+        }
+        Ok(self.store(&Node::Branch(links)))
+    }
+
+    /// The node that a link leads to, moved further down by a path.
+    fn prefixed(&mut self, path: &[u8], link: &Link) -> Result<Link, TrieError> {
+        if path.is_empty() {
+            return Ok(link.clone());
+        }
+        match self.node(link)? {
+            None => Ok(Link::Empty),
+            Some(Node::Leaf(rest, value)) => {
+                Ok(self.store(&Node::Leaf(joined(path, &rest), value)))
+            }
+            Some(Node::Extension(rest, next)) => {
+                Ok(self.store(&Node::Extension(joined(path, &rest), next)))
+            }
+            Some(Node::Branch(_)) => Ok(self.store(&Node::Extension(path.to_vec(), link.clone()))),
+        }
+    }
+
+    /// Makes a trie's part from entries, which are sorted, differ, and agree on
+    /// their first `depth` nibbles.
+    fn build(&mut self, entries: &[Entry], depth: usize) -> Link {
+        if entries.is_empty() {
+            return Link::Empty;
+        }
+        let first = &entries[0].path;
+        if entries.len() == 1 {
+            return self.store(&Node::Leaf(
+                first[depth..].to_vec(),
+                entries[0].value.clone(),
+            ));
+        }
+        // They are sorted, so all of them share what the first and last do.
+        let last = &entries[entries.len() - 1].path;
+        let agreed = shared(&first[depth..], &last[depth..]);
+        if agreed > 0 {
+            let below = self.build(entries, depth + agreed);
+            let path = first[depth..depth + agreed].to_vec();
+            return self.store(&Node::Extension(path, below));
+        }
+        let mut links = Vec::with_capacity(16);
+        let mut at = 0;
+        let mut nibble = 0;
+        while nibble < 16 {
+            let start = at;
+            while at < entries.len() && entries[at].path[depth] == nibble {
+                at += 1;
+            }
+            links.push(self.build(&entries[start..at], depth + 1));
+            nibble += 1;
+        }
+        self.store(&Node::Branch(links))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Trie;
+
+    fn next(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    /// Changes a trie at random, and compares it with one that is built anew.
+    #[test]
+    fn updates_agree_with_whole_tries() {
+        let mut seed = 0x1234_5678_9abc_def1;
+        let mut run = 0;
+        while run < 60 {
+            let mut nodes = Nodes::new();
+            let mut root = EMPTY_ROOT;
+            let mut entries: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+            // Keys that differ in few bits make every shape of node.
+            let mask = [0x11, 0x13, 0xf1, 0xff][run % 4];
+            let mut step = 0;
+            while step < 40 {
+                let mut changes = Vec::new();
+                let mut left = next(&mut seed) % 6;
+                while left > 0 {
+                    let bits = next(&mut seed);
+                    let key = vec![bits as u8 & mask, (bits >> 8) as u8 & mask, 7];
+                    let size = [0, 0, 1, 40][(bits >> 16) as usize % 4];
+                    let value = vec![(bits >> 24) as u8 | 1; size];
+                    if value.is_empty() {
+                        entries.remove(&key);
+                    } else {
+                        entries.insert(key.clone(), value.clone());
+                    }
+                    changes.push((key, value));
+                    left -= 1;
+                }
+                root = nodes.update(&root, changes).unwrap();
+                let mut whole = Trie::new();
+                for (key, value) in &entries {
+                    whole.insert(key, value.clone());
+                    assert_eq!(nodes.get(&root, key), Ok(Some(value.clone())));
+                }
+                assert_eq!(root, whole.root());
+                assert_eq!(nodes.get(&root, &[2, 2, 2]), Ok(None));
+                step += 1;
+            }
+            run += 1;
+        }
+    }
+
+    #[test]
+    fn says_which_node_is_missing() {
+        let mut nodes = Nodes::new();
+        let mut changes = Vec::new();
+        for key in 0..20u8 {
+            changes.push((vec![key, key], vec![key + 1; 40]));
+        }
+        let root = nodes.update(&EMPTY_ROOT, changes).unwrap();
+        let mut part = Nodes::new();
+        assert_eq!(part.get(&root, &[1, 1]), Err(TrieError::Missing(root)));
+        part.add(nodes.encoded[&root].clone());
+        assert_eq!(part.get(&root, &[0x21, 1]), Ok(None));
+        assert!(part.get(&root, &[1, 1]).is_err());
+        assert!(part.update(&root, vec![(vec![1, 1], vec![9])]).is_err());
+    }
+
+    #[test]
+    fn refuses_padding_that_isnt_zero() {
+        let mut raw = encode_node(&Node::Leaf(vec![1, 2, 1, 2], vec![7; 40]));
+        assert!(decode_node(&raw).is_ok());
+        assert_eq!(raw[2], 0x20);
+        raw[2] = 0x28;
+        assert!(decode_node(&raw).is_err());
+    }
+
+    /// Anyone can make up nodes, and then also the root that leads to them.
+    #[test]
+    fn refuses_paths_of_another_length() {
+        for length in [1, 2, 3, 5, 6] {
+            let mut nodes = Nodes::new();
+            let mut path = vec![1, 2, 1, 2, 1, 2];
+            path.truncate(length);
+            let root = nodes.add(encode_node(&Node::Leaf(path, vec![7; 40])));
+            let bad = Err(TrieError::Node);
+            assert_eq!(nodes.get(&root, &[0x12, 0x12]), bad.clone().map(Some));
+            for key in [0x12, 0x21] {
+                let changes = vec![(vec![key, 0x12], vec![1]), (vec![key, 0x13], vec![1])];
+                assert_eq!(nodes.update(&root, changes).map(|_| Vec::new()), bad);
+            }
+        }
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "stateless"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chain = { path = "../../crates/chain" }
+evm = { path = "../../crates/evm" }
+hashes = { path = "../../crates/hashes" }
+json = { path = "../../crates/json" }
+trie = { path = "../../crates/trie" }
+u256 = { path = "../../crates/u256" }

@@ -1,0 +1,12 @@
+{
+  "name": "eth-rattle",
+  "owner": { "name": "the eth-rattle authors" },
+  "metadata": { "description": "Skills for eth-rattle, an Ethereum execution core in Rattle" },
+  "plugins": [
+    {
+      "name": "eth-rattle",
+      "source": "./",
+      "description": "Check Ethereum blocks with a second, independent client, check its proofs, run the official tests, and add EIPs"
+    }
+  ]
+}

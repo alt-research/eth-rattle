@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160" role="img" aria-label="A block with a check mark">
+  <path d="M80 10 140 45v70l-60 35-60-35V45z" fill="#4c5fd5"/>
+  <path d="M80 10 140 45 80 80 20 45z" fill="#8b9bf4"/>
+  <path d="M80 80 140 45v70l-60 35z" fill="#3443a3"/>
+  <circle cx="114" cy="114" r="32" fill="#ffffff"/>
+  <circle cx="114" cy="114" r="27" fill="#2ea44f"/>
+  <path d="m101 115 9 9 18-20" fill="none" stroke="#ffffff" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

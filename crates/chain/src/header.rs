@@ -1,0 +1,214 @@
+// Block headers.
+
+use evm::{Address, Fork, Hash};
+use hashes::keccak256;
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
+use u256::U256;
+
+use crate::config::{Config, Rules};
+use crate::error::Error;
+
+/// The hash of an empty list, for a block without uncles.
+pub const NO_OMMERS: Hash = [
+    0x1d, 0xcc, 0x4d, 0xe8, 0xde, 0xc7, 0x5d, 0x7a, 0xab, 0x85, 0xb5, 0x67, 0xb6, 0xcc, 0xd4, 0x1a,
+    0xd3, 0x12, 0x45, 0x1b, 0x94, 0x8a, 0x74, 0x13, 0xf0, 0xa1, 0x42, 0xfd, 0x40, 0xd4, 0x93, 0x47,
+];
+
+const MIN_GAS_LIMIT: u64 = 5000;
+
+/// A header. The fields that its fork doesn't have are zero.
+#[derive(Clone, Debug)]
+pub struct Header {
+    /// The hash of the header itself.
+    pub hash: Hash,
+    pub parent_hash: Hash,
+    pub ommers_hash: Hash,
+    pub coinbase: Address,
+    pub state_root: Hash,
+    pub transactions_root: Hash,
+    pub receipts_root: Hash,
+    pub logs_bloom: Vec<u8>,
+    pub difficulty: U256,
+    pub number: u64,
+    pub gas_limit: u64,
+    pub gas_used: u64,
+    pub timestamp: u64,
+    pub extra_data: Vec<u8>,
+    pub prev_randao: Hash,
+    pub nonce: Vec<u8>,
+    pub base_fee: U256,
+    pub withdrawals_root: Hash,
+    pub blob_gas_used: u64,
+    pub excess_blob_gas: u64,
+    pub parent_beacon_root: Hash,
+    pub requests_hash: Hash,
+}
+
+fn sized(reader: &mut Reader, size: usize) -> Result<Vec<u8>, RlpError> {
+    let bytes = reader.bytes()?;
+    if bytes.len() != size {
+        return Err(RlpError::WrongLength);
+    }
+    Ok(bytes.to_vec())
+}
+
+impl Header {
+    /// Reads a header, which must have just the fields of its fork.
+    pub fn decode(raw: &[u8], config: &Config) -> Result<(Header, Rules), Error> {
+        let mut reader = Reader::of_list(raw)?;
+        let mut header = Header {
+            hash: keccak256(raw),
+            parent_hash: reader.hash()?,
+            ommers_hash: reader.hash()?,
+            coinbase: reader.address()?,
+            state_root: reader.hash()?,
+            transactions_root: reader.hash()?,
+            receipts_root: reader.hash()?,
+            logs_bloom: sized(&mut reader, 256)?,
+            difficulty: reader.u256()?,
+            number: reader.u64()?,
+            gas_limit: reader.u64()?,
+            gas_used: reader.u64()?,
+            timestamp: reader.u64()?,
+            extra_data: reader.bytes()?.to_vec(),
+            prev_randao: reader.hash()?,
+            nonce: sized(&mut reader, 8)?,
+            base_fee: reader.u256()?,
+            withdrawals_root: [0; 32],
+            blob_gas_used: 0,
+            excess_blob_gas: 0,
+            parent_beacon_root: [0; 32],
+            requests_hash: [0; 32],
+        };
+        let rules = match config.rules_at(header.timestamp) {
+            Some(rules) => rules,
+            None => return Err(Error::UnknownFork),
+        };
+        if rules.fork >= Fork::Shanghai {
+            header.withdrawals_root = reader.hash()?;
+        }
+        if rules.fork >= Fork::Cancun {
+            header.blob_gas_used = reader.u64()?;
+            header.excess_blob_gas = reader.u64()?;
+            header.parent_beacon_root = reader.hash()?;
+        }
+        if rules.fork >= Fork::Prague {
+            header.requests_hash = reader.hash()?;
+        }
+        reader.finish()?;
+        Ok((header, rules))
+    }
+
+    /// The encoding of a header with the fields of `fork`.
+    pub fn encode(&self, fork: Fork) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put_bytes(&mut fields, &self.parent_hash);
+        put_bytes(&mut fields, &self.ommers_hash);
+        put_bytes(&mut fields, &self.coinbase);
+        put_bytes(&mut fields, &self.state_root);
+        put_bytes(&mut fields, &self.transactions_root);
+        put_bytes(&mut fields, &self.receipts_root);
+        put_bytes(&mut fields, &self.logs_bloom);
+        put_u256(&mut fields, &self.difficulty);
+        put_u64(&mut fields, self.number);
+        put_u64(&mut fields, self.gas_limit);
+        put_u64(&mut fields, self.gas_used);
+        put_u64(&mut fields, self.timestamp);
+        put_bytes(&mut fields, &self.extra_data);
+        put_bytes(&mut fields, &self.prev_randao);
+        put_bytes(&mut fields, &self.nonce);
+        put_u256(&mut fields, &self.base_fee);
+        if fork >= Fork::Shanghai {
+            put_bytes(&mut fields, &self.withdrawals_root);
+        }
+        if fork >= Fork::Cancun {
+            put_u64(&mut fields, self.blob_gas_used);
+            put_u64(&mut fields, self.excess_blob_gas);
+            put_bytes(&mut fields, &self.parent_beacon_root);
+        }
+        if fork >= Fork::Prague {
+            put_bytes(&mut fields, &self.requests_hash);
+        }
+        let mut out = Vec::new();
+        put_list(&mut out, &fields);
+        out
+    }
+
+    /// Checks what doesn't take running the block.
+    pub fn validate(&self, parent: &Header, rules: &Rules) -> Result<(), Error> {
+        if self.parent_hash != parent.hash {
+            return Err(Error::ParentHash);
+        }
+        if parent.number.checked_add(1) != Some(self.number) {
+            return Err(Error::Number);
+        }
+        if self.timestamp <= parent.timestamp {
+            return Err(Error::Timestamp);
+        }
+        if !is_near(self.gas_limit, parent.gas_limit) {
+            return Err(Error::GasLimit);
+        }
+        if self.gas_used > self.gas_limit {
+            return Err(Error::GasUsedOverLimit);
+        }
+        if next_base_fee(parent) != Some(self.base_fee) {
+            return Err(Error::BaseFee);
+        }
+        if self.extra_data.len() > 32 {
+            return Err(Error::ExtraData);
+        }
+        if !self.difficulty.is_zero() || self.ommers_hash != NO_OMMERS || self.nonce != [0u8; 8] {
+            return Err(Error::ProofOfWork);
+        }
+        if rules.fork >= Fork::Cancun {
+            let expected = rules.excess_blob_gas(
+                parent.excess_blob_gas,
+                parent.blob_gas_used,
+                &parent.base_fee,
+            );
+            if self.excess_blob_gas != expected {
+                return Err(Error::ExcessBlobGas);
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether a gas limit may follow its parent's.
+fn is_near(limit: u64, parent: u64) -> bool {
+    let difference = if limit > parent {
+        limit - parent
+    } else {
+        parent - limit
+    };
+    difference < parent / 1024 && limit >= MIN_GAS_LIMIT
+}
+
+/// The base fee of the block after `parent`, by EIP-1559. There is none if
+/// the numbers are too large to be real.
+fn next_base_fee(parent: &Header) -> Option<U256> {
+    let target = parent.gas_limit / 2;
+    if parent.gas_used == target {
+        return Some(parent.base_fee);
+    }
+    if target == 0 {
+        return None;
+    }
+    let is_over = parent.gas_used > target;
+    let distance = if is_over {
+        parent.gas_used - target
+    } else {
+        target - parent.gas_used
+    };
+    let change = parent
+        .base_fee
+        .checked_mul(&U256::from_u64(distance))?
+        .div(&U256::from_u64(target))
+        .div(&U256::from_u64(8));
+    if is_over {
+        let change = if change.is_zero() { u256::ONE } else { change };
+        parent.base_fee.checked_add(&change)
+    } else {
+        parent.base_fee.checked_sub(&change)
+    }
+}

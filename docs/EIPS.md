@@ -1,0 +1,74 @@
+# EIPs
+
+Each EIP that changed how blocks run or are checked since the merge, with where it
+is in the code, and how many of its own official tests pass. The idea for this
+table is from [eth2030](https://github.com/alt-research/eth2030/blob/master/docs/EIP_SPEC_IMPL.md).
+
+The tests are those in the EIP's folder in `fixtures_develop.tar.gz` of
+[execution-spec-tests v5.4.0](TESTS.md#the-official-suite), run with the program
+built with proofs. None of them fails. A dash means that the EIP has no folder of
+its own there. Passing tests are evidence, and not a proof, that an EIP is done
+right. To count them again:
+
+```sh
+tools/test_eips.sh bazel-bin/tests/conformance/conformance fixtures
+```
+
+| Fork | EIP | What it adds | Code | State tests | Blockchain tests |
+|---|---|---|---|---|---|
+| Paris | [3675](https://eips.ethereum.org/EIPS/eip-3675) | The merge: no proof of work | `validate` in [chain/header.rs](../crates/chain/src/header.rs) | – | – |
+| Paris | [4399](https://eips.ethereum.org/EIPS/eip-4399) | PREVRANDAO | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | – | – |
+| Paris | [7610](https://eips.ethereum.org/EIPS/eip-7610) | No creation over storage | `is_vacant` in [evm/state.rs](../crates/evm/src/state.rs) | 225 | 225 |
+| Shanghai | [3651](https://eips.ethereum.org/EIPS/eip-3651) | Warm coinbase | `warm_up` in [chain/execute.rs](../crates/chain/src/execute.rs) | 72 | 72 |
+| Shanghai | [3855](https://eips.ethereum.org/EIPS/eip-3855) | PUSH0 | `memory_and_flow` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 40 | 40 |
+| Shanghai | [3860](https://eips.ethereum.org/EIPS/eip-3860) | Limit and price of init code | `prepare_create` in [evm/calls.rs](../crates/evm/src/calls.rs) | 248 | 248 |
+| Shanghai | [4895](https://eips.ethereum.org/EIPS/eip-4895) | Withdrawals | `withdraw` in [chain/block.rs](../crates/chain/src/block.rs) | – | 196 |
+| Cancun | [1153](https://eips.ethereum.org/EIPS/eip-1153) | Transient storage | `storage` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 369 | 375 |
+| Cancun | [4788](https://eips.ethereum.org/EIPS/eip-4788) | Beacon block root | `run_block` in [chain/block.rs](../crates/chain/src/block.rs) | – | 194 |
+| Cancun | [4844](https://eips.ethereum.org/EIPS/eip-4844) | Blobs, KZG point evaluation | `blob_base_fee`, `excess_blob_gas` in [chain/config.rs](../crates/chain/src/config.rs) | 3,295 | 6,991 |
+| Cancun | [5656](https://eips.ethereum.org/EIPS/eip-5656) | MCOPY | `memory_and_flow` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 279 | 279 |
+| Cancun | [6780](https://eips.ethereum.org/EIPS/eip-6780) | SELFDESTRUCT only in the same transaction | `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs) | 469 | 536 |
+| Cancun | [7516](https://eips.ethereum.org/EIPS/eip-7516) | BLOBBASEFEE | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 13 | 14 |
+| Prague | [2537](https://eips.ethereum.org/EIPS/eip-2537) | Precompiled contracts for BLS12-381 | `bls12381` in [evm/precompiles.rs](../crates/evm/src/precompiles.rs) | 1,986 | 1,986 |
+| Prague | [2935](https://eips.ethereum.org/EIPS/eip-2935) | Hashes of old blocks in the state | `run_block` in [chain/block.rs](../crates/chain/src/block.rs) | – | 40 |
+| Prague | [6110](https://eips.ethereum.org/EIPS/eip-6110) | Deposits | `add_deposits` in [chain/requests.rs](../crates/chain/src/requests.rs) | – | 151 |
+| Prague | [7002](https://eips.ethereum.org/EIPS/eip-7002) | Withdrawals from contracts | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 94 |
+| Prague | [7251](https://eips.ethereum.org/EIPS/eip-7251) | Consolidations | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 100 |
+| Prague | [7623](https://eips.ethereum.org/EIPS/eip-7623) | Floor price of calldata | `intrinsic_gas` in [chain/execute.rs](../crates/chain/src/execute.rs) | 972 | 972 |
+| Prague | [7685](https://eips.ethereum.org/EIPS/eip-7685) | Requests | `requests_hash` in [chain/requests.rs](../crates/chain/src/requests.rs) | – | 108 |
+| Prague | [7691](https://eips.ethereum.org/EIPS/eip-7691) | More blobs | `mainnet` in [chain/config.rs](../crates/chain/src/config.rs) | – | – |
+| Prague | [7702](https://eips.ethereum.org/EIPS/eip-7702) | Code for accounts with a key | `authorize` in [chain/execute.rs](../crates/chain/src/execute.rs) | 1,100 | 1,210 |
+| Osaka | [7594](https://eips.ethereum.org/EIPS/eip-7594) | At most 6 blobs in a transaction | `check_in_place` in [chain/execute.rs](../crates/chain/src/execute.rs) | 10 | 12 |
+| Osaka | [7823](https://eips.ethereum.org/EIPS/eip-7823) | Limit of MODEXP's input | `modexp` in [evm/modexp.rs](../crates/evm/src/modexp.rs) | 23 | 24 |
+| Osaka | [7825](https://eips.ethereum.org/EIPS/eip-7825) | Gas limit of a transaction | `check_alone` in [chain/execute.rs](../crates/chain/src/execute.rs) | 40 | 44 |
+| Osaka | [7883](https://eips.ethereum.org/EIPS/eip-7883) | Price of MODEXP | `price` in [evm/modexp.rs](../crates/evm/src/modexp.rs) | 764 | 765 |
+| Osaka | [7892](https://eips.ethereum.org/EIPS/eip-7892) | Forks that only change blobs (BPO) | `rules_at` in [chain/config.rs](../crates/chain/src/config.rs) | – | – |
+| Osaka | [7918](https://eips.ethereum.org/EIPS/eip-7918) | Floor of the blob base fee | `excess_blob_gas` in [chain/config.rs](../crates/chain/src/config.rs) | – | 115 |
+| Osaka | [7934](https://eips.ethereum.org/EIPS/eip-7934) | Size limit of a block | `run_block` in [chain/block.rs](../crates/chain/src/block.rs) | – | 12 |
+| Osaka | [7939](https://eips.ethereum.org/EIPS/eip-7939) | CLZ | `compute` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 598 | 599 |
+| Osaka | [7951](https://eips.ethereum.org/EIPS/eip-7951) | P-256 signatures | `run_precompile` in [evm/precompiles.rs](../crates/evm/src/precompiles.rs) | 397 | 400 |
+
+The archive also has tests of older EIPs, which run under the forks above:
+
+| EIP | State tests | Blockchain tests |
+|---|---|---|
+| [145](https://eips.ethereum.org/EIPS/eip-145) | 15 | 15 |
+| [152](https://eips.ethereum.org/EIPS/eip-152) | 585 | 585 |
+| [196](https://eips.ethereum.org/EIPS/eip-196) | 20 | 20 |
+| [197](https://eips.ethereum.org/EIPS/eip-197) | 10 | 10 |
+| [198](https://eips.ethereum.org/EIPS/eip-198) | 195 | 195 |
+| [1014](https://eips.ethereum.org/EIPS/eip-1014) | 120 | 124 |
+| [1344](https://eips.ethereum.org/EIPS/eip-1344) | 20 | 20 |
+| [1559](https://eips.ethereum.org/EIPS/eip-1559) | 5 | 5 |
+| [2929](https://eips.ethereum.org/EIPS/eip-2929) | 5 | 184 |
+| [2930](https://eips.ethereum.org/EIPS/eip-2930) | 2,665 | 2,665 |
+
+## Not here
+
+| EIP | Why |
+|---|---|
+| [7549](https://eips.ethereum.org/EIPS/eip-7549), [7917](https://eips.ethereum.org/EIPS/eip-7917) | They are for consensus clients. |
+| [7642](https://eips.ethereum.org/EIPS/eip-7642) | It is about networking. |
+| [7910](https://eips.ethereum.org/EIPS/eip-7910) | It is about JSON-RPC. |
+| [7935](https://eips.ethereum.org/EIPS/eip-7935) | It sets the gas limit that block builders aim for, and nothing is built here. |
+| All of Amsterdam and later | Not written yet. |

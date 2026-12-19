@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "evm",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/curves",
+        "//crates/hashes",
+        "//crates/rlp",
+        "//crates/trie",
+        "//crates/u256",
+    ],
+)
