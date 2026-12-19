@@ -217,9 +217,24 @@ impl<'a> Task<'a> {
         }
     }
 
+    /// How much of all accounts is here, in percent.
+    fn percent(&self) -> usize {
+        let mut done = 0;
+        for share in lock(&self.shares).iter() {
+            // The hashes are spread evenly, and the second digit on says how far it is.
+            done += if share.is_done {
+                256
+            } else {
+                (share.next[0] as usize & 0xf) << 4 | share.next[1] as usize >> 4
+            };
+        }
+        done * 100 / (256 * SHARES)
+    }
+
     fn progress(&self) -> String {
         format!(
-            "{} accounts, {} slots and {} other nodes of tries have come",
+            "{} % of the accounts ({}), {} slots and {} other nodes of tries have come",
+            self.percent(),
             self.accounts.load(Ordering::SeqCst),
             self.slots.load(Ordering::SeqCst),
             self.healed.load(Ordering::SeqCst)
