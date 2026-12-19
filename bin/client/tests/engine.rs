@@ -440,3 +440,22 @@ fn refuses_what_is_wrong() {
     let (_, body) = post(&client.rpc, None, &many);
     assert_eq!(parse(body.as_bytes()).unwrap().items().len(), 2);
 }
+
+#[test]
+fn users_cannot_shut_out_the_consensus_client() {
+    let client = Client::start("crowd");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    let mut silent = Vec::new();
+    for _ in 0..150 {
+        silent.push(TcpStream::connect(&client.rpc).unwrap());
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let chosen = client.choose(first, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
+
+    // Once they leave, there is room again.
+    drop(silent);
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(client.text("eth_chainId", "[]"), "0x539");
+}

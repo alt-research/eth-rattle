@@ -20,6 +20,7 @@ use http::Connection;
 use json::{Json, to_hex};
 use node::{Node, Status};
 
+/// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
 /// For how many seconds a connection may stay silent.
 const PATIENCE: u64 = 120;
@@ -38,7 +39,6 @@ struct Options {
 struct Shared {
     node: Mutex<Node>,
     secret: Vec<u8>,
-    connections: AtomicUsize,
 }
 
 impl Shared {
@@ -128,6 +128,7 @@ fn not_json() -> Json {
 
 /// Takes connections for ever, each on its own thread.
 fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
+    let connections = Arc::new(AtomicUsize::new(0));
     loop {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
@@ -136,15 +137,16 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
                 continue;
             }
         };
-        if shared.connections.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
+        if connections.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
+            connections.fetch_sub(1, Ordering::SeqCst);
             continue;
         }
         let shared = Arc::clone(&shared);
+        let connections = Arc::clone(&connections);
         thread::spawn(move || {
             // A client that leaves in the middle is no problem of the node.
             let _ = serve(&shared, stream, is_engine);
-            shared.connections.fetch_sub(1, Ordering::SeqCst);
+            connections.fetch_sub(1, Ordering::SeqCst);
         });
     }
 }
@@ -279,7 +281,6 @@ fn run(options: &Options) -> Result<(), String> {
     let shared = Arc::new(Shared {
         node: Mutex::new(node),
         secret,
-        connections: AtomicUsize::new(0),
     });
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, engine, true));
