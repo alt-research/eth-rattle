@@ -1,6 +1,6 @@
 // Points of short Weierstrass curves, y^2 = x^3 + a x + b, over any field.
 
-use crate::field::Arithmetic;
+use crate::field::{Arithmetic, Fe};
 
 /// A point in affine coordinates, or `None` at infinity.
 pub type Affine<E> = Option<(E, E)>;
@@ -18,6 +18,16 @@ pub struct Curve<'a, F: Arithmetic> {
     pub field: &'a F,
     pub a: F::Element,
     pub b: F::Element,
+}
+
+/// Some bits of a number from bit `at` on. There are fewer than 64.
+fn bits(number: &Fe, at: usize, count: usize) -> usize {
+    let (limb, shift) = (at / 64, at % 64);
+    let mut value = number[limb] >> shift;
+    if shift > 0 && limb < 5 {
+        value |= number[limb + 1] << (64 - shift);
+    }
+    value as usize & ((1 << count) - 1)
 }
 
 impl<'a, F: Arithmetic> Curve<'a, F> {
@@ -142,6 +152,78 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
             }
         }
         result
+    }
+
+    /// Adds a point in affine coordinates, which takes less work.
+    fn add_affine(
+        &self,
+        p: &Jacobian<F::Element>,
+        q: &(F::Element, F::Element),
+    ) -> Jacobian<F::Element> {
+        let f = self.field;
+        if self.is_infinity(p) {
+            return Jacobian {
+                x: q.0,
+                y: q.1,
+                z: f.one(),
+            };
+        }
+        let zz = f.mul(&p.z, &p.z);
+        let h = f.sub(&f.mul(&q.0, &zz), &p.x);
+        let r = f.sub(&f.mul(&q.1, &f.mul(&p.z, &zz)), &p.y);
+        if h == f.zero() {
+            if r == f.zero() {
+                return self.double(p);
+            }
+            return self.infinity();
+        }
+        let hh = f.mul(&h, &h);
+        let hhh = f.mul(&h, &hh);
+        let v = f.mul(&p.x, &hh);
+        let x = f.sub(&f.sub(&f.mul(&r, &r), &hhh), &f.add(&v, &v));
+        let y = f.sub(&f.mul(&r, &f.sub(&v, &x)), &f.mul(&p.y, &hhh));
+        Jacobian {
+            x,
+            y,
+            z: f.mul(&h, &p.z),
+        }
+    }
+
+    /// The sum of products of points and numbers of 256 bits, by Pippenger's
+    /// method. From the top, it takes a few bits of all numbers at a time, and
+    /// first adds up the points that have the same bits there.
+    pub fn sum_of_products(&self, terms: &[(Affine<F::Element>, Fe)]) -> Jacobian<F::Element> {
+        let mut width = 2;
+        while width < 12 && terms.len() >> (width + 3) > 0 {
+            width += 1;
+        }
+        let mut sum = self.infinity();
+        let mut at = 256usize.next_multiple_of(width);
+        while at > 0 {
+            at -= width;
+            let mut i = 0;
+            while i < width {
+                sum = self.double(&sum);
+                i += 1;
+            }
+            let mut same = vec![self.infinity(); 1 << width];
+            for (point, number) in terms {
+                let digit = bits(number, at, width);
+                if let (Some(point), true) = (point, digit > 0) {
+                    same[digit] = self.add_affine(&same[digit], point);
+                }
+            }
+            // The points of the largest digit are in all of these sums, and so
+            // count as often as they have to.
+            let mut above = self.infinity();
+            let mut digit = same.len() - 1;
+            while digit > 0 {
+                above = self.add(&above, &same[digit]);
+                sum = self.add(&sum, &above);
+                digit -= 1;
+            }
+        }
+        sum
     }
 
     /// `p * a + q * b`, for numbers of 256 bits.

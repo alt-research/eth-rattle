@@ -1,15 +1,23 @@
-"""Writes crates/curves/src/constants.rs from the text of RFC 9380.
+"""Writes crates/curves/src/constants.rs from the text of RFC 9380, or
+crates/curves/src/setup.rs from the result of the KZG ceremony.
 
     python3 tools/gen_curve_constants.py rfc9380.txt > constants.rs
-    rustfmt --edition 2024 constants.rs
+    python3 tools/gen_curve_constants.py trusted_setup_4096.json > setup.rs
+    rustfmt --edition 2024 constants.rs setup.rs
 
 The text is at https://www.rfc-editor.org/rfc/rfc9380.txt. Nothing is written
 unless the constants pass these checks: both isogenies map random points onto
 BLS12-381, the cofactor of G2 is the one that follows from the curve's
 parameter, and the exponents of both pairings' last steps are what
 crates/curves takes them to be.
+
+The other file is presets/mainnet/trusted_setups/trusted_setup_4096.json of
+https://github.com/ethereum/consensus-specs. All points that are taken from it
+have to be on their curves. That they are powers of one number is what a test in
+crates/curves/src/kzg.rs checks, as that needs pairings.
 """
 
+import json
 import random
 import re
 import sys
@@ -167,7 +175,35 @@ def write(name, kind, values, doc=None):
     print(f"pub const {name}: {kind} = {values};")
 
 
+def write_setup(path):
+    """What the checks of cells need of the ceremony's result."""
+    with open(path) as file:
+        setup = json.load(file)
+    g1 = [bytes.fromhex(point[2:]) for point in setup["g1_monomial"][:64]]
+    g2 = [bytes.fromhex(point[2:]) for point in setup["g2_monomial"]]
+    assert g2[1] == KZG_S_G2
+    for point in g1:
+        x = int.from_bytes(point, "big") % 2**381
+        assert len(point) == 48 and point[0] >> 6 == 2 and x < P
+        assert pow(x**3 + 4, (P - 1) // 2, P) == 1
+    x, y = decompress(g2[64])
+    assert mul(y, y) == curve(x, (0, 0), (4, 4))
+
+    print("// What the KZG ceremony has made, as far as the checks of cells need it.")
+    print("//")
+    print("// Generated from trusted_setup_4096.json of the consensus specs by")
+    print("// tools/gen_curve_constants.py.")
+    rows = ", ".join(f"[{', '.join(f'{byte:#04x}' for byte in point)}]" for point in g1)
+    doc = "The generator of G1 times the powers 0 to 63 of s, compressed."
+    write("POWERS_G1", "[[u8; 48]; 64]", f"[{rows}]", doc)
+    doc = "`[s^64]G2`, as affine x and y, in limbs like those of `KZG_S_G2`."
+    write("S64_G2", "[[[u64; 6]; 2]; 2]", f"[{pair(x)}, {pair(y)}]", doc)
+
+
 def main():
+    if sys.argv[1].endswith(".json"):
+        write_setup(sys.argv[1])
+        return
     text = read_text(sys.argv[1])
     eleven = section(text, "E.2.  11-Isogeny Map for BLS12-381 G1", "E.3.  3-Isogeny Map")
     three = section(text, "E.3.  3-Isogeny Map for BLS12-381 G2", "Appendix F")

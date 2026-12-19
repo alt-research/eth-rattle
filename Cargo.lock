@@ -42,6 +42,9 @@ dependencies = [
 [[package]]
 name = "curves"
 version = "0.1.0"
+dependencies = [
+ "hashes",
+]
 
 [[package]]
 name = "engine"
