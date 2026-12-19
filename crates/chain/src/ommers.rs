@@ -164,8 +164,38 @@ fn no_parent(past: &Past, ommer: &Header) -> Error {
     Error::Ommers
 }
 
-/// Creates the ether for who found the block and its ommers.
-pub fn pay_miners(state: &mut State, fork: Fork, block: &Header, ommers: &[Ommer]) {
+/// What somebody gets for having found a block or an ommer of one, in wei.
+#[derive(Clone, Copy, Debug)]
+pub struct Reward {
+    pub to: Address,
+    pub value: u64,
+    pub is_for_ommer: bool,
+}
+
+/// The rewards for a block, the first one for the block itself. `ommers` are the encoded
+/// headers. Since the merge there are none.
+pub fn rewards(
+    config: &Config,
+    fork: Fork,
+    block: &Header,
+    ommers: &[Vec<u8>],
+) -> Result<Vec<Reward>, Error> {
+    if fork >= Fork::Paris {
+        return Ok(Vec::new());
+    }
+    let mut found = Vec::with_capacity(ommers.len());
+    for raw in ommers {
+        let (header, _) = Header::decode(raw, config)?;
+        found.push(Ommer {
+            hash: header.hash,
+            number: header.number,
+            coinbase: header.coinbase,
+        });
+    }
+    Ok(share_out(fork, block, &found))
+}
+
+fn share_out(fork: Fork, block: &Header, ommers: &[Ommer]) -> Vec<Reward> {
     let ether = if fork < Fork::Byzantium {
         5
     } else if fork < Fork::Constantinople {
@@ -175,10 +205,26 @@ pub fn pay_miners(state: &mut State, fork: Fork, block: &Header, ommers: &[Ommer
     };
     let reward = ether * GWEI * GWEI;
     let own = reward + ommers.len() as u64 * (reward / 32);
-    state.add_balance(&block.coinbase, &U256::from_u64(own));
+    let mut out = vec![Reward {
+        to: block.coinbase,
+        value: own,
+        is_for_ommer: false,
+    }];
     for ommer in ommers {
         // Less for each block that it is older.
         let share = 8 - (block.number - ommer.number);
-        state.add_balance(&ommer.coinbase, &U256::from_u64(reward / 8 * share));
+        out.push(Reward {
+            to: ommer.coinbase,
+            value: reward / 8 * share,
+            is_for_ommer: true,
+        });
+    }
+    out
+}
+
+/// Creates the ether for who found the block and its ommers.
+pub fn pay_miners(state: &mut State, fork: Fork, block: &Header, ommers: &[Ommer]) {
+    for reward in share_out(fork, block, ommers) {
+        state.add_balance(&reward.to, &U256::from_u64(reward.value));
     }
 }

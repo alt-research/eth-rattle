@@ -646,6 +646,11 @@ fn pay_and_run(
     used.paid_gas += gas_used;
     used.fees = used.fees.wrapping_add(&tips);
     used.blob_gas += blob_gas;
+    if let Some(trace) = &mut state.trace {
+        if let Some((all, used)) = &mut trace.own_gas {
+            *used = all.saturating_sub(rest.left);
+        }
+    }
     if state.trace.is_some() {
         let gas = TracedGas {
             paid: gas_used,
@@ -702,6 +707,9 @@ fn run(
         authorize_since_amsterdam(state, rules.fork, block.chain_id, transaction, &mut gas)?;
     }
     let spilled = gas.commit();
+    if let Some(trace) = &mut state.trace {
+        trace.own_gas = Some((gas.left, 0));
+    }
 
     let environment = evm::Transaction {
         origin: sender,

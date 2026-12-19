@@ -444,7 +444,7 @@ impl Head {
         }
     }
 
-    fn try_changed(
+    pub(crate) fn try_changed(
         &mut self,
         config: &Config,
         changes: &Changes,

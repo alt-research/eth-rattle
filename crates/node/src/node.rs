@@ -619,6 +619,20 @@ impl Node {
         }
     }
 
+    /// Tries calls one after the other, and traces them.
+    pub fn trace_attempts(
+        &mut self,
+        block: &Hash,
+        changes: &Changes,
+        calls: &[(Transaction, TraceOptions)],
+    ) -> Option<Result<Vec<Trace>, Error>> {
+        if self.go_to(block) {
+            Some(self.runner.trace_attempts(&self.config, changes, calls))
+        } else {
+            None
+        }
+    }
+
     /// Runs an encoded block again after its parent, and returns the traces of its
     /// transactions, or only of the one at some place. Returns nothing if the state
     /// there isn't known.
