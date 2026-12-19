@@ -200,7 +200,7 @@ fn show_block(block: &Simulated, rules: &Rules, with_transactions: bool) -> Json
         };
         let mut logs = Vec::with_capacity(trial.logs.len());
         for (i, log) in trial.logs.iter().enumerate() {
-            logs.push(show::log(log, &place, i));
+            logs.push(show::log(log, &place, i, false));
         }
         before += trial.logs.len();
         calls.push(show_call(trial, logs));

@@ -9,6 +9,7 @@ use evm::{Address, Hash};
 use json::{Json, to_hex};
 use u256::U256;
 
+use crate::events::Subscriptions;
 use crate::node::{Choice, Node, Status};
 use crate::show;
 use crate::show::{data, object, text};
@@ -101,6 +102,21 @@ pub fn broken(message: String) -> Failure {
 /// Answers a parsed request. Only who is trusted can use the methods for the
 /// consensus layer. What is worth a line in the log goes to `news`.
 pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec<String>) -> Json {
+    answer(node, request, is_trusted, None, news)
+}
+
+/// Answers a request of a user who can also subscribe to news.
+pub fn respond_to(node: &mut Node, request: &Json, subscriptions: &mut Subscriptions) -> Json {
+    answer(node, request, false, Some(subscriptions), &mut Vec::new())
+}
+
+fn answer(
+    node: &mut Node,
+    request: &Json,
+    is_trusted: bool,
+    subscriptions: Option<&mut Subscriptions>,
+    news: &mut Vec<String>,
+) -> Json {
     let id = match request.get("id") {
         Some(id) => id.clone(),
         None => Json::Null,
@@ -122,7 +138,12 @@ pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec
             Err(fail(-32601, "this method is only on the other port"))
         }
     } else {
-        for_users(node, method, parameters)
+        match subscriptions {
+            Some(subscriptions) if method == "eth_subscribe" || method == "eth_unsubscribe" => {
+                subscriptions.answer(node, method, parameters)
+            }
+            _ => for_users(node, method, parameters),
+        }
     };
     let last = match answer {
         Ok(result) => ("result", result),

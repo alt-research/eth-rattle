@@ -74,17 +74,20 @@ run.
 
 | About | Methods |
 |---|---|
-| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `web3_clientVersion`, `web3_sha3` |
-| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts` |
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities` |
+| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, the uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts` |
 | Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, `debug_getRawTransaction`, `eth_sendRawTransaction` |
 | Logs | `eth_getLogs`, over up to 20,000 blocks and with up to 10,000 logs |
-| Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getProof`, `eth_accounts` |
-| Calls | `eth_call` and `eth_estimateGas`, with up to 50 million gas |
-| Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_blobBaseFee` |
+| News | `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`; over a WebSocket also `eth_subscribe` to `newHeads`, `logs` and `newPendingTransactions`, and `eth_unsubscribe` |
+| The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom` |
+| Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_accounts` |
+| Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block |
+| Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_baseFee`, `eth_blobBaseFee` |
 
 - Accounts and calls work for the newest 256 blocks or more, since older states aren't kept.
-- There are no filters (`eth_newFilter`), subscriptions, traces, or changes of the state in
-  `eth_call`.
+- A WebSocket is at the same address as HTTP (`ws://127.0.0.1:8545`). Pages in a browser
+  can't open one.
+- A filter sees what happens after it was made. If nobody asks for a long time, it can go.
 - A transaction that is sent here only gets into blocks that this client makes itself. One
   with blobs has to bring them, since Osaka with proofs of their cells (EIP-7594).
 

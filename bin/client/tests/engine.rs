@@ -770,6 +770,181 @@ fn answers_users() {
     assert_eq!(at(&restored, &["result"]).items(), all);
 }
 
+/// The user's side of a WebSocket.
+struct Socket(TcpStream);
+
+impl Socket {
+    /// Asks for one, and returns it with the status.
+    fn open(client: &Client, more: &str) -> (Socket, u32) {
+        let mut stream = TcpStream::connect(&client.rpc).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive, Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{more}\r\n",
+            client.rpc
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            answer.push(byte[0]);
+        }
+        let answer = String::from_utf8(answer).unwrap();
+        let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+        assert!(status != 101 || answer.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        (Socket(stream), status)
+    }
+
+    fn send(&mut self, first: u8, data: &[u8]) {
+        let mask = [1, 2, 3, 4];
+        let mut frame = vec![first, 0x80 | 126];
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        if data.len() < 126 {
+            frame = vec![first, 0x80 | data.len() as u8];
+        }
+        frame.extend_from_slice(&mask);
+        for (i, byte) in data.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        self.0.write_all(&frame).unwrap();
+    }
+
+    fn next(&mut self) -> (u8, Vec<u8>) {
+        let mut head = [0; 2];
+        self.0.read_exact(&mut head).unwrap();
+        let mut size = head[1] as usize;
+        if size == 126 {
+            let mut long = [0; 2];
+            self.0.read_exact(&mut long).unwrap();
+            size = u16::from_be_bytes(long) as usize;
+        }
+        let mut data = vec![0; size];
+        self.0.read_exact(&mut data).unwrap();
+        (head[0], data)
+    }
+
+    fn message(&mut self) -> Json {
+        let (first, data) = self.next();
+        assert_eq!(first, 0x81);
+        parse(&data).unwrap()
+    }
+
+    /// Subscribes, and returns the name of the subscription.
+    fn subscribe(&mut self, parameters: &str) -> String {
+        self.send(0x81, request("eth_subscribe", parameters).as_bytes());
+        let answer = self.message();
+        String::from(at(&answer, &["result"]).text().unwrap())
+    }
+
+    /// The next news, which has to be for this subscription.
+    fn news(&mut self, subscription: &str) -> Json {
+        let message = self.message();
+        assert_eq!(at(&message, &["method"]).text(), Some("eth_subscription"));
+        let name = at(&message, &["params", "subscription"]).text();
+        assert_eq!(name, Some(subscription), "{}", write(&message));
+        at(&message, &["params", "result"]).clone()
+    }
+}
+
+#[test]
+fn tells_users_the_news() {
+    let client = Client::start("news");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let blocks = client.text("eth_newBlockFilter", "[]");
+    let waiting = client.text("eth_newPendingTransactionFilter", "[]");
+    let logs = client.text("eth_newFilter", "[{\"fromBlock\":\"0x1\"}]");
+    let others = client.text(
+        "eth_newFilter",
+        &format!("[{{\"address\":\"{SENDER}\",\"topics\":[]}}]"),
+    );
+    let changes = |filter: &str| {
+        let answer = client.user("eth_getFilterChanges", &format!("[\"{filter}\"]"));
+        at(&answer, &["result"]).items().to_vec()
+    };
+    let hashes = |blocks: &[&str]| -> Vec<Json> {
+        let text = |block: &&str| Json::Text(String::from(*block));
+        blocks.iter().map(text).collect()
+    };
+    for filter in [&blocks, &waiting, &logs, &others] {
+        assert!(changes(filter).is_empty());
+    }
+
+    // A page in a browser can't listen, and HTTP has no subscriptions.
+    assert_eq!(Socket::open(&client, "Origin: http://a.b\r\n").1, 403);
+    let refused = client.user("eth_subscribe", "[\"newHeads\"]");
+    assert_eq!(write(at(&refused, &["error", "code"])), "-32601");
+    let (mut socket, found) = Socket::open(&client, "");
+    assert_eq!(found, 101);
+    let new_waiting = socket.subscribe("[\"newPendingTransactions\"]");
+    let new_logs = socket.subscribe("[\"logs\",{}]");
+
+    // A transfer makes a log since Amsterdam.
+    let transfer = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    assert_eq!(socket.news(&new_waiting).text(), Some(transfer.as_str()));
+    // The same once more is no news.
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let one = client.make(&first, 1);
+    let other = client.make(&first, 2);
+    let (hash, other_hash) = (hash_of(&one), hash_of(&other));
+    assert_eq!(status(&client.insert(&one)), "VALID");
+    assert_eq!(status(&client.insert(&other)), "VALID");
+    assert!(changes(&blocks).is_empty());
+    client.choose(&hash, "null");
+    let log = socket.news(&new_logs);
+    assert_eq!(at(&log, &["blockHash"]).text(), Some(hash.as_str()));
+    assert_eq!(
+        at(&log, &["transactionHash"]).text(),
+        Some(transfer.as_str())
+    );
+    assert_eq!(at(&log, &["removed"]), &Json::Bool(false));
+    assert_eq!(changes(&blocks), hashes(&[&hash]));
+    assert_eq!(changes(&waiting), hashes(&[&transfer]));
+    assert_eq!(changes(&logs), std::slice::from_ref(&log));
+    for filter in [&blocks, &waiting, &logs, &others] {
+        assert!(changes(filter).is_empty());
+    }
+    let found = client.user("eth_getFilterLogs", &format!("[\"{logs}\"]"));
+    assert_eq!(at(&found, &["result"]).items(), [log]);
+
+    // A message in two frames, with a ping between them.
+    let text = request("eth_unsubscribe", &format!("[\"{new_waiting}\"]"));
+    socket.send(0x01, &text.as_bytes()[..20]);
+    socket.send(0x89, b"hello");
+    socket.send(0x80, &text.as_bytes()[20..]);
+    assert_eq!(socket.next(), (0x8a, b"hello".to_vec()));
+    assert_eq!(at(&socket.message(), &["result"]), &Json::Bool(true));
+    let heads = socket.subscribe("[\"newHeads\"]");
+
+    // Another block takes the place of the first, with the same transfer.
+    client.choose(&other_hash, "null");
+    let mut old = socket.news(&new_logs);
+    assert_eq!(at(&old, &["blockHash"]).text(), Some(hash.as_str()));
+    assert_eq!(at(&old, &["removed"]), &Json::Bool(true));
+    let new = socket.news(&new_logs);
+    assert_eq!(at(&new, &["blockHash"]).text(), Some(other_hash.as_str()));
+    assert_eq!(at(&new, &["removed"]), &Json::Bool(false));
+    let head = socket.news(&heads);
+    assert_eq!(at(&head, &["hash"]).text(), Some(other_hash.as_str()));
+    assert_eq!(at(&head, &["number"]).text(), Some("0x1"));
+    assert_eq!(changes(&logs), [old.clone(), new]);
+    assert_eq!(changes(&blocks), hashes(&[&other_hash]));
+
+    let gone = client.user("eth_uninstallFilter", &format!("[\"{logs}\"]"));
+    assert_eq!(at(&gone, &["result"]), &Json::Bool(true));
+    old = client.user("eth_getFilterChanges", &format!("[\"{logs}\"]"));
+    assert_eq!(
+        at(&old, &["error", "message"]).text(),
+        Some("filter not found")
+    );
+    socket.send(0x88, &[3, 232]);
+    assert_eq!(socket.next(), (0x88, vec![3, 232]));
+}
+
 #[test]
 fn users_cannot_shut_out_the_consensus_client() {
     let client = Client::start("crowd");

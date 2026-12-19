@@ -97,6 +97,8 @@ fn check_blobs(rules: &Rules, transaction: &Transaction, blobs: &Sidecar) -> Res
 pub struct Pool {
     /// By the sender and the nonce.
     waiting: BTreeMap<(Address, u64), Waiting>,
+    /// How many transactions it has ever taken.
+    pub taken: u64,
     /// Those of the transactions that wait, and of some that don't any more.
     blobs: Blobs,
 }
@@ -105,6 +107,7 @@ impl Pool {
     pub fn new() -> Pool {
         Pool {
             waiting: BTreeMap::new(),
+            taken: 0,
             blobs: Blobs::default(),
         }
     }
@@ -254,6 +257,7 @@ impl Pool {
         if has_blobs && !self.add_blobs(&key, hash, sent, are_checked)? {
             return Ok(None);
         }
+        self.taken += 1;
         if let Some(old) = self.waiting.insert(key, new) {
             self.blobs.remove(&old.hash);
         }

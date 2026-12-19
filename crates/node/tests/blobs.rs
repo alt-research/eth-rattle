@@ -611,14 +611,14 @@ fn passes_blobs_on() {
     assert!(!has_right_proofs(&sent[..sent.len() - 1]) && !has_right_proofs(&[3]));
     let added = tester.node.offer_transaction(&sent, true);
     let hash = added.unwrap().unwrap();
-    // Now they are known.
+    // Now they are known, and nobody has to hear of them twice.
     let again = tester.node.offer_transaction(&sent, false);
     assert_eq!(again, Ok(Some(hash)));
     let plain = hex(&plain(0, 1, &[&one, &twos])).unwrap();
     assert_eq!(tester.node.waiting_transaction(&hash), Some(&plain[..]));
     assert!(tester.node.whole_transaction(&hash) == Some(sent.clone()));
     let announced = tester.node.take_fresh();
-    assert_eq!(announced, vec![(3, sent.len(), hash); 2]);
+    assert_eq!(announced, vec![(3, sent.len(), hash)]);
 
     // Neither nothing nor any part of a transaction is one.
     tester.refuses("0x", "not a transaction");

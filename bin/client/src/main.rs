@@ -12,6 +12,7 @@
 
 mod http;
 mod network;
+mod socket;
 mod token;
 
 use std::io::{Read, Write};
@@ -24,8 +25,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use http::Connection;
 use json::{Json, to_hex};
 use network::Network;
-use node::{Node, Status};
+use node::{Node, Status, Subscriptions};
 use p2p::{Key, Random};
+use socket::{Found, Socket};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
@@ -57,6 +59,14 @@ struct Shared {
 }
 
 impl Shared {
+    /// Waits until no other user has a turn.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        match self.users.lock() {
+            Ok(turn) => turn,
+            Err(_) => std::process::exit(1),
+        }
+    }
+
     fn node(&self) -> MutexGuard<'_, Node> {
         match self.node.lock() {
             Ok(node) => node,
@@ -97,6 +107,14 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
                 return connection.answer("401 Unauthorized", "text/plain", b"no token", false);
             }
         }
+        if let (Some(key), false) = (&head.socket, is_engine) {
+            // Browsers let every page do this, so nobody has asked the user.
+            if head.is_from_page {
+                return connection.answer("403 Forbidden", "text/plain", b"", false);
+            }
+            let (stream, buffer) = connection.into_parts();
+            return talk(shared, Socket::start(stream, buffer, key)?);
+        }
         if !head.is_post {
             return connection.answer("405 Method Not Allowed", "text/plain", b"", false);
         }
@@ -113,7 +131,7 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let body = connection.body(&head, most)?;
         let mut news = Vec::new();
         let answer = match json::parse(&body) {
-            Ok(request) => respond(shared, &request, is_engine, &mut news),
+            Ok(request) => respond(shared, &request, is_engine, None, &mut news),
             Err(_) => not_json(),
         };
         tell(&news);
@@ -126,19 +144,58 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
     Ok(())
 }
 
+/// Answers the requests that come over a WebSocket, and sends the news that the user has
+/// subscribed to, until it ends.
+fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
+    let mut subscriptions = Subscriptions::default();
+    loop {
+        match socket.look(MOST_BYTES[1])? {
+            Found::End => return Ok(()),
+            Found::Nothing => (),
+            Found::Message(message) => {
+                let answer = match json::parse(&message) {
+                    Ok(request) => {
+                        let mut news = Vec::new();
+                        respond(shared, &request, false, Some(&mut subscriptions), &mut news)
+                    }
+                    Err(_) => not_json(),
+                };
+                socket.send(&json::write(&answer))?;
+            }
+        }
+        if subscriptions.is_empty() {
+            continue;
+        }
+        let turn = shared.turn();
+        let news = subscriptions.news(&mut shared.node());
+        drop(turn);
+        match news {
+            Some(news) => {
+                for message in &news {
+                    socket.send(&json::write(message))?;
+                }
+            }
+            // It is too slow for what happens.
+            None => return Ok(()),
+        }
+    }
+}
+
 /// Answers a request or a list of them. Between two of a list others get their
 /// turn.
-fn respond(shared: &Shared, request: &Json, is_engine: bool, news: &mut Vec<String>) -> Json {
+fn respond(
+    shared: &Shared,
+    request: &Json,
+    is_engine: bool,
+    mut subscriptions: Option<&mut Subscriptions>,
+    news: &mut Vec<String>,
+) -> Json {
     let mut one = |request: &Json| {
-        let turn = if is_engine {
-            None
-        } else {
-            match shared.users.lock() {
-                Ok(turn) => Some(turn),
-                Err(_) => std::process::exit(1),
-            }
+        let turn = if is_engine { None } else { Some(shared.turn()) };
+        let answer = match subscriptions.as_deref_mut() {
+            Some(subscriptions) => node::respond_to(&mut shared.node(), request, subscriptions),
+            None => node::respond(&mut shared.node(), request, is_engine, news),
         };
-        let answer = node::respond(&mut shared.node(), request, is_engine, news);
         drop(turn);
         answer
     };

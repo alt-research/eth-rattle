@@ -523,7 +523,7 @@ pub struct LogPlace<'a> {
     pub before: usize,
 }
 
-pub fn log(log: &Log, place: &LogPlace, index: usize) -> Json {
+pub fn log(log: &Log, place: &LogPlace, index: usize, is_removed: bool) -> Json {
     let header = place.block.header;
     object(vec![
         ("address", data(&log.address)),
@@ -535,7 +535,7 @@ pub fn log(log: &Log, place: &LogPlace, index: usize) -> Json {
         ("transactionHash", data(&place.transaction)),
         ("transactionIndex", quantity(place.index as u64)),
         ("logIndex", quantity((place.before + index) as u64)),
-        ("removed", Json::Bool(false)),
+        ("removed", Json::Bool(is_removed)),
     ])
 }
 
@@ -546,7 +546,7 @@ pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64)
     let header = place.block.header;
     let mut logs = Vec::with_capacity(receipt.logs.len());
     for (index, item) in receipt.logs.iter().enumerate() {
-        logs.push(log(item, place, index));
+        logs.push(log(item, place, index, false));
     }
     let mut bloom = vec![0u8; 256];
     logs_bloom(&mut bloom, &receipt.logs);
@@ -596,7 +596,7 @@ pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64)
         for frame in frames {
             let mut logs = Vec::with_capacity(frame.logs.len());
             for (index, item) in frame.logs.iter().enumerate() {
-                logs.push(log(item, place, before + index));
+                logs.push(log(item, place, before + index, false));
             }
             before += frame.logs.len();
             all.push(object(vec![

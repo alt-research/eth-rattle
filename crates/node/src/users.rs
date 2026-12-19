@@ -13,6 +13,7 @@ use crate::answer::{
 };
 use crate::blobs::Sidecar;
 use crate::calls::{call, create_access_list, estimate};
+use crate::events::answer_filters;
 use crate::forks::{capabilities, show_config};
 use crate::node::{Known, Node};
 use crate::show;
@@ -83,7 +84,7 @@ pub fn no_state() -> Failure {
     fail(-32000, "the state after this block isn't kept")
 }
 
-fn no_receipts() -> Failure {
+pub fn no_receipts() -> Failure {
     fail(-32000, "the receipts of this block weren't kept")
 }
 
@@ -332,7 +333,7 @@ fn view<'a>(node: &Node, known: &'a Known) -> Result<View<'a>, Failure> {
 // Logs.
 
 /// Which logs somebody wants.
-struct Filter {
+pub struct LogFilter {
     /// Any of these, or all if there are none.
     addresses: Vec<Address>,
     /// For each place, any of these, or all if there are none.
@@ -348,8 +349,8 @@ fn one_or_more(value: &Json) -> Vec<&Json> {
     }
 }
 
-fn read_filter(value: &Json) -> Result<Filter, Failure> {
-    let mut filter = Filter {
+pub fn read_log_filter(value: &Json) -> Result<LogFilter, Failure> {
+    let mut filter = LogFilter {
         addresses: Vec::new(),
         topics: Vec::new(),
     };
@@ -373,7 +374,7 @@ fn read_filter(value: &Json) -> Result<Filter, Failure> {
     Ok(filter)
 }
 
-impl Filter {
+impl LogFilter {
     fn fits(&self, log: &evm::Log) -> bool {
         if !self.addresses.is_empty() && !self.addresses.contains(&log.address) {
             return false;
@@ -390,7 +391,7 @@ impl Filter {
     }
 
     /// Whether a block with this bloom filter may have such logs.
-    fn may_be_in(&self, bloom: &[u8]) -> bool {
+    pub fn may_be_in(&self, bloom: &[u8]) -> bool {
         let has = |item: &[u8]| {
             let mut own = vec![0u8; 256];
             chain::add_to_bloom(&mut own, item);
@@ -460,8 +461,8 @@ fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     Ok(out)
 }
 
-fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
-    let filter = read_filter(value)?;
+pub fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
+    let filter = read_log_filter(value)?;
     let mut out = Vec::new();
     let mut searched = 0;
     for hash in range(node, value)? {
@@ -486,7 +487,7 @@ fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
         {
             continue;
         }
-        add_logs(node, &hash, &filter, &receipts, &mut out)?;
+        add_logs(node, &hash, &filter, &receipts, false, &mut out)?;
         if out.len() > MOST_LOGS {
             return Err(fail(-32005, "more than 10000 logs"));
         }
@@ -494,11 +495,12 @@ fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
     Ok(out)
 }
 
-fn add_logs(
+pub fn add_logs(
     node: &mut Node,
     hash: &Hash,
-    filter: &Filter,
+    filter: &LogFilter,
     receipts: &[Receipt],
+    is_removed: bool,
     out: &mut Vec<Json>,
 ) -> Result<(), Failure> {
     let (body, _) = match read_block(node, hash)? {
@@ -520,7 +522,7 @@ fn add_logs(
             };
             for (i, log) in receipt.logs.iter().enumerate() {
                 if filter.fits(log) {
-                    out.push(show::log(log, &place, i));
+                    out.push(show::log(log, &place, i, is_removed));
                 }
             }
         }
@@ -865,6 +867,22 @@ fn named(node: &Node, method: &str, parameters: &[Json]) -> Result<Option<Hash>,
     }
 }
 
+/// The header of a block that the node knows.
+pub fn show_header(node: &Node, hash: &Hash) -> Result<Option<Json>, Failure> {
+    Ok(match node.block(hash) {
+        Some(known) => Some(object(show::header(view(node, known)?))),
+        None => None,
+    })
+}
+
+/// A transaction that waits for a block.
+pub fn show_waiting(node: &Node, hash: &Hash) -> Result<Option<Json>, Failure> {
+    let fork = rules(node, node.head_header())?.fork;
+    Ok(node
+        .waiting_transaction(hash)
+        .and_then(|raw| show::transaction(raw, fork, None)))
+}
+
 pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
     match method {
         "web3_clientVersion" => Ok(Json::Text(client_name())),
@@ -914,8 +932,8 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         }
         "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
             let hash = named(node, method, parameters)?;
-            Ok(match hash.and_then(|hash| node.block(&hash)) {
-                Some(known) => object(show::header(view(node, known)?)),
+            Ok(match hash {
+                Some(hash) => show_header(node, &hash)?.unwrap_or(Json::Null),
                 None => Json::Null,
             })
         }
@@ -948,11 +966,7 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             if let Some((block, index)) = node.find_transaction(&hash) {
                 return show_transaction(node, &block, index);
             }
-            let fork = rules(node, node.head_header())?.fork;
-            Ok(match node.waiting_transaction(&hash) {
-                Some(raw) => show::transaction(raw, fork, None).unwrap_or(Json::Null),
-                None => Json::Null,
-            })
+            Ok(show_waiting(node, &hash)?.unwrap_or(Json::Null))
         }
         "eth_getTransactionReceipt" => {
             let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
@@ -972,6 +986,15 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             node,
             parameter(parameters, 0, "the filter")?,
         )?)),
+        "eth_newFilter"
+        | "eth_newBlockFilter"
+        | "eth_newPendingTransactionFilter"
+        | "eth_getFilterChanges"
+        | "eth_getFilterLogs"
+        | "eth_uninstallFilter" => answer_filters(node, method, parameters),
+        "eth_subscribe" | "eth_unsubscribe" => {
+            Err(fail(-32601, "only a WebSocket can have subscriptions"))
+        }
         "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
             account(node, method, parameters)
         }

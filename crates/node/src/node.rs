@@ -13,6 +13,7 @@ use rlp::Reader;
 use u256::U256;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
+use crate::events::{Event, Events, Filters};
 use crate::pool::Pool;
 use crate::store::{Place, Store, Stored, hashes_of};
 
@@ -123,6 +124,8 @@ pub struct Node {
     pub peers: usize,
     /// Transactions that other nodes haven't been told of.
     fresh: Vec<(u8, usize, Hash)>,
+    pub events: Events,
+    pub filters: Filters,
     /// The highest number of a block that this node has been told of.
     pub highest: u64,
     pool: Pool,
@@ -175,6 +178,8 @@ impl Node {
             enode: None,
             peers: 0,
             fresh: Vec::new(),
+            events: Events::default(),
+            filters: Filters::default(),
             highest: 0,
             pool: Pool::new(),
             jobs: Vec::new(),
@@ -987,21 +992,33 @@ impl Node {
         self.head = head;
         let mut at = head;
         let mut is_first = true;
+        // Both from the newest on.
+        let (mut added, mut removed) = (Vec::new(), Vec::new());
         while let Some(known) = self.blocks.get(&at) {
             let number = known.header.number;
             if is_first {
-                while let Some((last, _)) = self.chain.last_key_value() {
+                while let Some((last, hash)) = self.chain.last_key_value() {
                     if *last <= number {
                         break;
                     }
+                    removed.push(*hash);
                     self.chain.pop_last();
                 }
                 is_first = false;
             }
-            if self.chain.insert(number, at) == Some(at) {
-                break;
+            match self.chain.insert(number, at) {
+                Some(old) if old == at => break,
+                Some(old) => removed.push(old),
+                None => (),
             }
+            added.push(at);
             at = known.header.parent_hash;
+        }
+        for block in removed {
+            self.events.add(Event::Removed(block));
+        }
+        while let Some(block) = added.pop() {
+            self.events.add(Event::Added(block));
         }
     }
 
@@ -1096,10 +1113,12 @@ impl Node {
             return Err(String::from("the state after the head isn't there"));
         }
         let Head { header, state, .. } = &mut self.runner;
+        let before = self.pool.taken;
         let added = self
             .pool
             .add(&self.config, header, state, raw, are_checked)?;
-        if let Some(hash) = added {
+        if let (Some(hash), true) = (added, self.pool.taken > before) {
+            self.events.add(Event::Waits(hash));
             if self.peers > 0 {
                 if let Some(whole) = self.pool.find_whole(&hash) {
                     let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };

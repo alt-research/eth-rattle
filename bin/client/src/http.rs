@@ -14,6 +14,10 @@ pub struct Head {
     pub token: Option<String>,
     /// Whether the connection stays open for more.
     pub keeps: bool,
+    /// The key with which a client asks for a WebSocket.
+    pub socket: Option<String>,
+    /// Whether a web page has made the browser send this.
+    pub is_from_page: bool,
     size: Option<usize>,
     is_chunked: bool,
     /// Whether the client waits for a sign before it sends the body.
@@ -67,10 +71,13 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
         is_json: false,
         token: None,
         keeps: first.ends_with("1.1"),
+        socket: None,
+        is_from_page: false,
         size: None,
         is_chunked: false,
         waits: false,
     };
+    let (mut key, mut is_upgrade) = (None, false);
     for line in lines {
         if line.is_empty() {
             break;
@@ -102,6 +109,9 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
                     head.keeps = true;
                 }
             }
+            "origin" => head.is_from_page = true,
+            "upgrade" => is_upgrade = value.eq_ignore_ascii_case("websocket"),
+            "sec-websocket-key" => key = Some(String::from(value)),
             "expect" => head.waits = value.eq_ignore_ascii_case("100-continue"),
             "authorization" => {
                 if let Some((kind, token)) = value.split_once(' ') {
@@ -112,6 +122,9 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
             }
             _ => (),
         }
+    }
+    if is_upgrade && first.starts_with("GET ") {
+        head.socket = key;
     }
     // With both, two readers could see two different ends.
     if head.is_chunked && head.size.is_some() {
@@ -126,6 +139,11 @@ impl Connection {
             stream,
             buffer: Vec::new(),
         }
+    }
+
+    /// The stream, and what has been read of it and not used yet.
+    pub fn into_parts(self) -> (TcpStream, Vec<u8>) {
+        (self.stream, self.buffer)
     }
 
     /// Reads some more. Returns whether there was more.
