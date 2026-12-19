@@ -3,9 +3,10 @@
 // another build of it, such as the one by Rattle.
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::hmac_sha256;
@@ -35,9 +36,14 @@ struct Client {
     secret: Vec<u8>,
 }
 
-fn free_address() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().to_string()
+/// An address that no other test here has got, since they run side by side. Its
+/// port is below those that the system gives to outgoing connections. Nothing
+/// opens it to see whether it is free: a client that another test starts just then
+/// would have it open too, for a moment.
+fn next_address() -> String {
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let start = 10_000 + (std::process::id() % 20_000) as u16;
+    format!("127.0.0.1:{}", start + NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
 fn now() -> u64 {
@@ -105,22 +111,33 @@ impl Client {
     }
 
     fn start_in(folder: PathBuf) -> Client {
-        let (engine, rpc) = (free_address(), free_address());
         let built = String::from(env!("CARGO_BIN_EXE_client"));
-        let process = Command::new(std::env::var("CLIENT").unwrap_or(built))
-            .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
-            .args(["--engine", &engine, "--rpc", &rpc])
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
+        let program = std::env::var("CLIENT").unwrap_or(built);
         let start = Instant::now();
-        while TcpStream::connect(&rpc).is_err() {
+        let (process, engine, rpc) = 'started: loop {
+            let (engine, rpc) = (next_address(), next_address());
+            let mut process = Command::new(&program)
+                .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
+                .args(["--engine", &engine, "--rpc", &rpc])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap();
+            // It ends by itself if something else has one of the ports.
+            while process.try_wait().unwrap().is_none() {
+                if TcpStream::connect(&rpc).is_ok() {
+                    break 'started (process, engine, rpc);
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(60),
+                    "it doesn't start"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
             assert!(
                 start.elapsed() < Duration::from_secs(60),
                 "it doesn't start"
             );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        };
         let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
         Client {
             process,
