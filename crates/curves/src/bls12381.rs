@@ -2,27 +2,61 @@
 
 use crate::InvalidInput;
 use crate::constants::G2_H_EFF;
-use crate::field::{Arithmetic, Extension, FE_ZERO, Fe, Fe2, Field, from_be_bytes};
+use crate::field::{Arithmetic, Extension, FE_ZERO, Fe, Fe2, Field, Short, from_be_bytes};
 use crate::mapping;
 use crate::pairing::{Fe12, Tower, Twist};
 use crate::point::{Affine, Curve, Jacobian};
 
-const P: Fe = [
-    0xb9feffffffffaaab,
-    0x1eabfffeb153ffff,
-    0x6730d2a0f6b0f624,
-    0x64774b84f38512bf,
-    0x4b1ba7b6434bacd7,
-    0x1a0111ea397fe69a,
-];
-pub(crate) const ORDER: Fe = [
-    0xffffffff00000001,
-    0x53bda402fffe5bfe,
-    0x3339d80809a1d805,
-    0x73eda753299d7d48,
-    0,
-    0,
-];
+/// The field of the coordinates.
+pub(crate) const FIELD: Field<6> = Field {
+    modulus: [
+        0xb9feffffffffaaab,
+        0x1eabfffeb153ffff,
+        0x6730d2a0f6b0f624,
+        0x64774b84f38512bf,
+        0x4b1ba7b6434bacd7,
+        0x1a0111ea397fe69a,
+    ],
+    factor: 0x89f3fffcfffcfffd,
+    one: [
+        0x760900000002fffd,
+        0xebf4000bc40c0002,
+        0x5f48985753c758ba,
+        0x77ce585370525745,
+        0x5c071a97a256ec6d,
+        0x15f65ec3fa80e493,
+    ],
+    radix_squared: [
+        0xf4df1f341c341746,
+        0x0a76e6a609d104f1,
+        0x8de5476c4c95b6d5,
+        0x67eb88a9939d83c0,
+        0x9a793e85b519952d,
+        0x11988fe592cae3aa,
+    ],
+};
+/// The numbers modulo the groups' order.
+pub(crate) const SCALARS: Field<4> = Field {
+    modulus: [
+        0xffffffff00000001,
+        0x53bda402fffe5bfe,
+        0x3339d80809a1d805,
+        0x73eda753299d7d48,
+    ],
+    factor: 0xfffffffeffffffff,
+    one: [
+        0x00000001fffffffe,
+        0x5884b7fa00034802,
+        0x998c4fefecbc4ff5,
+        0x1824b159acc5056f,
+    ],
+    radix_squared: [
+        0xc999e990f3f29c6d,
+        0x2b6cedcb87925c23,
+        0x05d314967254398f,
+        0x0748d9d99f59ff11,
+    ],
+};
 /// Minus the curve's parameter x.
 const X: u64 = 0xd201000000010000;
 
@@ -80,8 +114,8 @@ const G2_Y: [Fe; 2] = [
 ];
 
 pub struct Bls12381 {
-    pub(crate) field: Field,
-    ext: Extension,
+    pub(crate) field: Field<6>,
+    ext: Extension<6>,
 }
 
 impl Default for Bls12381 {
@@ -92,14 +126,14 @@ impl Default for Bls12381 {
 
 impl Bls12381 {
     pub fn new() -> Bls12381 {
-        let field = Field::new(6, P);
+        let field = FIELD;
         Bls12381 {
             field,
             ext: Extension { base: field },
         }
     }
 
-    pub(crate) fn g1(&self) -> Curve<'_, Field> {
+    pub(crate) fn g1(&self) -> Curve<'_, Field<6>> {
         Curve {
             field: &self.field,
             a: FE_ZERO,
@@ -107,7 +141,7 @@ impl Bls12381 {
         }
     }
 
-    fn g2(&self) -> Curve<'_, Extension> {
+    fn g2(&self) -> Curve<'_, Extension<6>> {
         Curve {
             field: &self.ext,
             a: self.ext.zero(),
@@ -263,7 +297,7 @@ impl Bls12381 {
 
     fn check_order_g2(&self, p: &Jacobian<Fe2>) -> Result<(), InvalidInput> {
         let curve = self.g2();
-        if curve.is_infinity(&curve.mul(p, &ORDER[..4])) {
+        if curve.is_infinity(&curve.mul(p, &SCALARS.modulus)) {
             Ok(())
         } else {
             Err(InvalidInput)
@@ -297,8 +331,8 @@ impl Bls12381 {
         while at < input.len() {
             let p = curve.jacobian(&self.read_g1(&input[at..at + 128])?);
             self.check_order_g1(&p)?;
-            let scalar = from_be_bytes(&input[at + 128..at + 160]);
-            sum = curve.add(&sum, &curve.mul(&p, &scalar[..4]));
+            let scalar: Short = from_be_bytes(&input[at + 128..at + 160]);
+            sum = curve.add(&sum, &curve.mul(&p, &scalar));
             at += 160;
         }
         Ok(self.write_g1(&sum))
@@ -312,8 +346,8 @@ impl Bls12381 {
         while at < input.len() {
             let p = curve.jacobian(&self.read_g2(&input[at..at + 256])?);
             self.check_order_g2(&p)?;
-            let scalar = from_be_bytes(&input[at + 256..at + 288]);
-            sum = curve.add(&sum, &curve.mul(&p, &scalar[..4]));
+            let scalar: Short = from_be_bytes(&input[at + 256..at + 288]);
+            sum = curve.add(&sum, &curve.mul(&p, &scalar));
             at += 288;
         }
         Ok(self.write_g2(&sum))
@@ -370,10 +404,10 @@ impl Bls12381 {
 /// The power 3 (p^4 - p^2 + 1) / r, which is
 /// (x - 1)^2 (x + p) (x^2 + p^2 - 1) + 3. The factor of three doesn't divide
 /// r, so the result is one exactly if it is without the factor.
-fn hard_power(tower: &Tower, f: &Fe12) -> Fe12 {
+fn hard_power(tower: &Tower<6>, f: &Fe12<6>) -> Fe12<6> {
     // On elements like these, conjugation inverts, and x is negative.
-    let to_x = |a: &Fe12| tower.conjugate(&tower.pow(a, &[X]));
-    let to_x_minus_one = |a: &Fe12| tower.mul(&to_x(a), &tower.conjugate(a));
+    let to_x = |a: &Fe12<6>| tower.conjugate(&tower.pow(a, &[X]));
+    let to_x_minus_one = |a: &Fe12<6>| tower.mul(&to_x(a), &tower.conjugate(a));
     let a = to_x_minus_one(&to_x_minus_one(f));
     let b = tower.mul(&to_x(&a), &tower.frobenius(&a));
     let squared = tower.frobenius(&tower.frobenius(&b));
