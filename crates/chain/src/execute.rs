@@ -4,8 +4,9 @@ use std::collections::BTreeSet;
 
 use evm::{
     ACCOUNT_WRITE, Address, Block, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, EMPTY_CODE, Evm,
-    Fork, Halt, Meter, NEW_ACCOUNT_STATE, NEW_DELEGATION_STATE, Outcome, State, create_address,
-    delegated_to, delegation_to, init_code_cost, max_init_code_size, warm_precompiles,
+    Fork, Halt, Log, Meter, NEW_ACCOUNT_STATE, NEW_DELEGATION_STATE, Outcome, State,
+    create_address, delegated_to, delegation_to, init_code_cost, max_init_code_size,
+    warm_precompiles,
 };
 use u256::U256;
 
@@ -133,6 +134,15 @@ pub fn check_alone(
     rules: &Rules,
     transaction: &Transaction,
 ) -> Result<(u64, u64), TransactionError> {
+    check_fields(rules, transaction, false)
+}
+
+/// The same, where a trial may have more gas than the limit for one transaction.
+fn check_fields(
+    rules: &Rules,
+    transaction: &Transaction,
+    is_trial: bool,
+) -> Result<(u64, u64), TransactionError> {
     if (transaction.kind == 3 && rules.fork < Fork::Cancun)
         || (transaction.kind == 4 && rules.fork < Fork::Prague)
         || (transaction.kind == 6 && rules.fork < Fork::Bogota)
@@ -163,7 +173,7 @@ pub fn check_alone(
         if intrinsic > GAS_CAP || floor > GAS_CAP {
             return Err(TransactionError::IntrinsicGasOverCap);
         }
-    } else if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP {
+    } else if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP && !is_trial {
         return Err(TransactionError::GasOverCap);
     }
     if transaction.nonce == u64::MAX {
@@ -232,10 +242,7 @@ fn check_in_place(
     if rules.fork >= Fork::Osaka && transaction.blob_hashes.len() > BLOB_CAP {
         return Err(TransactionError::TooManyBlobs);
     }
-    let most_tip = match transaction.max_fee.checked_sub(&block.base_fee) {
-        Some(most_tip) => most_tip,
-        None => return Err(TransactionError::MaxFeeUnderBaseFee),
-    };
+    let gas_price = price(block, transaction)?;
     if transaction.kind == 3 && transaction.max_blob_fee < block.blob_base_fee {
         return Err(TransactionError::MaxBlobFeeUnderBlobBaseFee);
     }
@@ -257,12 +264,7 @@ fn check_in_place(
     {
         return Err(TransactionError::SenderIsContract);
     }
-    let tip = if transaction.max_priority_fee < most_tip {
-        transaction.max_priority_fee
-    } else {
-        most_tip
-    };
-    Ok(block.base_fee.wrapping_add(&tip))
+    Ok(gas_price)
 }
 
 /// Whether an account with this code still has a key that can sign for it, which
@@ -428,6 +430,105 @@ pub fn execute_transaction(
             return Err(error);
         }
     };
+    let (receipt, _) = pay_and_run(
+        state,
+        block,
+        rules,
+        transaction,
+        gas_price,
+        (intrinsic, floor),
+        used,
+    );
+    Ok(receipt)
+}
+
+/// What a transaction would do.
+#[derive(Clone, Debug)]
+pub struct Trial {
+    pub success: bool,
+    pub gas_used: u64,
+    /// What the call returns, or why it has failed. For a new contract this is
+    /// its code.
+    pub output: Vec<u8>,
+    pub logs: Vec<Log>,
+}
+
+/// Runs a transaction that nobody has signed, whatever its nonce is. If it names
+/// no price, gas costs nothing. After this the state has to go back to where it
+/// was.
+pub fn try_transaction(
+    state: &mut State,
+    mut block: Block,
+    rules: &Rules,
+    transaction: &Transaction,
+) -> Result<Trial, TransactionError> {
+    if transaction.frames.is_some() {
+        return Err(TransactionError::Type);
+    }
+    let mut transaction = transaction.clone();
+    transaction.nonce = state.nonce(&transaction.sender);
+    let (intrinsic, floor) = check_fields(rules, &transaction, true)?;
+    if transaction.max_fee.is_zero() {
+        block.base_fee = u256::ZERO;
+    }
+    if transaction.max_blob_fee.is_zero() {
+        block.blob_base_fee = u256::ZERO;
+    }
+    let gas_price = price(&block, &transaction)?;
+    let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
+    match most_cost(&transaction, blob_gas) {
+        Some(cost) if cost <= state.balance(&transaction.sender) => {}
+        _ => return Err(TransactionError::Funds),
+    }
+    let mut used = Usage::default();
+    let (receipt, mut output) = pay_and_run(
+        state,
+        &block,
+        rules,
+        &transaction,
+        gas_price,
+        (intrinsic, floor),
+        &mut used,
+    );
+    if transaction.to.is_none() && receipt.success {
+        // What a new contract gives is its code.
+        let created = create_address(&transaction.sender, transaction.nonce);
+        let place = state.code_of(&created);
+        output = state.code(place).bytes.clone();
+    }
+    Ok(Trial {
+        success: receipt.success,
+        gas_used: used.paid_gas,
+        output,
+        logs: receipt.logs,
+    })
+}
+
+/// What a transaction pays for each unit of gas.
+fn price(block: &Block, transaction: &Transaction) -> Result<U256, TransactionError> {
+    let most_tip = match transaction.max_fee.checked_sub(&block.base_fee) {
+        Some(most_tip) => most_tip,
+        None => return Err(TransactionError::MaxFeeUnderBaseFee),
+    };
+    let tip = if transaction.max_priority_fee < most_tip {
+        transaction.max_priority_fee
+    } else {
+        most_tip
+    };
+    Ok(block.base_fee.wrapping_add(&tip))
+}
+
+/// Runs a transaction that has been checked, with all that is paid for it. Also
+/// returns its output.
+fn pay_and_run(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    gas_price: U256,
+    (intrinsic, floor): (u64, u64),
+    used: &mut Usage,
+) -> (Receipt, Vec<u8>) {
     let sender = transaction.sender;
 
     // The sender pays for all of the gas first.
@@ -492,13 +593,14 @@ pub fn execute_transaction(
     used.paid_gas += gas_used;
     used.fees = used.fees.wrapping_add(&tips);
     used.blob_gas += blob_gas;
-    Ok(Receipt {
+    let receipt = Receipt {
         kind: transaction.kind,
         success: outcome.success,
         cumulative_gas: used.paid_gas,
         logs: state.finish_transaction(rules.fork),
         frames: None,
-    })
+    };
+    (receipt, outcome.output)
 }
 
 /// Does what a transaction is for, after its sender has paid. Also returns the

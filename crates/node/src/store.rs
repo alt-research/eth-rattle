@@ -1,14 +1,16 @@
 // What a node keeps in its folder:
 //
-// - `blocks` has each block and then its access list, one after another.
-// - `index` has, for each of them in the same order, the header and where the
-//   block is.
+// - `blocks` has each block, its access list and then its receipts, one block
+//   after another.
+// - `index` has, for each of them in the same order, the header, where the block
+//   is, and the hashes of its transactions.
 // - `state` has the whole state after one block. It is replaced now and then,
 //   so that a restart has to run only the blocks since.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
+use chain::{decode_block, transaction_hash};
 use evm::Hash;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
@@ -18,12 +20,25 @@ pub struct Place {
     start: u64,
     block_size: usize,
     access_list_size: usize,
+    /// Nothing for a block that an older version has written, which didn't keep
+    /// the receipts.
+    receipts_size: Option<usize>,
+}
+
+impl Place {
+    /// How many bytes there are in all.
+    fn size(&self) -> u64 {
+        let receipts = self.receipts_size.unwrap_or(0) as u64;
+        self.block_size as u64 + self.access_list_size as u64 + receipts
+    }
 }
 
 /// A line of the index.
 pub struct Record {
     pub header: Vec<u8>,
     pub place: Place,
+    /// Of its transactions, one hash after another.
+    pub hashes: Vec<u8>,
 }
 
 /// A block as the file has it.
@@ -31,6 +46,17 @@ pub struct Stored {
     pub block: Vec<u8>,
     /// Empty before Amsterdam.
     pub access_list: Vec<u8>,
+}
+
+/// The hashes of a block's transactions, one after another.
+fn hashes_of(block: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if let Ok(body) = decode_block(block) {
+        for raw in &body.transactions {
+            out.extend_from_slice(&transaction_hash(raw));
+        }
+    }
+    out
 }
 
 /// The state after a block.
@@ -61,13 +87,23 @@ fn open(path: &str) -> Result<File, String> {
 fn record(reader: &mut Reader) -> Result<Record, RlpError> {
     let mut fields = reader.list()?;
     let header = fields.raw()?.to_vec();
-    let place = Place {
+    let mut place = Place {
         start: fields.u64()?,
         block_size: fields.u64()? as usize,
         access_list_size: fields.u64()? as usize,
+        receipts_size: None,
     };
+    let mut hashes = Vec::new();
+    if !fields.is_empty() {
+        place.receipts_size = Some(fields.u64()? as usize);
+        hashes = fields.bytes()?.to_vec();
+    }
     fields.finish()?;
-    Ok(Record { header, place })
+    Ok(Record {
+        header,
+        place,
+        hashes,
+    })
 }
 
 fn saved(bytes: &[u8]) -> Result<Saved, RlpError> {
@@ -113,7 +149,7 @@ impl Store {
                 Ok(next) => next,
                 Err(_) => break,
             };
-            let sizes = next.place.block_size as u64 + next.place.access_list_size as u64;
+            let sizes = next.place.size();
             if next.place.start != end || end + sizes > size {
                 break;
             }
@@ -128,6 +164,11 @@ impl Store {
             end,
         };
         store.cut(good as u64).map_err(fail)?;
+        for record in &mut records {
+            if record.place.receipts_size.is_none() && record.place.block_size > 0 {
+                record.hashes = hashes_of(&store.read(&record.place)?.block);
+            }
+        }
         Ok((store, records))
     }
 
@@ -144,23 +185,33 @@ impl Store {
         header: &[u8],
         block: &[u8],
         access_list: &[u8],
-    ) -> Result<Place, String> {
+        receipts: &[Vec<u8>],
+    ) -> Result<(Place, Vec<u8>), String> {
+        let hashes = hashes_of(block);
+        let mut encoded = Vec::new();
+        for receipt in receipts {
+            put_bytes(&mut encoded, receipt);
+        }
         let place = Place {
             start: self.end,
             block_size: block.len(),
             access_list_size: access_list.len(),
+            receipts_size: Some(encoded.len()),
         };
         let mut fields = header.to_vec();
         put_u64(&mut fields, place.start);
         put_u64(&mut fields, block.len() as u64);
         put_u64(&mut fields, access_list.len() as u64);
+        put_u64(&mut fields, encoded.len() as u64);
+        put_bytes(&mut fields, &hashes);
         let mut line = Vec::new();
         put_list(&mut line, &fields);
         let mut bytes = block.to_vec();
         bytes.extend_from_slice(access_list);
+        bytes.extend_from_slice(&encoded);
         self.append(&bytes, &line)
             .map_err(|error| format!("{}: {error}", self.folder))?;
-        Ok(place)
+        Ok((place, hashes))
     }
 
     fn append(&mut self, bytes: &[u8], line: &[u8]) -> std::io::Result<()> {
@@ -179,6 +230,27 @@ impl Store {
         self.fill(place.start, &mut stored)
             .map_err(|error| format!("{}: {error}", self.folder))?;
         Ok(stored)
+    }
+
+    /// The encoded receipts of a block, if they were kept.
+    pub fn receipts(&mut self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
+        let size = match place.receipts_size {
+            Some(size) => size,
+            None => return Ok(None),
+        };
+        let mut bytes = vec![0; size];
+        let start = place.start + place.block_size as u64 + place.access_list_size as u64;
+        self.blocks
+            .seek(SeekFrom::Start(start))
+            .and_then(|_| self.blocks.read_exact(&mut bytes))
+            .map_err(|error| format!("{}: {error}", self.folder))?;
+        let damaged = |error: RlpError| format!("{}: receipts are damaged: {error:?}", self.folder);
+        let mut reader = Reader::new(&bytes);
+        let mut out = Vec::new();
+        while !reader.is_empty() {
+            out.push(reader.bytes().map_err(damaged)?.to_vec());
+        }
+        Ok(Some(out))
     }
 
     fn fill(&mut self, start: u64, stored: &mut Stored) -> std::io::Result<()> {

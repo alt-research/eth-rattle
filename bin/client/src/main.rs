@@ -38,6 +38,9 @@ struct Options {
 /// What all connections use.
 struct Shared {
     node: Mutex<Node>,
+    /// Only one user at a time waits for the node, so that the consensus layer
+    /// never waits for more than one of their requests.
+    users: Mutex<()>,
     secret: Vec<u8>,
 }
 
@@ -98,7 +101,7 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let body = connection.body(&head, most)?;
         let mut news = Vec::new();
         let answer = match json::parse(&body) {
-            Ok(request) => node::respond(&mut shared.node(), &request, is_engine, &mut news),
+            Ok(request) => respond(shared, &request, is_engine, &mut news),
             Err(_) => not_json(),
         };
         tell(&news);
@@ -109,6 +112,34 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         }
     }
     Ok(())
+}
+
+/// Answers a request or a list of them. Between two of a list others get their
+/// turn.
+fn respond(shared: &Shared, request: &Json, is_engine: bool, news: &mut Vec<String>) -> Json {
+    let mut one = |request: &Json| {
+        let turn = if is_engine {
+            None
+        } else {
+            match shared.users.lock() {
+                Ok(turn) => Some(turn),
+                Err(_) => std::process::exit(1),
+            }
+        };
+        let answer = node::respond(&mut shared.node(), request, is_engine, news);
+        drop(turn);
+        answer
+    };
+    match request {
+        Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
+            let mut out = Vec::with_capacity(requests.len());
+            for request in requests {
+                out.push(one(request));
+            }
+            Json::List(out)
+        }
+        _ => one(request),
+    }
 }
 
 fn not_json() -> Json {
@@ -280,6 +311,7 @@ fn run(options: &Options) -> Result<(), String> {
     )]);
     let shared = Arc::new(Shared {
         node: Mutex::new(node),
+        users: Mutex::new(()),
         secret,
     });
     let other = Arc::clone(&shared);

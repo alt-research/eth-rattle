@@ -2,7 +2,7 @@
 
 use evm::{Address, FrameReceipt, Hash, Log};
 use hashes::keccak256;
-use rlp::{put_bytes, put_list, put_u64};
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 /// What a transaction leaves behind besides its changes to the state.
 #[derive(Clone, Debug)]
@@ -17,7 +17,8 @@ pub struct Receipt {
     pub frames: Option<(Address, Vec<FrameReceipt>)>,
 }
 
-fn add_to_bloom(bloom: &mut [u8], item: &[u8]) {
+/// Adds one address or topic to a filter of 256 bytes.
+pub fn add_to_bloom(bloom: &mut [u8], item: &[u8]) {
     let hash = keccak256(item);
     let mut i = 0;
     while i < 6 {
@@ -53,6 +54,28 @@ fn put_logs(out: &mut Vec<u8>, logs: &[Log]) {
     put_list(out, &all);
 }
 
+fn read_logs(reader: &mut Reader) -> Result<Vec<Log>, RlpError> {
+    let mut items = reader.list()?;
+    let mut logs = Vec::new();
+    while !items.is_empty() {
+        let mut fields = items.list()?;
+        let address = fields.address()?;
+        let mut list = fields.list()?;
+        let mut topics = Vec::new();
+        while !list.is_empty() {
+            topics.push(list.hash()?);
+        }
+        let data = fields.bytes()?.to_vec();
+        fields.finish()?;
+        logs.push(Log {
+            address,
+            topics,
+            data,
+        });
+    }
+    Ok(logs)
+}
+
 /// The hash of the encoded logs, which test vectors use.
 pub fn logs_hash(logs: &[Log]) -> Hash {
     let mut out = Vec::new();
@@ -61,6 +84,63 @@ pub fn logs_hash(logs: &[Log]) -> Hash {
 }
 
 impl Receipt {
+    /// Reads what `encode` has written.
+    pub fn decode(bytes: &[u8]) -> Result<Receipt, RlpError> {
+        let is_typed = !bytes.is_empty() && bytes[0] < 0xc0;
+        let (kind, rest) = if is_typed {
+            (bytes[0], &bytes[1..])
+        } else {
+            (0, bytes)
+        };
+        let mut fields = Reader::of_list(rest)?;
+        if kind == 6 {
+            return Receipt::decode_frames(fields);
+        }
+        let success = fields.u64()? == 1;
+        let cumulative_gas = fields.u64()?;
+        fields.bytes()?;
+        let logs = read_logs(&mut fields)?;
+        fields.finish()?;
+        Ok(Receipt {
+            kind,
+            success,
+            cumulative_gas,
+            logs,
+            frames: None,
+        })
+    }
+
+    fn decode_frames(mut fields: Reader) -> Result<Receipt, RlpError> {
+        let cumulative_gas = fields.u64()?;
+        let payer = fields.address()?;
+        let mut items = fields.list()?;
+        fields.finish()?;
+        let mut frames = Vec::new();
+        let mut logs = Vec::new();
+        while !items.is_empty() {
+            let mut frame = items.list()?;
+            let status = frame.u64()? as u8;
+            let mut gas = frame.list()?;
+            let receipt = FrameReceipt {
+                status,
+                gas: gas.u64()?,
+                state_gas: gas.u64()?,
+                logs: read_logs(&mut frame)?,
+            };
+            gas.finish()?;
+            frame.finish()?;
+            logs.extend_from_slice(&receipt.logs);
+            frames.push(receipt);
+        }
+        Ok(Receipt {
+            kind: 6,
+            success: true,
+            cumulative_gas,
+            logs,
+            frames: Some((payer, frames)),
+        })
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         if let Some((payer, frames)) = &self.frames {
             return self.encode_frames(payer, frames);

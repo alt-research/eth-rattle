@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chain::Config;
+use chain::{Config, transaction_hash};
 use evm::Hash;
 use json::Json;
 use node::{Node, respond};
@@ -22,8 +22,6 @@ struct Run {
     /// The attributes and the id of the last payload that was asked for.
     attributes: Json,
     payload_id: Json,
-    /// Questions that the client has no method for.
-    unasked: usize,
 }
 
 fn text(text: &str) -> Json {
@@ -297,6 +295,105 @@ impl Run {
         Ok(())
     }
 
+    /// The block that has a transaction, as its receipt says, and whether the
+    /// client knows the transaction at all.
+    fn place_of(&mut self, step: &Json) -> Result<(Json, bool), String> {
+        let raw = self.transaction(member(step, "tx")?)?;
+        let hash = transaction_hash(&raw.bytes().ok_or("a bad transaction")?);
+        let name = vec![text(&format!("0x{}", to_hex(&hash)))];
+        let receipt = self.result("eth_getTransactionReceipt", name.clone())?;
+        let found = self.result("eth_getTransactionByHash", name.clone())?;
+        if is_null(&receipt) {
+            if !is_null(&found) && !is_null(member(&found, "blockHash")?) {
+                return Err(String::from("it is in a block, but has no receipt"));
+            }
+            return Ok((Json::Null, !is_null(&found)));
+        }
+        let block = member(&receipt, "blockHash")?.clone();
+        if !is_same(member(&receipt, "transactionHash")?, &name[0])
+            || !is_same(member(&found, "blockHash")?, &block)
+        {
+            return Err(String::from("the receipt is of something else"));
+        }
+        Ok((block, true))
+    }
+
+    fn check_receipt(&mut self, step: &Json) -> Result<(), String> {
+        let (found, _) = self.place_of(step)?;
+        let is_right = match step.get("block") {
+            Some(name) if !is_null(name) => {
+                is_same(&found, &self.hash_of(name.text().ok_or("a bad block")?)?)
+            }
+            _ => is_null(&found),
+        };
+        if is_right {
+            Ok(())
+        } else {
+            Err(format!("it is in block {}", json::write(&found)))
+        }
+    }
+
+    fn check_status(&mut self, step: &Json) -> Result<(), String> {
+        let (found, is_known) = self.place_of(step)?;
+        let status = match (is_null(&found), is_known) {
+            (false, _) => "included",
+            (true, true) => "pending",
+            (true, false) => "dropped",
+        };
+        let allowed = member(step, "expect")?.items();
+        if !allowed.iter().any(|one| one.text() == Some(status)) {
+            return Err(format!("the transaction is {status}"));
+        }
+        match step.get("includedIn") {
+            Some(name) if status == "included" => {
+                let wanted = self.hash_of(name.text().ok_or("a bad block")?)?;
+                if is_same(&found, &wanted) {
+                    Ok(())
+                } else {
+                    Err(format!("it is in block {}", json::write(&found)))
+                }
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Checks which blocks have logs of a contract.
+    fn check_logs(&mut self, step: &Json) -> Result<(), String> {
+        let address = member(step, "address")?;
+        let filter = object(vec![
+            ("address", address.clone()),
+            ("fromBlock", member(step, "fromBlock")?.clone()),
+            ("toBlock", member(step, "toBlock")?.clone()),
+        ]);
+        let logs = self.result("eth_getLogs", vec![filter])?;
+        let mut found: Vec<Json> = Vec::new();
+        for log in logs.items() {
+            if !is_same(member(log, "address")?, address) {
+                return Err(String::from("a log is of another contract"));
+            }
+            let block = member(log, "blockHash")?;
+            if found.last() != Some(block) {
+                found.push(block.clone());
+            }
+        }
+        let mut wanted = Vec::new();
+        for name in member(step, "blocks")?.items() {
+            wanted.push(self.hash_of(name.text().ok_or("a bad block")?)?);
+        }
+        let is_right =
+            found.len() == wanted.len() && found.iter().zip(&wanted).all(|(a, b)| is_same(a, b));
+        if is_right {
+            Ok(())
+        } else {
+            let (found, wanted) = (Json::List(found), Json::List(wanted));
+            Err(format!(
+                "there are logs in {}, but expected {}",
+                json::write(&found),
+                json::write(&wanted)
+            ))
+        }
+    }
+
     fn step(&mut self, step: &Json) -> Result<(), String> {
         match word(step, "type")? {
             "newPayload" => {
@@ -329,10 +426,9 @@ impl Run {
                 let raw = self.transaction(member(step, "tx")?)?;
                 self.result("eth_sendRawTransaction", vec![raw]).map(|_| ())
             }
-            "assertReceipt" | "assertLogs" | "assertTxStatus" => {
-                self.unasked += 1;
-                Ok(())
-            }
+            "assertReceipt" => self.check_receipt(step),
+            "assertTxStatus" => self.check_status(step),
+            "assertLogs" => self.check_logs(step),
             other => Err(format!("a step of type {other}")),
         }
     }
@@ -355,8 +451,7 @@ fn has_peers(steps: &[Json]) -> bool {
         .any(|step| step.get("type").and_then(Json::text) == Some("servePeer"))
 }
 
-/// Returns how many questions had to be left out.
-fn run_one(test: &Json, mut config: Config, folder: &str) -> Result<usize, String> {
+fn run_one(test: &Json, mut config: Config, folder: &str) -> Result<(), String> {
     config.chain_id = chain_id(test)?;
     let first = first_head(test, &config)?;
     let (node, _) = Node::open(config, first, folder)?;
@@ -372,10 +467,8 @@ fn run_one(test: &Json, mut config: Config, folder: &str) -> Result<usize, Strin
         blocks,
         attributes: Json::Null,
         payload_id: Json::Null,
-        unasked: 0,
     };
-    run.steps(member(test, "steps")?.items())?;
-    Ok(run.unasked)
+    run.steps(member(test, "steps")?.items())
 }
 
 pub fn run(contents: &Json, report: &mut Report) {
@@ -402,13 +495,7 @@ pub fn run(contents: &Json, report: &mut Report) {
             }
         };
         let _ = std::fs::remove_dir_all(&folder);
-        let result = run_one(test, config, &place);
-        if let Ok(unasked) = result {
-            for _ in 0..unasked {
-                report.skip("only a question about receipts, logs or pending transactions");
-            }
-        }
-        report.check(name, result.map(|_| ()));
+        report.check(name, run_one(test, config, &place));
     }
     let _ = std::fs::remove_dir_all(&folder);
 }

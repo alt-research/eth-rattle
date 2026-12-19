@@ -40,6 +40,25 @@ impl Pool {
         self.waiting.is_empty()
     }
 
+    /// The transaction with this hash.
+    pub fn find(&self, hash: &Hash) -> Option<&[u8]> {
+        for waiting in self.waiting.values() {
+            if waiting.hash == *hash {
+                return Some(&waiting.raw);
+            }
+        }
+        None
+    }
+
+    /// The first nonce from this one on that no transaction of the account has.
+    pub fn next_nonce(&self, sender: &Address, nonce: u64) -> u64 {
+        let mut next = nonce;
+        while self.waiting.contains_key(&(*sender, next)) {
+            next += 1;
+        }
+        next
+    }
+
     /// Takes a transaction, or says why not. `state` is the one after `head`.
     pub fn add(
         &mut self,

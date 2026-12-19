@@ -2,9 +2,10 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Attributes, Built, Config, Error, Head, Header};
+use chain::{Attributes, Built, Config, Error, Head, Header, Receipt, Transaction, Trial};
+use chain::{decode_block, transaction_hash};
 use engine::{Forkchoice, Payload};
-use evm::{Fork, Hash, State};
+use evm::{Address, Fork, Hash, State};
 use hashes::sha256;
 
 use crate::pool::Pool;
@@ -25,6 +26,9 @@ const MOST_JOBS: usize = 16;
 /// How much gas the transactions of this node's own blocks may use, so that
 /// they are ready in time.
 const OWN_BLOCK_GAS: u64 = 60_000_000;
+/// From how many blocks that leave the chain the transactions go back to the
+/// pool.
+const MOST_RETURNED: u64 = 64;
 
 const NO_BLOCK: Hash = [0; 32];
 
@@ -82,6 +86,9 @@ pub struct Node {
     blocks: BTreeMap<Hash, Known>,
     /// The blocks up to the head, by their numbers.
     chain: BTreeMap<u64, Hash>,
+    /// The places in blocks of all transactions, by the transaction's hash and
+    /// then the block's.
+    places: BTreeMap<(Hash, Hash), usize>,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -117,7 +124,7 @@ impl Node {
         };
         let first_bytes = first.header.encode(fork);
         if records.is_empty() {
-            store.add(&first_bytes, &[], &[])?;
+            store.add(&first_bytes, &[], &[], &[])?;
         } else if records.remove(0).header != first_bytes {
             return Err(format!("{folder} has the blocks of another chain"));
         }
@@ -128,6 +135,7 @@ impl Node {
             runner: first,
             blocks: BTreeMap::new(),
             chain: BTreeMap::new(),
+            places: BTreeMap::new(),
             first: hash,
             head: hash,
             safe: NO_BLOCK,
@@ -153,6 +161,7 @@ impl Node {
             let (header, rules) = Header::decode(&record.header, &node.config)
                 .map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
             order.push(header.hash);
+            node.add_places(&header.hash, &record.hashes);
             node.add_known(header, rules.fork, Some(record.place), false);
         }
         node.load_state()?;
@@ -235,6 +244,13 @@ impl Node {
         self.blocks.insert(known.header.hash, known);
     }
 
+    /// Notes where the transactions of a block are.
+    fn add_places(&mut self, block: &Hash, hashes: &[u8]) {
+        for (index, hash) in hashes.as_chunks::<32>().0.iter().enumerate() {
+            self.places.insert((*hash, *block), index);
+        }
+    }
+
     // Looking things up.
 
     pub fn block(&self, hash: &Hash) -> Option<&Known> {
@@ -260,6 +276,73 @@ impl Node {
                 Ok(Some(self.store.read(&place)?))
             }
             _ => Ok(None),
+        }
+    }
+
+    /// The block of the chain that has a transaction, and its place in there.
+    pub fn find_transaction(&self, hash: &Hash) -> Option<(Hash, usize)> {
+        let range = (*hash, [0; 32])..=(*hash, [0xff; 32]);
+        for ((_, block), index) in self.places.range(range) {
+            if self.is_in_chain(block) {
+                return Some((*block, *index));
+            }
+        }
+        None
+    }
+
+    fn is_in_chain(&self, block: &Hash) -> bool {
+        match self.blocks.get(block) {
+            Some(known) => self.chain.get(&known.header.number) == Some(block),
+            None => false,
+        }
+    }
+
+    /// A transaction that waits for a block.
+    pub fn waiting_transaction(&self, hash: &Hash) -> Option<&[u8]> {
+        self.pool.find(hash)
+    }
+
+    /// The nonce of the next transaction of an account after those that wait.
+    pub fn next_nonce(&mut self, address: &Address) -> Option<u64> {
+        let head = self.head;
+        let nonce = self.state(&head)?.nonce(address);
+        Some(self.pool.next_nonce(address, nonce))
+    }
+
+    /// The receipts of a block, unless they weren't kept.
+    pub fn receipts(&mut self, hash: &Hash) -> Result<Option<Vec<Receipt>>, String> {
+        let place = match self.blocks.get(hash) {
+            Some(Known {
+                place: Some(place), ..
+            }) => *place,
+            // The first block has no transactions.
+            Some(_) => return Ok(Some(Vec::new())),
+            None => return Ok(None),
+        };
+        let encoded = match self.store.receipts(&place)? {
+            Some(encoded) => encoded,
+            None => return Ok(None),
+        };
+        let mut out = Vec::with_capacity(encoded.len());
+        for bytes in &encoded {
+            let receipt = Receipt::decode(bytes)
+                .map_err(|error| format!("a receipt on disk is damaged: {error:?}"))?;
+            out.push(receipt);
+        }
+        Ok(Some(out))
+    }
+
+    /// Finds out what a transaction would do after a block. Returns nothing if
+    /// the state there isn't known.
+    pub fn attempt(
+        &mut self,
+        block: &Hash,
+        transaction: &Transaction,
+    ) -> Option<Result<Trial, Error>> {
+        if self.go_to(block) {
+            Some(self.runner.attempt(&self.config, transaction))
+        } else {
+            None
         }
     }
 
@@ -387,8 +470,8 @@ impl Node {
         if !self.go_to(&payload.parent_hash) {
             return Status::Waiting;
         }
-        match self.runner.advance(&self.config, &payload.block) {
-            Ok(()) => (),
+        let receipts = match self.runner.advance(&self.config, &payload.block) {
+            Ok(receipts) => receipts,
             Err(Error::Unknown(problem)) => {
                 return Status::Failed(format!("the state is damaged: {problem:?}"));
             }
@@ -399,23 +482,27 @@ impl Node {
                     reason: format!("{error:?}"),
                 };
             }
-        }
-        match self.keep_block(payload) {
+        };
+        match self.keep_block(payload, &receipts) {
             Ok(()) => Status::Valid,
             Err(problem) => Status::Failed(problem),
         }
     }
 
     /// Keeps the block that has just been run.
-    fn keep_block(&mut self, payload: &Payload) -> Result<(), String> {
+    fn keep_block(&mut self, payload: &Payload, receipts: &[Vec<u8>]) -> Result<(), String> {
         let header = self.runner.header.clone();
         let fork = match self.config.rules_at(header.timestamp) {
             Some(rules) => rules.fork,
             None => return Err(String::from("no fork is known for this time")),
         };
-        let place = self
-            .store
-            .add(&header.encode(fork), &payload.block, &payload.access_list)?;
+        let (place, hashes) = self.store.add(
+            &header.encode(fork),
+            &payload.block,
+            &payload.access_list,
+            receipts,
+        )?;
+        self.add_places(&header.hash, &hashes);
         self.add_known(header, fork, Some(place), true);
         if self.waiting.contains_key(&payload.hash) {
             self.ready.push(payload.hash);
@@ -523,13 +610,53 @@ impl Node {
         if !is_known(&choice.finalized) || !is_known(&choice.safe) {
             return Choice::Refused;
         }
+        let returned = self.leaving(&choice.head);
         self.set_head(choice.head);
         self.safe = choice.safe;
         self.finalized = choice.finalized;
+        for raw in returned {
+            if self.find_transaction(&transaction_hash(&raw)).is_none() {
+                // One that isn't valid any more is gone.
+                let _ = self.add_transaction(raw);
+            }
+        }
         if !self.pool.is_empty() && self.go_to(&choice.head) {
             self.pool.clean(&mut self.runner.state);
         }
         Choice::Taken
+    }
+
+    /// The transactions of the blocks that leave the chain if this becomes its
+    /// head, from the oldest on.
+    fn leaving(&mut self, head: &Hash) -> Vec<Vec<u8>> {
+        let mut at = *head;
+        while !self.is_in_chain(&at) {
+            match self.blocks.get(&at) {
+                Some(known) => at = known.header.parent_hash,
+                None => return Vec::new(),
+            }
+        }
+        let common = match self.blocks.get(&at) {
+            Some(known) => known.header.number,
+            None => return Vec::new(),
+        };
+        let last = self.head_header().number;
+        let mut out = Vec::new();
+        if last - common > MOST_RETURNED {
+            return out;
+        }
+        let mut number = common + 1;
+        while number <= last {
+            if let Some(hash) = self.at_number(number) {
+                if let Ok(Some(stored)) = self.body(&hash) {
+                    if let Ok(body) = decode_block(&stored.block) {
+                        out.extend(body.transactions);
+                    }
+                }
+            }
+            number += 1;
+        }
+        out
     }
 
     fn set_head(&mut self, head: Hash) {
