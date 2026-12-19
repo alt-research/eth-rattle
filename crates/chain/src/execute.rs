@@ -156,16 +156,14 @@ pub fn check_alone(
     {
         return Err(TransactionError::InitCodeSize);
     }
-    let (counted, cap) = if rules.fork >= Fork::Amsterdam {
+    if rules.fork >= Fork::Amsterdam {
         if transaction.gas > WHOLE_GAS_CAP {
             return Err(TransactionError::GasOverCap);
         }
-        let least = if intrinsic < floor { floor } else { intrinsic };
-        (least, GAS_CAP)
-    } else {
-        (transaction.gas, GAS_CAP)
-    };
-    if rules.fork >= Fork::Osaka && counted > cap {
+        if intrinsic > GAS_CAP || floor > GAS_CAP {
+            return Err(TransactionError::IntrinsicGasOverCap);
+        }
+    } else if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP {
         return Err(TransactionError::GasOverCap);
     }
     if transaction.nonce == u64::MAX {
@@ -233,11 +231,6 @@ fn check_in_place(
     }
     if rules.fork >= Fork::Osaka && transaction.blob_hashes.len() > BLOB_CAP {
         return Err(TransactionError::TooManyBlobs);
-    }
-    if let Some(chain_id) = transaction.chain_id {
-        if chain_id != block.chain_id {
-            return Err(TransactionError::ChainId);
-        }
     }
     let most_tip = match transaction.max_fee.checked_sub(&block.base_fee) {
         Some(most_tip) => most_tip,
@@ -421,6 +414,11 @@ pub fn execute_transaction(
             state.drop_transaction();
         }
         return result;
+    }
+    if let Some(chain_id) = transaction.chain_id {
+        if chain_id != block.chain_id {
+            return Err(TransactionError::ChainId);
+        }
     }
     let (intrinsic, floor) = check_alone(rules, transaction)?;
     let gas_price = match check_in_place(state, block, rules, transaction, used) {

@@ -20,6 +20,8 @@ fn of_transaction(error: &TransactionError) -> &'static [&'static str] {
             "TransactionException.GASPRICE_OVERFLOW",
             "TransactionException.PRIORITY_OVERFLOW",
             "TransactionException.RLP_*",
+            // For a frame whose gas has more than 64 bits.
+            "TransactionException.TYPE_6_INVALID_FRAME_FORMAT",
         ],
         TransactionError::Type => &[
             "TransactionException.TYPE_NOT_SUPPORTED",
@@ -45,6 +47,7 @@ fn of_transaction(error: &TransactionError) -> &'static [&'static str] {
         ],
         TransactionError::FloorGas => &["TransactionException.INTRINSIC_GAS_BELOW_FLOOR_GAS_COST"],
         TransactionError::GasOverCap => &["TransactionException.GAS_LIMIT_EXCEEDS_MAXIMUM"],
+        TransactionError::IntrinsicGasOverCap => &["TransactionException.INTRINSIC_GAS_TOO_LOW"],
         TransactionError::GasOverBlock => &["TransactionException.GAS_ALLOWANCE_EXCEEDED"],
         TransactionError::BlobGasOverBlock => &[
             "TransactionException.TYPE_3_TX_MAX_BLOB_GAS_ALLOWANCE_EXCEEDED",
@@ -83,7 +86,8 @@ fn of_transaction(error: &TransactionError) -> &'static [&'static str] {
             "Transaction without funds",
         ],
         TransactionError::SenderIsContract => &["TransactionException.SENDER_NOT_EOA"],
-        TransactionError::Frames(_) | TransactionError::Frame(_) => &[],
+        TransactionError::Frames(_) => &["TransactionException.TYPE_6_INVALID_FRAME_FORMAT"],
+        TransactionError::Frame(_) => &["TransactionException.TYPE_6_INVALID_FRAME_EXECUTION"],
     }
 }
 
@@ -92,6 +96,10 @@ fn of_block(error: &Error) -> &'static [&'static str] {
         Error::Encoding(_) => &[
             "BlockException.RLP_*",
             "BlockException.INCORRECT_BLOCK_FORMAT",
+            // For a header that has the hash of an access list before Amsterdam, or
+            // that lacks it since then.
+            "BlockException.INVALID_BLOCK_HASH",
+            "BlockException.INVALID_BAL_HASH",
         ],
         Error::UnknownFork => &[],
         Error::BlockTooLarge => &["BlockException.RLP_BLOCK_LIMIT_EXCEEDED"],
@@ -131,6 +139,9 @@ fn of_block(error: &Error) -> &'static [&'static str] {
         Error::AccessListHash => &[
             "BlockException.INVALID_BLOCK_ACCESS_LIST",
             "BlockException.INVALID_BAL_HASH",
+            // For a list in the wrong order or with an account twice, since only the
+            // list that comes from running the block is accepted.
+            "BlockException.INCORRECT_BLOCK_FORMAT",
         ],
         Error::AccessListSize => &["BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"],
         Error::StateRoot => &["BlockException.INVALID_STATE_ROOT"],

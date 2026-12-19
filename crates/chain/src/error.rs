@@ -61,6 +61,8 @@ pub enum TransactionError {
     FloorGas,
     /// More gas than EIP-7825 allows.
     GasOverCap,
+    /// Since Amsterdam, that limit is for what the transaction uses before it runs.
+    IntrinsicGasOverCap,
     /// More gas than the block has left.
     GasOverBlock,
     BlobGasOverBlock,

@@ -89,12 +89,15 @@ pub fn rules(name: &str) -> Option<Rules> {
 /// The rules of a fork that changes only the numbers for blobs, and that isn't
 /// planned for any network yet, so that just the test has those numbers.
 fn rules_in(test: &Json, name: &str) -> Option<Rules> {
-    if !name.starts_with("BPO") {
-        return None;
-    }
+    let fork = match name.split_once("BPO")?.0 {
+        "" => Fork::Osaka,
+        "Amsterdam" => Fork::Amsterdam,
+        "Bogota" => Fork::Bogota,
+        _ => return None,
+    };
     let blobs = test.get("config")?.get("blobSchedule")?.get(name)?;
     Some(Rules {
-        fork: Fork::Osaka,
+        fork,
         blob_target: small(blobs, "target").ok()?,
         blob_max: small(blobs, "max").ok()?,
         blob_fraction: small(blobs, "baseFeeUpdateFraction").ok()?,
@@ -118,7 +121,9 @@ pub fn config(test: &Json, network: &str) -> Option<Config> {
         Some((before, rest)) => {
             let (after, time) = rest.split_once("AtTime")?;
             let time = time.strip_suffix('k')?.parse::<u64>().ok()? * 1000;
-            vec![(0, rules(before)?), (time, rules(after)?)]
+            // `AmsterdamToBPOIncrease` goes to `AmsterdamBPOIncrease`.
+            let after = rules(after).or_else(|| rules(&format!("{before}{after}")));
+            vec![(0, rules(before)?), (time, after?)]
         }
     };
     Some(Config {
