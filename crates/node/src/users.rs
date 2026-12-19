@@ -24,6 +24,8 @@ use crate::trace::{trace_call, trace_transaction, trace_whole_block};
 /// How many logs one answer can have, and how many blocks can be read for it.
 const MOST_LOGS: usize = 10_000;
 const MOST_SEARCHED: usize = 20_000;
+/// How many names of nodes wait at most until they are called.
+const MOST_TO_CALL: usize = 100;
 const MOST_FEE_BLOCKS: u64 = 1024;
 const MOST_PERCENTILES: usize = 100;
 const MOST_PROOFS: usize = 1024;
@@ -93,8 +95,16 @@ pub fn no_receipts() -> Failure {
     fail(-32000, "the receipts of this block weren't kept")
 }
 
+/// Nobody gets to see this, since whoever asks then says why.
+fn stopped() -> Failure {
+    fail(-32000, "stopped")
+}
+
 /// What is in a block, and its encoding.
 pub fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
+    if node.must_stop() {
+        return Err(stopped());
+    }
     let stored = node.body(hash).map_err(broken)?;
     let known = match node.block(hash) {
         Some(known) => known,
@@ -480,7 +490,7 @@ impl LogFilter {
 
 /// The blocks that a search is about, as their first and last numbers or one
 /// hash.
-fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
+fn range(node: &mut Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     if let Some(hash) = value.get("blockHash") {
         if value.get("fromBlock").is_some() || value.get("toBlock").is_some() {
             return Err(wrong("either a block or a range"));
@@ -515,6 +525,9 @@ fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     let mut out = Vec::new();
     let mut at = from;
     while at <= to {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         if let Some(hash) = node.at_number(at) {
             out.push(hash);
         }
@@ -528,6 +541,9 @@ pub fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
     let mut out = Vec::new();
     let mut searched = 0;
     for hash in range(node, value)? {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         match node.block(&hash) {
             Some(known) if filter.may_be_in(&known.header.logs_bloom) => {}
             _ => continue,
@@ -598,6 +614,9 @@ pub fn add_logs(
 /// What the sender of each transaction has paid to the coinbase for a unit of
 /// gas, with how much gas it has used, from the lowest on.
 fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
+    if node.must_stop() {
+        return Err(stopped());
+    }
     let receipts = node.receipts(hash).map_err(broken)?.ok_or(no_receipts())?;
     if receipts.is_empty() {
         return Ok(Vec::new());
@@ -1073,7 +1092,24 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             ),
             ("name", Json::Text(client_name())),
         ])),
-        "net_peerCount" => Ok(quantity(node.peers as u64)),
+        "admin_peers" => Ok(Json::List(node.peers.iter().map(show::neighbor).collect())),
+        "admin_addPeer" => {
+            let name = match parameter(parameters, 0, "the name of the node")? {
+                Json::Text(name) if p2p::eth::read_enode(name).is_some() => name.clone(),
+                _ => return Err(wrong("the name of the node")),
+            };
+            match &mut node.to_call {
+                None => Err(fail(-32000, "started without --listen or --peers")),
+                Some(names) if names.len() >= MOST_TO_CALL => {
+                    Err(fail(-32000, "too many nodes to call"))
+                }
+                Some(names) => {
+                    names.push(name);
+                    Ok(Json::Bool(true))
+                }
+            }
+        }
+        "net_peerCount" => Ok(quantity(node.peers.len() as u64)),
         // It has no keys.
         "eth_accounts" => Ok(Json::List(Vec::new())),
         "eth_chainId" => Ok(quantity(node.config.chain_id)),

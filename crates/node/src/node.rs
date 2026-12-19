@@ -1,13 +1,16 @@
 // The blocks that a node knows, and what it does with them.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, has_enough_headers, transaction_hash};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State, Trace, TraceOptions, Uses, Witness};
+use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
@@ -34,6 +37,8 @@ const MOST_INVALID: usize = 4096;
 /// How many invalid blocks are kept whole, to look at them.
 const MOST_BAD_BLOCKS: usize = 10;
 const MOST_JOBS: usize = 16;
+/// How many seconds a question of a user may take.
+const MOST_SECONDS: u64 = 5;
 /// How much gas the transactions of this node's own blocks may use, so that
 /// they are ready in time.
 const OWN_BLOCK_GAS: u64 = 60_000_000;
@@ -84,6 +89,19 @@ pub struct Known {
     has_state: bool,
 }
 
+/// Another node that this one is connected to.
+pub struct Neighbor {
+    /// The name by which it could be called, if its port is the one of this connection.
+    pub enode: String,
+    /// What it calls itself.
+    pub name: String,
+    pub address: String,
+    pub own_address: String,
+    pub has_called: bool,
+    /// The version of the `eth` messages.
+    pub version: u64,
+}
+
 /// A block that the consensus layer has asked for.
 struct Job {
     id: [u8; 8],
@@ -124,12 +142,22 @@ pub struct Node {
     target: Hash,
     /// The name by which other nodes can call this one, if they can.
     pub enode: Option<String>,
-    /// How many other nodes this one is connected to.
-    pub peers: usize,
+    /// The other nodes that this one is connected to.
+    pub peers: Vec<Neighbor>,
+    /// The names of nodes that a user wants it to call, if it can call any.
+    pub to_call: Option<Vec<String>>,
     /// Transactions that other nodes haven't been told of.
     fresh: Vec<(u8, usize, Hash)>,
     pub events: Events,
     pub filters: Filters,
+    /// How many requests of the consensus layer wait for this node. Questions of users
+    /// stop for them.
+    pub urgent: Arc<AtomicUsize>,
+    /// How long a question may take.
+    pub patience: Duration,
+    /// Whether the last question has stopped for something more urgent. It can be asked
+    /// again.
+    pub has_stopped: bool,
     /// The highest number of a block that this node has been told of.
     pub highest: u64,
     pool: Pool,
@@ -181,10 +209,14 @@ impl Node {
             is_behind: false,
             target: NO_BLOCK,
             enode: None,
-            peers: 0,
+            peers: Vec::new(),
+            to_call: None,
             fresh: Vec::new(),
             events: Events::default(),
             filters: Filters::default(),
+            urgent: Arc::new(AtomicUsize::new(0)),
+            patience: Duration::from_secs(MOST_SECONDS),
+            has_stopped: false,
             highest: 0,
             pool: Pool::new(),
             jobs: Vec::new(),
@@ -594,6 +626,31 @@ impl Node {
         } else {
             None
         }
+    }
+
+    // Questions that can take long.
+
+    /// From now on, calls may be stopped.
+    pub fn start_question(&mut self) {
+        self.has_stopped = false;
+        let brake = Brake::new(Arc::clone(&self.urgent), self.patience);
+        self.runner.state.brake = Some(Box::new(brake));
+    }
+
+    /// Whether to give up on the question.
+    pub fn must_stop(&mut self) -> bool {
+        match &mut self.runner.state.brake {
+            Some(brake) => brake.is_on(),
+            None => false,
+        }
+    }
+
+    /// Ends what `start_question` has begun. If this says why the question was stopped,
+    /// its answer is wrong.
+    pub fn end_question(&mut self) -> Option<Stop> {
+        let stop = self.runner.state.brake.take()?.stop;
+        self.has_stopped = stop == Some(Stop::Waiting);
+        stop
     }
 
     /// The state after a block, if it is still there.
@@ -1180,7 +1237,7 @@ impl Node {
             .add(&self.config, header, state, raw, are_checked)?;
         if let (Some(hash), true) = (added, self.pool.taken > before) {
             self.events.add(Event::Waits(hash));
-            if self.peers > 0 {
+            if !self.peers.is_empty() {
                 if let Some(whole) = self.pool.find_whole(&hash) {
                     let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
                     self.fresh.push((kind, whole.len(), hash));

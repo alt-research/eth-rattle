@@ -20,4 +20,4 @@ pub use answer::{MOST_IN_BATCH, client_name, respond, respond_to};
 pub use blobs::has_right_proofs;
 pub use events::Subscriptions;
 pub use forks::Forks;
-pub use node::{Choice, Node, Status};
+pub use node::{Choice, Neighbor, Node, Status};

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -14,7 +14,7 @@ use chain::{Config, Header, decode_block, encode_block};
 use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
-use node::{Forks, Node, Status as BlockStatus, has_right_proofs};
+use node::{Forks, Neighbor, Node, Status as BlockStatus, has_right_proofs};
 use p2p::eth::{self, Body, ForkId, HeaderRequest, Hello, Start, Status};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
 
@@ -32,6 +32,10 @@ const PATIENCE: u64 = 60;
 const PING_SECONDS: u64 = 15;
 /// How long an answer may take, in milliseconds.
 const ANSWER_TIME: u64 = 15_000;
+/// How many seconds have to be between two calls from one address, as in geth.
+const CALL_AGAIN: u64 = 30;
+/// How many calls are taken in that time.
+const MOST_RECENT: usize = 1000;
 /// After so many bad or missing answers a node has to go.
 const MOST_TROUBLE: usize = 3;
 
@@ -72,8 +76,12 @@ pub struct Peer {
     trouble: AtomicUsize,
     is_gone: AtomicBool,
     was_called: bool,
+    address: SocketAddr,
+    own_address: SocketAddr,
     /// Transactions that it has.
     has: Mutex<BTreeSet<Hash>>,
+    /// When it last got a frame transaction with blobs.
+    given: Mutex<Option<Instant>>,
 }
 
 /// Another node that this one can call.
@@ -98,6 +106,9 @@ pub struct Network {
     peers: Mutex<Vec<Arc<Peer>>>,
     contacts: Mutex<Vec<Contact>>,
     next_request: AtomicUsize,
+    /// Nodes that left when they got a frame transaction with blobs. EIP-8141 has them,
+    /// but not every client can read them yet.
+    picky: Mutex<BTreeSet<PublicKey>>,
 }
 
 /// Another thread that has died holding this ends the program.
@@ -108,12 +119,48 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// Whether an address is in the same computer or network.
+fn is_near(address: &IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_loopback() || address.is_private() || address.is_link_local()
+        }
+        IpAddr::V6(address) => address.is_loopback(),
+    }
+}
+
 fn pause(milliseconds: u64) {
     thread::sleep(Duration::from_millis(milliseconds));
 }
 
 fn broken(what: &str) -> std::io::Error {
     std::io::Error::other(String::from(what))
+}
+
+/// The key and the address in the name of a node.
+pub fn read_name(name: &str) -> Option<(PublicKey, SocketAddr)> {
+    let (key, address) = eth::read_enode(name)?;
+    Some((key, address.parse().ok()?))
+}
+
+fn enode(key: &PublicKey, address: &SocketAddr) -> String {
+    format!("enode://{}@{address}", &to_hex(key)[2..])
+}
+
+/// What users can see of the other nodes.
+fn neighbors(peers: &[Arc<Peer>]) -> Vec<Neighbor> {
+    let mut out = Vec::new();
+    for peer in peers {
+        out.push(Neighbor {
+            enode: enode(&peer.key, &peer.address),
+            name: peer.name.clone(),
+            address: format!("{}", peer.address),
+            own_address: format!("{}", peer.own_address),
+            has_called: !peer.was_called,
+            version: peer.version,
+        });
+    }
+    out
 }
 
 fn short(key: &PublicKey) -> String {
@@ -217,6 +264,7 @@ impl Network {
             peers: Mutex::new(Vec::new()),
             contacts: Mutex::new(Vec::new()),
             next_request: AtomicUsize::new(1),
+            picky: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -226,7 +274,7 @@ impl Network {
 
     /// The name by which others can call this node at an address.
     pub fn enode(&self, address: &SocketAddr) -> String {
-        format!("enode://{}@{address}", &to_hex(&self.key.public)[2..])
+        enode(&self.key.public, address)
     }
 
     pub fn add_contact(&self, new: Contact) {
@@ -376,7 +424,10 @@ impl Network {
             trouble: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
             was_called,
+            address: stream.peer_addr()?,
+            own_address: stream.local_addr()?,
             has: Mutex::new(BTreeSet::new()),
+            given: Mutex::new(None),
         });
         {
             let mut peers = lock(&self.peers);
@@ -384,7 +435,7 @@ impl Network {
                 return Err(broken("it is connected already"));
             }
             peers.push(Arc::clone(&peer));
-            shared.node().peers = peers.len();
+            shared.node().peers = neighbors(&peers);
         }
         tell(&[format!(
             "peer {} {} with eth/{version} is at block {}",
@@ -394,9 +445,17 @@ impl Network {
         )]);
         let result = self.listen_to(shared, &peer, &mut stream, &mut receiver);
         peer.leave();
+        let given = *lock(&peer.given);
+        if given.is_some_and(|time| time.elapsed().as_secs() < 3) {
+            let mut picky = lock(&self.picky);
+            if picky.len() >= MOST_CONTACTS {
+                picky.clear();
+            }
+            picky.insert(*key);
+        }
         let mut peers = lock(&self.peers);
         peers.retain(|other| other.key != *key);
-        shared.node().peers = peers.len();
+        shared.node().peers = neighbors(&peers);
         drop(peers);
         if let Err(error) = result {
             tell(&[format!(
@@ -536,15 +595,25 @@ impl Network {
                     peer.send(eth::PING, &[0xc0]);
                 }
             }
-            let (fresh, head, hash) = {
+            let (fresh, head, hash, to_call) = {
                 let mut node = shared.node();
                 let fresh = node.take_fresh();
+                let to_call = node.to_call.replace(Vec::new());
                 let head = node.head_header();
-                (fresh, head.number, head.hash)
+                (fresh, head.number, head.hash, to_call)
             };
+            for name in &to_call.unwrap_or_default() {
+                if let Some((key, address)) = read_name(name) {
+                    self.add_contact(Contact::new(key, address, true));
+                }
+            }
             for peer in &peers {
                 let mut new = Vec::new();
+                let is_picky = lock(&self.picky).contains(&peer.key);
                 for transaction in &fresh {
+                    if is_picky && has_frames_and_blobs(transaction.0, transaction.1) {
+                        continue;
+                    }
                     if peer.remember(&transaction.2) {
                         new.push(*transaction);
                     }
@@ -618,14 +687,24 @@ impl Network {
     /// Takes calls from other nodes for ever.
     pub fn listen(self: Arc<Network>, shared: Arc<Shared>, listener: TcpListener) {
         let open = Arc::new(AtomicUsize::new(0));
+        // Each call costs some work, so nobody can call all the time.
+        let mut recent: Vec<(IpAddr, Instant)> = Vec::new();
         loop {
-            let stream = match listener.accept() {
-                Ok((stream, _)) => stream,
+            let (stream, address) = match listener.accept() {
+                Ok((stream, address)) => (stream, address.ip()),
                 Err(_) => {
                     pause(50);
                     continue;
                 }
             };
+            recent.retain(|(_, time)| time.elapsed().as_secs() < CALL_AGAIN);
+            if !is_near(&address) {
+                if recent.iter().any(|(other, _)| *other == address) || recent.len() >= MOST_RECENT
+                {
+                    continue;
+                }
+                recent.push((address, Instant::now()));
+            }
             if open.fetch_add(1, Ordering::SeqCst) >= 2 * MOST_PEERS {
                 open.fetch_sub(1, Ordering::SeqCst);
                 continue;
@@ -1079,12 +1158,20 @@ fn receipts_for(shared: &Shared, hashes: &[Hash], first: u64, can_split: bool) -
     (false, out)
 }
 
+/// Without blobs, transactions are hardly ever as long as this.
+fn has_frames_and_blobs(kind: u8, size: usize) -> bool {
+    kind == 6 && size > 131_072
+}
+
 fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
     let node = shared.node();
     let mut out = Vec::new();
     for hash in hashes {
         if let Some(raw) = node.whole_transaction(hash) {
             peer.remember(hash);
+            if has_frames_and_blobs(raw[0], raw.len()) {
+                *lock(&peer.given) = Some(Instant::now());
+            }
             eth::put_transaction(&mut out, &raw);
         }
         if out.len() > MOST_ANSWER {

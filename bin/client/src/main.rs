@@ -19,7 +19,7 @@ mod socket;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -36,6 +36,12 @@ use socket::{Look, Socket};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
+/// For how many milliseconds `eth_sendRawTransactionSync` waits if nothing else is wanted,
+/// and at most.
+const SENDING_TIME: u64 = 20_000;
+const MOST_SENDING_TIME: u64 = 60_000;
+/// How often to ask the node the same, if it has to stop for the consensus layer.
+const MOST_TRIES: usize = 10;
 /// For how many seconds a connection may stay silent.
 const PATIENCE: u64 = 120;
 /// The longest body of a request: of the consensus layer, and of users.
@@ -63,6 +69,9 @@ struct Shared {
     node: Mutex<Node>,
     /// How many threads wait for the node, without those that run many blocks.
     waiting: AtomicUsize,
+    /// How many requests of the consensus layer wait for the node. What users ask stops for
+    /// them.
+    urgent: Arc<AtomicUsize>,
     /// Only one user at a time waits for the node, so that the consensus layer
     /// never waits for more than one of their requests.
     users: Mutex<()>,
@@ -75,6 +84,21 @@ impl Shared {
         match self.users.lock() {
             Ok(turn) => turn,
             Err(_) => std::process::exit(1),
+        }
+    }
+
+    /// The node, for the consensus layer.
+    fn urgent_node(&self) -> MutexGuard<'_, Node> {
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        let node = self.node();
+        self.urgent.fetch_sub(1, Ordering::SeqCst);
+        node
+    }
+
+    /// Waits until the consensus layer has what it wants.
+    fn wait_for_urgent(&self) {
+        while self.urgent.load(Ordering::SeqCst) > 0 {
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -223,13 +247,26 @@ fn respond(
     news: &mut Vec<String>,
 ) -> Json {
     let mut one = |request: &Json| {
-        let turn = if is_engine { None } else { Some(shared.turn()) };
-        let answer = match subscriptions.as_deref_mut() {
-            Some(subscriptions) => node::respond_to(&mut shared.node(), request, subscriptions),
-            None => node::respond(&mut shared.node(), request, is_engine, news),
-        };
-        drop(turn);
-        answer
+        if is_engine {
+            return node::respond(&mut shared.urgent_node(), request, true, news);
+        }
+        if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
+            return send_and_wait(shared, request);
+        }
+        let _turn = shared.turn();
+        let mut tries = 1;
+        loop {
+            shared.wait_for_urgent();
+            let mut node = shared.node();
+            let answer = match subscriptions.as_deref_mut() {
+                Some(subscriptions) => node::respond_to(&mut node, request, subscriptions),
+                None => node::respond(&mut node, request, false, news),
+            };
+            if !node.has_stopped || tries == MOST_TRIES {
+                return answer;
+            }
+            tries += 1;
+        }
     };
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
@@ -248,6 +285,55 @@ fn respond(
         }
         _ => one(request),
     }
+}
+
+/// Sends a transaction, and waits until it is in a block or the time is over. From EIP-7966.
+fn send_and_wait(shared: &Shared, request: &Json) -> Json {
+    let id = request.get("id").unwrap_or(&Json::Null);
+    let ask = |method: &str, parameters: Vec<Json>| {
+        let request = Json::Object(vec![
+            (String::from("id"), id.clone()),
+            (String::from("method"), Json::Text(String::from(method))),
+            (String::from("params"), Json::List(parameters)),
+        ]);
+        respond(shared, &request, false, None, &mut Vec::new())
+    };
+    let given = request.get("params").map_or(&[][..], Json::items);
+    let wanted = match given.get(1) {
+        Some(Json::Number(text)) => text.parse().unwrap_or(0),
+        _ => 0,
+    };
+    let patience = Duration::from_millis(match wanted {
+        0 => SENDING_TIME,
+        _ => std::cmp::min(wanted, MOST_SENDING_TIME),
+    });
+    let start = Instant::now();
+    let sent = ask(
+        "eth_sendRawTransaction",
+        given.iter().take(1).cloned().collect(),
+    );
+    let hash = match sent.get("result") {
+        Some(hash) => hash.clone(),
+        None => return sent,
+    };
+    while start.elapsed() < patience {
+        let answer = ask("eth_getTransactionReceipt", vec![hash.clone()]);
+        if answer.get("result") != Some(&Json::Null) {
+            return answer;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut answer = problem("4", "the transaction waits, but isn't in a block yet");
+    if let Json::Object(members) = &mut answer {
+        for (name, value) in members.iter_mut() {
+            match value {
+                Json::Object(error) => error.push((String::from("data"), hash.clone())),
+                _ if name == "id" => *value = id.clone(),
+                _ => {}
+            }
+        }
+    }
+    answer
 }
 
 fn problem(code: &str, message: &str) -> Json {
@@ -398,16 +484,14 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     }
     let port = own.map_or(0, |own| own.port() as u64);
     let network = Arc::new(Network::new(key, port, &shared.node(), seeds[1]));
+    shared.node().to_call = Some(Vec::new());
     let mut first = Vec::new();
     for name in options.peers.split(',') {
         if name.trim().is_empty() {
             continue;
         }
         let (key, address) =
-            p2p::eth::read_enode(name).ok_or(format!("{name}: not the name of a node"))?;
-        let address: SocketAddr = address
-            .parse()
-            .map_err(|_| format!("{address}: not an address with a port"))?;
+            network::read_name(name).ok_or(format!("{name}: not the name of a node"))?;
         network.add_contact(Contact::new(key, address, true));
         let place = Place {
             ip: address.ip(),
@@ -502,6 +586,7 @@ fn run(options: &Options) -> Result<(), String> {
     )]);
     let shared = Arc::new(Shared {
         waiting: AtomicUsize::new(0),
+        urgent: Arc::clone(&node.urgent),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,

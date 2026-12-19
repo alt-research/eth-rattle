@@ -1,6 +1,7 @@
 // The Ethereum Virtual Machine, and the state that it works on, for all forks.
 
 mod accesses;
+mod brake;
 mod calls;
 mod env;
 mod frame;
@@ -12,6 +13,7 @@ mod precompiles;
 mod state;
 mod trace;
 
+pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
