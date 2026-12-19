@@ -9,7 +9,7 @@ use evm::{Address, Fork, Hash, State};
 use hashes::sha256;
 
 use crate::pool::Pool;
-use crate::store::{Place, Saved, Store, Stored};
+use crate::store::{Place, Saved, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
 const KEPT_STATES: u64 = 256;
@@ -124,7 +124,7 @@ impl Node {
         };
         let first_bytes = first.header.encode(fork);
         if records.is_empty() {
-            store.add(&first_bytes, &[], &[], &[])?;
+            store.add(&first_bytes, fork, &[], &[], &[])?;
         } else if records.remove(0).header != first_bytes {
             return Err(format!("{folder} has the blocks of another chain"));
         }
@@ -161,7 +161,11 @@ impl Node {
             let (header, rules) = Header::decode(&record.header, &node.config)
                 .map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
             order.push(header.hash);
-            node.add_places(&header.hash, &record.hashes);
+            let hashes = match record.hashes {
+                Some(hashes) => hashes,
+                None => hashes_of(&node.store.read(&record.place)?.block, rules.fork),
+            };
+            node.add_places(&header.hash, &hashes);
             node.add_known(header, rules.fork, Some(record.place), false);
         }
         node.load_state()?;
@@ -498,6 +502,7 @@ impl Node {
         };
         let (place, hashes) = self.store.add(
             &header.encode(fork),
+            fork,
             &payload.block,
             &payload.access_list,
             receipts,
@@ -612,10 +617,11 @@ impl Node {
         }
         let returned = self.leaving(&choice.head);
         self.set_head(choice.head);
+        let fork = self.blocks.get(&choice.head).map_or(Fork::Paris, |known| known.fork);
         self.safe = choice.safe;
         self.finalized = choice.finalized;
         for raw in returned {
-            if self.find_transaction(&transaction_hash(&raw)).is_none() {
+            if self.find_transaction(&transaction_hash(&raw, fork)).is_none() {
                 // One that isn't valid any more is gone.
                 let _ = self.add_transaction(raw);
             }

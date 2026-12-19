@@ -60,15 +60,28 @@ const BUILDER_EXITS: Address = [
     0x00, 0x00, 0x64, 0xd6, 0x78, 0x50, 0x5a, 0xd4, 0x8f, 0x8c, 0xcb, 0x09, 0x3b, 0xc6, 0x56, 0x13,
     0x80, 0x0e, 0x82, 0x82,
 ];
+/// How many more items there can be since hegota-devnet-1, for the contracts of
+/// the protocol.
+const ACCESS_LIST_SYSTEM_ITEMS: u64 = 12000;
+
 /// EIP-8483, by which validators and builders get keys that quantum computers
-/// can't break.
-const VALIDATOR_KEYS: Address = [
+/// can't break. These two are the contracts on hegota-devnet-0.
+pub const VALIDATOR_KEYS_0: Address = [
     0x00, 0x00, 0xa0, 0x87, 0xe1, 0x82, 0x01, 0xad, 0xfa, 0xb5, 0xf0, 0x3b, 0x33, 0xcb, 0x57, 0x1f,
     0x7e, 0x15, 0x83, 0x44,
 ];
-const BUILDER_KEYS: Address = [
+const BUILDER_KEYS_0: Address = [
     0x00, 0x00, 0x1d, 0x22, 0x5e, 0x8c, 0x11, 0x48, 0xb8, 0xf9, 0xc4, 0x12, 0xa5, 0x14, 0x72, 0x7f,
     0x98, 0x08, 0xee, 0x20,
+];
+/// The same on hegota-devnet-1.
+pub const VALIDATOR_KEYS: Address = [
+    0x88, 0x74, 0xc9, 0x3c, 0x00, 0x29, 0x41, 0x37, 0xfc, 0x7f, 0x76, 0x08, 0x90, 0x58, 0xd1, 0xcd,
+    0xf4, 0x0a, 0x84, 0x83,
+];
+const BUILDER_KEYS: Address = [
+    0xb0, 0x2e, 0x5e, 0x35, 0x2e, 0x1a, 0xbb, 0xd1, 0x4e, 0xbb, 0x69, 0x68, 0x11, 0x0c, 0xac, 0x90,
+    0x27, 0x0b, 0x84, 0x83,
 ];
 
 /// A block that has been run, or the first one, with the state after it.
@@ -245,13 +258,18 @@ fn collect_requests(
     deposits: Vec<u8>,
 ) -> Result<Vec<Vec<u8>>, Error> {
     let mut requests = vec![deposits];
+    let (validator_keys, builder_keys) = if rules.fork >= Fork::Bogota1 {
+        (VALIDATOR_KEYS, BUILDER_KEYS)
+    } else {
+        (VALIDATOR_KEYS_0, BUILDER_KEYS_0)
+    };
     for (kind, first, contract) in [
         (1, Fork::Prague, WITHDRAWAL_REQUESTS),
         (2, Fork::Prague, CONSOLIDATION_REQUESTS),
         (3, Fork::Amsterdam, BUILDER_DEPOSITS),
         (4, Fork::Amsterdam, BUILDER_EXITS),
-        (5, Fork::Bogota, VALIDATOR_KEYS),
-        (6, Fork::Bogota, BUILDER_KEYS),
+        (5, Fork::Bogota, validator_keys),
+        (6, Fork::Bogota, builder_keys),
     ] {
         if rules.fork < first {
             continue;
@@ -362,7 +380,7 @@ fn run_block(
     let mut run = Run::start(config, &header, rules, hashes, state);
     for (index, raw) in parts.transactions.iter().enumerate() {
         let fail = |error: TransactionError| Error::Transaction(index, error);
-        let transaction = Transaction::decode(raw).map_err(fail)?;
+        let transaction = Transaction::decode(raw, rules.fork).map_err(fail)?;
         run.add(state, &transaction).map_err(fail)?;
     }
     let withdrawals = parts.withdrawals.unwrap_or_default();
@@ -376,7 +394,11 @@ fn run_block(
     if rules.fork >= Fork::Prague && requests_hash(&found.requests) != header.requests_hash {
         return Err(Error::RequestsHash);
     }
-    if found.access_list_count > header.gas_limit / ACCESS_LIST_ITEM_GAS {
+    let mut most_items = header.gas_limit / ACCESS_LIST_ITEM_GAS;
+    if rules.fork >= Fork::Bogota1 {
+        most_items += ACCESS_LIST_SYSTEM_ITEMS;
+    }
+    if found.access_list_count > most_items {
         return Err(Error::AccessListSize);
     }
     if rules.fork >= Fork::Amsterdam && keccak256(&found.access_list) != header.access_list_hash {
@@ -587,7 +609,7 @@ fn build_block(
         if size + raw.len() > MAX_BLOCK_SIZE - SPARE_SIZE {
             continue;
         }
-        let transaction = match Transaction::decode(raw) {
+        let transaction = match Transaction::decode(raw, rules.fork) {
             Ok(transaction) => transaction,
             Err(_) => continue,
         };

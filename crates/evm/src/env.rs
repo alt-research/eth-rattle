@@ -13,7 +13,11 @@ pub enum Fork {
     Prague,
     Osaka,
     Amsterdam,
+    /// As on the test network hegota-devnet-0. This fork isn't final yet, and
+    /// each test network has its own version of it.
     Bogota,
+    /// As on hegota-devnet-1.
+    Bogota1,
 }
 
 #[derive(Clone, Debug)]

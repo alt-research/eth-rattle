@@ -70,12 +70,12 @@ impl Pool {
         if raw.len() > MOST_BYTES {
             return Err(String::from("the transaction is too long"));
         }
-        let transaction =
-            Transaction::decode(&raw).map_err(|error| format!("not a transaction: {error:?}"))?;
         let rules = match config.rules_at(head.timestamp) {
             Some(rules) => rules,
             None => return Err(String::from("no fork is known for this time")),
         };
+        let transaction = Transaction::decode(&raw, rules.fork)
+            .map_err(|error| format!("not a transaction: {error:?}"))?;
         if transaction.kind == 4 && rules.fork < Fork::Prague
             || transaction.kind == 6 && rules.fork < Fork::Bogota
         {
@@ -116,7 +116,7 @@ impl Pool {
             None => (transaction.max_priority_fee, transaction.max_fee),
         };
         let new = Waiting {
-            hash: transaction_hash(&raw),
+            hash: transaction_hash(&raw, rules.fork),
             raw,
             tip,
             max_fee,

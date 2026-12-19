@@ -71,7 +71,9 @@ pub fn state(accounts: &Json) -> Result<State, String> {
     Ok(out)
 }
 
-pub fn rules(name: &str) -> Option<Rules> {
+/// The rules of a fork by its name, with those to use for Bogota, of which each
+/// test network has its own version.
+pub fn rules(name: &str, bogota: Rules) -> Option<Rules> {
     Some(match name {
         "Paris" | "Merge" => Rules::PARIS,
         "Shanghai" => Rules::SHANGHAI,
@@ -81,18 +83,18 @@ pub fn rules(name: &str) -> Option<Rules> {
         "BPO1" => Rules::BPO1,
         "BPO2" => Rules::BPO2,
         "Amsterdam" => Rules::AMSTERDAM,
-        "Bogota" => Rules::BOGOTA,
+        "Bogota" => bogota,
         _ => return None,
     })
 }
 
 /// The rules of a fork that changes only the numbers for blobs, and that isn't
 /// planned for any network yet, so that just the test has those numbers.
-fn rules_in(test: &Json, name: &str) -> Option<Rules> {
+fn rules_in(test: &Json, name: &str, bogota: Rules) -> Option<Rules> {
     let fork = match name.split_once("BPO")?.0 {
         "" => Fork::Osaka,
         "Amsterdam" => Fork::Amsterdam,
-        "Bogota" => Fork::Bogota,
+        "Bogota" => bogota.fork,
         _ => return None,
     };
     let blobs = test.get("config")?.get("blobSchedule")?.get(name)?;
@@ -114,8 +116,8 @@ pub fn chain_id(test: &Json) -> Result<u64, String> {
 
 /// The schedule that the name of a test's network stands for, such as `Osaka`
 /// or `PragueToOsakaAtTime15k`.
-pub fn config(test: &Json, network: &str) -> Option<Config> {
-    let rules = |name: &str| rules(name).or_else(|| rules_in(test, name));
+pub fn config(test: &Json, network: &str, bogota: Rules) -> Option<Config> {
+    let rules = |name: &str| rules(name, bogota).or_else(|| rules_in(test, name, bogota));
     let forks = match network.split_once("To") {
         None => vec![(0, rules(network)?)],
         Some((before, rest)) => {

@@ -114,6 +114,7 @@ enum Change {
     Code(Address, usize),
     Slot(Address, U256, U256),
     Transient(Address, U256, U256),
+    Vouch(Address, U256, U256),
     WarmAddress(Address),
     WarmSlot(Address, U256),
     Created(Address),
@@ -183,6 +184,9 @@ pub struct State {
     destroyed: BTreeSet<Address>,
     /// What accounts will delegate to when the call ends, from EIP-7851.
     delegations: BTreeMap<Address, Address>,
+    /// The signatures that accounts vouch for, from EIP-8565. Unlike transient
+    /// storage, these last for all frames of a transaction.
+    vouches: BTreeMap<(Address, U256), U256>,
 
     // For the frames of EIP-8141.
     approval: Approval,
@@ -224,6 +228,7 @@ impl State {
             created: BTreeSet::new(),
             destroyed: BTreeSet::new(),
             delegations: BTreeMap::new(),
+            vouches: BTreeMap::new(),
             approval: Approval::default(),
             pool: 0,
             state_gas: Vec::new(),
@@ -666,6 +671,20 @@ impl State {
         self.journal.push(Change::Transient(*address, key, old));
     }
 
+    /// What VOUCH has last stored for the account under this key.
+    pub fn vouch(&self, address: &Address, key: &U256) -> U256 {
+        match self.vouches.get(&(*address, *key)) {
+            Some(value) => *value,
+            None => u256::ZERO,
+        }
+    }
+
+    pub fn set_vouch(&mut self, address: &Address, key: U256, value: U256) {
+        let old = self.vouch(address, &key);
+        self.vouches.insert((*address, key), value);
+        self.journal.push(Change::Vouch(*address, key, old));
+    }
+
     // What the transaction has seen and done.
 
     /// Marks the address as accessed, and returns whether it was before.
@@ -717,6 +736,13 @@ impl State {
     pub fn set_next_delegation(&mut self, address: &Address, target: &Address) {
         let old = self.delegations.insert(*address, *target);
         self.journal.push(Change::Delegation(*address, old));
+    }
+
+    /// The same, but the account delegates to nothing new after all.
+    pub fn take_next_delegation(&mut self, address: &Address) -> Option<Address> {
+        let old = self.delegations.remove(address);
+        self.journal.push(Change::Delegation(*address, old));
+        old
     }
 
     /// Sets the code of the accounts that have asked for it.
@@ -847,6 +873,9 @@ impl State {
             Change::Transient(address, key, old) => {
                 self.transient.insert((address, key), old);
             }
+            Change::Vouch(address, key, old) => {
+                self.vouches.insert((address, key), old);
+            }
             Change::WarmAddress(address) => {
                 self.warm_addresses.remove(&address);
             }
@@ -949,6 +978,7 @@ impl State {
         self.created.clear();
         self.destroyed.clear();
         self.delegations.clear();
+        self.vouches.clear();
         self.approval = Approval::default();
         self.pool = 0;
         self.state_gas.clear();

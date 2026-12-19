@@ -1,8 +1,8 @@
 // Signed transactions, as they are in a block.
 
 use curves::{is_low_s, recover};
-use evm::{Address, CLAIM_SIZE, FrameTransaction, Hash, PROOF, TransactionFrame};
-use hashes::keccak256;
+use evm::{Address, Fork, FrameTransaction, Hash, PROOF, TransactionFrame, claim_size};
+use hashes::{keccak256, shake256};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
@@ -81,27 +81,34 @@ fn signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
     Some(address)
 }
 
-/// The hash that names a transaction, from its encoding. For type 6 it has a hash
-/// in the place of each proof.
-pub fn transaction_hash(raw: &[u8]) -> Hash {
+/// The hash that names a transaction, from its encoding. For type 6 it is the one
+/// that its proofs are about, on hegota-devnet-0 together with hashes of them.
+pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     if raw.is_empty() || raw[0] != 6 {
         return keccak256(raw);
     }
-    let frames = match Transaction::decode(raw) {
+    let frames = match Transaction::decode(raw, fork) {
         Ok(Transaction {
             frames: Some(frames),
             ..
         }) => frames,
         _ => return keccak256(raw),
     };
+    let mut signed = [0u8; 32];
+    signed.copy_from_slice(&frames.signature_hash[..32]);
+    if fork >= Fork::Bogota1 {
+        return signed;
+    }
     let mut proofs = Vec::new();
     for frame in &frames.frames {
-        if frame.mode == PROOF && frame.data.len() >= CLAIM_SIZE {
-            proofs.extend_from_slice(&keccak256(&frame.data[CLAIM_SIZE..]));
+        if frame.mode == PROOF {
+            if let Some(size) = claim_size(fork, &frame.data) {
+                proofs.extend_from_slice(&keccak256(&frame.data[size..]));
+            }
         }
     }
     let mut fields = Vec::new();
-    put_bytes(&mut fields, &frames.signature_hash);
+    put_bytes(&mut fields, &signed);
     put_bytes(&mut fields, &keccak256(&proofs));
     let mut message = vec![6];
     put_list(&mut message, &fields);
@@ -110,14 +117,14 @@ pub fn transaction_hash(raw: &[u8]) -> Hash {
 
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
-    pub fn decode(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+    pub fn decode(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
         if bytes.is_empty() {
             return Err(TransactionError::Type);
         }
         match bytes[0] {
             0xc0..=0xff => decode_legacy(bytes),
             1..=4 => decode_typed(bytes[0], &bytes[1..]),
-            6 => decode_frames(&bytes[1..]),
+            6 => decode_frames(&bytes[1..], fork),
             _ => Err(TransactionError::Type),
         }
     }
@@ -275,7 +282,7 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
 }
 
 /// Reads a transaction of EIP-8141, whose proofs aren't checked here.
-fn decode_frames(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+fn decode_frames(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let chain_id = reader.u64()?;
     if !reader.list()?.is_empty() {
@@ -304,10 +311,10 @@ fn decode_frames(bytes: &[u8]) -> Result<Transaction, TransactionError> {
         nonce,
         max_fee,
         max_priority_fee,
-        signature_hash: [0; 32],
+        signature_hash: [0; 40],
         frames,
     };
-    transaction.signature_hash = signature_hash(chain_id, &transaction, &blob_hashes);
+    transaction.signature_hash = signature_hash(fork, chain_id, &transaction, &blob_hashes);
     Ok(Transaction {
         kind: 6,
         chain_id: Some(chain_id),
@@ -378,16 +385,19 @@ pub fn frame_size(frame: &TransactionFrame) -> usize {
 }
 
 /// The hash that the proofs are about. It has only the length of each proof.
-fn signature_hash(chain_id: u64, transaction: &FrameTransaction, blob_hashes: &[Hash]) -> Hash {
+fn signature_hash(
+    fork: Fork,
+    chain_id: u64,
+    transaction: &FrameTransaction,
+    blob_hashes: &[Hash],
+) -> [u8; 40] {
     let mut frames = Vec::new();
     for frame in &transaction.frames {
         let mut fields = Vec::new();
         put_frame_start(&mut fields, frame);
         if frame.mode == PROOF {
-            let mut start = frame.data.len();
-            if start > CLAIM_SIZE {
-                start = CLAIM_SIZE;
-            }
+            // Without a valid claim, the transaction isn't valid either.
+            let start = claim_size(fork, &frame.data).unwrap_or(frame.data.len());
             let mut parts = Vec::new();
             put_bytes(&mut parts, &frame.data[..start]);
             put_u64(&mut parts, (frame.data.len() - start) as u64);
@@ -414,5 +424,11 @@ fn signature_hash(chain_id: u64, transaction: &FrameTransaction, blob_hashes: &[
     put_list(&mut fields, &hashes);
     let mut message = vec![6];
     put_list(&mut message, &fields);
-    keccak256(&message)
+    let mut out = [0u8; 40];
+    if fork >= Fork::Bogota1 {
+        out.copy_from_slice(&shake256(&message, 40));
+    } else {
+        out[..32].copy_from_slice(&keccak256(&message));
+    }
+    out
 }

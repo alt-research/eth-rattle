@@ -23,7 +23,7 @@ const FORKS: [(&str, &str, Rules); 8] = [
     ("bpo1Time", "bpo1", Rules::BPO1),
     ("bpo2Time", "bpo2", Rules::BPO2),
     ("amsterdamTime", "amsterdam", Rules::AMSTERDAM),
-    ("bogotaTime", "bogota", Rules::BOGOTA),
+    ("bogotaTime", "bogota", Rules::BOGOTA1),
 ];
 /// Forks that aren't supported, so that the chain ends where one starts.
 const LATER_FORKS: [&str; 3] = ["bpo3Time", "bpo4Time", "bpo5Time"];
@@ -156,8 +156,14 @@ fn state(accounts: &Json) -> Result<State, String> {
 
 /// Reads a parsed genesis file.
 pub fn read(file: &Json) -> Result<(Config, Head), String> {
-    let config = config(file.get("config").ok_or("no config")?)?;
+    let mut config = config(file.get("config").ok_or("no config")?)?;
     let mut state = state(file.get("alloc").ok_or("no alloc")?)?;
+    let bogota = Rules::bogota_in(&mut state).fork;
+    for (_, rules) in &mut config.forks {
+        if rules.fork == Fork::Bogota1 {
+            rules.fork = bogota;
+        }
+    }
     let timestamp = small(file, "timestamp", 0)?;
     let rules = config.rules_at(timestamp).ok_or("no fork at the start")?;
     let coinbase = number(file, "coinbase", u256::ZERO)?.to_address();

@@ -15,8 +15,8 @@ mod state;
 pub use calls::{Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
-    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, CLAIM_SIZE, FrameError, FrameReceipt,
-    FrameTransaction, PROOF, SENDER, TransactionFrame, VERIFY, run_frames,
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
+    PROOF, SENDER, TransactionFrame, VERIFY, claim_size, is_signature_verifier, run_frames,
 };
 pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,

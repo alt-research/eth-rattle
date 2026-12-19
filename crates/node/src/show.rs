@@ -195,9 +195,9 @@ pub fn block(known: &Known, body: &Body, size: usize, with_transactions: bool) -
     while index < body.transactions.len() {
         let raw = &body.transactions[index];
         transactions.push(if with_transactions {
-            transaction(raw, Some((known, index))).unwrap_or(Json::Null)
+            transaction(raw, known.fork, Some((known, index))).unwrap_or(Json::Null)
         } else {
-            data(&transaction_hash(raw))
+            data(&transaction_hash(raw, known.fork))
         });
         index += 1;
     }
@@ -301,14 +301,14 @@ fn gas_price(transaction: &Transaction, base_fee: &U256) -> Option<U256> {
 }
 
 /// The same for an encoded transaction.
-pub fn price_of(raw: &[u8], base_fee: &U256) -> Option<U256> {
-    gas_price(&Transaction::decode(raw).ok()?, base_fee)
+pub fn price_of(raw: &[u8], fork: Fork, base_fee: &U256) -> Option<U256> {
+    gas_price(&Transaction::decode(raw, fork).ok()?, base_fee)
 }
 
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
-pub fn transaction(raw: &[u8], place: Option<(&Known, usize)>) -> Option<Json> {
-    let transaction = Transaction::decode(raw).ok()?;
+pub fn transaction(raw: &[u8], fork: Fork, place: Option<(&Known, usize)>) -> Option<Json> {
+    let transaction = Transaction::decode(raw, fork).ok()?;
     let mut out = match place {
         Some((known, index)) => vec![
             ("blockHash", data(&known.header.hash)),
@@ -324,7 +324,7 @@ pub fn transaction(raw: &[u8], place: Option<(&Known, usize)>) -> Option<Json> {
         ],
     };
     out.extend(vec![
-        ("hash", data(&transaction_hash(raw))),
+        ("hash", data(&transaction_hash(raw, fork))),
         ("type", small(transaction.kind)),
         ("from", data(&transaction.sender)),
         ("to", target(&transaction)),
@@ -415,7 +415,7 @@ pub fn receipt(
     gas_before: u64,
     rules: &Rules,
 ) -> Option<Json> {
-    let transaction = Transaction::decode(raw).ok()?;
+    let transaction = Transaction::decode(raw, place.block.fork).ok()?;
     let header = &place.block.header;
     let mut logs = Vec::with_capacity(receipt.logs.len());
     for (index, item) in receipt.logs.iter().enumerate() {

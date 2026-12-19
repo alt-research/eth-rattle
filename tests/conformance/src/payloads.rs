@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Error, Head, Header, NO_OMMERS, execute_block};
+use chain::{Config, Error, Head, Header, NO_OMMERS, Rules, execute_block};
 use engine::read_payload;
 use evm::Hash;
 use hashes::keccak256;
@@ -139,7 +139,7 @@ fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run(contents: &Json, report: &mut Report) {
+pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
     for (name, test) in contents.members() {
         let network = match (test.get("network"), test.get("engineNewPayloads")) {
             (Some(Json::Text(network)), Some(_)) => network,
@@ -148,7 +148,7 @@ pub fn run(contents: &Json, report: &mut Report) {
                 continue;
             }
         };
-        match config(test, network) {
+        match config(test, network, bogota) {
             Some(config) => report.check(name, run_one(test, config)),
             None => report.skip(&format!("network {network}")),
         }

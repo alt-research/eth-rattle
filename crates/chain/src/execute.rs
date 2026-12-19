@@ -150,7 +150,7 @@ fn check_fields(
         return Err(TransactionError::Type);
     }
     if transaction.kind == 6 {
-        let limits = check_frames(transaction)?;
+        let limits = check_frames(rules.fork, transaction)?;
         return Ok((limits.intrinsic, limits.floor));
     }
     let (intrinsic, floor) = intrinsic_gas(rules.fork, transaction);

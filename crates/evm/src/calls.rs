@@ -238,19 +238,8 @@ impl<'a> Evm<'a> {
         }
     }
 
-    /// Moves ether, and since Amsterdam logs that.
     fn transfer(&mut self, from: &Address, to: &Address, value: &U256) -> bool {
-        if !self.state.transfer(from, to, value) {
-            return false;
-        }
-        if self.is_amsterdam() && !value.is_zero() && from != to {
-            self.state.add_log(Log {
-                address: SYSTEM_ADDRESS,
-                topics: vec![TRANSFER, to_word(from), to_word(to)],
-                data: value.to_be_bytes().to_vec(),
-            });
-        }
-        true
+        transfer(self.state, self.fork, from, to, value)
     }
 
     fn start_call(&mut self, call: Call) -> Started {
@@ -379,10 +368,20 @@ impl<'a> Evm<'a> {
     }
 
     /// Stores the code of a new contract.
-    fn deposit(&mut self, frame: &mut Frame, code: Vec<u8>) -> Result<(), Halt> {
+    fn deposit(&mut self, frame: &mut Frame, returned: Vec<u8>) -> Result<(), Halt> {
         // EIP-3541 reserves this first byte.
-        if !code.is_empty() && code[0] == 0xef {
+        if !returned.is_empty() && returned[0] == 0xef {
             return Err(Halt);
+        }
+        let mut code = returned;
+        if self.state.next_delegation(&frame.address).is_some() {
+            // It has asked to delegate instead, by EIP-7851.
+            if !code.is_empty() {
+                return Err(Halt);
+            }
+            if let Some(target) = self.state.take_next_delegation(&frame.address) {
+                code = keyless_delegation_to(&target);
+            }
         }
         let size = code.len() as u64;
         if self.is_amsterdam() {
@@ -436,15 +435,23 @@ impl<'a> Evm<'a> {
         let code = self.state.code_of(&address);
         let bytes = &self.state.code(code).bytes;
         let is_open = bytes.is_empty() || (bytes.len() == 23 && bytes[..3] == [0xef, 0x01, 0x00]);
-        if !is_open {
-            let mut message = keccak256(b"EIP-8151 vouch").to_vec();
-            message.extend_from_slice(&crate::precompiles::padded(input, 0, 128));
-            let key = U256::from_be_slice(&keccak256(&message));
-            if self.state.transient(&address, &key).is_zero() {
-                return Ok((left, Vec::new()));
-            }
+        if !is_open && !self.is_vouched(&address, &crate::precompiles::padded(input, 0, 128)) {
+            return Ok((left, Vec::new()));
         }
         Ok((left, output))
+    }
+
+    /// Whether an account that can't be recovered vouches for a signature. That
+    /// has instructions of its own since EIP-8565.
+    fn is_vouched(&self, address: &Address, signature: &[u8]) -> bool {
+        if self.fork >= Fork::Bogota1 {
+            let key = U256::from_be_slice(&keccak256(signature));
+            return !self.state.vouch(address, &key).is_zero();
+        }
+        let mut message = keccak256(b"EIP-8151 vouch").to_vec();
+        message.extend_from_slice(signature);
+        let key = U256::from_be_slice(&keccak256(&message));
+        !self.state.transient(address, &key).is_zero()
     }
 
     /// Where the account's code points to, by EIP-7702.
@@ -703,6 +710,21 @@ impl<'a> Evm<'a> {
         // The arguments of the call have left room for it.
         frame.stack.push(result);
     }
+}
+
+/// Moves ether, and since Amsterdam logs that.
+pub fn transfer(state: &mut State, fork: Fork, from: &Address, to: &Address, value: &U256) -> bool {
+    if !state.transfer(from, to, value) {
+        return false;
+    }
+    if fork >= Fork::Amsterdam && !value.is_zero() && from != to {
+        state.add_log(Log {
+            address: SYSTEM_ADDRESS,
+            topics: vec![TRANSFER, to_word(from), to_word(to)],
+            data: value.to_be_bytes().to_vec(),
+        });
+    }
+    true
 }
 
 fn is_ecrecover(address: &Address) -> bool {

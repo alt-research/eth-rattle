@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
-use chain::{Config, transaction_hash};
+use chain::{Config, Rules, transaction_hash};
 use evm::Hash;
 use json::Json;
 use node::{Node, respond};
@@ -299,7 +299,9 @@ impl Run {
     /// client knows the transaction at all.
     fn place_of(&mut self, step: &Json) -> Result<(Json, bool), String> {
         let raw = self.transaction(member(step, "tx")?)?;
-        let hash = transaction_hash(&raw.bytes().ok_or("a bad transaction")?);
+        let head = self.node.head_header().hash;
+        let fork = self.node.block(&head).ok_or("no head")?.fork;
+        let hash = transaction_hash(&raw.bytes().ok_or("a bad transaction")?, fork);
         let name = vec![text(&format!("0x{}", to_hex(&hash)))];
         let receipt = self.result("eth_getTransactionReceipt", name.clone())?;
         let found = self.result("eth_getTransactionByHash", name.clone())?;
@@ -471,7 +473,7 @@ fn run_one(test: &Json, mut config: Config, folder: &str) -> Result<(), String> 
     run.steps(member(test, "steps")?.items())
 }
 
-pub fn run(contents: &Json, report: &mut Report) {
+pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
     let folder: PathBuf =
         std::env::temp_dir().join(format!("eth-rattle-reorg-{}", std::process::id()));
     let place = folder.display().to_string();
@@ -487,7 +489,7 @@ pub fn run(contents: &Json, report: &mut Report) {
             report.skip("it needs a network of clients");
             continue;
         }
-        let config = match config(test, network) {
+        let config = match config(test, network, bogota) {
             Some(config) => config,
             None => {
                 report.skip(&format!("network {network}"));

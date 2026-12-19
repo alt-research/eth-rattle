@@ -6,8 +6,9 @@ use u256::U256;
 use crate::calls::{Call, Create, Evm};
 use crate::env::Fork;
 use crate::frame::{Frame, Region, copy_padded, cost_of_words};
+use crate::gas::Meter;
 use crate::state::Log;
-use crate::{Halt, gas};
+use crate::{Address, Halt, gas};
 
 /// What a frame leaves to its caller.
 #[derive(Debug)]
@@ -76,6 +77,10 @@ impl<'a> Evm<'a> {
                 if op == 0xa7 && self.fork >= Fork::Bogota {
                     self.set_self_delegate(frame)?;
                     return Ok(Flow::Leave(Action::Return(Vec::new())));
+                }
+                if op == 0xa5 && self.fork >= Fork::Bogota1 {
+                    self.vouch(frame)?;
+                    return Ok(Flow::Next);
                 }
                 self.log(frame, op as usize - 0xa0)?;
             }
@@ -412,13 +417,29 @@ impl<'a> Evm<'a> {
         Ok(())
     }
 
+    /// VOUCH, from EIP-8565: the account lets ecRecover return its address for
+    /// one signature, until the transaction ends.
+    fn vouch(&mut self, frame: &mut Frame) -> Result<(), Halt> {
+        let key = frame.pop()?;
+        let value = frame.pop()?;
+        frame.charge(gas::WARM_ACCESS)?;
+        if frame.is_static {
+            return Err(Halt);
+        }
+        self.state.set_vouch(&frame.address, key, value);
+        Ok(())
+    }
+
     /// SSTORE, with the prices and refunds of EIP-2200, 2929 and 3529.
     fn store(&mut self, frame: &mut Frame, key: U256, value: U256) -> Result<(), Halt> {
-        if frame.is_static || frame.gas.left <= gas::CALL_STIPEND {
+        if frame.is_static {
             return Err(Halt);
         }
         if self.fork >= Fork::Amsterdam {
-            return self.store_since_amsterdam(frame, key, value);
+            return self.store_since_amsterdam(&frame.address, &mut frame.gas, key, value);
+        }
+        if frame.gas.left <= gas::CALL_STIPEND {
+            return Err(Halt);
         }
         let address = frame.address;
         let mut cost = 0;
@@ -456,20 +477,23 @@ impl<'a> Evm<'a> {
 
     /// The same with the prices of EIP-8037 and 8038, where a new slot costs
     /// state gas.
-    fn store_since_amsterdam(
+    pub fn store_since_amsterdam(
         &mut self,
-        frame: &mut Frame,
+        address: &Address,
+        meter: &mut Meter,
         key: U256,
         value: U256,
     ) -> Result<(), Halt> {
-        let address = frame.address;
-        let mut cost = if self.state.warm_slot(&address, &key) {
+        if meter.left <= gas::CALL_STIPEND {
+            return Err(Halt);
+        }
+        let mut cost = if self.state.warm_slot(address, &key) {
             gas::WARM_ACCESS
         } else {
             gas::COLD_SLOT
         };
-        let original = self.state.original_slot(&address, &key);
-        let current = self.state.slot(&address, &key);
+        let original = self.state.original_slot(address, &key);
+        let current = self.state.slot(address, &key);
         let mut is_new = false;
         if original == current && current != value {
             cost += gas::SLOT_WRITE;
@@ -488,34 +512,34 @@ impl<'a> Evm<'a> {
             if original == value {
                 self.state.add_refund(gas::SLOT_WRITE as i64);
                 if original.is_zero() {
-                    self.refund_slot(frame, &key);
+                    self.refund_slot(address, meter, &key);
                 }
             }
         }
-        frame.charge(cost)?;
+        meter.charge(cost)?;
         if is_new {
-            self.charge_state(&mut frame.gas, gas::NEW_SLOT_STATE)?;
+            self.charge_state(meter, gas::NEW_SLOT_STATE)?;
             if let Some(run) = &self.frames {
                 let payer = Some(run.current);
-                self.state.set_slot_payer(&address, &key, payer);
+                self.state.set_slot_payer(address, &key, payer);
             }
         }
-        self.state.set_slot(&address, key, value);
+        self.state.set_slot(address, key, value);
         Ok(())
     }
 
     /// Gives back what was paid for a slot that is zero again, if need be to an
     /// earlier frame of the transaction.
-    fn refund_slot(&mut self, frame: &mut Frame, key: &U256) {
+    fn refund_slot(&mut self, address: &Address, meter: &mut Meter, key: &U256) {
         let current = match &self.frames {
             Some(run) => run.current,
-            None => return frame.gas.refund_state(gas::NEW_SLOT_STATE),
+            None => return meter.refund_state(gas::NEW_SLOT_STATE),
         };
-        let payer = match self.state.slot_payer(&frame.address, key) {
+        let payer = match self.state.slot_payer(address, key) {
             Some(payer) => payer,
             None => return,
         };
-        self.state.set_slot_payer(&frame.address, key, None);
+        self.state.set_slot_payer(address, key, None);
         if payer == current {
             self.state.set_pool(self.state.pool() + gas::NEW_SLOT_STATE);
         } else {
@@ -631,6 +655,10 @@ impl<'a> Evm<'a> {
                 } else {
                     Action::Revert(output)
                 }))
+            }
+            // EIP-8141 doesn't let frames destroy anything.
+            0xff if self.frames.is_some() && self.fork >= Fork::Bogota1 => {
+                Ok(Flow::Leave(Action::Revert(Vec::new())))
             }
             0xff => {
                 self.self_destruct(frame)?;

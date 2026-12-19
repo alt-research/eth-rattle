@@ -91,7 +91,11 @@ pub fn run_precompile(
 ) -> Result<(u64, Vec<u8>), Halt> {
     let size = input.len() as u64;
     match number_of(address) {
-        Some(0x01) => Ok((pay(gas, 3000)?, recover_address(input))),
+        Some(0x01) => {
+            // EIP-8151 takes off what a first look at the account adds.
+            let cost = if fork >= Fork::Bogota1 { 2800 } else { 3000 };
+            Ok((pay(gas, cost)?, recover_address(input)))
+        }
         Some(0x02) => {
             let rest = pay(gas, 60 + 12 * gas::words(size))?;
             Ok((rest, sha256(input).to_vec()))

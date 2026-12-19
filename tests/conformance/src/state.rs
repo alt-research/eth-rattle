@@ -173,7 +173,7 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
     let block = block(test.get("env").ok_or("no env")?, rules)?;
     let fields = test.get("transaction").ok_or("no transaction")?;
     let decoded = if entry.get("txbytes").is_some() {
-        Transaction::decode(&bytes(entry, "txbytes")?)
+        Transaction::decode(&bytes(entry, "txbytes")?, rules.fork)
     } else {
         Ok(assemble(fields, entry)?)
     };
@@ -204,7 +204,7 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run(contents: &Json, report: &mut Report) {
+pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
     for (name, test) in contents.members() {
         let post = match test.get("post") {
             Some(post) => post,
@@ -214,7 +214,7 @@ pub fn run(contents: &Json, report: &mut Report) {
             }
         };
         for (fork, entries) in post.members() {
-            let rules = match rules(fork) {
+            let rules = match rules(fork, bogota) {
                 Some(rules) if rules.fork >= Fork::Paris => rules,
                 _ => {
                     report.skip(&format!("fork {fork}"));

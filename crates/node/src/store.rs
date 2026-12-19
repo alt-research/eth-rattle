@@ -11,7 +11,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use chain::{decode_block, transaction_hash};
-use evm::Hash;
+use evm::{Fork, Hash};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 /// Where a block is in the file.
@@ -37,8 +37,9 @@ impl Place {
 pub struct Record {
     pub header: Vec<u8>,
     pub place: Place,
-    /// Of its transactions, one hash after another.
-    pub hashes: Vec<u8>,
+    /// Of its transactions, one hash after another. Nothing if the client that
+    /// wrote this kept no receipts.
+    pub hashes: Option<Vec<u8>>,
 }
 
 /// A block as the file has it.
@@ -49,11 +50,11 @@ pub struct Stored {
 }
 
 /// The hashes of a block's transactions, one after another.
-fn hashes_of(block: &[u8]) -> Vec<u8> {
+pub fn hashes_of(block: &[u8], fork: Fork) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(body) = decode_block(block) {
         for raw in &body.transactions {
-            out.extend_from_slice(&transaction_hash(raw));
+            out.extend_from_slice(&transaction_hash(raw, fork));
         }
     }
     out
@@ -93,10 +94,10 @@ fn record(reader: &mut Reader) -> Result<Record, RlpError> {
         access_list_size: fields.u64()? as usize,
         receipts_size: None,
     };
-    let mut hashes = Vec::new();
+    let mut hashes = None;
     if !fields.is_empty() {
         place.receipts_size = Some(fields.u64()? as usize);
-        hashes = fields.bytes()?.to_vec();
+        hashes = Some(fields.bytes()?.to_vec());
     }
     fields.finish()?;
     Ok(Record {
@@ -164,11 +165,6 @@ impl Store {
             end,
         };
         store.cut(good as u64).map_err(fail)?;
-        for record in &mut records {
-            if record.place.receipts_size.is_none() && record.place.block_size > 0 {
-                record.hashes = hashes_of(&store.read(&record.place)?.block);
-            }
-        }
         Ok((store, records))
     }
 
@@ -183,11 +179,12 @@ impl Store {
     pub fn add(
         &mut self,
         header: &[u8],
+        fork: Fork,
         block: &[u8],
         access_list: &[u8],
         receipts: &[Vec<u8>],
     ) -> Result<(Place, Vec<u8>), String> {
-        let hashes = hashes_of(block);
+        let hashes = hashes_of(block, fork);
         let mut encoded = Vec::new();
         for receipt in receipts {
             put_bytes(&mut encoded, receipt);

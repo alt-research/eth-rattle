@@ -1,7 +1,9 @@
 // When each fork starts, and what it sets for blobs.
 
-use evm::{Address, Fork};
+use evm::{Address, EMPTY_CODE, Fork, State};
 use u256::U256;
+
+use crate::block::{VALIDATOR_KEYS, VALIDATOR_KEYS_0};
 
 /// The gas of one blob.
 pub const BLOB_GAS: u64 = 1 << 17;
@@ -68,6 +70,22 @@ impl Rules {
         fork: Fork::Bogota,
         ..Rules::BPO2
     };
+    pub const BOGOTA1: Rules = Rules {
+        fork: Fork::Bogota1,
+        ..Rules::BPO2
+    };
+
+    /// The version of Bogota in a network with this first state. It shows in the
+    /// contract for the keys of validators.
+    pub fn bogota_in(state: &mut State) -> Rules {
+        if state.code_of(&VALIDATOR_KEYS_0) != EMPTY_CODE
+            && state.code_of(&VALIDATOR_KEYS) == EMPTY_CODE
+        {
+            Rules::BOGOTA
+        } else {
+            Rules::BOGOTA1
+        }
+    }
 
     /// The price of one unit of blob gas.
     pub fn blob_base_fee(&self, excess_blob_gas: u64) -> U256 {

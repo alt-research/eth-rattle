@@ -144,7 +144,11 @@ fn check_requests(requests: &[Vec<u8>]) -> Result<(), PayloadError> {
 
 /// Checks the hashes of all blobs. A transaction that can't be read is left to
 /// the block's execution, which says what is wrong with it.
-fn check_blobs(transactions: &[Vec<u8>], expected: &[Json]) -> Result<(), PayloadError> {
+fn check_blobs(
+    fork: Fork,
+    transactions: &[Vec<u8>],
+    expected: &[Json],
+) -> Result<(), PayloadError> {
     let mut wanted = Vec::new();
     for item in expected {
         wanted.push(to_hash(item, "expectedBlobVersionedHashes")?);
@@ -154,7 +158,7 @@ fn check_blobs(transactions: &[Vec<u8>], expected: &[Json]) -> Result<(), Payloa
         if bytes.is_empty() || (bytes[0] != 3 && bytes[0] != 6) {
             continue;
         }
-        match Transaction::decode(bytes) {
+        match Transaction::decode(bytes, fork) {
             Ok(transaction) => found.extend_from_slice(&transaction.blob_hashes),
             Err(_) => return Ok(()),
         }
@@ -172,7 +176,7 @@ fn is_for(version: u64, fork: Fork) -> bool {
         Fork::Shanghai => version == 2,
         Fork::Cancun => version == 3,
         Fork::Prague | Fork::Osaka => version == 4,
-        Fork::Amsterdam | Fork::Bogota => version == 5,
+        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 5,
     }
 }
 
@@ -272,7 +276,7 @@ pub fn read_payload(
     }
     if version >= 3 {
         let expected = list(Some(&parameters[1]), "expectedBlobVersionedHashes")?;
-        check_blobs(&transactions, expected)?;
+        check_blobs(fork, &transactions, expected)?;
     }
     let mut withdrawals = None;
     if has_withdrawals {
@@ -310,7 +314,7 @@ fn can_ask_for(version: u64, fork: Fork) -> bool {
         Fork::Paris => version == 1 || version == 2,
         Fork::Shanghai => version == 2,
         Fork::Cancun | Fork::Prague | Fork::Osaka => version == 3,
-        Fork::Amsterdam | Fork::Bogota => version == 4,
+        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 4,
     }
 }
 
@@ -385,6 +389,6 @@ pub fn gives(version: u64, fork: Fork) -> bool {
         Fork::Cancun => version == 3,
         Fork::Prague => version == 4,
         Fork::Osaka => version == 5,
-        Fork::Amsterdam | Fork::Bogota => version == 6,
+        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 6,
     }
 }

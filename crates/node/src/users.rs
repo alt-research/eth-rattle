@@ -227,7 +227,7 @@ fn show_transaction(node: &mut Node, block: &Hash, index: usize) -> Answer {
     };
     match (body.transactions.get(index), node.block(block)) {
         (Some(raw), Some(known)) => {
-            Ok(show::transaction(raw, Some((known, index))).unwrap_or(Json::Null))
+            Ok(show::transaction(raw, known.fork, Some((known, index))).unwrap_or(Json::Null))
         }
         _ => Ok(Json::Null),
     }
@@ -262,7 +262,7 @@ fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Js
         if only.is_none() || only == Some(index) {
             let place = LogPlace {
                 block: known,
-                transaction: transaction_hash(raw),
+                transaction: transaction_hash(raw, known.fork),
                 index,
                 before: logs,
             };
@@ -464,7 +464,7 @@ fn add_logs(
         if receipt.logs.iter().any(|log| filter.fits(log)) {
             let place = LogPlace {
                 block: known,
-                transaction: transaction_hash(raw),
+                transaction: transaction_hash(raw, known.fork),
                 index,
                 before,
             };
@@ -711,14 +711,14 @@ fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
         Some(found) => found,
         None => return Ok(Vec::new()),
     };
-    let base_fee = match node.block(hash) {
-        Some(known) => known.header.base_fee,
+    let (fork, base_fee) = match node.block(hash) {
+        Some(known) => (known.fork, known.header.base_fee),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(receipts.len());
     let mut before = 0;
     for (raw, receipt) in body.transactions.iter().zip(&receipts) {
-        if let Some(price) = show::price_of(raw, &base_fee) {
+        if let Some(price) = show::price_of(raw, fork, &base_fee) {
             let tip = price.checked_sub(&base_fee).unwrap_or(u256::ZERO);
             out.push((tip, receipt.cumulative_gas - before));
         }
@@ -981,8 +981,9 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             if let Some((block, index)) = node.find_transaction(&hash) {
                 return show_transaction(node, &block, index);
             }
+            let fork = rules(node, node.head_header())?.fork;
             Ok(match node.waiting_transaction(&hash) {
-                Some(raw) => show::transaction(raw, None).unwrap_or(Json::Null),
+                Some(raw) => show::transaction(raw, fork, None).unwrap_or(Json::Null),
                 None => Json::Null,
             })
         }

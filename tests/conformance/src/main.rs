@@ -1,10 +1,12 @@
 // Runs official test vectors and prints what fails.
 //
-//     conformance KIND PATH...
+//     conformance KIND [--hegota-devnet-0] PATH...
 //
 // KIND is `state`, `blockchain`, `engine`, `reorg` or `transaction`, for the tests
 // that Ethereum's clients share, or `opcodes` or `precompiles`, for the files in
-// geth's core/vm/testdata. A path can be a file or a folder.
+// geth's core/vm/testdata. A path can be a file or a folder. Tests for Bogota
+// are run with the rules of the test network hegota-devnet-1, or with those of
+// the one before it.
 
 mod blockchain;
 mod fixture;
@@ -19,6 +21,7 @@ mod transaction;
 
 use std::path::{Path, PathBuf};
 
+use chain::Rules;
 use json::{Json, parse};
 
 use crate::report::Report;
@@ -55,13 +58,19 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() < 3 {
         eprintln!(
-            "usage: conformance KIND PATH...\n\
+            "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
              KIND: state, blockchain, engine, reorg, transaction, opcodes or precompiles"
         );
         std::process::exit(2);
     }
+    let mut bogota = Rules::BOGOTA1;
+    let mut paths = &arguments[2..];
+    if paths[0] == "--hegota-devnet-0" {
+        bogota = Rules::BOGOTA;
+        paths = &paths[1..];
+    }
     let mut files = Vec::new();
-    for path in &arguments[2..] {
+    for path in paths {
         find(Path::new(path), &mut files);
     }
     let mut report = Report::new();
@@ -75,11 +84,11 @@ fn main() {
             }
         };
         match arguments[1].as_str() {
-            "state" => state::run(&contents, &mut report),
-            "blockchain" => blockchain::run(&contents, &mut report),
-            "engine" => payloads::run(&contents, &mut report),
-            "reorg" => reorg::run(&contents, &mut report),
-            "transaction" => transaction::run(&contents, &mut report),
+            "state" => state::run(&contents, bogota, &mut report),
+            "blockchain" => blockchain::run(&contents, bogota, &mut report),
+            "engine" => payloads::run(&contents, bogota, &mut report),
+            "reorg" => reorg::run(&contents, bogota, &mut report),
+            "transaction" => transaction::run(&contents, bogota, &mut report),
             "opcodes" => opcodes::run(file, &contents, &mut report),
             "precompiles" => precompiles::run(file, &contents, &mut report),
             _ => {
