@@ -709,6 +709,74 @@ fn changes_keys() {
     assert_eq!(code(&mut state, &me), keyless_delegation(&WALLET));
 }
 
+/// An account that doesn't exist yet can delegate, if someone else pays.
+#[test]
+fn starts_accounts_that_others_pay_for() {
+    // Agrees to pay, and to nothing else.
+    let mut state = accounts(&[(TWO, hex("60015f5faa")), (ONE, hex("5f5ffd"))]);
+    state.set_balance(&signer(), U256::from_u64(0));
+    state.finish_transaction(Rules::BOGOTA1.fork);
+    state.commit().unwrap();
+    let execution = frame(VERIFY, 2, &[], &[]);
+    let payment = frame(VERIFY, 1, &TWO, &[]);
+    let new_account = 120 * 1530;
+
+    // The one who comes first pays for the new account.
+    let frames = [execution.clone(), set_delegate(&THREE), payment.clone()];
+    let mut before = state.clone();
+    let done = run(&mut before, &encode_signed(0, &frames));
+    assert_eq!((done[2].status, done[2].gas), (SUCCESS, 9100));
+    assert_eq!(done[2].state_gas, new_account + DELEGATION_STATE);
+    assert_eq!(done[3].state_gas, 0);
+    assert_eq!(code(&mut before, &signer()), keyless_delegation(&THREE));
+    assert_eq!(before.nonce(&signer()), 1);
+
+    let frames = [execution.clone(), payment.clone(), set_delegate(&THREE)];
+    let mut after = state.clone();
+    let done = run(&mut after, &encode_signed(0, &frames));
+    assert_eq!(done[2].state_gas, new_account);
+    assert_eq!(done[3].state_gas, DELEGATION_STATE);
+
+    // One gas less, of either kind, is too little.
+    for (gas, state_gas) in [(9099, new_account), (9100, new_account - 1)] {
+        let mut change = set_delegate(&THREE);
+        change.gas = gas;
+        change.state_gas = state_gas + DELEGATION_STATE;
+        let frames = [execution.clone(), change, payment.clone()];
+        let mut other = state.clone();
+        let done = run(&mut other, &encode_signed(0, &frames));
+        assert_eq!((done[2].status, done[2].gas), (FAILURE, gas));
+        assert_eq!(code(&mut other, &signer()), Vec::<u8>::new());
+    }
+
+    // It is undone with its batch, and then the payer's frame pays after all.
+    let mut change = set_delegate(&THREE);
+    change.flags = BATCH;
+    let frames = [execution, change, call(&ONE, &[]), payment];
+    let done = run(&mut state, &encode_signed(0, &frames));
+    assert_eq!((done[2].status, done[2].state_gas), (SUCCESS, 0));
+    assert_eq!(done[3].status, FAILURE);
+    assert_eq!(done[4].state_gas, new_account);
+    assert_eq!(code(&mut state, &signer()), Vec::<u8>::new());
+}
+
+/// Ether for an account that doesn't exist pays for it. Without enough of it
+/// the frame fails, for the price of the access.
+#[test]
+fn pays_with_frames() {
+    let mut state = accounts(&[]);
+    let mut send = call(&ONE, &[]);
+    send.value = 5;
+    let mut much = send.clone();
+    much.value = 2_000_000_000_000_000_000;
+    let frames = [approve(), send.clone(), send, much];
+    let done = run(&mut state, &encode(&WALLET, 0, &frames));
+    assert_eq!((done[1].gas, done[1].state_gas), (3000, 120 * 1530));
+    assert_eq!((done[2].gas, done[2].state_gas), (100, 0));
+    assert_eq!((done[3].gas, done[3].status), (100, FAILURE));
+    assert_eq!((done[1].logs.len(), done[3].logs.len()), (1, 0));
+}
+
 /// A batch whose second frame fails skips the rest.
 #[test]
 fn skips_the_rest_of_a_batch() {
