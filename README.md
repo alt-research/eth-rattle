@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <br>
   <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Frontier_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Frontier to BPO2"></a>
-  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-357%2C951_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 357,951 passed"></a>
+  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-424%2C034_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 424,034 passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
   <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
@@ -252,13 +252,12 @@ cmp bazel-bin/bin/stateless/stateless bazel-bin/bin/stateless/stateless.verdict
 
 ## Tests
 
-All of these were run with the programs built with proofs, from before the rules of
-hegota-devnet-1 were added:
+All of these were run with programs built with proofs:
 
 | | Tests | Forks | Passed |
 |---|---|---|---|
-| ✅ | Official state tests[^EEST] | Paris to Bogota | 99,686 of 99,686 |
-| ✅ | Official blockchain tests | Paris to Bogota | 128,516 of 128,516 |
+| ✅ | Official state tests[^EEST] | Frontier to Bogota | 131,164 of 131,164 |
+| ✅ | Official blockchain tests | Frontier to Bogota | 162,770 of 162,770 |
 | ✅ | Official tests of the Engine API, mostly the blockchain tests again | Paris to Bogota | 128,675 of 128,675 |
 | ✅ | Official tests of how the client follows a chain that changes | Paris to Bogota | 502 of 502 |
 | ✅ | [600 blocks of mainnet](docs/mainnet-blocks.csv) in a row, from December 2026 | BPO2 | 600 of 600 |
@@ -268,8 +267,8 @@ hegota-devnet-1 were added:
 | ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,682 of 5,682 |
 
 The official tests are `fixtures_hegota-devnet.tar.gz` of release tests-hegota-devnet
-v0.1.0, without those for forks before the merge. All 186,450 tests of the last release for
-mainnet, v5.4.0, pass too.
+v0.1.0. With 923 for single transactions, they are 424,034. All 196,847 tests of the last
+release for mainnet, v5.4.0, pass too.
 
 ```sh
 C=bazel-bin/tests/conformance/conformance
