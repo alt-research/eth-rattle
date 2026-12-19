@@ -40,7 +40,10 @@ pub const DISTANCE: usize = 64;
 const MOST_DISTANCE: usize = 120;
 /// The accounts are split by the first digit of their hashes.
 const SHARES: usize = 16;
-const WORKERS: usize = 8;
+const WORKERS: usize = 16;
+/// How many requests one other node has at a time. It answers one after another, so the next
+/// ones are already there when it is done.
+const MOST_ASKED: usize = 4;
 /// How many bytes an answer may have, at first and at most.
 const FIRST_SIZE: usize = 32 << 10;
 const MOST_SIZE: usize = 512 << 10;
@@ -48,7 +51,9 @@ const MOST_SIZE: usize = 512 << 10;
 const TOO_LARGE: usize = 2 << 20;
 /// When an answer comes within so many milliseconds, the next can be larger.
 const FAST: u64 = 2_000;
-const STORAGES_AT_ONCE: usize = 128;
+/// An answer that is smaller than this doesn't show how fast a node is.
+const LEAST_SHOWN: usize = 32 << 10;
+const STORAGES_AT_ONCE: usize = 512;
 const CODES_AT_ONCE: usize = 64;
 const NODES_AT_ONCE: usize = 384;
 /// How many requests for nodes are under way at the end, when there are no ranges any more.
@@ -102,6 +107,16 @@ struct Spare {
     size: usize,
 }
 
+/// How well another node gives parts of states.
+struct Pace {
+    /// How many bytes its next answer may have.
+    size: usize,
+    /// How many requests it has.
+    asked: usize,
+    /// About how many microseconds it needs for a KiB. Zero if nobody knows.
+    cost: u64,
+}
+
 struct Task<'a> {
     network: &'a Network,
     shared: &'a Shared,
@@ -110,8 +125,7 @@ struct Task<'a> {
     spare: Mutex<Spare>,
     /// Nodes that didn't have the state, and when they said so.
     resting: Mutex<BTreeMap<PublicKey, Instant>>,
-    /// How many bytes the next answer may have.
-    size: AtomicUsize,
+    paces: Mutex<BTreeMap<PublicKey, Pace>>,
     /// When something right came last.
     last: Mutex<Instant>,
     is_over: AtomicBool,
@@ -193,7 +207,7 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
         shares: Mutex::new(shares),
         spare: Mutex::new(Spare::default()),
         resting: Mutex::new(BTreeMap::new()),
-        size: AtomicUsize::new(FIRST_SIZE),
+        paces: Mutex::new(BTreeMap::new()),
         last: Mutex::new(Instant::now()),
         is_over: AtomicBool::new(false),
         accounts: AtomicUsize::new(0),
@@ -352,48 +366,93 @@ impl<'a> Task<'a> {
 
     // Asking.
 
-    /// Another node that may have the state.
-    fn peer(&self) -> Option<Arc<Peer>> {
-        let mut resting = lock(&self.resting);
-        resting.retain(|_, since| since.elapsed().as_secs() < REST);
-        self.network
-            .peer_for_states(|key| !resting.contains_key(key))
+    /// The node that would probably answer first, and how many bytes the answer may have. The
+    /// next step has to be `ask`. If nobody can be asked now, this waits a little.
+    fn choose(&self) -> Option<(Arc<Peer>, u64)> {
+        let able = {
+            let mut resting = lock(&self.resting);
+            resting.retain(|_, since| since.elapsed().as_secs() < REST);
+            self.network
+                .peers_for_states(|key| !resting.contains_key(key))
+        };
+        let mut best: Option<(u64, Arc<Peer>)> = None;
+        let mut paces = lock(&self.paces);
+        for peer in able {
+            let (asked, cost) = paces
+                .get(&peer.key)
+                .map_or((0, 0), |pace| (pace.asked, pace.cost));
+            // A new one has to show first how fast it is.
+            if asked >= MOST_ASKED || (cost == 0 && asked > 0) {
+                continue;
+            }
+            let time = (asked as u64 + 1) * cost;
+            if best.as_ref().is_none_or(|(least, _)| time < *least) {
+                best = Some((time, peer));
+            }
+        }
+        if let Some((_, peer)) = best {
+            let pace = paces.entry(peer.key).or_insert(Pace {
+                size: FIRST_SIZE,
+                asked: 0,
+                cost: 0,
+            });
+            pace.asked += 1;
+            return Some((peer, pace.size as u64));
+        }
+        drop(paces);
+        pause(10);
+        None
     }
 
-    /// Asks one of the others.
-    fn ask(&self, kind: u64, payload: impl Fn(u64) -> Vec<u8>) -> Option<(Arc<Peer>, Vec<u8>)> {
-        let peer = match self.peer() {
-            Some(peer) => peer,
-            None => {
-                pause(100);
-                return None;
-            }
+    /// Asks the node that `choose` has given.
+    fn ask(
+        &self,
+        peer: &Arc<Peer>,
+        kind: u64,
+        payload: impl Fn(u64) -> Vec<u8>,
+    ) -> Option<Vec<u8>> {
+        // Those that came before this one take some of the time.
+        let ahead = match lock(&self.paces).get(&peer.key) {
+            Some(pace) => std::cmp::max(pace.asked, 1) as u64,
+            None => 1,
         };
         let start = Instant::now();
-        let size = self.size.load(Ordering::SeqCst);
-        match peer.ask(self.network, kind, payload) {
-            Some(answer) if answer.len() > TOO_LARGE => {
-                peer.blame();
-                None
-            }
-            Some(answer) => {
-                if (start.elapsed().as_millis() as u64) < FAST {
-                    let larger = std::cmp::min(2 * size, MOST_SIZE);
-                    self.size.store(larger, Ordering::SeqCst);
+        let answer = peer.ask(self.network, kind, payload);
+        let time = start.elapsed();
+        let mut paces = lock(&self.paces);
+        let pace = paces.get_mut(&peer.key)?;
+        pace.asked -= 1;
+        match answer {
+            Some(answer) if answer.len() <= TOO_LARGE => {
+                if answer.len() >= LEAST_SHOWN || pace.cost == 0 {
+                    let size = std::cmp::max(answer.len(), LEAST_SHOWN) as u64 >> 10;
+                    let cost = time.as_micros() as u64 / (ahead * size) + 1;
+                    pace.cost = if pace.cost == 0 {
+                        cost
+                    } else {
+                        (3 * pace.cost + cost) / 4
+                    };
                 }
-                Some((peer, answer))
+                if (time.as_millis() as u64) < FAST {
+                    pace.size = std::cmp::min(2 * pace.size, MOST_SIZE);
+                }
+                Some(answer)
             }
-            None => {
-                let smaller = std::cmp::max(size / 2, FIRST_SIZE);
-                self.size.store(smaller, Ordering::SeqCst);
+            _ => {
+                pace.size = std::cmp::max(pace.size / 2, FIRST_SIZE);
+                pace.cost = 2 * std::cmp::max(pace.cost, 1_000);
+                drop(paces);
                 peer.blame();
                 None
             }
         }
     }
 
-    fn most(&self) -> u64 {
-        self.size.load(Ordering::SeqCst) as u64
+    /// Asks one of the others.
+    fn ask_one(&self, kind: u64, payload: impl Fn(u64) -> Vec<u8>) -> Option<(Arc<Peer>, Vec<u8>)> {
+        let (peer, _) = self.choose()?;
+        let answer = self.ask(&peer, kind, payload)?;
+        Some((peer, answer))
     }
 
     /// Notes that an answer was right and had something.
@@ -500,13 +559,14 @@ impl<'a> Task<'a> {
     /// done again.
     fn get_accounts(&self, share: usize, start: &Hash, end: &Hash) -> Option<Option<Hash>> {
         let root = self.pivot().root;
+        let (peer, most) = self.choose()?;
         let request = AccountRequest {
             root,
             start: *start,
             end: *end,
-            most: self.most(),
+            most,
         };
-        let (peer, answer) = self.ask(snap::GET_ACCOUNTS, |id| request.encode(id))?;
+        let answer = self.ask(&peer, snap::GET_ACCOUNTS, |id| request.encode(id))?;
         let (entries, checked) = match read_accounts(&request, &answer) {
             Answer::Right(found) => found,
             Answer::Nothing => {
@@ -567,8 +627,11 @@ impl<'a> Task<'a> {
         left: &mut BTreeSet<Hash>,
     ) -> Option<Parts> {
         let mut found = Vec::new();
-        let most = self.most();
-        let asked = self.ask(snap::GET_CODES, |id| snap::ask_by_hash(id, hashes, most));
+        let asked = self.choose().and_then(|(peer, most)| {
+            let ask = |id| snap::ask_by_hash(id, hashes, most);
+            let answer = self.ask(&peer, snap::GET_CODES, ask)?;
+            Some((peer, answer))
+        });
         let (peer, answer) = match asked {
             Some(asked) => asked,
             None => return if self.is_over() { None } else { Some(found) },
@@ -676,14 +739,15 @@ impl<'a> Task<'a> {
         for (account, _) in accounts {
             hashes.push(*account);
         }
+        let (peer, most) = self.choose()?;
         let request = SlotRequest {
             root: *root,
             accounts: hashes,
             start: *start,
             end: [0xff; 32],
-            most: self.most(),
+            most,
         };
-        let (peer, answer) = self.ask(snap::GET_SLOTS, |id| request.encode(id))?;
+        let answer = self.ask(&peer, snap::GET_SLOTS, |id| request.encode(id))?;
         match read_slots(accounts, start, &answer) {
             Answer::Right((all, count)) => {
                 self.praise(&peer);
@@ -831,12 +895,13 @@ impl<'a> Task<'a> {
                 groups,
                 most: MOST_SIZE as u64,
             };
-            answers.extend(self.ask(snap::GET_NODES, |id| request.encode(id)));
+            answers.extend(self.ask_one(snap::GET_NODES, |id| request.encode(id)));
         }
         if !codes.is_empty() {
             codes.truncate(CODES_AT_ONCE);
             let most = MOST_SIZE as u64;
-            answers.extend(self.ask(snap::GET_CODES, |id| snap::ask_by_hash(id, &codes, most)));
+            let ask = |id| snap::ask_by_hash(id, &codes, most);
+            answers.extend(self.ask_one(snap::GET_CODES, ask));
         }
         answers
     }

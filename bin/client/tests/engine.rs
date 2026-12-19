@@ -663,13 +663,26 @@ fn finds_other_nodes() {
     }
 
     // A fourth has nobody to call until a user names one.
-    let fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
+    let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
     let wrong = fourth.user("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
     assert!(wrong.get("error").is_some());
     fourth.user("admin_addPeer", &format!("[\"{}\"]", enode(&first)));
     wait_until("it doesn't call the node", &|| {
         fourth.text("net_peerCount", "[]") != "0x0"
+    });
+
+    // It calls the node again after a restart.
+    let path = fourth.folder.join("nodes");
+    let name = enode(&first);
+    wait_until("it doesn't note the node", &|| {
+        std::fs::read_to_string(&path).is_ok_and(|names| names.contains(&name))
+    });
+    fourth.stop();
+    let options = ["--listen", &next_address()];
+    let again = Client::start_with(fourth.folder.clone(), GENESIS, &options);
+    wait_until("it has forgotten the node", &|| {
+        again.text("net_peerCount", "[]") != "0x0"
     });
 }
 

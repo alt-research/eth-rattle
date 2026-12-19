@@ -57,6 +57,8 @@ const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
 const MOST_ANSWERED: usize = 256_000_000;
 /// How long blocks wait for requests, in milliseconds.
 const MOST_WAIT: u64 = 50;
+/// How many nodes from before the last start are asked for others.
+const MOST_FIRST: usize = 32;
 
 struct Options {
     genesis: String,
@@ -571,6 +573,21 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         };
         first.push(Found { key, place });
     }
+    // Those from before the last start.
+    let path = format!("{}/nodes", options.data);
+    for name in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+        if let Some((key, address, udp)) = network::read_name(name) {
+            network.add_contact(Contact::new(key, address, false, true));
+            if first.len() < MOST_FIRST {
+                let place = Place {
+                    ip: address.ip(),
+                    udp,
+                    tcp: address.port(),
+                };
+                first.push(Found { key, place });
+            }
+        }
+    }
     if let Some(own) = own {
         let name = network.enode(&own);
         tell(&[format!("other nodes can connect to {name}")]);
@@ -591,7 +608,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         thread::spawn(move || network.listen(shared, listener));
     }
     let (manager, other) = (Arc::clone(&network), Arc::clone(shared));
-    thread::spawn(move || manager.manage(other));
+    thread::spawn(move || manager.manage(other, &path));
     let other = Arc::clone(shared);
     thread::spawn(move || network.catch_up(other));
     Ok(())

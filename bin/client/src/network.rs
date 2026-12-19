@@ -36,6 +36,9 @@ const MOST_CONTACTS: usize = 1000;
 /// For how many seconds another node may stay silent.
 const PATIENCE: u64 = 60;
 const PING_SECONDS: u64 = 15;
+/// How often other nodes are noted for the next start, and how many.
+const NOTE_SECONDS: u64 = 3;
+const MOST_NAMES: usize = 200;
 /// How long an answer may take, in milliseconds.
 const ANSWER_TIME: u64 = 15_000;
 /// How many seconds have to be between two calls from one address, as in geth.
@@ -161,6 +164,13 @@ pub fn read_name(name: &str) -> Option<(PublicKey, SocketAddr, u16)> {
 
 fn enode(key: &PublicKey, address: &SocketAddr) -> String {
     format!("enode://{}@{address}", &to_hex(key)[2..])
+}
+
+/// Writes a whole file, or leaves the old one.
+fn put_in_place(path: &str, bytes: &[u8]) -> std::io::Result<()> {
+    let new = format!("{path}.new");
+    std::fs::write(&new, bytes)?;
+    std::fs::rename(&new, path)
 }
 
 /// What users can see of the other nodes.
@@ -692,8 +702,10 @@ impl Network {
 
     /// Calls other nodes, keeps the connections alive, and tells the others of new
     /// transactions and blocks.
-    pub fn manage(self: Arc<Network>, shared: Arc<Shared>) {
+    pub fn manage(self: Arc<Network>, shared: Arc<Shared>, path: &str) {
         let mut last_ping = Instant::now();
+        let mut last_note = Instant::now();
+        let mut noted = String::new();
         let mut last_head = 0;
         loop {
             self.call_more(&shared);
@@ -702,6 +714,14 @@ impl Network {
                 last_ping = Instant::now();
                 for peer in &peers {
                     peer.send(eth::PING, &[0xc0]);
+                }
+            }
+            if last_note.elapsed().as_secs() >= NOTE_SECONDS {
+                last_note = Instant::now();
+                let names = self.good_names();
+                // If this doesn't work, only the next start takes longer.
+                if names != noted && put_in_place(path, names.as_bytes()).is_ok() {
+                    noted = names;
                 }
             }
             let (fresh, oldest, head, hash, to_call) = {
@@ -740,6 +760,27 @@ impl Network {
             }
             pause(200);
         }
+    }
+
+    /// The names of nodes to call after the next start, one in each line. Those with a
+    /// connection come first.
+    fn good_names(&self) -> String {
+        let mut names = Vec::new();
+        for peer in self.peers() {
+            if peer.was_called {
+                names.push(enode(&peer.key, &peer.address));
+            }
+        }
+        for contact in lock(&self.contacts).iter() {
+            let name = enode(&contact.key, &contact.address);
+            if contact.is_new && contact.failures < 3 && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names.truncate(MOST_NAMES);
+        let mut out = names.join("\n");
+        out.push('\n');
+        out
     }
 
     fn call_more(self: &Arc<Network>, shared: &Arc<Shared>) {
@@ -946,12 +987,11 @@ impl Network {
         Some(rest)
     }
 
-    /// Any of the others that can give parts of states and for which this holds, not always
-    /// the same.
-    pub fn peer_for_states(&self, is_able: impl Fn(&PublicKey) -> bool) -> Option<Arc<Peer>> {
+    /// Those of the others that can give parts of states and for which this holds.
+    pub fn peers_for_states(&self, is_able: impl Fn(&PublicKey) -> bool) -> Vec<Arc<Peer>> {
         let mut able = self.peers();
         able.retain(|peer| peer.is_here() && peer.agreed.snap == Some(1) && is_able(&peer.key));
-        self.one_of(able)
+        able
     }
 
     /// Any of the others, not always the same.
