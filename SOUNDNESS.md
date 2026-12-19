@@ -74,9 +74,10 @@ checked*, and never *valid* or *isn't valid*.
 The rules for mainnet end with BPO2, and the program doesn't know when the next fork
 starts. From then on it would call good blocks not valid.
 
-The rules of Amsterdam and Bogota are those of one test network. They were checked with
-its blocks and their official tests, but those EIPs still change, and few others have read
-this code. So they are the least certain part.
+The rules of Amsterdam and Bogota are those of test networks. For hegota-devnet-0 they were
+checked with its blocks and their official tests, but those EIPs still change, and few others
+have read this code. For hegota-devnet-1 there were neither blocks nor official tests, so that
+version is the least certain part.
 
 ### What the client takes on trust
 

@@ -65,16 +65,21 @@ The archive also has tests of older EIPs, which run under the forks above:
 
 ## Amsterdam and Bogota
 
-These two forks aren't on mainnet, and their EIPs still change. The versions here are
-those of the test network hegota-devnet-0, as the
-[execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have them at
-f3ca78c. Later test networks may differ.
+These two forks aren't on mainnet, and their EIPs still change. There are two versions of
+Bogota here. Which one a network has shows in its first state, by the contracts for the
+keys of EIP-8483:
 
-The tests are those in the EIP's folder in `fixtures_hegota-devnet.tar.gz` of
-[tests-hegota-devnet v0.1.0](TESTS.md#the-official-suite-for-hegotá), run with the program
-built with proofs. None of them fails. The blocks of that network, and 565 blocks of
-Amsterdam that geth made, are [valid here too](TESTS.md#blocks-of-a-test-network). The next
-network, hegota-devnet-1, changes some of these rules, and isn't supported yet.
+- **hegota-devnet-0**, as the
+  [execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have it at
+  f3ca78c. The tests counted below are those in the EIP's folder in
+  `fixtures_hegota-devnet.tar.gz` of
+  [tests-hegota-devnet v0.1.0](TESTS.md#the-official-suite-for-hegotá), run with the program
+  built with proofs, from before hegota-devnet-1 was added. None of them fails. The blocks of
+  that network, and 565 blocks of Amsterdam that geth made, are
+  [valid here too](TESTS.md#blocks-of-a-test-network).
+- **hegota-devnet-1**, [below](#hegota-devnet-1). **On 20 December 2026 it had no blocks, no
+  official tests and no final rules yet.** Only
+  [tests of this repository](TESTS.md#hegota-devnet-1) have checked it.
 
 | Fork | EIP | What it adds | Code | State tests | Blockchain tests |
 |---|---|---|---|---|---|
@@ -95,6 +100,28 @@ network, hegota-devnet-1, changes some of these rules, and isn't supported yet.
 | Bogota | [8141](https://eips.ethereum.org/EIPS/eip-8141) | Transactions made of frames, with proofs by secp256k1 or leanSPHINCS | `check_frames` in [chain/frames.rs](../crates/chain/src/frames.rs), `run_frames` in [evm/frames.rs](../crates/evm/src/frames.rs), and [sphincs](../crates/sphincs/src/lib.rs) | 1,794 | 1,856 |
 | Bogota | [8151](https://eips.ethereum.org/EIPS/eip-8151) | ECRECOVER only for accounts that their key controls | `check_recovered` in [evm/calls.rs](../crates/evm/src/calls.rs) | 845 | 850 |
 | Bogota | [8483](https://eips.ethereum.org/EIPS/eip-8483) | Requests for keys that withstand quantum computers | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 138 |
+
+### hegota-devnet-1
+
+These are the rules that the network's
+[plan](https://notes.ethereum.org/@ethpandaops/hegota-devnet-1) named on 19 December 2026.
+Some were still pull requests then, and may change before they are merged. The others are
+as above.
+
+| EIP | What is different | As in |
+|---|---|---|
+| [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE also while a contract is created | [d108f5a9](https://github.com/ethereum/EIPs/blob/d108f5a9/EIPS/eip-7851.md) |
+| [8141](https://eips.ethereum.org/EIPS/eip-8141) | Claims with keys and messages of 32 to 64 bytes, a signature hash of 40 bytes by SHAKE256, larger leanSPHINCS signatures, no SELFDESTRUCT in frames, a lower base price | [d2bd6d42](https://github.com/ethereum/EIPs/blob/d2bd6d42/EIPS/eip-8141.md) and [#12932](https://github.com/ethereum/EIPs/pull/12932) at 4cebdca7 |
+| 8141 | 48 gas instead of 64 for each byte of a signature, in the floor price | [#12973](https://github.com/ethereum/EIPs/pull/12973) at 443853a1 |
+| 8141 | The signature hash is also the transaction's hash | [#12974](https://github.com/ethereum/EIPs/pull/12974) at 8fa14ad8 |
+| 8141 | Accounts whose key is in their storage, and can change | [#12975](https://github.com/ethereum/EIPs/pull/12975) at 441aaaba |
+| [8151](https://eips.ethereum.org/EIPS/eip-8151) | A lower price, and no vouching with transient storage | [a6ff8bb4](https://github.com/ethereum/EIPs/blob/a6ff8bb4/EIPS/eip-8151.md) and [#12983](https://github.com/ethereum/EIPs/pull/12983) at cda40b7a |
+| [8163](https://eips.ethereum.org/EIPS/eip-8163) | The opcode 0xae stays invalid | Nothing to do |
+| [8483](https://eips.ethereum.org/EIPS/eip-8483) | Other contracts, and room for them in the access list | [113fd339](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) |
+| [8565](https://eips.ethereum.org/EIPS/eip-8565) | VOUCH, with which an account stands by one signature: `vouch` in [evm/state.rs](../crates/evm/src/state.rs) | [b178fd67](https://github.com/ethereum/EIPs/blob/b178fd67/EIPS/eip-8565.md) |
+
+[#12972](https://github.com/ethereum/EIPs/pull/12972) is in the plan too. It is about which
+transactions nodes pass on to each other, which this client doesn't do.
 
 ## Not here
 

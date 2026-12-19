@@ -140,7 +140,8 @@ blocks from a consensus client.
 | ✅ | EVM, gas, precompiled contracts | All of it |
 | ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
 | ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6 |
-| ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota), and later test networks may differ |
+| ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
+| 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
 | 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
 | 🟡 | Making blocks | Without blobs, and up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here, and the [basic `eth_` methods](skills/run-client/SKILL.md#what-users-can-ask). No receipts, logs or `eth_call`. |
@@ -251,7 +252,8 @@ cmp bazel-bin/bin/stateless/stateless bazel-bin/bin/stateless/stateless.verdict
 
 ## Tests
 
-All of these were run with the programs built with proofs:
+All of these were run with the programs built with proofs, from before the rules of
+hegota-devnet-1 were added:
 
 | | Tests | Forks | Passed |
 |---|---|---|---|
@@ -270,10 +272,11 @@ v0.1.0, without those for forks before the merge. All 186,450 tests of the last 
 mainnet, v5.4.0, pass too.
 
 ```sh
-bazel-bin/tests/conformance/conformance state fixtures/state_tests
-bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
-bazel-bin/tests/conformance/conformance engine fixtures/blockchain_tests_engine
-bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
+C=bazel-bin/tests/conformance/conformance
+$C state --hegota-devnet-0 fixtures/state_tests
+$C blockchain --hegota-devnet-0 fixtures/blockchain_tests
+$C engine --hegota-devnet-0 fixtures/blockchain_tests_engine
+$C reorg --hegota-devnet-0 fixtures/blockchain_tests_engine_reorg
 ```
 
 - [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few

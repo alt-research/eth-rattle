@@ -8,6 +8,7 @@ is proved.
 The programs are from the sources with these SHA-256 hashes. They ran all three archives,
 all blocks of mainnet, and the first six sets of vectors from other clients. The altered
 blocks and the last two sets ran with an earlier build, from before Amsterdam was added.
+All of them are from before the rules of [hegota-devnet-1](#hegota-devnet-1) were added.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
@@ -85,10 +86,11 @@ for forks that only change blobs.
 
 ```sh
 sha256sum fixtures_hegota-devnet.tar.gz  # 481361a8c4e6accde005a3bf47bd14576a31c9dc331aa5d7bc9533c41a6e1f39
-bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
+bazel-bin/tests/conformance/conformance reorg --hegota-devnet-0 fixtures/blockchain_tests_engine_reorg
 ```
 
-The other commands are the same as above. The archive takes 25 GB once it is unpacked, and
+Without `--hegota-devnet-0` after the kind of tests, those for Bogota run with the rules of
+hegota-devnet-1, and many of them fail. The other commands are the same as above, but with it. The archive takes 25 GB once it is unpacked, and
 20 GB without `blockchain_tests_engine_x`, which has the same tests once more.
 
 - Skipped are 31,478 state tests, 34,254 blockchain tests and 351 transaction tests for
@@ -176,6 +178,40 @@ python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 2800 \
 ```
 
 What is missing: the client hasn't run beside a real consensus client.
+
+## hegota-devnet-1
+
+This network changes [some of Bogota's rules](EIPS.md#hegota-devnet-1). On 20 December 2026 it
+hadn't started, and its official tests weren't out. Until then, these stand in for them:
+
+| What | Where |
+|---|---|
+| Signature hashes of 12 transactions from EIP-8141's own files, and their gas as another program works it out | `hashes_and_prices` in `crates/chain/tests/frames.rs` |
+| The EIP's example with a signature of each kind, and copies of it with one byte changed | `takes_both_kinds_of_signatures` there |
+| Claims, accounts with a key in their storage, delegations, VOUCH, batches and the access list | The other 15 tests there |
+| A block from the client with a request to EIP-8483's contract, signed by another program | `makes_blocks_with_the_rules_of_devnet_1` in `bin/client/tests/engine.rs` |
+
+```sh
+cargo test --release -p chain -p client
+```
+
+Blocks of random frame transactions were built and then run again: 8.3 million blocks with
+30 million frames that were valid. Both ways gave the same block each time, and nothing
+panicked. That finds crashes and contradictions, but not a rule that is misread.
+
+Against that, the code was read side by side with the EIPs, and with what others had by
+19 December 2026: the open pull requests of the
+[execution specs](https://github.com/ethereum/execution-specs/issues/4191) (4183, 4199, 4209
+and 4214), and the branches for this network of nethermind (c262f1553), nimbus (f95dd33c8) and
+reth (15a6707b3, with its EVM in
+[a fork of evm2](https://github.com/Rimeeeeee/evm2/tree/cd5f00b1) at cd5f00b1). Only reth's had
+all of these rules, and no difference from it was found that could matter to a block. The others
+were older than the EIPs in some places:
+
+- In the execution specs' pull request, HASCLAIM takes a message of zeros as it is. In the EIP
+  it stands for the signature hash.
+- Some have the earlier base price of 12,000 gas, the earlier transaction hash, or the
+  smaller leanSPHINCS signatures of hegota-devnet-0.
 
 ## The client
 

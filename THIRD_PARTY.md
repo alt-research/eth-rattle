@@ -9,9 +9,11 @@ into them.
 | The rules, in all crates | [Execution specs](https://github.com/ethereum/execution-specs) and [EIPs](https://github.com/ethereum/EIPs) | CC0 |
 | The constants of hashing to curves, in `crates/curves/src/constants.rs` | [RFC 9380](https://www.rfc-editor.org/rfc/rfc9380), sections 8.8 and E.2 to E.3, read by `tools/gen_curve_constants.py` | The [IETF Trust's terms](https://trustee.ietf.org/license-info/) |
 | `[s]G2` in the same file | The [KZG ceremony](https://github.com/ethereum/kzg-ceremony), as in the [consensus specs](https://github.com/ethereum/consensus-specs) | CC0 |
-| The rules of leanSPHINCS, in `crates/sphincs` | [lean-sphincs](https://github.com/ethereum/lean-sphincs/tree/e03316d), its specification at e03316d. The code is written anew. | MIT or Apache 2.0 |
-| A public key and a signature, in `crates/sphincs/tests/signature.txt` | A transaction in slot 661 of the public test network hegota-devnet-0 | Public chain data |
+| The rules of leanSPHINCS, in `crates/sphincs` | [lean-sphincs](https://github.com/ethereum/lean-sphincs/tree/e03316d), its specification at e03316d for hegota-devnet-0, and at [27c690a4](https://github.com/ethereum/lean-sphincs/tree/27c690a4) for hegota-devnet-1. The code is written anew. | MIT or Apache 2.0 |
+| A public key and a signature, in `crates/sphincs/tests/signature144.txt` | A transaction in slot 661 of the public test network hegota-devnet-0 | Public chain data |
 | The code of system contracts, in `bin/client/tests/genesis.json` | The [EIPs](https://github.com/ethereum/EIPs) that define them, as in the genesis file of hegota-devnet-0 | CC0 |
+| The code of two others, in `bin/client/tests/genesis-1.json` | [EIP-8483](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) | CC0 |
+| Transactions with their hashes, in `crates/chain/tests/frame-transactions.txt`, and a signature from one of them, in `crates/sphincs/tests/signature160.txt` | The files that belong to [EIP-8141](https://github.com/ethereum/EIPs/tree/master/assets/eip-8141), as in pull request 12974 | CC0 |
 
 ## Not in this repository
 
