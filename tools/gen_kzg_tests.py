@@ -1,6 +1,6 @@
-"""Writes crates/curves/tests/kzg.txt from the tests of c-kzg-4844.
+"""Writes crates/curves/src/kzg-tests.txt from the tests of c-kzg-4844.
 
-    python3 tools/gen_kzg_tests.py c-kzg-4844/tests > crates/curves/tests/kzg.txt
+    python3 tools/gen_kzg_tests.py c-kzg-4844/tests > crates/curves/src/kzg-tests.txt
 
 Those are YAML files, with megabytes of blobs and cells. Most of them are easy to
 make, so this writes only how. It stops if one of them isn't what that gives.

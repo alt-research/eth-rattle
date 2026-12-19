@@ -12,7 +12,7 @@ const GENESIS: &str = include_str!("../../../bin/client/tests/genesis-1.json");
 const GENESIS_TIME: u64 = 1_800_000_000;
 const SLOT_TIME: u64 = 12;
 /// The tests of c-kzg-4844, which have blobs with proofs.
-const KZG_TESTS: &str = include_str!("../../curves/tests/kzg.txt");
+const KZG_TESTS: &str = include_str!("../../curves/src/kzg-tests.txt");
 /// The account of the private key 1.
 const SENDER: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 const NO_BLOCK: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";

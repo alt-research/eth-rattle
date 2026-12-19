@@ -424,7 +424,7 @@ mod tests {
     use super::*;
 
     /// All tests that c-kzg-4844 has for the functions here.
-    const TESTS: &str = include_str!("../tests/kzg.txt");
+    const TESTS: &str = include_str!("kzg-tests.txt");
 
     fn hex(text: &str) -> Vec<u8> {
         assert_eq!(text.len() % 2, 0);
