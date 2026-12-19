@@ -13,6 +13,8 @@ use hashes::{hmac_sha256, keccak256};
 use json::{Json, hex, parse, write};
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
+/// The same with the contracts of hegota-devnet-1, and so with its rules.
+const GENESIS_1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis-1.json");
 const GENESIS_TIME: u64 = 1_800_000_000;
 const NO_BLOCK: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -25,6 +27,19 @@ const TRANSFERS: [&str; 2] = [
      82303980c080a052ccd6344eeac6a14b6422de558e90050fe388ae66f2c64311ccc04f2afe2097a036211f7f\
      c53aee79402c13ccc1e34db1315381a764393f6b096ba396ed77d7bf",
 ];
+// Frames that prove the private key 1, agree to pay, and ask for a validator's
+// keys to be joined with another one's, with the transaction's hash.
+const KEY_REQUEST: &str = "0x06f90187820539c080947e5f4552091a69125d5dfcb7b8c2659029395bdff9015bf8a203809400000000\
+     000000000000000000000000000081a1c48275308080b88320200000000000000000000000007e5f455209\
+     1a69125d5dfcb7b8c2659029395bdf00000000000000000000000000000000000000000000000000000000\
+     000000000079be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f817984b6d0afac15b\
+     cede75b006d966491fbca81d897dd2d44fea5727ee381c42fc8bca010380c4822710808080f8aa02809488\
+     74c93c00294137fc7f76089058d1cdf40a8483c883030d40831e84808701c6bf52634000b880b1b1b1b1b1\
+     b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1\
+     0000000000000000000000000000000000000000000000000000000000000000b2b2b2b2b2b2b2b2b2b2b2\
+     b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2cd872386f26f\
+     c10000843b9aca00c0";
+const KEY_REQUEST_HASH: &str = "0xd1aea47bc77f1332200fa44397c214b460306989544ec74cbd07cb69d5812634";
 const SENDER: &str = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f";
 const RECEIVER: &str = "0x00000000000000000000000000000000c0ffee00";
 
@@ -105,19 +120,23 @@ fn request(method: &str, parameters: &str) -> String {
 impl Client {
     /// Starts in a new folder.
     fn start(name: &str) -> Client {
-        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        Client::start_in(folder)
+        Client::start_with(name, GENESIS)
     }
 
-    fn start_in(folder: PathBuf) -> Client {
+    fn start_with(name: &str, genesis: &str) -> Client {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        Client::start_in(folder, genesis)
+    }
+
+    fn start_in(folder: PathBuf, genesis: &str) -> Client {
         let built = String::from(env!("CARGO_BIN_EXE_client"));
         let program = std::env::var("CLIENT").unwrap_or(built);
         let start = Instant::now();
         let (process, engine, rpc) = 'started: loop {
             let (engine, rpc) = (next_address(), next_address());
             let mut process = Command::new(&program)
-                .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
+                .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
                 .args(["--engine", &engine, "--rpc", &rpc])
                 .stdout(Stdio::null())
                 .spawn()
@@ -343,7 +362,7 @@ fn makes_blocks_and_takes_them() {
     // All of it is still there after a crash.
     client.stop();
     let folder = client.folder.clone();
-    let again = Client::start_in(folder);
+    let again = Client::start_in(folder, GENESIS);
     assert_eq!(again.text("eth_blockNumber", "[]"), "0x3");
     assert_eq!(again.text("eth_getBalance", &of_receiver), "0x6072");
     let four = again.make(&hash_of(&three), 4);
@@ -362,6 +381,39 @@ fn hash_of_transaction(client: &Client, block: &str) -> String {
         &format!("[\"{block}\",\"0x0\"]"),
     );
     String::from(at(&shown, &["result", "hash"]).text().unwrap())
+}
+
+#[test]
+fn makes_blocks_with_the_rules_of_devnet_1() {
+    let client = Client::start_with("frames", GENESIS_1);
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    for slot in 1..=3 {
+        let made = client.make(&parent, slot);
+        assert_eq!(status(&client.insert(&made)), "VALID");
+        parent = hash_of(&made);
+    }
+    client.choose(&parent, "null");
+    let name = client.text("eth_sendRawTransaction", &format!("[\"{KEY_REQUEST}\"]"));
+    assert_eq!(name, KEY_REQUEST_HASH);
+    let made = client.make(&parent, 4);
+    let transactions = at(&made, &["executionPayload", "transactions"]);
+    assert_eq!(transactions.items().len(), 1);
+    // Who has asked, the two keys, and no threshold.
+    let expected = format!(
+        "0x057e5f4552091a69125d5dfcb7b8c2659029395bdf{}{}{}0000",
+        "b1".repeat(48),
+        "00".repeat(32),
+        "b2".repeat(48),
+    );
+    let requests = at(&made, &["executionRequests"]).items();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].text(), Some(expected.as_str()));
+    assert_eq!(status(&client.insert(&made)), "VALID");
+    client.choose(&hash_of(&made), "null");
+    let latest = client.user("eth_getBlockByNumber", "[\"latest\",false]");
+    let names = at(&latest, &["result", "transactions"]).items();
+    assert_eq!(names[0].text(), Some(KEY_REQUEST_HASH));
 }
 
 #[test]
