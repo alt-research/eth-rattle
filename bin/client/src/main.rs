@@ -9,25 +9,29 @@
 //
 // With `--listen` or `--peers` it also connects to other execution clients, and
 // gets the blocks from them that the consensus client wants and it doesn't have.
+// With both, it starts from those peers to find more.
 
+mod discovery;
 mod http;
 mod network;
 mod socket;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use discovery::Discovery;
 use http::Connection;
 use json::{Json, to_hex};
-use network::Network;
+use network::{Contact, Network};
 use node::{Node, Status, Subscriptions};
+use p2p::discovery::{Found, Place};
 use p2p::{Key, Random};
-use socket::{Found, Socket};
+use socket::{Look, Socket};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
@@ -150,9 +154,9 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
     let mut subscriptions = Subscriptions::default();
     loop {
         match socket.look(MOST_BYTES[1])? {
-            Found::End => return Ok(()),
-            Found::Nothing => (),
-            Found::Message(message) => {
+            Look::End => return Ok(()),
+            Look::Nothing => (),
+            Look::Message(message) => {
                 let answer = match json::parse(&message) {
                     Ok(request) => {
                         let mut news = Vec::new();
@@ -339,7 +343,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     if options.listen.is_empty() && options.peers.is_empty() {
         return Ok(());
     }
-    let mut seeds = [[0u8; 32]; 2];
+    let mut seeds = [[0u8; 32]; 3];
     let mut source = std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?;
     for seed in seeds.iter_mut() {
         source.read_exact(seed).map_err(|error| error.to_string())?;
@@ -350,34 +354,52 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     let key = Key::new(key, &mut Random::new(seeds[0])).ok_or(format!("{path}: not a key"))?;
 
     let mut listener = None;
-    let mut port = 0;
+    let mut own = None;
     if !options.listen.is_empty() {
         let address = &options.listen;
         let bound =
             TcpListener::bind(address.as_str()).map_err(|error| format!("{address}: {error}"))?;
-        port = match bound.local_addr() {
-            Ok(address) => address.port(),
-            Err(error) => return Err(format!("{address}: {error}")),
-        };
+        own = Some(
+            bound
+                .local_addr()
+                .map_err(|error| format!("{address}: {error}"))?,
+        );
         listener = Some(bound);
     }
-    let network = Arc::new(Network::new(key, port as u64, &shared.node(), seeds[1]));
+    let port = own.map_or(0, |own| own.port() as u64);
+    let network = Arc::new(Network::new(key, port, &shared.node(), seeds[1]));
+    let mut first = Vec::new();
     for name in options.peers.split(',') {
         if name.trim().is_empty() {
             continue;
         }
         let (key, address) =
             p2p::eth::read_enode(name).ok_or(format!("{name}: not the name of a node"))?;
-        let address = address
+        let address: SocketAddr = address
             .parse()
             .map_err(|_| format!("{address}: not an address with a port"))?;
-        network.add_contact(key, address);
+        network.add_contact(Contact::new(key, address, true));
+        let place = Place {
+            ip: address.ip(),
+            udp: address.port(),
+            tcp: address.port(),
+        };
+        first.push(Found { key, place });
     }
-    if port != 0 {
-        let address = &options.listen;
-        let name = format!("enode://{}@{address}", &to_hex(network.key())[2..]);
+    if let Some(own) = own {
+        let name = network.enode(&own);
         tell(&[format!("other nodes can connect to {name}")]);
         shared.node().enode = Some(name);
+        // Discovery has the same port, but for UDP.
+        let socket = UdpSocket::bind(own).map_err(|error| format!("{own}: {error}"))?;
+        let place = Place {
+            ip: own.ip(),
+            udp: own.port(),
+            tcp: own.port(),
+        };
+        let discovery = Discovery::new(Arc::clone(&network), socket, place, first, seeds[2]);
+        let other = Arc::clone(shared);
+        thread::spawn(move || discovery.run(other));
     }
     if let Some(listener) = listener {
         let (network, shared) = (Arc::clone(&network), Arc::clone(shared));

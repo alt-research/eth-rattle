@@ -145,7 +145,7 @@ consensus client and from other execution clients, and keeps the state on disk.
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory. It hasn't been tried with one as large as mainnet's. |
 | 🟡 | Making blocks | Up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions. |
-| 🟡 | Networking and sync between execution clients | `client` connects to nodes whose names it is given, gets all blocks from them and runs each one. It finds no nodes by itself yet, and has no snap sync. |
+| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4), connects to them, gets all blocks from them and runs each one. It has no discovery v5 and no snap sync. |
 | ❌ | Forks before the merge | |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.
@@ -264,7 +264,7 @@ hegota-devnet-1 were added:
 | ✅ | [600 blocks of mainnet](docs/mainnet-blocks.csv) in a row, from December 2026 | BPO2 | 600 of 600 |
 | ✅ | 20 older blocks of mainnet. One more [couldn't be checked](docs/TESTS.md#blocks-of-mainnet). | Paris to BPO2 | 20 of 20 |
 | ✅ | [A chain of geth's](docs/TESTS.md#vectors-from-other-clients-repositories), with 600 blocks | Shanghai to Amsterdam | 600 of 600 |
-| ✅ | [The first 2,790 blocks of hegota-devnet-0](docs/TESTS.md#blocks-of-a-test-network), through the Engine API | Amsterdam and Bogota | 2,790 of 2,790 |
+| ✅ | [All 37,047 blocks of hegota-devnet-0](docs/TESTS.md#blocks-of-a-test-network) up to slot 37,200, through the Engine API | Amsterdam and Bogota | 37,047 of 37,047 |
 | ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,682 of 5,682 |
 
 The official tests are `fixtures_hegota-devnet.tar.gz` of release tests-hegota-devnet
@@ -305,7 +305,7 @@ flowchart TD
     stateless["bin/stateless"] --> chain
     import["bin/import"] --> genesis["genesis"] --> chain
     client["bin/client"] --> node["node<br/>chain, storage, Engine API"] --> engine
-    client --> p2p["p2p<br/>RLPx, eth messages"] --> curves
+    client --> p2p["p2p<br/>discovery, RLPx, eth messages"] --> curves
     conformance["tests/conformance"] --> engine["engine<br/>payloads"] --> chain
     chain["chain<br/>blocks, transactions, receipts"] --> evm
     evm["evm<br/>interpreter, state, precompiled contracts"] --> curves["curves<br/>signatures, pairings, KZG"]
@@ -324,7 +324,7 @@ standard library.
 | [`crates/chain`](crates/chain) | Transactions, headers, fees, receipts, withdrawals, requests, and whole blocks |
 | [`crates/engine`](crates/engine) | What `engine_newPayload` checks, and the other parts of the Engine API's calls |
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
-| [`crates/p2p`](crates/p2p) | What execution clients say to each other: encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
+| [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
 | [`crates/disk`](crates/disk) | Files for the state: pieces of data that are found by their hash, safe against a crash at any moment |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |

@@ -512,12 +512,35 @@ fn waits_for_missing_blocks() {
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
 }
 
-fn wait(what: &str, is_done: &dyn Fn() -> bool) {
+fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
     let start = Instant::now();
     while !is_done() {
         assert!(start.elapsed() < Duration::from_secs(30), "{what}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The name by which other nodes can call a client.
+fn enode(client: &Client) -> String {
+    let info = client.user("admin_nodeInfo", "[]");
+    String::from(at(&info, &["result", "enode"]).text().unwrap())
+}
+
+/// Each of three clients is only told of the one before it.
+#[test]
+fn finds_other_nodes() {
+    let first = Client::start_with(folder("first"), GENESIS, &["--listen", &next_address()]);
+    let start = |name: &str, peer: &Client| {
+        let options = ["--listen", &next_address(), "--peers", &enode(peer)];
+        Client::start_with(folder(name), GENESIS, &options)
+    };
+    let second = start("second", &first);
+    let third = start("third", &second);
+    wait_until("not all find each other", &|| {
+        [&first, &second, &third]
+            .iter()
+            .all(|client| client.text("net_peerCount", "[]") == "0x2")
+    });
 }
 
 /// One client has the blocks, and the other is only told of the last one.
@@ -537,11 +560,9 @@ fn gets_blocks_and_transactions_from_others() {
     }
     maker.choose(&parent, "null");
 
-    let info = maker.user("admin_nodeInfo", "[]");
-    let name = at(&info, &["result", "enode"]).text().unwrap();
-    let client = Client::start_with(folder("follower"), GENESIS, &["--peers", name]);
+    let client = Client::start_with(folder("follower"), GENESIS, &["--peers", &enode(&maker)]);
     assert_eq!(status(&client.insert(&last)), "SYNCING");
-    wait("it doesn't catch up", &|| {
+    wait_until("it doesn't catch up", &|| {
         let chosen = client.choose(&parent, "null");
         status(at(&chosen, &["result", "payloadStatus"])) == "VALID"
     });
@@ -555,7 +576,7 @@ fn gets_blocks_and_transactions_from_others() {
     assert_eq!(receipts(&maker), receipts(&client));
 
     let sent = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
-    wait("the transaction doesn't arrive", &|| {
+    wait_until("the transaction doesn't arrive", &|| {
         let answer = maker.user("eth_getTransactionByHash", &format!("[\"{sent}\"]"));
         at(&answer, &["result"]) != &Json::Null
     });
@@ -569,7 +590,7 @@ fn gets_blobs_from_others() {
     let info = client.user("admin_nodeInfo", "[]");
     let name = at(&info, &["result", "enode"]).text().unwrap();
     let sender = Client::start_with(folder("sender"), GENESIS_1, &["--peers", name]);
-    wait("they don't connect", &|| {
+    wait_until("they don't connect", &|| {
         sender.text("net_peerCount", "[]") == "0x1"
     });
 
@@ -590,7 +611,7 @@ fn gets_blobs_from_others() {
     let sent = sender.text("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(&raw)));
 
     let hashes = format!("[[\"{BLOB_HASH}\"]]");
-    wait("the blob doesn't arrive", &|| {
+    wait_until("the blob doesn't arrive", &|| {
         let answer = client.engine("engine_getBlobsV2", &hashes);
         at(&answer, &["result"]) != &Json::Null
     });

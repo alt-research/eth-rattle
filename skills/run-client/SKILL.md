@@ -40,8 +40,10 @@ target/release/client --genesis genesis.json --data data \
 
 It then gets the blocks from them that the consensus client wants and it doesn't have, back
 to the first one, and runs all of them. Networks publish the names of their first nodes, and
-`--peers` takes any number of them, with commas between. It doesn't look for more nodes by
-itself. `--listen` lets others connect to it, and `admin_nodeInfo` gives its own name.
+`--peers` takes any number of them, with commas between. `--listen` lets others connect to
+it, and `admin_nodeInfo` gives its own name. With both options it also asks those first
+nodes for more, over UDP on the same port (discovery v4). The nodes of hegota-devnet-0
+don't answer that, so give it all of their names.
 
 ## Give it blocks
 
@@ -81,7 +83,7 @@ run.
 | News | `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`; over a WebSocket also `eth_subscribe` to `newHeads`, `logs` and `newPendingTransactions`, and `eth_unsubscribe` |
 | The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom` |
 | Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_accounts` |
-| Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block |
+| Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block, and with up to 50 million gas |
 | Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_baseFee`, `eth_blobBaseFee` |
 
 - Accounts and calls work for the newest 256 blocks or more, since older states aren't kept.

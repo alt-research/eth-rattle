@@ -44,7 +44,7 @@ pub struct Socket {
 
 /// What one look has found.
 #[derive(PartialEq, Eq, Debug)]
-pub enum Found {
+pub enum Look {
     Message(Vec<u8>),
     Nothing,
     /// The connection has ended.
@@ -178,7 +178,7 @@ impl Socket {
     }
 
     /// Looks for a message with at most so many bytes, for a short time.
-    pub fn look(&mut self, most: usize) -> Result<Found> {
+    pub fn look(&mut self, most: usize) -> Result<Look> {
         while let Some((frame, size)) = read_frame(&self.buffer, most)? {
             let rest = self.buffer.split_off(size);
             self.buffer = rest;
@@ -188,7 +188,7 @@ impl Socket {
         }
         let mut chunk = vec![0; CHUNK];
         match self.stream.read(&mut chunk) {
-            Ok(0) => return Ok(Found::End),
+            Ok(0) => return Ok(Look::End),
             Ok(count) => {
                 self.buffer.extend_from_slice(&chunk[..count]);
                 self.heard = Instant::now();
@@ -209,11 +209,11 @@ impl Socket {
             Err(error) if error.kind() == ErrorKind::Interrupted => (),
             Err(error) => return Err(error),
         }
-        Ok(Found::Nothing)
+        Ok(Look::Nothing)
     }
 
     /// Uses a frame. Returns what it ends, if it does.
-    fn take(&mut self, next: Frame, most: usize) -> Result<Option<Found>> {
+    fn take(&mut self, next: Frame, most: usize) -> Result<Option<Look>> {
         match next.kind {
             PING => self.stream.write_all(&frame(PONG, &next.data))?,
             PONG => (),
@@ -221,7 +221,7 @@ impl Socket {
                 // The reason goes back, which is its first two bytes.
                 let size = if next.data.len() < 2 { 0 } else { 2 };
                 self.stream.write_all(&frame(CLOSE, &next.data[..size]))?;
-                return Ok(Some(Found::End));
+                return Ok(Some(Look::End));
             }
             MORE | TEXT | BYTES => {
                 let mut message = match (self.message.take(), next.kind) {
@@ -234,7 +234,7 @@ impl Socket {
                 }
                 message.extend_from_slice(&next.data);
                 if next.is_last {
-                    return Ok(Some(Found::Message(message)));
+                    return Ok(Some(Look::Message(message)));
                 }
                 self.message = Some(message);
             }

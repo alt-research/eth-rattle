@@ -15,7 +15,7 @@ use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
 use node::{Forks, Node, Status as BlockStatus, has_right_proofs};
-use p2p::eth::{self, Body, HeaderRequest, Hello, Start, Status};
+use p2p::eth::{self, Body, ForkId, HeaderRequest, Hello, Start, Status};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
 
 use crate::{Shared, tell};
@@ -25,6 +25,8 @@ type Hash = [u8; 32];
 const MOST_PEERS: usize = 50;
 /// How many of them this node calls itself.
 const MOST_CALLED: usize = 25;
+/// How many it knows to call.
+const MOST_CONTACTS: usize = 1000;
 /// For how many seconds another node may stay silent.
 const PATIENCE: u64 = 60;
 const PING_SECONDS: u64 = 15;
@@ -75,9 +77,11 @@ pub struct Peer {
 }
 
 /// Another node that this one can call.
-struct Contact {
+pub struct Contact {
     key: PublicKey,
     address: SocketAddr,
+    /// Whether the user has named it, so that it is never forgotten.
+    is_fixed: bool,
     /// When the next call may be.
     next: Instant,
     failures: u32,
@@ -85,7 +89,7 @@ struct Contact {
 }
 
 pub struct Network {
-    key: Key,
+    pub key: Key,
     port: u64,
     config: Config,
     first: Hash,
@@ -183,6 +187,19 @@ impl Peer {
     }
 }
 
+impl Contact {
+    pub fn new(key: PublicKey, address: SocketAddr, is_fixed: bool) -> Contact {
+        Contact {
+            key,
+            address,
+            is_fixed,
+            next: Instant::now(),
+            failures: 0,
+            is_called: false,
+        }
+    }
+}
+
 impl Network {
     pub fn new(key: Key, port: u64, node: &Node, seed: [u8; 32]) -> Network {
         let first = node.first;
@@ -203,26 +220,39 @@ impl Network {
         }
     }
 
-    pub fn key(&self) -> &PublicKey {
+    pub fn public(&self) -> &PublicKey {
         &self.key.public
     }
 
-    pub fn add_contact(&self, key: PublicKey, address: SocketAddr) {
+    /// The name by which others can call this node at an address.
+    pub fn enode(&self, address: &SocketAddr) -> String {
+        format!("enode://{}@{address}", &to_hex(&self.key.public)[2..])
+    }
+
+    pub fn add_contact(&self, new: Contact) {
         let mut contacts = lock(&self.contacts);
-        if key == self.key.public || contacts.iter().any(|contact| contact.key == key) {
-            return;
+        let is_known = contacts.iter().any(|contact| contact.key == new.key);
+        if new.key != self.key.public && !is_known && contacts.len() < MOST_CONTACTS {
+            contacts.push(new);
         }
-        contacts.push(Contact {
-            key,
-            address,
-            next: Instant::now(),
-            failures: 0,
-            is_called: false,
-        });
+    }
+
+    pub fn contact_count(&self) -> usize {
+        lock(&self.contacts).len()
+    }
+
+    /// Whether the chain has such a fork.
+    pub fn has_fork(&self, fork: &ForkId) -> bool {
+        self.forks.has(fork)
     }
 
     fn peers(&self) -> Vec<Arc<Peer>> {
         lock(&self.peers).clone()
+    }
+
+    /// The fork of a block with this number and time.
+    pub fn fork_at(&self, number: u64, time: u64) -> ForkId {
+        self.forks.at(number, time)
     }
 
     fn status(&self, shared: &Shared, version: u64) -> Status {
@@ -554,13 +584,13 @@ impl Network {
             }
             contact.is_called = true;
             count += 1;
-            let (key, address) = (contact.key, contact.address);
+            let (key, address, is_fixed) = (contact.key, contact.address, contact.is_fixed);
             let network = Arc::clone(self);
             let shared = Arc::clone(shared);
             thread::spawn(move || {
                 let start = Instant::now();
                 let result = network.call(&shared, &key, &address);
-                if let Err(error) = &result {
+                if let (Err(error), true) = (&result, is_fixed) {
                     tell(&[format!(
                         "no connection to {} at {address}: {error}",
                         short(&key)
@@ -579,6 +609,8 @@ impl Network {
                         contact.next = Instant::now() + Duration::from_secs(wait);
                     }
                 }
+                // It can be found again later.
+                contacts.retain(|contact| contact.is_fixed || contact.failures < 6);
             });
         }
     }

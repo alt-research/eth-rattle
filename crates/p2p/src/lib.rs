@@ -1,7 +1,9 @@
-// How execution clients talk to each other: encrypted connections (RLPx), and the
-// messages of `eth` on them. Nothing here opens a connection itself.
+// How execution clients find each other and talk: the packets of their discovery,
+// encrypted connections (RLPx), and the messages of `eth` on them. Nothing here opens
+// a connection itself.
 
 mod aes;
+pub mod discovery;
 pub mod eth;
 mod random;
 mod rlpx;

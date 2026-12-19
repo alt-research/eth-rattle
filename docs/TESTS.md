@@ -159,21 +159,22 @@ starts with Amsterdam and goes on to Bogota at slot 645.
 
 | What | Result |
 |---|---|
-| Blocks of slots 1 to 4,471, with 26.3 billion gas | 4,460 of 4,460 valid |
-| The same up to slot 2800, with the client built with proofs | 2,790 of 2,790 valid |
+| All blocks of slots 1 to 37,200, with 253.9 billion gas, with the client built with proofs | 37,047 of 37,047 valid |
 | Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
 | Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
 
 A block is valid only if its hash, state root, receipts root, gas, requests and access list
-are all as the network has them. These blocks have 131,153 frame transactions, with 54,043
-leanSPHINCS proofs. They can't show that a wrong block is refused.
+are all as the network has them. These blocks have 1,342,241 transactions. Of those,
+1,311,471 are frame transactions, with 573,110 leanSPHINCS proofs and 741,726 of secp256k1.
+One of the blocks, number 32,423, was replaced later, and the client followed. They can't
+show that a wrong block is refused.
 
 To run them again, with the network's
 [genesis file](https://config.hegota-devnet-0.ethpandaops.io/el/genesis.json):
 
 ```sh
 bazel-bin/bin/client/client --genesis genesis.json --data data &
-python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 2800 \
+python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 37200 \
     --beacon https://beacon.hegota-devnet-0.ethpandaops.io
 ```
 
