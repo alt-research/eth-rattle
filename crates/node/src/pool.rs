@@ -138,6 +138,26 @@ impl Pool {
         Ok(hash)
     }
 
+    /// All transactions with their senders and nonces, and whether one before them
+    /// is missing.
+    pub fn content(&self, state: &mut State) -> Vec<(Address, u64, bool, Vec<u8>)> {
+        let mut out = Vec::with_capacity(self.waiting.len());
+        let mut sender = None;
+        let mut next = 0;
+        for (key, waiting) in &self.waiting {
+            if sender != Some(key.0) {
+                sender = Some(key.0);
+                next = state.nonce(&key.0);
+            }
+            let is_next = key.1 == next;
+            if is_next {
+                next += 1;
+            }
+            out.push((key.0, key.1, !is_next, waiting.raw.clone()));
+        }
+        out
+    }
+
     /// Drops the transactions whose nonces have been used.
     pub fn clean(&mut self, state: &mut State) {
         let mut old = Vec::new();

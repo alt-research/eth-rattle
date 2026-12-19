@@ -169,6 +169,7 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
         blob_base_fee: rules.blob_base_fee(excess),
         slot_number,
         hashes,
+        has_all_hashes: false,
     })
 }
 

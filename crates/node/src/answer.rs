@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use chain::decode_block;
 use engine::{PayloadError, gives, read_attributes, read_forkchoice, read_payload};
-use evm::Hash;
+use evm::{Address, Hash};
 use json::{Json, to_hex};
 use u256::U256;
 
@@ -144,8 +144,21 @@ pub fn parameter<'a>(
     }
 }
 
+/// The bytes that some hexadecimal text stands for, which has to begin with `0x`.
+fn strict_bytes(value: &Json) -> Option<Vec<u8>> {
+    if value.text()?.starts_with("0x") {
+        value.bytes()
+    } else {
+        None
+    }
+}
+
+pub fn to_bytes(value: &Json, name: &str) -> Result<Vec<u8>, Failure> {
+    strict_bytes(value).ok_or(wrong(name))
+}
+
 pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
-    match value.bytes() {
+    match strict_bytes(value) {
         Some(bytes) if bytes.len() == 32 => {
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&bytes);
@@ -155,8 +168,26 @@ pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
     }
 }
 
+pub fn to_address(value: &Json) -> Result<Address, Failure> {
+    match strict_bytes(value) {
+        Some(bytes) if bytes.len() == 20 => {
+            let mut address = [0u8; 20];
+            address.copy_from_slice(&bytes);
+            Ok(address)
+        }
+        _ => Err(wrong("an address")),
+    }
+}
+
+pub fn to_wide(value: &Json, name: &str) -> Result<U256, Failure> {
+    match strict_bytes(value) {
+        Some(bytes) if bytes.len() <= 32 => Ok(U256::from_be_slice(&bytes)),
+        _ => Err(wrong(name)),
+    }
+}
+
 pub fn to_number(value: &Json) -> Result<u64, Failure> {
-    match value.bytes() {
+    match strict_bytes(value) {
         Some(bytes) if !bytes.is_empty() && bytes.len() <= 8 => {
             let number = U256::from_be_slice(&bytes);
             number.to_u64().ok_or(wrong("a number"))

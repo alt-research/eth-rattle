@@ -11,7 +11,7 @@ mod modexp;
 mod precompiles;
 mod state;
 
-pub use calls::{Evm, Outcome, create_address, delegated_to, delegation_to};
+pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
@@ -22,7 +22,7 @@ pub use gas::{
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
-pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown};
+pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];

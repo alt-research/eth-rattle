@@ -3,20 +3,23 @@
 use std::collections::BTreeMap;
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
+use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, transaction_hash};
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State};
+use evm::{Address, Fork, Hash, State, Uses};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
 
 use crate::pool::Pool;
+use crate::show::View;
 use crate::store::{Place, Saved, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
 const KEPT_STATES: u64 = 256;
-/// How many blocks a contract can ask about.
-const KNOWN_HASHES: usize = 256;
+/// How many blocks a contract can ask about, and one more for a call in the
+/// newest block itself.
+const KNOWN_HASHES: usize = 257;
 /// How many nodes of tries may pile up before the old ones go.
 const SPARE_NODES: usize = 1_000_000;
 /// After so many blocks the state is written to disk again.
@@ -75,6 +78,15 @@ pub struct Known {
     has_state: bool,
 }
 
+impl Known {
+    pub fn view(&self) -> View<'_> {
+        View {
+            header: &self.header,
+            fork: self.fork,
+        }
+    }
+}
+
 /// A block that the consensus layer has asked for.
 struct Job {
     id: [u8; 8],
@@ -85,6 +97,8 @@ struct Job {
 
 pub struct Node {
     pub config: Config,
+    /// Whether users may make any block that they like.
+    pub is_for_tests: bool,
     /// Runs the blocks. It has the states after many of them, and is at one.
     runner: Head,
     blocks: BTreeMap<Hash, Known>,
@@ -140,6 +154,7 @@ impl Node {
         let hash = first.header.hash;
         let mut node = Node {
             config,
+            is_for_tests: false,
             runner: first,
             blocks: BTreeMap::new(),
             chain: BTreeMap::new(),
@@ -382,10 +397,116 @@ impl Node {
     pub fn attempt(
         &mut self,
         block: &Hash,
+        changes: &Changes,
         transaction: &Transaction,
+        limits: Limits,
     ) -> Option<Result<Trial, Error>> {
         if self.go_to(block) {
-            Some(self.runner.attempt(&self.config, transaction))
+            let runner = &mut self.runner;
+            Some(runner.attempt(&self.config, changes, transaction, limits))
+        } else {
+            None
+        }
+    }
+
+    /// The same, and adds what the call uses of the state.
+    pub fn find_uses(
+        &mut self,
+        block: &Hash,
+        changes: &Changes,
+        transaction: &Transaction,
+        uses: &mut Uses,
+    ) -> Option<Result<Trial, Error>> {
+        if self.go_to(block) {
+            let runner = &mut self.runner;
+            Some(runner.find_uses(&self.config, changes, transaction, uses))
+        } else {
+            None
+        }
+    }
+
+    /// Makes a block on top of any other, with just these transactions, or else
+    /// with the best of those that wait. Only tests want that.
+    pub fn build_on(
+        &mut self,
+        parent: &Hash,
+        wanted: &Attributes,
+        transactions: Option<&[Vec<u8>]>,
+        extra_data: Vec<u8>,
+    ) -> Result<Built, String> {
+        if !self.go_to(parent) {
+            return Err(String::from("the state after the parent isn't there"));
+        }
+        let mut best = Vec::new();
+        if transactions.is_none() && !self.pool.is_empty() {
+            if let Some(base_fee) = chain::next_base_fee(&self.runner.header) {
+                best = self.pool.best(&mut self.runner.state, &base_fee);
+            }
+        }
+        let choice = Choosing {
+            has_all: transactions.is_some(),
+            most_gas: u64::MAX,
+            extra_data,
+        };
+        let all = transactions.unwrap_or(&best);
+        self.runner
+            .build(&self.config, wanted, all, choice)
+            .map_err(|error| format!("no block can be made: {error:?}"))
+    }
+
+    /// Adds a block of this node's own to the chain, as its new head. Only tests
+    /// want that.
+    pub fn commit(&mut self, built: &Built) -> Result<Hash, String> {
+        let withdrawals: &[Vec<u8>] = &built.withdrawals;
+        let has_withdrawals = built.fork >= Fork::Shanghai;
+        let block = chain::encode_block(
+            &built.header.encode(built.fork),
+            &built.transactions,
+            has_withdrawals.then_some(withdrawals),
+        );
+        let hash = self.add_block(&block)?;
+        self.set_head(hash);
+        if self.go_to(&hash) {
+            self.pool.clean(&mut self.runner.state);
+        }
+        Ok(hash)
+    }
+
+    /// The transactions that wait, with their senders, nonces and whether one
+    /// before them is missing.
+    pub fn pool_content(&mut self) -> Vec<(Address, u64, bool, Vec<u8>)> {
+        let head = self.head;
+        if !self.go_to(&head) {
+            return Vec::new();
+        }
+        self.pool.content(&mut self.runner.state)
+    }
+
+    /// The number of the oldest block before the head whose state is here.
+    pub fn oldest_state(&self) -> u64 {
+        let mut oldest = self.head_header().number;
+        while oldest > 0 {
+            match self
+                .chain
+                .get(&(oldest - 1))
+                .and_then(|hash| self.blocks.get(hash))
+            {
+                Some(known) if known.has_state => oldest -= 1,
+                _ => break,
+            }
+        }
+        oldest
+    }
+
+    /// Runs blocks of calls after a block, none of which stays. Returns nothing if
+    /// the state there isn't known.
+    pub fn simulate(
+        &mut self,
+        block: &Hash,
+        wanted: &Simulation,
+    ) -> Option<Result<Vec<Simulated>, SimulationError>> {
+        if self.go_to(block) {
+            Some(self.runner.simulate(&self.config, wanted))
         } else {
             None
         }
@@ -839,7 +960,12 @@ impl Node {
             let wanted = &self.jobs[at].wanted;
             let built = self
                 .runner
-                .build(&self.config, wanted, &transactions, OWN_BLOCK_GAS)
+                .build(
+                    &self.config,
+                    wanted,
+                    &transactions,
+                    Choosing::most(OWN_BLOCK_GAS),
+                )
                 .map_err(|error| format!("no block can be made: {error:?}"))?;
             self.jobs[at].built = Some(built);
         }
