@@ -1,6 +1,10 @@
 // The parameters of the Engine API, by which the consensus layer hands over
 // blocks, says which of them is the head, and asks for new ones.
 
+mod guest;
+
+pub use guest::run_guest;
+
 use chain::{Attributes, Config, Header, NO_OMMERS, Transaction, encode_block, requests_hash};
 use evm::{Address, Fork, Hash};
 use hashes::keccak256;
@@ -115,7 +119,6 @@ fn list_of_bytes(value: Option<&Json>, name: &'static str) -> Result<Vec<Vec<u8>
     Ok(out)
 }
 
-/// The encodings of the withdrawals.
 /// Encodes withdrawals as the trie of them has them.
 pub fn read_withdrawals(value: &Json) -> Result<Vec<Vec<u8>>, PayloadError> {
     withdrawals(Some(value))
@@ -124,16 +127,23 @@ pub fn read_withdrawals(value: &Json) -> Result<Vec<Vec<u8>>, PayloadError> {
 fn withdrawals(value: Option<&Json>) -> Result<Vec<Vec<u8>>, PayloadError> {
     let mut out = Vec::new();
     for item in list(value, "withdrawals")? {
-        let mut fields = Vec::new();
-        put_u64(&mut fields, small(item, "index")?);
-        put_u64(&mut fields, small(item, "validatorIndex")?);
-        put_bytes(&mut fields, &sized(item, "address", 20)?);
-        put_u64(&mut fields, small(item, "amount")?);
-        let mut whole = Vec::new();
-        put_list(&mut whole, &fields);
-        out.push(whole);
+        let (index, validator) = (small(item, "index")?, small(item, "validatorIndex")?);
+        let address = sized(item, "address", 20)?;
+        let amount = small(item, "amount")?;
+        out.push(encode_withdrawal(index, validator, &address, amount));
     }
     Ok(out)
+}
+
+fn encode_withdrawal(index: u64, validator: u64, address: &[u8], amount: u64) -> Vec<u8> {
+    let mut fields = Vec::new();
+    put_u64(&mut fields, index);
+    put_u64(&mut fields, validator);
+    put_bytes(&mut fields, address);
+    put_u64(&mut fields, amount);
+    let mut whole = Vec::new();
+    put_list(&mut whole, &fields);
+    whole
 }
 
 /// Checks that the requests to the consensus layer have some data each, and
@@ -151,15 +161,7 @@ fn check_requests(requests: &[Vec<u8>]) -> Result<(), PayloadError> {
 
 /// Checks the hashes of all blobs. A transaction that can't be read is left to
 /// the block's execution, which says what is wrong with it.
-fn check_blobs(
-    fork: Fork,
-    transactions: &[Vec<u8>],
-    expected: &[Json],
-) -> Result<(), PayloadError> {
-    let mut wanted = Vec::new();
-    for item in expected {
-        wanted.push(to_hash(item, "expectedBlobVersionedHashes")?);
-    }
+fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<(), PayloadError> {
     let mut found = Vec::new();
     for bytes in transactions {
         if bytes.is_empty() || (bytes[0] != 3 && bytes[0] != 6) {
@@ -282,13 +284,13 @@ pub fn read_payload(
     if has_withdrawals != (fork >= Fork::Shanghai) {
         return Err(PayloadError::Parameters("withdrawals"));
     }
-    let encoded = header.encode(fork);
-    if keccak256(&encoded) != header.hash {
-        return Err(PayloadError::BlockHash);
-    }
+    let encoded = check_hash(&header, fork)?;
     if version >= 3 {
-        let expected = list(Some(&parameters[1]), "expectedBlobVersionedHashes")?;
-        check_blobs(fork, &transactions, expected)?;
+        let mut wanted = Vec::new();
+        for item in list(Some(&parameters[1]), "expectedBlobVersionedHashes")? {
+            wanted.push(to_hash(item, "expectedBlobVersionedHashes")?);
+        }
+        check_blobs(fork, &transactions, &wanted)?;
     }
     let mut listed = Vec::new();
     if version >= 6 {
@@ -306,6 +308,15 @@ pub fn read_payload(
         access_list,
         listed,
     })
+}
+
+/// Encodes a header that has to have the hash that is in it.
+fn check_hash(header: &Header, fork: Fork) -> Result<Vec<u8>, PayloadError> {
+    let encoded = header.encode(fork);
+    if keccak256(&encoded) != header.hash {
+        return Err(PayloadError::BlockHash);
+    }
+    Ok(encoded)
 }
 
 /// Which blocks the consensus layer has settled on. A hash of zeros stands for

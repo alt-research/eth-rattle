@@ -5,12 +5,18 @@
 //
 // They are mainnet's, or those of the network with this genesis file.
 //
+//     stateless [--genesis GENESIS] --guest FILE
+//
+// Reads one block with its witness in the form that the execution specs have for programs
+// inside of a proof, and prints the answer in that form.
+//
 // Each file is JSON with the members `block`, as `debug_getRawBlock` gives it,
 // and `witness`, as `debug_executionWitness` does. The witness needs no trust,
 // since the block names its parent by a hash, and that leads to all the rest.
 // Whether the block is in the real chain has to be checked by its own hash.
 
 use chain::{Config, Error, Head, Header, execute_block};
+use engine::run_guest;
 use evm::{Fork, Unknown};
 use hashes::keccak256;
 use json::Json;
@@ -136,14 +142,16 @@ fn check(config: &Config, path: &str) -> Result<Head, String> {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
-    let (genesis, files) = if arguments.len() > 3 && arguments[1] == "--genesis" {
-        (Some(&arguments[2]), &arguments[3..])
-    } else if arguments.len() > 1 && !arguments[1].starts_with("--") {
-        (None, &arguments[1..])
-    } else {
-        eprintln!("usage: stateless [--genesis GENESIS] FILE...");
+    let (mut genesis, mut files) = (None, &arguments[1..]);
+    if files.len() > 2 && files[0] == "--genesis" {
+        genesis = Some(&files[1]);
+        files = &files[2..];
+    }
+    let is_guest = files.len() == 2 && files[0] == "--guest";
+    if files.is_empty() || (files[0].starts_with("--") && !is_guest) {
+        eprintln!("usage: stateless [--genesis GENESIS] FILE... or --guest FILE");
         std::process::exit(2);
-    };
+    }
     let config = match genesis {
         None => Config::mainnet(),
         Some(path) => match read_json(path).and_then(|file| genesis::read(&file)) {
@@ -154,6 +162,19 @@ fn main() {
             }
         },
     };
+    if is_guest {
+        match std::fs::read(&files[1]) {
+            Ok(message) => {
+                let config_of = |id| (id == config.chain_id).then(|| config.clone());
+                println!("{}", hex(&run_guest(config_of, &message)));
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", files[1]);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let mut failed = false;
     for path in files {
         match check(&config, path) {

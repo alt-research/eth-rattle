@@ -7,7 +7,8 @@
 // the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
 // for Bogota are run with the rules of the test network hegota-devnet-1, or with
 // those of the one before it. The kind `witness` is for blockchain tests too, and runs
-// each valid block again from nothing but the parts of the state that it needs.
+// each valid block again from nothing but the parts of the state that it needs. The kind
+// `guest` is for those that have such parts with them (the releases `tests-zkevm`).
 //
 //     conformance rpc FOLDER
 //
@@ -17,6 +18,7 @@
 mod blockchain;
 mod difficulty;
 mod fixture;
+mod guest;
 mod opcodes;
 mod payloads;
 mod precompiles;
@@ -67,8 +69,8 @@ fn main() {
     if arguments.len() < 3 {
         eprintln!(
             "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
-             KIND: state, blockchain, witness, engine, reorg, transaction, difficulty,\n\
-             opcodes or precompiles\n\
+             KIND: state, blockchain, witness, guest, engine, reorg, transaction,\n\
+             difficulty, opcodes or precompiles\n\
              or: conformance rpc FOLDER"
         );
         std::process::exit(2);
@@ -105,6 +107,7 @@ fn main() {
             "blockchain" => blockchain::run(&contents, bogota, false, &mut report),
             "witness" => blockchain::run(&contents, bogota, true, &mut report),
             "engine" => payloads::run(&contents, bogota, &mut report),
+            "guest" => guest::run(&contents, bogota, &mut report),
             "reorg" => reorg::run(&contents, bogota, &mut report),
             "transaction" => transaction::run(&contents, bogota, &mut report),
             "opcodes" => opcodes::run(file, &contents, &mut report),
