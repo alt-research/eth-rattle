@@ -32,7 +32,7 @@ const SPARE_NODES: usize = 1_000_000;
 /// After so many blocks the state goes to the disk again.
 const SAVE_EVERY: u64 = 64;
 /// How much larger than one state the files for it may be at a start.
-const SPARE_BYTES: u64 = 1 << 30;
+pub(crate) const SPARE_BYTES: u64 = 1 << 30;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
 const MOST_INVALID: usize = 4096;
@@ -184,6 +184,12 @@ pub struct Node {
     pub(crate) kept_nodes: usize,
     /// The number of the block whose state is on disk.
     pub(crate) saved: u64,
+    /// This block and those before it whose states are there too and may still be needed.
+    pub(crate) saves: Vec<(u64, Hash)>,
+    /// The blocks whose states go to new files just now, if any do.
+    pub(crate) copied: Option<Vec<Hash>>,
+    /// Whether a user wants that.
+    pub(crate) wants_copy: bool,
     /// The number of the first block from which on all have receipts.
     pub(crate) receipts_from: u64,
     /// How far a state from other nodes had come when it was last made safe, as whoever
@@ -258,11 +264,15 @@ impl Node {
             store,
             kept_nodes: 0,
             saved: 0,
+            saves: Vec::new(),
+            copied: None,
+            wants_copy: false,
             receipts_from: 0,
             progress: Vec::new(),
         };
         let header = node.runner.header.clone();
         node.saved = header.number;
+        node.saves.push((header.number, header.hash));
         node.add_known(header, fork, None, true);
 
         let mut order = Vec::new();
@@ -315,11 +325,9 @@ impl Node {
         if let Some(known) = self.blocks.get_mut(&first) {
             known.has_state = first == hash;
         }
-        let mut state = State::at_root(header.state_root, trie::Nodes::on(disk), Vec::new());
-        if state.is_large(SPARE_BYTES) {
-            state.compact(&header.state_root, &label)?;
-        }
+        let state = State::at_root(header.state_root, trie::Nodes::on(disk), Vec::new());
         self.saved = header.number;
+        self.saves = vec![(header.number, header.hash)];
         self.runner = Head {
             hashes: self.hashes(&header),
             past: self.past(&header)?,
@@ -765,7 +773,7 @@ impl Node {
     }
 
     /// Whether a block is the other one or comes before it.
-    fn is_before(&self, hash: &Hash, other: &Hash) -> bool {
+    pub(crate) fn is_before(&self, hash: &Hash, other: &Hash) -> bool {
         let number = match self.blocks.get(hash) {
             Some(known) => known.header.number,
             None => return false,
@@ -1064,6 +1072,10 @@ impl Node {
 
     fn forget_old(&mut self) -> Result<(), String> {
         let least = self.runner.header.number.saturating_sub(KEPT_STATES);
+        // The states after one that was saved need that one.
+        while self.saves.len() > 1 && self.saves[1].0 <= least {
+            self.saves.remove(0);
+        }
         let mut roots = Vec::new();
         for known in self.blocks.values_mut() {
             if known.has_state {
@@ -1149,6 +1161,7 @@ impl Node {
         }
         self.runner.state.save(&header.state_root, &header.hash)?;
         self.saved = header.number;
+        self.saves.push((header.number, header.hash));
         self.forget_old()?;
         Ok(true)
     }

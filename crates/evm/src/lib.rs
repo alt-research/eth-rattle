@@ -3,6 +3,7 @@
 mod accesses;
 mod brake;
 mod calls;
+mod copy;
 mod env;
 mod frame;
 mod frames;
@@ -15,6 +16,7 @@ mod trace;
 
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
+pub use copy::Copier;
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,

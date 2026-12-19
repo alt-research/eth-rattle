@@ -14,6 +14,9 @@
 // only writes at the end of one file. When there are many such pieces, a `Merge` makes a
 // new table that has them too. It reads and writes the whole table once from its start to
 // its end, and others can use the pieces meanwhile.
+//
+// Nothing goes away here. To get rid of what nobody needs any more, somebody makes a
+// copy of the rest, while others go on with a `View` of the old files.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -44,8 +47,11 @@ const MANY_BUCKETS: u64 = 256;
 const SHARE: u64 = 8;
 const LEAST_MERGED: usize = 1 << 20;
 const MOST_MERGED: usize = 1 << 24;
-/// A copy has fewer tables than this, one after another, before it is complete.
-const MOST_TABLES: u64 = 100;
+/// How much higher the numbers of a copy's tables are, since there can be new tables of
+/// the old files meanwhile.
+const COPY_GAP: u64 = 1 << 20;
+/// No piece takes less than this in the file.
+const LEAST_ROOM: u64 = (PREFIX as u64).div_ceil(STEP) * STEP;
 const VERSION: u64 = 2;
 const HEAD_SIZE: usize = 56;
 /// Files from before version 2 have no place of their own for how much the table has.
@@ -247,9 +253,9 @@ fn put_slot(bytes: &mut [u8], i: usize, slot: &Slot) {
 
 /// Places in memory, in sorted lists. Each has at least twice as many as the next, so
 /// there are only a few.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Lists {
-    lists: Vec<Vec<Slot>>,
+    lists: Vec<Arc<Vec<Slot>>>,
     count: usize,
 }
 
@@ -264,7 +270,7 @@ impl Lists {
             }
             new = merged(&last, &new);
         }
-        self.lists.push(new);
+        self.lists.push(Arc::new(new));
     }
 
     /// Takes all of them as one.
@@ -359,6 +365,44 @@ pub struct Disk {
     /// Whether no `head` names these files yet.
     is_copy: bool,
     least_merged: usize,
+}
+
+/// What was on a disk at some time. It stays as it is while others add to the disk.
+#[derive(Debug)]
+pub struct View {
+    disk: Disk,
+}
+
+/// Where a piece is.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Place(Slot);
+
+impl Place {
+    /// Each piece has another number, and all are less than the `numbers` of the view.
+    pub fn number(&self) -> u64 {
+        self.0.start() / LEAST_ROOM
+    }
+}
+
+impl View {
+    /// Finds a piece.
+    pub fn find(&self, hash: &Hash) -> Result<Option<Place>, String> {
+        match self.disk.find(hash) {
+            Ok(Some(slot)) => Ok(Some(Place(slot))),
+            Ok(None) => Ok(None),
+            Err(error) => Err(self.disk.fail(error)),
+        }
+    }
+
+    pub fn read(&self, place: &Place) -> Result<Vec<u8>, String> {
+        self.disk
+            .read_piece(&place.0)
+            .map_err(|error| self.disk.fail(error))
+    }
+
+    pub fn numbers(&self) -> u64 {
+        self.disk.end / LEAST_ROOM + 1
+    }
 }
 
 /// Makes a table that has more places than the last one.
@@ -462,6 +506,22 @@ fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
     Some((summary, bytes[size..].to_vec()))
 }
 
+/// Removes the files in a folder that `head` doesn't name, which a crash has left.
+fn remove_others(folder: &str, summary: &Summary) -> Result<(), Error> {
+    let pieces = format!("pieces-{}", summary.pieces);
+    let table = format!("table-{}", summary.table);
+    for entry in std::fs::read_dir(folder)? {
+        let name = entry?.file_name();
+        if let Some(name) = name.to_str() {
+            let is_mine = name.starts_with("pieces-") || name.starts_with("table-");
+            if is_mine && name != pieces && name != table {
+                std::fs::remove_file(format!("{folder}/{name}"))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The places of the pieces in a part of a file, sorted.
 fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
     let mut slots = Vec::new();
@@ -524,12 +584,7 @@ impl Disk {
         if size > summary.end {
             pieces.set_len(summary.end).map_err(fail)?;
         }
-        let _ = std::fs::remove_file(format!("{folder}/pieces-{}", summary.pieces + 1));
-        let mut number = summary.table + 1;
-        while number <= summary.table + MOST_TABLES {
-            let _ = std::fs::remove_file(table_path(folder, number));
-            number += 1;
-        }
+        remove_others(folder, &summary).map_err(fail)?;
         let mut recent = Lists::default();
         if summary.merged < summary.end {
             recent.add(places_in(&pieces, summary.merged, summary.end).map_err(fail)?);
@@ -856,11 +911,13 @@ impl Disk {
     /// Goes over to the new table, if it has worked.
     pub fn end_merge(&mut self, merge: Merge, result: Result<(), String>) -> Result<(), String> {
         let is_mine = match &self.merging {
-            Some((_, end)) => *end == merge.end,
+            Some((entries, _)) => Arc::ptr_eq(entries, &merge.entries),
             None => false,
         };
         if !is_mine {
-            return result;
+            // There are other files now.
+            let _ = std::fs::remove_file(table_path(&merge.folder, merge.new.0));
+            return Ok(());
         }
         let result = match result {
             Ok(()) => self.use_table(&merge).map_err(|error| self.fail(error)),
@@ -900,21 +957,70 @@ impl Disk {
 
     // Copies.
 
+    /// What is here, without what has come since the last `commit`.
+    pub fn view(&self) -> Result<View, String> {
+        self.try_view().map_err(|error| self.fail(error))
+    }
+
+    fn try_view(&self) -> Result<View, Error> {
+        // A file has only one place where the next read starts, so a view has its own.
+        let table = File::open(table_path(&self.folder, self.summary.table))?;
+        let disk = Disk {
+            folder: self.folder.clone(),
+            pieces: File::open(self.path())?,
+            table: Table {
+                file: table,
+                bits: self.summary.bits,
+            },
+            end: self.summary.end,
+            summary: self.summary.clone(),
+            label: Vec::new(),
+            recent: self.recent.clone(),
+            merging: self.merging.clone(),
+            fresh: BTreeMap::new(),
+            buffer: Vec::new(),
+            is_copy: false,
+            least_merged: self.least_merged,
+        };
+        Ok(View { disk })
+    }
+
     /// New files beside these, for a copy of what is still needed. `replace` has to put
-    /// them in the place of the old ones.
+    /// them in the place of the old ones, or else `remove` has to remove them.
     pub fn start_copy(&self) -> Result<Disk, String> {
-        let (pieces, table) = (self.summary.pieces + 1, self.summary.table + 1);
+        let (pieces, table) = (self.summary.pieces + 1, self.summary.table + COPY_GAP);
         Disk::new(&self.folder, pieces, table, true).map_err(|error| self.fail(error))
     }
 
-    /// Puts a finished copy in the place of these files.
-    pub fn replace(&mut self, mut copy: Disk, label: &[u8]) -> Result<(), String> {
-        copy.need_all();
-        copy.commit(label)?;
-        let old = std::mem::replace(self, copy).summary;
-        let _ = std::fs::remove_file(format!("{}/pieces-{}", self.folder, old.pieces));
-        let _ = std::fs::remove_file(table_path(&self.folder, old.table));
+    /// Does most of the work of `replace` for a copy, so that this takes little time later.
+    pub fn prepare(&mut self) -> Result<(), String> {
+        self.flush()?;
+        self.pieces.sync_all().map_err(|error| self.fail(error))?;
+        self.summary.end = self.end;
+        self.freeze();
+        if self.recent.count >= self.most_recent() {
+            return self.settle();
+        }
         Ok(())
+    }
+
+    /// Puts a finished copy in the place of these files, and returns them. Somebody should
+    /// remove them.
+    pub fn replace(&mut self, mut copy: Disk, label: &[u8]) -> Result<Disk, String> {
+        copy.need_all();
+        match copy.commit(label) {
+            Ok(()) => Ok(std::mem::replace(self, copy)),
+            Err(problem) => {
+                copy.remove();
+                Err(problem)
+            }
+        }
+    }
+
+    /// Removes the files. This can take some time if they are large.
+    pub fn remove(self) {
+        let _ = std::fs::remove_file(self.path());
+        let _ = std::fs::remove_file(table_path(&self.folder, self.summary.table));
     }
 }
 
@@ -988,9 +1094,11 @@ mod tests {
         for number in 100..200 {
             copy.add(&hash(number), &piece(number)).unwrap();
         }
-        disk.replace(copy, b"fewer").unwrap();
+        let view = disk.view().unwrap();
+        disk.replace(copy, b"fewer").unwrap().remove();
         check(&disk, 100, 200);
         assert_eq!(disk.len(), 100);
+        check(&view.disk, 0, done + 1);
         drop(disk);
         let (disk, label) = Disk::open(&folder).unwrap();
         assert_eq!(label.unwrap(), b"fewer");
@@ -1088,14 +1196,57 @@ mod tests {
             check(&copy, 2000, 19_700);
             assert_eq!(count(), 5);
             if is_complete {
-                disk.replace(copy, b"fewer").unwrap();
+                // There is a new table of the old files meanwhile.
+                add(&mut disk, 50_500, 60_000);
+                disk.commit(b"more").unwrap();
+                let merge = disk.start_merge().unwrap();
+                merge.run().unwrap();
+                copy.prepare().unwrap();
+                assert!(copy.recent.count < copy.most_recent());
+                disk.replace(copy, b"fewer").unwrap().remove();
+                disk.end_merge(merge, Ok(())).unwrap();
                 check(&disk, 2000, 19_700);
+                assert_eq!(count(), 3);
             }
             disk = open_again(disk);
             assert_eq!(count(), 3);
         }
         check(&disk, 2000, 19_700);
         assert_eq!(disk.len(), 17_700);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A view has the same pieces while the disk changes, each with a number of its own.
+    #[test]
+    fn views_stay() {
+        let folder = folder("disk-views");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        disk.least_merged = 1000;
+        add(&mut disk, 0, 1100);
+        disk.commit(b"").unwrap();
+        let merge = disk.start_merge().unwrap();
+        add(&mut disk, 1100, 1500);
+        disk.commit(b"").unwrap();
+        add(&mut disk, 1500, 1600);
+        let view = disk.view().unwrap();
+        merge.run().unwrap();
+        disk.commit(b"").unwrap();
+        disk.end_merge(merge, Ok(())).unwrap();
+        add(&mut disk, 1600, 5000);
+        disk.commit(b"").unwrap();
+        disk.settle().unwrap();
+
+        let mut numbers = std::collections::BTreeSet::new();
+        for number in 0..1500 {
+            let place = view.find(&hash(number)).unwrap().unwrap();
+            assert_eq!(view.read(&place).unwrap(), piece(number));
+            assert!(place.number() < view.numbers());
+            assert!(numbers.insert(place.number()));
+        }
+        for number in 1500..5000 {
+            assert_eq!(view.find(&hash(number)).unwrap(), None);
+        }
+        check(&disk, 0, 5000);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

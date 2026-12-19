@@ -3,14 +3,14 @@
 use std::collections::BTreeSet;
 
 use chain::{Head, Header};
-use disk::{Disk, Merge};
+use disk::{Disk, Merge, View};
 use engine::Payload;
-use evm::{EMPTY_CODE_HASH, Hash, State, has_code, parts_of, write_code};
+use evm::{Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, write_code};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes};
 
 use crate::heal::{Missing, Part};
-use crate::node::{KEPT_STATES, Node, fork_of};
+use crate::node::{KEPT_STATES, Node, SPARE_BYTES, fork_of};
 
 /// What some accounts need that isn't on the disk.
 #[derive(Default)]
@@ -295,6 +295,7 @@ impl Node {
         }
         self.progress.clear();
         self.saved = header.number;
+        self.saves = vec![(header.number, *hash)];
         self.kept_nodes = 0;
         self.receipts_from = header.number + 1;
         self.runner = Head {
@@ -305,6 +306,83 @@ impl Node {
         };
         self.set_head(*hash);
         Ok(())
+    }
+}
+
+/// What comes next when somebody copies states.
+pub enum Round {
+    /// Each of these is for a thread that does `Copier::work`. After that comes
+    /// `Copier::end_round`.
+    Copy(Vec<View>),
+    /// The copy is in use. The old files should go.
+    Done(Disk),
+}
+
+impl Node {
+    // New files without old states.
+
+    /// Asks for a copy of the states that are still needed. Returns false if somebody makes
+    /// one already.
+    pub fn want_copy(&mut self) -> bool {
+        self.wants_copy = self.copied.is_none();
+        self.wants_copy
+    }
+
+    /// Starts to copy the states that are still needed to new files, if most of what is in
+    /// the old ones isn't, or if somebody wants it.
+    pub fn start_copy(&mut self) -> Result<Option<Copier>, String> {
+        let is_time = self.wants_copy || self.runner.state.is_large(SPARE_BYTES);
+        if !is_time || self.copied.is_some() || self.is_new() {
+            return Ok(None);
+        }
+        self.wants_copy = false;
+        let copier = self.runner.state.start_copy()?;
+        // States from before this one are too old by the time that the copy is ready.
+        let count = self.saves.len();
+        self.saves.drain(..count - 1);
+        self.copied = Some(Vec::new());
+        Ok(Some(copier))
+    }
+
+    /// Gives up, or notes that the copy is in use.
+    pub fn end_copy(&mut self) {
+        self.copied = None;
+    }
+
+    /// What somebody who copies has to do next, with so many threads.
+    pub fn next_round(&mut self, copier: &Copier, threads: usize) -> Result<Round, String> {
+        let mut copied = self.copied.take().unwrap_or_default();
+        let before = copied.len();
+        for (_, hash) in &self.saves {
+            if !copied.contains(hash) {
+                if let Some(known) = self.blocks.get(hash) {
+                    copier.add(&known.header.state_root);
+                    copied.push(*hash);
+                }
+            }
+        }
+        if copied.len() > before {
+            self.copied = Some(copied);
+            return Ok(Round::Copy(self.runner.state.views(threads)?));
+        }
+        let (oldest, newest) = match (self.saves.first(), self.saves.last()) {
+            (Some((_, first)), Some((_, last))) => (*first, *last),
+            _ => return Err(String::from("no state is on disk")),
+        };
+        let old = self.runner.state.use_copy(copier, &newest)?;
+        // Others need some of what is gone.
+        let mut gone = Vec::new();
+        for (hash, known) in &self.blocks {
+            if known.has_state && !self.is_before(&oldest, hash) {
+                gone.push(*hash);
+            }
+        }
+        for hash in &gone {
+            if let Some(known) = self.blocks.get_mut(hash) {
+                known.has_state = false;
+            }
+        }
+        Ok(Round::Done(old))
     }
 }
 

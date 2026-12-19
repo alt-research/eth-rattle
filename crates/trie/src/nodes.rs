@@ -114,6 +114,31 @@ pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
     Ok(Node::Extension(path, link))
 }
 
+/// The hashes of the nodes right below one, and the values there.
+pub fn parts_below(raw: &[u8]) -> Result<(Vec<Hash>, Vec<Vec<u8>>), TrieError> {
+    let (mut hashes, mut values) = (Vec::new(), Vec::new());
+    // Short nodes are inside others.
+    let mut inside = vec![decode_node(raw)?];
+    while let Some(node) = inside.pop() {
+        let links = match node {
+            Node::Leaf(_, value) => {
+                values.push(value);
+                continue;
+            }
+            Node::Extension(_, next) => vec![next],
+            Node::Branch(all) => all,
+        };
+        for link in links {
+            match link {
+                Link::Empty => (),
+                Link::Hash(hash) => hashes.push(hash),
+                Link::Inline(raw) => inside.push(decode_node(&raw)?),
+            }
+        }
+    }
+    Ok((hashes, values))
+}
+
 /// Whether some bytes are the encoding of a node.
 pub fn is_node(raw: &[u8]) -> bool {
     decode_node(raw).is_ok()
@@ -339,28 +364,32 @@ impl Nodes {
         self.disk.take()
     }
 
-    /// New files for a copy of what the disk has.
-    pub fn start_copy(&self) -> Result<Disk, String> {
-        match &self.disk {
-            Some(disk) => disk.start_copy(),
-            None => Err(String::from("there is no disk")),
+    /// The values of all leaves in memory.
+    pub fn values(&self) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut values = Vec::new();
+        for raw in self.encoded.values() {
+            // Most nodes are branches, which have more than two items.
+            let mut items = Reader::of_list(raw)?;
+            items.raw()?;
+            items.raw()?;
+            if items.is_empty() {
+                if let Node::Leaf(_, value) = decode_node(raw)? {
+                    values.push(value);
+                }
+            }
         }
+        Ok(values)
     }
 
-    /// Puts all nodes of a trie on a disk that aren't there yet, and returns the values
-    /// in those. It is either the disk that was taken from here, which has all nodes that
-    /// aren't in memory, or a copy.
+    /// Puts all nodes of a trie that aren't there yet on the disk that was taken from here,
+    /// and returns the values in those.
     pub fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<Vec<Vec<u8>>, String> {
         let damaged = |error: TrieError| format!("the state is damaged: {error:?}");
         let mut values = Vec::new();
         let mut links = vec![link_to(root)];
         while let Some(link) = links.pop() {
             if let Link::Hash(hash) = &link {
-                let is_there = match &self.disk {
-                    Some(_) => disk.has(hash)?,
-                    None => !self.encoded.contains_key(hash) || disk.is_fresh(hash),
-                };
-                if is_there {
+                if !self.encoded.contains_key(hash) || disk.is_fresh(hash) {
                     continue;
                 }
                 disk.add(hash, self.raw(hash).map_err(damaged)?)?;

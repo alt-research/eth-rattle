@@ -108,7 +108,7 @@ pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
 
 /// The name on disk for code that could also be a node of a trie. Anyone can make such
 /// code. Under its hash it would count as that node, with all that is below it.
-fn other_name(hash: &Hash) -> Hash {
+pub(crate) fn other_name(hash: &Hash) -> Hash {
     let mut name = *hash;
     for byte in &mut name {
         *byte = !*byte;
@@ -709,37 +709,21 @@ impl State {
         self.nodes.is_large(spare)
     }
 
-    /// Copies the state with this root, which is on the disk, to new files there, and
-    /// removes the old ones with all other states.
-    pub fn compact(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
-        let result = self.copy(root, label);
-        self.nodes.end_write(false);
+    /// Puts a copy of the disk in its place, and returns the old one.
+    pub(crate) fn replace_disk(&mut self, copy: Disk, label: &[u8]) -> Result<Disk, String> {
+        let mut disk = match self.nodes.take_disk() {
+            Some(disk) => disk,
+            None => return Err(String::from("there is no disk for the state")),
+        };
+        let result = disk.replace(copy, label);
+        self.nodes.set_disk(disk);
+        if result.is_ok() {
+            // The copy may lack some that no state needs now. One can need it again.
+            for code in &mut self.codes {
+                code.is_saved = false;
+            }
+        }
         result
-    }
-
-    fn copy(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
-        let mut copy = self.nodes.start_copy()?;
-        for account in self.nodes.write(&mut copy, root)? {
-            let (storage_root, code_hash) = match parts_of(&account) {
-                Ok(parts) => parts,
-                Err(error) => return Err(format!("the state is damaged: {error:?}")),
-            };
-            self.nodes.write(&mut copy, &storage_root)?;
-            if code_hash != EMPTY_CODE_HASH {
-                match self.read_code(&code_hash) {
-                    Ok(bytes) => write_code(&mut copy, &code_hash, &bytes)?,
-                    Err(error) => return Err(format!("some code is damaged: {error:?}")),
-                }
-            }
-        }
-        match self.nodes.take_disk() {
-            Some(mut disk) => {
-                let result = disk.replace(copy, label);
-                self.nodes.set_disk(disk);
-                result
-            }
-            None => Err(String::from("there is no disk for the state")),
-        }
     }
 
     // Code.

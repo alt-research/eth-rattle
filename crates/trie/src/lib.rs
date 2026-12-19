@@ -10,7 +10,7 @@ mod range;
 use hashes::keccak256;
 use rlp::{put_bytes, put_list};
 
-pub use nodes::{EMPTY_ROOT, Nodes, TrieError, is_node};
+pub use nodes::{EMPTY_ROOT, Nodes, TrieError, is_node, parts_below};
 pub use range::{Below, Checked, Walk, WrongRange, below, check_range, read_path, write_path};
 
 /// One entry: the key's nibbles, and the value.

@@ -36,7 +36,7 @@ use discovery::Discovery;
 use http::Connection;
 use json::{Json, to_hex};
 use network::{Contact, Network};
-use node::{Node, Status, Subscriptions};
+use node::{Copier, Node, Round, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::{Key, Random};
 use socket::{Look, Socket};
@@ -59,6 +59,9 @@ const MOST_ANSWERED: usize = 256_000_000;
 const MOST_WAIT: u64 = 50;
 /// How many nodes from before the last start are asked for others.
 const MOST_FIRST: usize = 32;
+/// How many threads copy the state, and how many seconds after a failure they try again.
+const COPY_THREADS: usize = 8;
+const COPY_AGAIN: u64 = 3600;
 
 struct Options {
     genesis: String,
@@ -423,6 +426,58 @@ fn tidy(shared: &Shared) {
     }
 }
 
+/// Copies the states that are still needed to new files when it is time, and goes over to
+/// those. Otherwise the old files would grow for ever.
+fn copy(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let copier = match shared.node_after_others().start_copy() {
+            Ok(None) => continue,
+            Ok(Some(copier)) => copier,
+            Err(problem) => {
+                tell(&[problem]);
+                thread::sleep(Duration::from_secs(COPY_AGAIN));
+                continue;
+            }
+        };
+        tell(&[String::from("copies what is still needed of the state")]);
+        let result = copy_to(shared, &copier);
+        shared.node_after_others().end_copy();
+        if let Err(problem) = result {
+            copier.remove();
+            tell(&[format!("the old files stay: {problem}")]);
+            thread::sleep(Duration::from_secs(COPY_AGAIN));
+        }
+    }
+}
+
+fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
+    loop {
+        let start = Instant::now();
+        let round = shared
+            .node_after_others()
+            .next_round(copier, COPY_THREADS)?;
+        match round {
+            Round::Copy(views) => {
+                thread::scope(|scope| {
+                    for view in &views {
+                        scope.spawn(move || copier.work(view));
+                    }
+                });
+                let count = copier.end_round()?;
+                let seconds = start.elapsed().as_secs();
+                tell(&[format!("has copied {count} parts after {seconds} s more")]);
+            }
+            Round::Done(old) => {
+                let milliseconds = start.elapsed().as_millis();
+                old.remove();
+                tell(&[format!("uses the new files after {milliseconds} ms")]);
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Runs blocks whose parents have come after them, and saves the state now and
 /// then.
 fn work(shared: &Shared) {
@@ -698,6 +753,8 @@ fn run(options: &Options) -> Result<(), String> {
     connect(options, &shared)?;
     let other = Arc::clone(&shared);
     thread::spawn(move || tidy(&other));
+    let other = Arc::clone(&shared);
+    thread::spawn(move || copy(&other));
     work(&shared);
     Ok(())
 }

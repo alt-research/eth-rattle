@@ -1032,3 +1032,61 @@ fn starts_again_after_a_crash() {
     }
     assert_eq!(ranges.load(Ordering::SeqCst), 0);
 }
+
+/// New files take the place of the old ones while there are new blocks, and have all that
+/// is needed for the last states.
+#[test]
+fn gets_rid_of_old_states() {
+    let genesis = genesis("rid");
+    let one = Client::start_in(folder("rid-one"), &genesis);
+    let mut other = Client::start_in(folder("rid-other"), &genesis);
+    let both = |other: &Client, slots: std::ops::RangeInclusive<u64>| {
+        for slot in slots {
+            let last = grow(&one, slot..=slot, 20);
+            assert_eq!(status(&other.insert(&last)), "VALID");
+            other.choose(&hash_of(&last), "null");
+        }
+    };
+    let wait_for_file = |other: &Client, name: &str, what: &str| {
+        let path = other.folder.join("tries").join(name);
+        wait_until(what, &|| path.exists());
+    };
+    assert_eq!(other.text("admin_prune", "[]"), "Disabled");
+    both(&other, 1..=300);
+    let size = |other: &Client, name: &str| {
+        let path = other.folder.join("tries").join(name);
+        std::fs::metadata(path).unwrap().len()
+    };
+    for round in 1..=4 {
+        let (old, new) = (format!("pieces-{}", round - 1), format!("pieces-{round}"));
+        assert_eq!(other.text("admin_prune", "[]"), "Starting");
+        wait_for_file(&other, &new, "it makes no copy");
+        let blocks = std::cmp::min(round + 1, 4) * 300;
+        if round < 4 {
+            both(&other, blocks - 299..=blocks);
+        }
+        let old = other.folder.join("tries").join(old);
+        wait_until("the old files stay", &|| !old.exists());
+        compare(&one, &other, blocks, 20);
+        for before in [1, 100, 190] {
+            let number = blocks - before;
+            let question = format!("[\"{CALLED}\",\"0x1\",\"{number:#x}\"]");
+            let answer = write(&one.user("eth_getStorageAt", &question));
+            if round < 4 || before < 190 {
+                assert!(answer.contains("result"), "{answer}");
+                assert_eq!(answer, write(&other.user("eth_getStorageAt", &question)));
+            }
+        }
+        if round == 2 {
+            let place = other.folder.clone();
+            other.stop();
+            let again = Client::start_in(place, &genesis);
+            // Dropping the old one would remove the folder.
+            std::mem::forget(std::mem::replace(&mut other, again));
+            compare(&one, &other, blocks, 20);
+        }
+    }
+    // The last copy has only one state.
+    let sizes = (size(&one, "pieces-0"), size(&other, "pieces-4"));
+    assert!(sizes.1 < sizes.0 / 2, "{sizes:?}");
+}

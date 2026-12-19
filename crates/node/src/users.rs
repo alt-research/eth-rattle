@@ -1144,6 +1144,14 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 }
             }
         }
+        // Nethermind has this too, with the same answers.
+        "admin_prune" => Ok(text(if node.is_new() {
+            "Disabled"
+        } else if node.want_copy() {
+            "Starting"
+        } else {
+            "InProgress"
+        })),
         "net_peerCount" => Ok(quantity(node.peers.len() as u64)),
         // It has no keys.
         "eth_accounts" => Ok(Json::List(Vec::new())),
