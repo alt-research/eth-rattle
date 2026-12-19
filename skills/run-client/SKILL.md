@@ -14,7 +14,8 @@ execution clients.
 - It is research that nobody has audited. Never use it with a validator that has real
   money, and tell the user so if they ask for that.
 - It needs a genesis file in geth's format. Ask which network it is for. It runs all
-  blocks from the first one, so mainnet is out of reach.
+  blocks from the first one, unless it has `--sync snap`. Mainnet is out of reach either
+  way: it keeps the headers of all blocks in memory.
 - It knows all forks from Frontier to Bogota. It checks no proofs of work. Bogota's rules are
   those of hegota-devnet-0, or those planned for hegota-devnet-1. It chooses by the contracts
   in the genesis file. Later test networks may have other rules. `docs/EIPS.md` has the
@@ -51,6 +52,28 @@ nodes for more, over UDP on the same port (discovery v4 and v5). One name is eno
 among the nodes of all networks, the few of a test network take minutes to find. So give it
 all names that you have.
 
+## Start from a recent state
+
+```sh
+target/release/client --genesis genesis.json --data data \
+    --listen 0.0.0.0:30303 --peers enode://KEY@ADDRESS:PORT,enode://... --sync snap
+```
+
+With `--sync snap`, a client with a new folder gets the state after a block 64 before the
+newest one from the others, and runs only the blocks after that. It still gets all blocks
+from the first one on. Say so when you give results: it hasn't checked the older blocks
+itself, but trusts the consensus client that they were valid. Every part of the state is
+checked against that block's state root, so the other nodes don't have to be trusted.
+
+- The others have to speak `snap/1` (geth, Nethermind and ethrex do, for example, and so does
+  this client) and have the state of that block. If nobody has it, the client says so after 5
+  minutes and tries again.
+- It has no receipts, logs or states from before that block. `eth_capabilities` says where
+  they start.
+- If it stops before it has the whole state, start it with the same options. It asks for all
+  of the state again. Without `--sync snap` it would run all blocks from the first one.
+- The option changes nothing in a folder in which blocks have been run.
+
 ## Give it blocks
 
 With a consensus client for the same network, give that the address `http://127.0.0.1:8551`
@@ -77,6 +100,9 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | `waits for those before it` | Its parent isn't here. The consensus client has to send it. |
 | `peer NAME … is at block N` | It is connected to another node. |
 | `gets N blocks up to M from other nodes` | It catches up. |
+| `gets the state after block N from other nodes` | With `--sync snap`. Then it says every 8 seconds how much has come. |
+| `goes on with the state after block N` | The sync takes long, so it changes to a newer state. Nothing is lost. |
+| `has the state after block N` | That state is complete. |
 | `saved the state` | A restart goes on from here. It runs all later blocks again. |
 
 ## What users can ask

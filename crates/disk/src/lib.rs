@@ -331,6 +331,17 @@ impl Disk {
         self.summary.count == 0
     }
 
+    /// How many bytes have come since the last `commit`.
+    pub fn waiting(&self) -> u64 {
+        self.end - self.summary.end
+    }
+
+    /// Takes all that is here for something that is still needed, so that the files count
+    /// as large only once they have grown from here.
+    pub fn need_all(&mut self) {
+        self.summary.base = self.end;
+    }
+
     /// Whether the files have become much larger than when they were last copied. Then
     /// it is worth it to copy what is still needed to a new place.
     pub fn is_large(&self, spare: u64) -> bool {

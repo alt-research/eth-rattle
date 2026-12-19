@@ -98,20 +98,42 @@ impl Code {
 /// How many bytes of code stay in memory when all of it is on disk.
 const MOST_CODE: usize = 64 << 20;
 
-/// The root of an account's storage, and the hash of its code.
-fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
+/// The root of an encoded account's storage, and the hash of its code.
+pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
     let mut reader = Reader::of_list(account)?;
     reader.u64()?;
     reader.u256()?;
     Ok((reader.hash()?, reader.hash()?))
 }
 
-fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
-    if disk.has(hash)? {
+/// The name on disk for code that could also be a node of a trie. Anyone can make such
+/// code. Under its hash it would count as that node, with all that is below it.
+fn other_name(hash: &Hash) -> Hash {
+    let mut name = *hash;
+    for byte in &mut name {
+        *byte = !*byte;
+    }
+    name
+}
+
+/// Puts some code on a disk, if it isn't there yet.
+pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
+    let name = if trie::is_node(bytes) {
+        other_name(hash)
+    } else {
+        *hash
+    };
+    if disk.has(&name)? {
         Ok(())
     } else {
-        disk.add(hash, bytes)
+        disk.add(&name, bytes)
     }
+}
+
+/// Whether some code is on a disk.
+pub fn has_code(disk: &Disk, hash: &Hash) -> Result<bool, String> {
+    // A node with the same hash has the same bytes.
+    Ok(disk.has(hash)? || disk.has(&other_name(hash))?)
 }
 
 /// The place of the code with no bytes.
@@ -665,6 +687,11 @@ impl State {
         Ok(())
     }
 
+    /// The nodes of all tries.
+    pub fn nodes(&mut self) -> &mut Nodes {
+        &mut self.nodes
+    }
+
     /// Puts what a state needs on a disk, without its code.
     fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<(), String> {
         for account in self.nodes.write(disk, root)? {
@@ -699,7 +726,7 @@ impl State {
             };
             self.nodes.write(&mut copy, &storage_root)?;
             if code_hash != EMPTY_CODE_HASH {
-                match self.nodes.read(&code_hash) {
+                match self.read_code(&code_hash) {
                     Ok(bytes) => write_code(&mut copy, &code_hash, &bytes)?,
                     Err(error) => return Err(format!("some code is damaged: {error:?}")),
                 }
@@ -716,6 +743,30 @@ impl State {
     }
 
     // Code.
+
+    /// Code from the disk. If a node with its hash is there, that has the same bytes.
+    fn read_code(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        match self.nodes.read(hash) {
+            Err(TrieError::Missing(_)) => match self.nodes.read(&other_name(hash)) {
+                Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
+                found => found,
+            },
+            found => found,
+        }
+    }
+
+    /// The code with this hash, if it is known. The nodes of tries don't count.
+    pub fn find_code(&self, hash: &Hash) -> Option<Vec<u8>> {
+        if let Some(place) = self.places.get(hash) {
+            if !self.codes[*place].is_missing {
+                return Some(self.codes[*place].bytes.clone());
+            }
+        }
+        match self.nodes.read(hash) {
+            Ok(bytes) if !trie::is_node(&bytes) => Some(bytes),
+            _ => self.nodes.read(&other_name(hash)).ok(),
+        }
+    }
 
     pub fn code(&self, place: usize) -> &Code {
         &self.codes[place]
@@ -789,7 +840,7 @@ impl State {
         };
         if self.codes[place].is_missing {
             let hash = self.codes[place].hash;
-            match self.nodes.read(&hash) {
+            match self.read_code(&hash) {
                 Ok(bytes) => {
                     self.codes[place] = Code::new(bytes, hash);
                     self.codes[place].is_saved = true;

@@ -15,10 +15,11 @@ use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
 use node::{Forks, Neighbor, Node, Status as BlockStatus, has_right_proofs};
-use p2p::eth::{self, Body, ForkId, HeaderRequest, Hello, Start, Status};
+use p2p::eth::{self, Agreed, Body, ForkId, HeaderRequest, Hello, Start, Status};
+use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
 
-use crate::{Shared, tell};
+use crate::{Shared, serve, sync, tell};
 
 type Hash = [u8; 32];
 
@@ -65,9 +66,9 @@ struct Line {
 }
 
 pub struct Peer {
-    key: PublicKey,
+    pub key: PublicKey,
     name: String,
-    version: u64,
+    agreed: Agreed,
     line: Mutex<Line>,
     /// The number of its newest block.
     newest: AtomicUsize,
@@ -109,10 +110,14 @@ pub struct Network {
     /// Nodes that left when they got a frame transaction with blobs. EIP-8141 has them,
     /// but not every client can read them yet.
     picky: Mutex<BTreeSet<PublicKey>>,
+    /// Parts of states go to one other node at a time.
+    serving: Mutex<()>,
+    /// Whether a new node gets a state from the others.
+    is_snap: bool,
 }
 
 /// Another thread that has died holding this ends the program.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(_) => std::process::exit(1),
@@ -129,7 +134,7 @@ fn is_near(address: &IpAddr) -> bool {
     }
 }
 
-fn pause(milliseconds: u64) {
+pub fn pause(milliseconds: u64) {
     thread::sleep(Duration::from_millis(milliseconds));
 }
 
@@ -157,7 +162,7 @@ fn neighbors(peers: &[Arc<Peer>]) -> Vec<Neighbor> {
             address: format!("{}", peer.address),
             own_address: format!("{}", peer.own_address),
             has_called: !peer.was_called,
-            version: peer.version,
+            version: peer.agreed.eth,
         });
     }
     out
@@ -172,8 +177,12 @@ impl Peer {
         if payload.len() + 16 > MOST_MESSAGE {
             return false;
         }
+        let number = match self.agreed.number_of(kind) {
+            Some(number) => number,
+            None => return false,
+        };
         let mut line = lock(&self.line);
-        let frame = line.sender.seal(kind, payload);
+        let frame = line.sender.seal(number, payload);
         if line.stream.write_all(&frame).is_err() {
             drop(line);
             self.leave();
@@ -193,15 +202,20 @@ impl Peer {
     }
 
     /// Counts a bad or missing answer.
-    fn blame(&self) {
+    pub fn blame(&self) {
         if self.trouble.fetch_add(1, Ordering::SeqCst) + 1 >= MOST_TROUBLE {
             let _ = self.send(eth::DISCONNECT, &eth::reason(USELESS));
             self.leave();
         }
     }
 
+    /// Forgets the bad answers after a good one.
+    pub fn praise(&self) {
+        self.trouble.store(0, Ordering::SeqCst);
+    }
+
     /// Asks, and waits for the answer.
-    fn ask(
+    pub fn ask(
         &self,
         network: &Network,
         kind: u64,
@@ -248,7 +262,7 @@ impl Contact {
 }
 
 impl Network {
-    pub fn new(key: Key, port: u64, node: &Node, seed: [u8; 32]) -> Network {
+    pub fn new(key: Key, port: u64, node: &Node, seed: [u8; 32], is_snap: bool) -> Network {
         let first = node.first;
         let start = match node.block(&first) {
             Some(known) => known.header.timestamp,
@@ -265,6 +279,8 @@ impl Network {
             contacts: Mutex::new(Vec::new()),
             next_request: AtomicUsize::new(1),
             picky: Mutex::new(BTreeSet::new()),
+            serving: Mutex::new(()),
+            is_snap,
         }
     }
 
@@ -311,7 +327,7 @@ impl Network {
             network: self.config.chain_id,
             first: self.first,
             fork: self.forks.at(head.number, head.timestamp),
-            oldest: 0,
+            oldest: node.oldest(),
             newest: head.number,
             newest_hash: head.hash,
         }
@@ -358,7 +374,13 @@ impl Network {
             stream: stream.try_clone()?,
             sender,
         };
-        let hello = Hello::encode(&node::client_name(), self.port, &self.key.public);
+        // The nodes of tries, which only version 1 has, are needed for a state.
+        let versions: &[u64] = if self.is_snap && shared.node().is_new() {
+            &snap::VERSIONS_TO_SYNC
+        } else {
+            &snap::VERSIONS
+        };
+        let hello = Hello::encode(&node::client_name(), versions, self.port, &self.key.public);
         line.stream
             .write_all(&line.sender.seal(eth::HELLO, &hello))?;
         let (kind, payload) = read_message(&mut stream, &mut receiver)?;
@@ -379,8 +401,8 @@ impl Network {
             let _ = line.stream.write_all(&frame);
             Err(broken(why))
         };
-        let version = match hello.version() {
-            Some(version) => version,
+        let agreed = match hello.agreed(versions) {
+            Some(agreed) => agreed,
             None => return say_goodbye(USELESS, "it speaks no version of eth from 69 to 71"),
         };
         let peers = self.peers();
@@ -391,7 +413,7 @@ impl Network {
             return say_goodbye(TOO_MANY, "there are enough others");
         }
 
-        let own = self.status(shared, version);
+        let own = self.status(shared, agreed.eth);
         line.stream
             .write_all(&line.sender.seal(eth::STATUS, &own.encode()))?;
         let status = loop {
@@ -417,7 +439,7 @@ impl Network {
         let peer = Arc::new(Peer {
             key: *key,
             name: hello.name,
-            version,
+            agreed,
             line: Mutex::new(line),
             newest: AtomicUsize::new(status.newest as usize),
             answers: Mutex::new(BTreeMap::new()),
@@ -437,10 +459,15 @@ impl Network {
             peers.push(Arc::clone(&peer));
             shared.node().peers = neighbors(&peers);
         }
+        let snap = match agreed.snap {
+            Some(version) => format!(" and snap/{version}"),
+            None => String::new(),
+        };
         tell(&[format!(
-            "peer {} {} with eth/{version} is at block {}",
+            "peer {} {} with eth/{}{snap} is at block {}",
             short(key),
             peer.name,
+            agreed.eth,
             status.newest
         )]);
         let result = self.listen_to(shared, &peer, &mut stream, &mut receiver);
@@ -478,13 +505,24 @@ impl Network {
     ) -> std::io::Result<()> {
         let wrong = |_| broken("it has sent a wrong message");
         while peer.is_here() {
-            let (kind, payload) = read_message(stream, receiver)?;
+            let (number, payload) = read_message(stream, receiver)?;
+            let kind = peer
+                .agreed
+                .kind_of(number)
+                .ok_or(broken("it has sent a message that it can't have"))?;
             match kind {
                 eth::DISCONNECT => return Err(refused(&payload)),
                 eth::PING => {
                     peer.send(eth::PONG, &[0xc0]);
                 }
-                eth::HEADERS | eth::BODIES | eth::RECEIPTS | eth::ACCESS_LISTS => {
+                eth::HEADERS
+                | eth::BODIES
+                | eth::RECEIPTS
+                | eth::ACCESS_LISTS
+                | snap::ACCOUNTS
+                | snap::SLOTS
+                | snap::CODES
+                | snap::NODES => {
                     let id = eth::answer_id(&payload).map_err(wrong)?;
                     if let Some(answer) = lock(&peer.answers).get_mut(&id) {
                         *answer = Some(payload);
@@ -505,17 +543,54 @@ impl Network {
                     peer.send(eth::BODIES, &eth::answer(id, &items));
                 }
                 eth::GET_RECEIPTS => {
-                    let asked = eth::read_ask_for_receipts(&payload, peer.version, MOST_ITEMS);
+                    let version = peer.agreed.eth;
+                    let asked = eth::read_ask_for_receipts(&payload, version, MOST_ITEMS);
                     let (id, first, hashes) = asked.map_err(wrong)?;
-                    let (is_partial, items) =
-                        receipts_for(shared, &hashes, first, peer.version >= 70);
-                    let answer = eth::answer_receipts(id, peer.version, is_partial, &items);
+                    let (is_partial, items) = receipts_for(shared, &hashes, first, version >= 70);
+                    let answer = eth::answer_receipts(id, version, is_partial, &items);
                     peer.send(eth::RECEIPTS, &answer);
                 }
                 eth::GET_ACCESS_LISTS => {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
-                    let items = access_lists_for(shared, &hashes);
+                    let items = access_lists_for(shared, &hashes, MOST_ANSWER);
                     peer.send(eth::ACCESS_LISTS, &eth::answer(id, &items));
+                }
+                snap::GET_ACCOUNTS => {
+                    let (id, request) = AccountRequest::decode(&payload).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let (accounts, proof) = serve::accounts(shared, &request).unwrap_or_default();
+                    drop(turn);
+                    let answer = snap::answer_accounts(id, &accounts, &proof);
+                    peer.send(snap::ACCOUNTS, &answer);
+                }
+                snap::GET_SLOTS => {
+                    let (id, request) = SlotRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let (slots, proof) = serve::slots(shared, &request).unwrap_or_default();
+                    drop(turn);
+                    peer.send(snap::SLOTS, &snap::answer_slots(id, &slots, &proof));
+                }
+                snap::GET_CODES => {
+                    let (id, hashes, most) =
+                        snap::read_by_hash(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let codes = serve::codes(shared, &hashes, most);
+                    drop(turn);
+                    peer.send(snap::CODES, &snap::answer_strings(id, &codes));
+                }
+                snap::GET_NODES => {
+                    let (id, request) = NodeRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let nodes = serve::nodes(shared, &request);
+                    drop(turn);
+                    peer.send(snap::NODES, &snap::answer_strings(id, &nodes));
+                }
+                snap::GET_LISTS => {
+                    let (id, hashes, most) =
+                        snap::read_by_hash(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let most = std::cmp::min(most, MOST_ANSWER as u64) as usize;
+                    let items = access_lists_for(shared, &hashes, most);
+                    peer.send(snap::LISTS, &eth::answer(id, &items));
                 }
                 eth::NEW_TRANSACTIONS => {
                     let announced = eth::read_announcement(&payload).map_err(wrong)?;
@@ -595,12 +670,12 @@ impl Network {
                     peer.send(eth::PING, &[0xc0]);
                 }
             }
-            let (fresh, head, hash, to_call) = {
+            let (fresh, oldest, head, hash, to_call) = {
                 let mut node = shared.node();
                 let fresh = node.take_fresh();
                 let to_call = node.to_call.replace(Vec::new());
                 let head = node.head_header();
-                (fresh, head.number, head.hash, to_call)
+                (fresh, node.oldest(), head.number, head.hash, to_call)
             };
             for name in &to_call.unwrap_or_default() {
                 if let Some((key, address)) = read_name(name) {
@@ -626,7 +701,7 @@ impl Network {
             if head >= last_head + 32 {
                 last_head = head;
                 for peer in &peers {
-                    peer.send(eth::RANGE, &eth::range(0, head, &hash));
+                    peer.send(eth::RANGE, &eth::range(oldest, head, &hash));
                 }
             }
             pause(200);
@@ -736,13 +811,29 @@ impl Network {
                 continue;
             }
             let start = Instant::now();
-            let headers = match self.headers_before(&shared, &target) {
+            let is_new = self.is_snap && shared.node().is_new();
+            if is_new {
+                // Blocks from a try that has failed.
+                if let Err(problem) = shared.node().drop_unrun() {
+                    tell(&[problem]);
+                }
+            }
+            let mut headers = match self.headers_before(&shared, &target, &[]) {
                 Some(headers) => headers,
                 None => {
                     pause(2000);
                     continue;
                 }
             };
+            if is_new && headers.len() > sync::DISTANCE {
+                headers = match self.skip_blocks(&shared, headers) {
+                    Some(rest) => rest,
+                    None => {
+                        pause(2000);
+                        continue;
+                    }
+                };
+            }
             let count = headers.len();
             if count > 1 {
                 tell(&[format!(
@@ -750,7 +841,7 @@ impl Network {
                     headers[count - 1].header.number
                 )]);
             }
-            let done = self.run_blocks(&shared, headers);
+            let done = self.take_blocks(&shared, headers, true);
             if count > 1 || done < count {
                 tell(&[format!(
                     "has got {done} of {count} blocks in {} s",
@@ -761,6 +852,41 @@ impl Network {
                 pause(2000);
             }
         }
+    }
+
+    /// Gets the state after a block close to the last of these, and all blocks before it
+    /// without running them. Returns the headers that are left.
+    fn skip_blocks(
+        self: &Arc<Network>,
+        shared: &Arc<Shared>,
+        mut headers: Vec<Wanted>,
+    ) -> Option<Vec<Wanted>> {
+        let place = sync::get_state(self, shared, &mut headers)?;
+        let rest = headers.split_off(place + 1);
+        let (count, hash) = (headers.len(), headers[place].header.hash);
+        let start = Instant::now();
+        let done = self.take_blocks(shared, headers, false);
+        tell(&[format!(
+            "has got {done} of {count} blocks before that state in {} s",
+            start.elapsed().as_secs()
+        )]);
+        if done < count {
+            return None;
+        }
+        let started = shared.node().start_from(&hash);
+        if let Err(problem) = started {
+            tell(&[problem]);
+            return None;
+        }
+        Some(rest)
+    }
+
+    /// Any of the others that can give parts of states and for which this holds, not always
+    /// the same.
+    pub fn peer_for_states(&self, is_able: impl Fn(&PublicKey) -> bool) -> Option<Arc<Peer>> {
+        let mut able = self.peers();
+        able.retain(|peer| peer.is_here() && peer.agreed.snap == Some(1) && is_able(&peer.key));
+        self.one_of(able)
     }
 
     /// Any of the others, not always the same.
@@ -776,6 +902,10 @@ impl Network {
         if able.is_empty() {
             able = peers;
         }
+        self.one_of(able)
+    }
+
+    fn one_of(&self, mut able: Vec<Arc<Peer>>) -> Option<Arc<Peer>> {
         if able.is_empty() {
             return None;
         }
@@ -785,7 +915,13 @@ impl Network {
     }
 
     /// The headers from the first unknown block up to the target, from the oldest on.
-    fn headers_before(&self, shared: &Shared, target: &Hash) -> Option<Vec<Wanted>> {
+    /// `known` are headers that are here already, from the oldest on.
+    pub fn headers_before(
+        &self,
+        shared: &Shared,
+        target: &Hash,
+        known: &[Wanted],
+    ) -> Option<Vec<Wanted>> {
         let mut out: Vec<Wanted> = Vec::new();
         let mut next = *target;
         let mut failures = 0;
@@ -814,6 +950,13 @@ impl Network {
                 };
                 let parent = header.parent_hash;
                 let number = header.number;
+                if out
+                    .last()
+                    .is_some_and(|one| one.header.number != number.wrapping_add(1))
+                {
+                    tell(&[format!("the block {} has a wrong number", to_hex(&next))]);
+                    return None;
+                }
                 out.push(Wanted { header, raw });
                 next = parent;
                 if out.len() == 1 {
@@ -822,7 +965,23 @@ impl Network {
                         node.highest = number;
                     }
                 }
-                if shared.node().block(&parent).is_some() {
+                // Where this one's parent has to be among the known ones.
+                let place = known
+                    .first()
+                    .and_then(|one| number.checked_sub(one.header.number)?.checked_sub(1));
+                let mut before = place
+                    .and_then(|place| known.get(place as usize))
+                    .map(|one| &one.header)
+                    .filter(|header| header.hash == parent)
+                    .map(|header| header.number);
+                if before.is_none() {
+                    before = shared.node().block(&parent).map(|one| one.header.number);
+                }
+                if let Some(before) = before {
+                    if number.checked_sub(1) != Some(before) {
+                        tell(&[String::from("a block has a wrong number")]);
+                        return None;
+                    }
                     out.reverse();
                     return Some(out);
                 }
@@ -849,8 +1008,14 @@ impl Network {
         }
     }
 
-    /// Gets and runs the blocks with these headers. Returns how many were valid.
-    fn run_blocks(self: &Arc<Network>, shared: &Arc<Shared>, headers: Vec<Wanted>) -> usize {
+    /// Gets the blocks with these headers, and runs them or only stores them. Returns how
+    /// many were valid.
+    fn take_blocks(
+        self: &Arc<Network>,
+        shared: &Arc<Shared>,
+        headers: Vec<Wanted>,
+        is_run: bool,
+    ) -> usize {
         let count = headers.len();
         let groups = count.div_ceil(BODIES_AT_ONCE);
         let work = Arc::new(Work {
@@ -884,7 +1049,13 @@ impl Network {
             };
             for payload in payloads {
                 let (number, hash) = (payload.number, payload.hash);
-                let status = {
+                let status = if !is_run {
+                    let header = &work.headers[valid].header;
+                    match shared.node().add_unrun(header, &payload) {
+                        Ok(()) => BlockStatus::Valid,
+                        Err(problem) => BlockStatus::Failed(problem),
+                    }
+                } else {
                     let mut node = shared.node_after_others();
                     let status = node.insert(payload);
                     node.follow(&hash);
@@ -904,7 +1075,8 @@ impl Network {
                 valid += 1;
                 if told.elapsed().as_secs() >= 8 {
                     told = Instant::now();
-                    tell(&[format!("block {number} {} is valid", to_hex(&hash[..4]))]);
+                    let what = if is_run { "is valid" } else { "is here" };
+                    tell(&[format!("block {number} {} {what}", to_hex(&hash[..4]))]);
                 }
             }
             group += 1;
@@ -979,14 +1151,14 @@ impl Network {
             peer.blame();
             return false;
         }
-        peer.trouble.store(0, Ordering::SeqCst);
+        peer.praise();
         true
     }
 }
 
 /// A block that has to come from other nodes.
-struct Wanted {
-    header: Header,
+pub struct Wanted {
+    pub header: Header,
     raw: Vec<u8>,
 }
 
@@ -1094,6 +1266,7 @@ fn headers_for(shared: &Shared, request: &HeaderRequest) -> Vec<u8> {
 fn items_for(
     shared: &Shared,
     hashes: &[Hash],
+    most: usize,
     mut item: impl FnMut(&mut Node, &Hash) -> Option<Vec<u8>>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1103,7 +1276,7 @@ fn items_for(
             Some(bytes) => out.extend_from_slice(&bytes),
             None => break,
         }
-        if out.len() > MOST_ANSWER {
+        if out.len() > most {
             break;
         }
     }
@@ -1111,7 +1284,7 @@ fn items_for(
 }
 
 fn bodies_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
-    items_for(shared, hashes, |node, hash| {
+    items_for(shared, hashes, MOST_ANSWER, |node, hash| {
         let stored = node.body(hash).ok()??;
         let body = decode_block(&stored.block).ok()?;
         let body = Body {
@@ -1123,8 +1296,8 @@ fn bodies_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
 }
 
 /// Blocks without a list get an empty string.
-fn access_lists_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
-    items_for(shared, hashes, |node, hash| match node.body(hash) {
+fn access_lists_for(shared: &Shared, hashes: &[Hash], most: usize) -> Vec<u8> {
+    items_for(shared, hashes, most, |node, hash| match node.body(hash) {
         Ok(Some(stored)) if !stored.access_list.is_empty() => Some(stored.access_list),
         _ => Some(vec![0x80]),
     })

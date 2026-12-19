@@ -145,7 +145,7 @@ consensus client and from other execution clients, and keeps the state on disk.
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory. It hasn't been tried with one as large as mainnet's. |
 | 🟡 | Making blocks | Up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced. |
-| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5), connects to them, gets all blocks from them and runs each one. It has no snap sync. |
+| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5), connects to them, gets all blocks from them and runs each one. With `--sync snap` it gets a recent state from them instead (`snap/1`) and runs only the blocks after it. It gives its own states to others (`snap/1`, and `snap/2` without nodes of tries). That has been tested between its own clients only. |
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.

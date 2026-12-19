@@ -3,6 +3,7 @@
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--peers ENODE,...] [--import CHAIN.rlp]
+//            [--sync full|snap]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -10,12 +11,17 @@
 // With `--listen` or `--peers` it also connects to other execution clients, and
 // gets the blocks from them that the consensus client wants and it doesn't have.
 // With both, it starts from those peers to find more.
+//
+// With `--sync snap`, a new node gets the state after a recent block from them, and runs
+// only the blocks after it.
 
 mod discovery;
 mod discovery5;
 mod http;
 mod network;
+mod serve;
 mod socket;
+mod sync;
 mod token;
 
 use std::io::{Read, Write};
@@ -64,6 +70,8 @@ struct Options {
     peers: String,
     /// The names of this machine that users may ask for, besides its addresses.
     hosts: String,
+    /// Whether a new node gets a state from others.
+    is_snap: bool,
 }
 
 /// What all connections use.
@@ -434,6 +442,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         listen: String::new(),
         peers: String::new(),
         hosts: String::new(),
+        is_snap: false,
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -448,6 +457,13 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--listen" => options.listen = value,
             "--peers" => options.peers = value,
             "--hosts" => options.hosts = value,
+            "--sync" => {
+                options.is_snap = match value.as_str() {
+                    "full" => false,
+                    "snap" => true,
+                    _ => return None,
+                }
+            }
             _ => return None,
         }
         i += 2;
@@ -507,7 +523,13 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         listener = Some(bound);
     }
     let port = own.map_or(0, |own| own.port() as u64);
-    let network = Arc::new(Network::new(key, port, &shared.node(), seeds[1]));
+    let network = Arc::new(Network::new(
+        key,
+        port,
+        &shared.node(),
+        seeds[1],
+        options.is_snap,
+    ));
     shared.node().to_call = Some(Vec::new());
     let mut first = Vec::new();
     for name in options.peers.split(',') {
@@ -575,6 +597,11 @@ fn run(options: &Options) -> Result<(), String> {
 
     let (mut node, order) = Node::open(config, first, &options.data)?;
     let secret = secret(&options.jwt)?;
+    if options.is_snap && node.drop_unrun()? {
+        tell(&[String::from(
+            "gets the state again, since it wasn't complete",
+        )]);
+    }
     let mut count = 0;
     for hash in &order {
         if node.restore(hash)? {
@@ -641,7 +668,7 @@ fn main() {
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
                  \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]\n\
-                 \x20             [--import CHAIN.rlp]"
+                 \x20             [--import CHAIN.rlp] [--sync full|snap]"
             );
             std::process::exit(2);
         }

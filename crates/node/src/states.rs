@@ -1,0 +1,271 @@
+// States that go to other nodes or come from them, in parts.
+
+use std::collections::BTreeSet;
+
+use chain::{Head, Header};
+use disk::Disk;
+use engine::Payload;
+use evm::{EMPTY_CODE_HASH, Hash, State, has_code, parts_of, write_code};
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
+use trie::{EMPTY_ROOT, Nodes};
+
+use crate::heal::{Missing, Part};
+use crate::node::{KEPT_STATES, Node, fork_of};
+
+/// After so many bytes the parts of a state on disk get safe from a crash.
+const COMMIT_SIZE: u64 = 32 << 20;
+
+/// What some accounts need that isn't on the disk.
+#[derive(Default)]
+pub struct Lacking {
+    /// The hashes of codes.
+    pub codes: Vec<Hash>,
+    /// The hashes of accounts, with the roots of their storages. Each root is here once.
+    pub storages: Vec<(Hash, Hash)>,
+}
+
+/// The fields of an encoded account, where a root or a code hash can be left out.
+fn rewrite(account: &[u8], is_slim: bool) -> Result<Vec<u8>, RlpError> {
+    let mut reader = Reader::of_list(account)?;
+    let mut fields = Vec::new();
+    put_u64(&mut fields, reader.u64()?);
+    put_u256(&mut fields, &reader.u256()?);
+    for default in [EMPTY_ROOT, EMPTY_CODE_HASH] {
+        let bytes = reader.bytes()?;
+        let hash: Hash = if bytes.is_empty() {
+            default
+        } else {
+            bytes.try_into().map_err(|_| RlpError::WrongLength)?
+        };
+        if is_slim && hash == default {
+            put_bytes(&mut fields, &[]);
+        } else {
+            put_bytes(&mut fields, &hash);
+        }
+    }
+    reader.finish()?;
+    let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    Ok(out)
+}
+
+/// An account as nodes send it to each other, which leaves out what most don't have.
+pub fn slim(account: &[u8]) -> Result<Vec<u8>, RlpError> {
+    rewrite(account, true)
+}
+
+/// The same account as it is in the trie.
+pub fn whole(account: &[u8]) -> Result<Vec<u8>, RlpError> {
+    rewrite(account, false)
+}
+
+impl Node {
+    // For others.
+
+    /// Whether this is the root of the state after one of the last blocks, and it is here.
+    pub fn has_root(&self, root: &Hash) -> bool {
+        let mut number = self.head_header().number;
+        let mut left = KEPT_STATES;
+        while let Some(known) = self.at_number(number).and_then(|hash| self.block(&hash)) {
+            if !known.has_state {
+                return false;
+            }
+            if known.header.state_root == *root {
+                return true;
+            }
+            if number == 0 || left == 0 {
+                return false;
+            }
+            number -= 1;
+            left -= 1;
+        }
+        false
+    }
+
+    /// The nodes of all states that are here.
+    pub fn nodes(&mut self) -> &mut Nodes {
+        self.runner.state.nodes()
+    }
+
+    /// The storage root of the account with this hash, in the state with this root.
+    pub fn storage_root(&mut self, root: &Hash, account: &Hash) -> Option<Hash> {
+        let account = self.nodes().get(root, account).ok()??;
+        Some(parts_of(&account).ok()?.0)
+    }
+
+    pub fn find_code(&self, hash: &Hash) -> Option<Vec<u8>> {
+        self.runner.state.find_code(hash)
+    }
+
+    /// The oldest block that others can get from here with its receipts.
+    pub fn oldest(&self) -> u64 {
+        std::cmp::min(self.receipts_from, self.head_header().number)
+    }
+
+    // From others.
+
+    /// Whether this node has run no blocks yet, so that it can start anywhere.
+    pub fn is_new(&self) -> bool {
+        let is_first = self.saved == self.blocks[&self.first].header.number;
+        self.head == self.first && is_first
+    }
+
+    /// Forgets blocks that were only stored, if the state after the last of them never
+    /// came. Returns whether there were any.
+    pub fn drop_unrun(&mut self) -> Result<bool, String> {
+        if !self.is_new() || !self.blocks.values().any(|known| !known.was_run()) {
+            return Ok(false);
+        }
+        self.store.clear()?;
+        let first = self.first;
+        self.blocks.retain(|hash, _| *hash == first);
+        self.places.clear();
+        self.receipts_from = 0;
+        let known = &self.blocks[&first];
+        let header = known.header.encode(known.fork);
+        self.store.add(&header, known.fork, &[], &[], Some(&[]))?;
+        Ok(true)
+    }
+
+    fn disk(&mut self) -> Result<&mut Disk, String> {
+        match self.runner.state.nodes().disk() {
+            Some(disk) => Ok(disk),
+            None => Err(String::from("there is no disk for the state")),
+        }
+    }
+
+    /// Whether a node is on the disk, and so all that is below it.
+    fn has_node(&mut self, hash: &Hash) -> Result<bool, String> {
+        self.disk()?.has(hash)
+    }
+
+    /// Which of these are on the disk.
+    pub fn has_all(&mut self, wanted: &[Missing]) -> Result<Vec<bool>, String> {
+        let disk = self.disk()?;
+        let mut out = Vec::with_capacity(wanted.len());
+        for one in wanted {
+            out.push(match one.part {
+                Part::Code => has_code(disk, &one.hash)?,
+                _ => disk.has(&one.hash)?,
+            });
+        }
+        Ok(out)
+    }
+
+    /// What these accounts of a trie need beside themselves.
+    pub fn lacking(&mut self, accounts: &[(Vec<u8>, Vec<u8>)]) -> Result<Lacking, String> {
+        let disk = self.disk()?;
+        let mut codes = BTreeSet::new();
+        let mut roots = BTreeSet::new();
+        let mut storages = Vec::new();
+        for (key, account) in accounts {
+            let (root, code) =
+                parts_of(account).map_err(|error| format!("an account is damaged: {error:?}"))?;
+            if root != EMPTY_ROOT && !roots.contains(&root) && !disk.has(&root)? {
+                let mut hash = [0; 32];
+                hash.copy_from_slice(key);
+                storages.push((hash, root));
+                roots.insert(root);
+            }
+            if code != EMPTY_CODE_HASH && !codes.contains(&code) && !has_code(disk, &code)? {
+                codes.insert(code);
+            }
+        }
+        Ok(Lacking {
+            codes: codes.into_iter().collect(),
+            storages,
+        })
+    }
+
+    /// Puts nodes and codes on the disk. All that is below the nodes has to be there
+    /// already, or among them. If this fails, nothing is sure to be there any more that
+    /// has come since `is_new`.
+    pub fn add_parts(
+        &mut self,
+        nodes: &[(Hash, Vec<u8>)],
+        codes: &[(Hash, Vec<u8>)],
+    ) -> Result<(), String> {
+        if !self.is_new() {
+            return Err(String::from("blocks have been run meanwhile"));
+        }
+        // It is still the first state that a restart can go on from.
+        let first = self.first;
+        let disk = self.disk()?;
+        let result = add_parts(disk, nodes, codes, &first);
+        if result.is_err() {
+            disk.forget();
+        }
+        result
+    }
+
+    /// Stores a block that isn't going to be run, since the state after a later one comes
+    /// from other nodes.
+    pub fn add_unrun(&mut self, header: &Header, payload: &Payload) -> Result<(), String> {
+        if self.blocks.contains_key(&payload.hash) {
+            return Ok(());
+        }
+        let fork = fork_of(&self.config, header)?;
+        let (place, hashes) =
+            self.store
+                .add(&header.encode(fork), fork, &payload.block, &[], None)?;
+        self.add_places(&payload.hash, &hashes);
+        self.add_known(header.clone(), fork, Some(place), false);
+        Ok(())
+    }
+
+    /// Goes on from a block whose state has come from other nodes.
+    pub fn start_from(&mut self, hash: &Hash) -> Result<(), String> {
+        let header = match self.blocks.get(hash) {
+            Some(known) => known.header.clone(),
+            None => return Err(String::from("the block for the state isn't known")),
+        };
+        if !self.is_new() || !self.has_node(&header.state_root)? {
+            return Err(String::from("the state isn't complete"));
+        }
+        // After this the state on disk is for that block, so it has to stay too.
+        self.store.sync()?;
+        let disk = self.disk()?;
+        disk.need_all();
+        disk.commit(hash)?;
+        let disk = match self.nodes().take_disk() {
+            Some(disk) => disk,
+            None => return Err(String::from("there is no disk for the state")),
+        };
+        let state = State::at_root(header.state_root, Nodes::on(disk), Vec::new());
+        for known in self.blocks.values_mut() {
+            known.has_state = known.header.hash == *hash;
+        }
+        self.saved = header.number;
+        self.kept_nodes = 0;
+        self.receipts_from = header.number + 1;
+        self.runner = Head {
+            hashes: self.hashes(&header),
+            past: self.past(&header)?,
+            header,
+            state,
+        };
+        self.set_head(*hash);
+        Ok(())
+    }
+}
+
+fn add_parts(
+    disk: &mut Disk,
+    nodes: &[(Hash, Vec<u8>)],
+    codes: &[(Hash, Vec<u8>)],
+    label: &Hash,
+) -> Result<(), String> {
+    for (hash, bytes) in codes {
+        write_code(disk, hash, bytes)?;
+    }
+    for (hash, raw) in nodes {
+        if !disk.has(hash)? {
+            disk.add(hash, raw)?;
+        }
+    }
+    if disk.waiting() >= COMMIT_SIZE {
+        disk.need_all();
+        disk.commit(label)?;
+    }
+    Ok(())
+}

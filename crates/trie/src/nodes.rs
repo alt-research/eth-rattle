@@ -44,7 +44,7 @@ impl From<RlpError> for TrieError {
 
 /// What a node has in the place of one below it.
 #[derive(Clone, PartialEq, Eq, Debug)]
-enum Link {
+pub(crate) enum Link {
     Empty,
     Hash(Hash),
     /// The whole node, if its encoding is shorter than a hash.
@@ -52,7 +52,7 @@ enum Link {
 }
 
 /// A node, with nibbles for paths.
-enum Node {
+pub(crate) enum Node {
     Leaf(Vec<u8>, Vec<u8>),
     Extension(Vec<u8>, Link),
     /// A link for each nibble.
@@ -74,7 +74,7 @@ fn decode_link(raw: &[u8]) -> Result<Link, TrieError> {
     Err(TrieError::Node)
 }
 
-fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
+pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
     let mut reader = Reader::of_list(raw)?;
     let mut items = Vec::new();
     while !reader.is_empty() {
@@ -114,6 +114,11 @@ fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
     Ok(Node::Extension(path, link))
 }
 
+/// Whether some bytes are the encoding of a node.
+pub fn is_node(raw: &[u8]) -> bool {
+    decode_node(raw).is_ok()
+}
+
 fn put_link(out: &mut Vec<u8>, link: &Link) {
     match link {
         Link::Empty => put_bytes(out, &[]),
@@ -144,7 +149,7 @@ fn encode_node(node: &Node) -> Vec<u8> {
 }
 
 /// How many nibbles two paths share at their start.
-fn shared(a: &[u8], b: &[u8]) -> usize {
+pub(crate) fn shared(a: &[u8], b: &[u8]) -> usize {
     let mut count = 0;
     while count < a.len() && count < b.len() && a[count] == b[count] {
         count += 1;
@@ -152,13 +157,13 @@ fn shared(a: &[u8], b: &[u8]) -> usize {
     count
 }
 
-fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
+pub(crate) fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
     let mut out = a.to_vec();
     out.extend_from_slice(b);
     out
 }
 
-fn link_to(root: &Hash) -> Link {
+pub(crate) fn link_to(root: &Hash) -> Link {
     if *root == EMPTY_ROOT {
         Link::Empty
     } else {
@@ -285,7 +290,7 @@ impl Nodes {
     }
 
     /// A node in its encoded form.
-    fn raw(&mut self, hash: &Hash) -> Result<&Vec<u8>, TrieError> {
+    pub(crate) fn raw(&mut self, hash: &Hash) -> Result<&Vec<u8>, TrieError> {
         if self.disk.is_none() || self.encoded.contains_key(hash) {
             return self.encoded.get(hash).ok_or(TrieError::Missing(*hash));
         }
@@ -302,6 +307,25 @@ impl Nodes {
             Some((_, raw)) => Ok(raw),
             None => Err(TrieError::Disk),
         }
+    }
+
+    /// A node in its encoded form, for somebody who reads many of them once. They don't
+    /// take the place of those that are read often.
+    pub(crate) fn raw_once(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        match self.encoded.get(hash) {
+            Some(raw) => Ok(raw.clone()),
+            None => self.read(hash),
+        }
+    }
+
+    /// All nodes in memory.
+    pub(crate) fn into_encoded(self) -> BTreeMap<Hash, Vec<u8>> {
+        self.encoded
+    }
+
+    /// The disk itself.
+    pub fn disk(&mut self) -> Option<&mut Disk> {
+        self.disk.as_mut()
     }
 
     /// Whether there is a disk whose files have become much larger than what they are
@@ -656,7 +680,7 @@ impl Nodes {
 
     /// Makes a trie's part from entries, which are sorted, differ, and agree on
     /// their first `depth` nibbles.
-    fn build(&mut self, entries: &[Entry], depth: usize) -> Link {
+    pub(crate) fn build(&mut self, entries: &[Entry], depth: usize) -> Link {
         if entries.is_empty() {
             return Link::Empty;
         }

@@ -15,6 +15,8 @@ use p2p::discovery5::{Kind, Message, Packet, log_in, opening, ordinary};
 use p2p::{Key, Random, Record};
 use rlp::{put_bytes, put_list, put_u64};
 
+mod snap;
+
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
 /// The same with the contracts of hegota-devnet-1, and so with its rules.
 const GENESIS_1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis-1.json");

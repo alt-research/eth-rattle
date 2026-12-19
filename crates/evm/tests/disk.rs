@@ -117,3 +117,54 @@ fn disk_and_memory_agree() {
     }
     std::fs::remove_dir_all(&place).unwrap();
 }
+
+/// Anyone can make a contract whose code is a node of a trie. The disk must not take the
+/// code for that node, with all that is below it.
+#[test]
+fn code_that_is_also_a_node() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-twins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let folder = place.to_str().unwrap();
+    let slots = |state: &mut State| {
+        state.set_nonce(&address(1), 1);
+        for slot in 1..40 {
+            state.set_slot(
+                &address(1),
+                U256::from_u64(slot),
+                U256::from_u64(slot << 40),
+            );
+        }
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap()
+    };
+    // Somebody works out the root of some storage first.
+    let mut other = State::new();
+    slots(&mut other);
+    let (root, _) = other.prove_account(&address(1)).unwrap();
+    let twin = other.prove_slot(&root, &u256::ZERO).unwrap()[0].clone();
+
+    let mut state = State::new();
+    state.set_disk(Disk::open(folder).unwrap().0);
+    state.set_code(&address(2), twin.clone());
+    state.finish_transaction(Fork::Osaka);
+    let first = state.commit().unwrap();
+    state.save(&first, b"one").unwrap();
+    let second = slots(&mut state);
+    state.save(&second, b"two").unwrap();
+    for round in 0..2 {
+        drop(std::mem::take(&mut state));
+        let (disk, _) = Disk::open(folder).unwrap();
+        state = State::at_root(second, Nodes::on(disk), Vec::new());
+        for slot in 1..40 {
+            let found = state.slot(&address(1), &U256::from_u64(slot));
+            assert_eq!(found, U256::from_u64(slot << 40));
+        }
+        let code = state.code_of(&address(2));
+        assert_eq!(state.code(code).bytes, twin);
+        assert_eq!(state.problem(), None);
+        if round == 0 {
+            state.compact(&second, b"three").unwrap();
+        }
+    }
+    std::fs::remove_dir_all(&place).unwrap();
+}

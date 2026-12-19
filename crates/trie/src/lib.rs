@@ -1,14 +1,17 @@
 // Merkle-Patricia tries.
 //
 // `Trie` gives the root of a trie that is built from all of its entries at
-// once. `Nodes` keeps tries that change, such as the state.
+// once. `Nodes` keeps tries that change, such as the state. `Walk` goes over a
+// range of entries, and `check_range` checks one that somebody else has sent.
 
 mod nodes;
+mod range;
 
 use hashes::keccak256;
 use rlp::{put_bytes, put_list};
 
-pub use nodes::{EMPTY_ROOT, Nodes, TrieError};
+pub use nodes::{EMPTY_ROOT, Nodes, TrieError, is_node};
+pub use range::{Below, Checked, Walk, WrongRange, below, check_range, read_path, write_path};
 
 /// One entry: the key's nibbles, and the value.
 #[derive(Clone)]
