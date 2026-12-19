@@ -8,12 +8,12 @@ use json::Json;
 use u256::U256;
 
 use crate::answer::{
-    Answer, Failure, NAME, VERSION, broken, fail, parameter, to_address, to_bytes, to_hash,
+    Answer, Failure, broken, client_name, fail, parameter, to_address, to_bytes, to_hash,
     to_number, to_wide, wrong,
 };
 use crate::calls::{call, create_access_list, estimate};
-use crate::forks::capabilities;
-use crate::node::Node;
+use crate::forks::{capabilities, show_config};
+use crate::node::{Known, Node};
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text, wide};
 use crate::simulate::simulate;
@@ -121,7 +121,7 @@ fn show_block(node: &mut Node, hash: Option<Hash>, parameters: &[Json]) -> Answe
     };
     match node.block(&hash) {
         Some(known) => Ok(show::block(
-            known.view(),
+            view(node, known)?,
             &body,
             bytes.len(),
             with_transactions,
@@ -141,10 +141,7 @@ fn show_ommer(node: &mut Node, hash: &Hash, index: usize) -> Answer {
         None => return Ok(Json::Null),
     };
     match Header::decode(raw, &node.config) {
-        Ok((header, rules)) => Ok(show::ommer(View {
-            header: &header,
-            fork: rules.fork,
-        })),
+        Ok((header, rules)) => Ok(show::ommer(View::of(&header, &rules))),
         Err(_) => Err(broken(String::from("a block on disk is damaged"))),
     }
 }
@@ -270,7 +267,7 @@ fn show_transaction(node: &mut Node, block: &Hash, index: usize) -> Answer {
     };
     match (body.transactions.get(index), node.block(block)) {
         (Some(raw), Some(known)) => {
-            let place = Some((known.view(), index));
+            let place = Some((view(node, known)?, index));
             Ok(show::transaction(raw, known.fork, place).unwrap_or(Json::Null))
         }
         _ => Ok(Json::Null),
@@ -299,18 +296,17 @@ fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Js
         Some(known) => known,
         None => return Ok(Vec::new()),
     };
-    let rules = rules(node, &known.header)?;
     let mut out = Vec::new();
     let (mut gas, mut logs) = (0, 0);
     for (index, (raw, receipt)) in body.transactions.iter().zip(&all).enumerate() {
         if only.is_none() || only == Some(index) {
             let place = LogPlace {
-                block: known.view(),
+                block: view(node, known)?,
                 transaction: transaction_hash(raw, known.fork),
                 index,
                 before: logs,
             };
-            let shown = show::receipt(raw, receipt, &place, gas, &rules);
+            let shown = show::receipt(raw, receipt, &place, gas);
             out.push(shown.ok_or(broken(String::from("a receipt on disk is damaged")))?);
         }
         gas = receipt.cumulative_gas;
@@ -319,12 +315,17 @@ fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Js
     Ok(out)
 }
 
-fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
+pub fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
     let config = &node.config;
     match config.rules_of(header.number, header.timestamp, &header.difficulty) {
         Some(rules) => Ok(rules),
         None => Err(fail(-32000, "no fork is known for this block")),
     }
+}
+
+/// A block that this node knows, with what show.rs needs of it.
+fn view<'a>(node: &Node, known: &'a Known) -> Result<View<'a>, Failure> {
+    Ok(View::of(&known.header, &rules(node, &known.header)?))
 }
 
 // Logs.
@@ -511,7 +512,7 @@ fn add_logs(
     for (index, (raw, receipt)) in body.transactions.iter().zip(receipts).enumerate() {
         if receipt.logs.iter().any(|log| filter.fits(log)) {
             let place = LogPlace {
-                block: known.view(),
+                block: view(node, known)?,
                 transaction: transaction_hash(raw, known.fork),
                 index,
                 before,
@@ -540,16 +541,17 @@ fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
         Some(found) => found,
         None => return Ok(Vec::new()),
     };
-    let (fork, base_fee) = match node.block(hash) {
-        Some(known) => (known.fork, known.header.base_fee),
+    let (fork, prices) = match node.block(hash) {
+        Some(known) => (known.fork, view(node, known)?.prices),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(receipts.len());
     let mut before = 0;
     for (raw, receipt) in body.transactions.iter().zip(&receipts) {
-        if let Some(price) = show::price_of(raw, fork, &base_fee) {
-            let tip = price.checked_sub(&base_fee).unwrap_or(u256::ZERO);
-            out.push((tip, receipt.cumulative_gas - before));
+        let gas_used = receipt.cumulative_gas - before;
+        if let Some(price) = show::price_of(raw, fork, &prices, gas_used) {
+            let tip = price.checked_sub(&prices.base_fee).unwrap_or(u256::ZERO);
+            out.push((tip, gas_used));
         }
         before = receipt.cumulative_gas;
     }
@@ -859,15 +861,24 @@ fn named(node: &Node, method: &str, parameters: &[Json]) -> Result<Option<Hash>,
 
 pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
     match method {
-        "web3_clientVersion" => Ok(Json::Text(format!("{NAME}/v{VERSION}"))),
+        "web3_clientVersion" => Ok(Json::Text(client_name())),
         "web3_sha3" => {
             let bytes = to_bytes(parameter(parameters, 0, "the data")?, "the data")?;
             Ok(data(&keccak256(&bytes)))
         }
         "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
-        // It finds no others, and none can find it.
-        "net_listening" => Ok(Json::Bool(false)),
-        "net_peerCount" => Ok(quantity(0)),
+        "net_listening" => Ok(Json::Bool(node.enode.is_some())),
+        "admin_nodeInfo" => Ok(object(vec![
+            (
+                "enode",
+                match &node.enode {
+                    Some(name) => text(name),
+                    None => Json::Null,
+                },
+            ),
+            ("name", Json::Text(client_name())),
+        ])),
+        "net_peerCount" => Ok(quantity(node.peers as u64)),
         // It has no keys.
         "eth_accounts" => Ok(Json::List(Vec::new())),
         "eth_chainId" => Ok(quantity(node.config.chain_id)),
@@ -898,7 +909,7 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
             let hash = named(node, method, parameters)?;
             Ok(match hash.and_then(|hash| node.block(&hash)) {
-                Some(known) => object(show::header(known.view())),
+                Some(known) => object(show::header(view(node, known)?)),
                 None => Json::Null,
             })
         }
@@ -972,6 +983,7 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_maxPriorityFeePerGas" => Ok(wide(&good_tip(node)?)),
         "eth_blobBaseFee" => Ok(wide(&next_blob_base_fee(node, node.head_header())?)),
         "eth_feeHistory" => fee_history(node, parameters),
+        "eth_config" => show_config(node),
         "eth_capabilities" => capabilities(node),
         "txpool_status" => pool_status(node),
         "txpool_content" => pool_content(node, None),

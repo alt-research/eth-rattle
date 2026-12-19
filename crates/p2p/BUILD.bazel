@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "p2p",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/curves",
+        "//crates/hashes",
+        "//crates/rlp",
+    ],
+)

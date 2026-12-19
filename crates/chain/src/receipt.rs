@@ -4,6 +4,8 @@ use evm::{Address, FrameReceipt, Hash, Log};
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
+use crate::frames::all_succeeded;
+
 /// What a transaction leaves behind besides its changes to the state.
 #[derive(Clone, Debug)]
 pub struct Receipt {
@@ -141,7 +143,7 @@ impl Receipt {
         }
         Ok(Receipt {
             kind: 6,
-            success: true,
+            success: all_succeeded(&frames),
             state_root: None,
             cumulative_gas,
             logs,
@@ -167,6 +169,30 @@ impl Receipt {
         if self.kind != 0 {
             out.push(self.kind);
         }
+        put_list(&mut out, &fields);
+        out
+    }
+
+    /// The form in which nodes send receipts to each other: a list in any case, and
+    /// without the filter for logs, which follows from the rest.
+    pub fn encode_for_peers(&self) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put_u64(&mut fields, self.kind as u64);
+        if let Some((payer, frames)) = &self.frames {
+            let whole = self.encode_frames(payer, frames);
+            // The same fields after the type.
+            if let Ok(rest) = Reader::of_list(&whole[1..]) {
+                fields.extend_from_slice(rest.rest());
+            }
+        } else {
+            match &self.state_root {
+                Some(root) => put_bytes(&mut fields, root),
+                None => put_u64(&mut fields, self.success as u64),
+            }
+            put_u64(&mut fields, self.cumulative_gas);
+            put_logs(&mut fields, &self.logs);
+        }
+        let mut out = Vec::new();
         put_list(&mut out, &fields);
         out
     }

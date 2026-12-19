@@ -82,6 +82,57 @@ fn permute(s: &mut [u64; 25]) {
     }
 }
 
+/// Keccak-256 of data that comes in parts, with a hash at any time of what has
+/// come so far.
+#[derive(Clone, Debug)]
+pub struct Keccak {
+    state: [u64; 25],
+    /// How many bytes the state has taken since it was last permuted.
+    at: usize,
+}
+
+impl Default for Keccak {
+    fn default() -> Keccak {
+        Keccak::new()
+    }
+}
+
+impl Keccak {
+    pub fn new() -> Keccak {
+        Keccak {
+            state: [0; 25],
+            at: 0,
+        }
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        for &byte in data {
+            let at = self.at;
+            self.state[at / 8] ^= (byte as u64) << (8 * (at % 8));
+            if at + 1 == RATE {
+                permute(&mut self.state);
+                self.at = 0;
+            } else {
+                self.at = at + 1;
+            }
+        }
+    }
+
+    pub fn hash(&self) -> [u8; 32] {
+        let mut state = self.state;
+        state[self.at / 8] ^= 1 << (8 * (self.at % 8));
+        state[RATE / 8 - 1] ^= 1 << 63;
+        permute(&mut state);
+        let mut out = [0u8; 32];
+        let mut i = 0;
+        while i < 32 {
+            out[i] = (state[i / 8] >> (8 * (i % 8))) as u8;
+            i += 1;
+        }
+        out
+    }
+}
+
 /// Takes in all of `data`, which `padding` comes after.
 fn absorb(data: &[u8], padding: u64) -> [u64; 25] {
     let mut state = [0u64; 25];
@@ -131,4 +182,23 @@ pub fn shake256(data: &[u8], size: usize) -> Vec<u8> {
         i += 1;
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parts_give_the_same_hash() {
+        let data: Vec<u8> = (0..700).map(|i| (i * 7 % 251) as u8).collect();
+        for size in [1, 7, 135, 136, 137, 300] {
+            let mut parts = Keccak::new();
+            let mut done = 0;
+            for part in data.chunks(size) {
+                parts.update(part);
+                done += part.len();
+                assert_eq!(parts.hash(), keccak256(&data[..done]));
+            }
+        }
+    }
 }

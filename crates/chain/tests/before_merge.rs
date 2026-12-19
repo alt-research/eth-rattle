@@ -25,6 +25,7 @@ fn config(terminal_difficulty: u64) -> Config {
         before_merge: vec![(0, Rules::HOMESTEAD), (5, Rules::LONDON)],
         terminal_difficulty: U256::from_u64(terminal_difficulty),
         dao_block: None,
+        other_blocks: Vec::new(),
         forks: vec![(0, Rules::PARIS)],
         end: None,
     }

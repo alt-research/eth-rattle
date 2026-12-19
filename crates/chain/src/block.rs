@@ -88,6 +88,46 @@ const BUILDER_KEYS: Address = [
     0x27, 0x0b, 0x84, 0x83,
 ];
 
+/// The contracts of the protocol in a block with these rules, by the names that
+/// EIP-7910 gives them.
+pub fn system_contracts(config: &Config, rules: &Rules) -> Vec<(&'static str, Address)> {
+    let mut out = Vec::new();
+    if rules.fork >= Fork::Cancun {
+        out.push(("BEACON_ROOTS_ADDRESS", BEACON_ROOTS));
+    }
+    if rules.fork >= Fork::Prague {
+        out.extend_from_slice(&[
+            (
+                "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS",
+                CONSOLIDATION_REQUESTS,
+            ),
+            ("DEPOSIT_CONTRACT_ADDRESS", config.deposit_contract),
+            ("HISTORY_STORAGE_ADDRESS", HISTORY),
+            ("WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", WITHDRAWAL_REQUESTS),
+        ]);
+    }
+    if rules.fork >= Fork::Amsterdam {
+        out.push(("BUILDER_DEPOSIT_CONTRACT_ADDRESS", BUILDER_DEPOSITS));
+        out.push(("BUILDER_EXIT_CONTRACT_ADDRESS", BUILDER_EXITS));
+    }
+    if rules.fork >= Fork::Bogota {
+        let (validators, builders) = if rules.fork >= Fork::Bogota1 {
+            (VALIDATOR_KEYS, BUILDER_KEYS)
+        } else {
+            (VALIDATOR_KEYS_0, BUILDER_KEYS_0)
+        };
+        out.push((
+            "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+            builders,
+        ));
+        out.push((
+            "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+            validators,
+        ));
+    }
+    out
+}
+
 /// A block that has been run, or the first one, with the state after it.
 #[derive(Clone, Debug)]
 pub struct Head {

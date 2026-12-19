@@ -88,6 +88,10 @@ the consensus client, as for any execution client.
   Nothing proves that it refuses everyone else. Tests check it.
 - **Its own files.** After a restart it runs the blocks since the last saved state again,
   but takes that state as it is. Someone who can write to its folder can change it.
+- **Other nodes** aren't trusted. It asks them for blocks by the hash that the consensus
+  client has named, checks every header and body against its hash, and then runs the block.
+  They can still cost it time and memory. There are limits for that, but no tests of an
+  attack.
 - **Users** need no token. By default only programs on the same machine can connect. Put
   nothing more on a public address, since there is no limit on how much work users cause.
 

@@ -40,7 +40,9 @@ fn start(folder: &Path, place: &str) -> Result<Node, String> {
     let (config, first) = genesis::read(&load(&folder.join("genesis.json"))?)?;
     let (mut node, _) = Node::open(config, first, place)?;
     let chain = folder.join("chain.rlp");
+    // As a node that is started for tests, and that others can call.
     node.is_for_tests = true;
+    node.enode = Some(String::from("enode://"));
     let bytes = std::fs::read(&chain).map_err(|error| format!("{}: {error}", chain.display()))?;
     node.import(&bytes)?;
     // The consensus layer names the last block.

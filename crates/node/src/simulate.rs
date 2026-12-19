@@ -1,6 +1,6 @@
 // Blocks of calls that nobody will ever add to a chain.
 
-use chain::{Body, Trial};
+use chain::{Body, Rules, Trial};
 use chain::{Error, Simulated, SimulatedBlock, SimulatedCall, Simulation, SimulationError};
 use chain::{TransactionError, encode_block, transaction_hash};
 use evm::Fork;
@@ -12,7 +12,7 @@ use crate::node::Node;
 use crate::overrides::{read_accounts, read_block};
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text};
-use crate::users::{need_block, no_state};
+use crate::users::{need_block, no_state, rules};
 
 const MOST_BLOCKS: u64 = 256;
 const MOST_CALLS_IN_BLOCK: usize = 5000;
@@ -168,11 +168,8 @@ fn show_call(trial: &Trial, logs: Vec<Json>) -> Json {
     object(out)
 }
 
-fn show_block(block: &Simulated, with_transactions: bool) -> Json {
-    let view = View {
-        header: &block.header,
-        fork: block.fork,
-    };
+fn show_block(block: &Simulated, rules: &Rules, with_transactions: bool) -> Json {
+    let view = View::of(&block.header, rules);
     let mut raw = Vec::with_capacity(block.transactions.len());
     for (_, encoded) in &block.transactions {
         raw.push(encoded.clone());
@@ -210,7 +207,7 @@ fn show_block(block: &Simulated, with_transactions: bool) -> Json {
         if with_transactions {
             let unsigned = [u256::ZERO; 3];
             let place = Some((view, index));
-            let whole = show::transaction_parts(transaction, &hash, &unsigned, place);
+            let whole = show::transaction_parts(block.fork, transaction, &hash, &unsigned, place);
             transactions.push(whole.unwrap_or(Json::Null));
         }
     }
@@ -257,7 +254,11 @@ pub fn simulate(node: &mut Node, parameters: &[Json]) -> Answer {
     let with_transactions = is_set("returnFullTransactions");
     let mut out = Vec::with_capacity(blocks.len());
     for block in &blocks {
-        out.push(show_block(block, with_transactions));
+        out.push(show_block(
+            block,
+            &rules(node, &block.header)?,
+            with_transactions,
+        ));
     }
     Ok(Json::List(out))
 }

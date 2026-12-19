@@ -181,6 +181,7 @@ pub fn config(test: &Json, network: &str, bogota: Rules) -> Option<Config> {
         before_merge: Vec::new(),
         terminal_difficulty: u256::ZERO,
         dao_block: None,
+        other_blocks: Vec::new(),
         forks: Vec::new(),
         end: None,
     };

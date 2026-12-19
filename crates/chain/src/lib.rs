@@ -15,13 +15,14 @@ mod simulate;
 mod transaction;
 
 pub use block::{Attributes, Body, Built, Choosing, Head, Traces};
-pub use block::{decode_block, encode_block, execute_block};
+pub use block::{decode_block, encode_block, execute_block, system_contracts};
 pub use changes::{AccountChange, BlockChange, Changes};
 pub use config::{BLOB_GAS, Config, MAINNET_DEPOSIT_CONTRACT, Rules};
 pub use error::{ChangeError, Error, TransactionError};
 pub use execute::{
     GAS_CAP, Limits, Trial, Usage, check_alone, execute_transaction, try_transaction,
 };
+pub use frames::{frame_gas_price, most_frame_gas};
 pub use header::{FIRST_BASE_FEE, Header, NO_OMMERS, next_base_fee, next_difficulty};
 pub use ommers::{MAX_AGE, Past};
 pub use receipt::{Receipt, add_to_bloom, logs_bloom, logs_hash};

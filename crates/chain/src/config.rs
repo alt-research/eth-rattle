@@ -224,6 +224,8 @@ pub struct Config {
     pub terminal_difficulty: U256,
     /// The block that takes the ether from the DAO, as on mainnet.
     pub dao_block: Option<u64>,
+    /// Blocks that change no rules here, but that nodes name among the forks.
+    pub other_blocks: Vec<u64>,
     /// The rules since the merge, each with the time of the first block that they
     /// apply to, from the oldest to the newest.
     pub forks: Vec<(u64, Rules)>,
@@ -253,6 +255,7 @@ impl Config {
             ],
             terminal_difficulty: U256::from_u128(58_750_000_000_000_000_000_000),
             dao_block: Some(1_920_000),
+            other_blocks: Vec::new(),
             forks: vec![
                 (1_663_224_179, Rules::PARIS),
                 (1_681_338_455, Rules::SHANGHAI),

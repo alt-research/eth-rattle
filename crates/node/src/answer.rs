@@ -44,6 +44,11 @@ const ENGINE_METHODS: [&str; 23] = [
 pub const NAME: &str = "eth-rattle";
 pub const VERSION: &str = "0.1.0";
 
+/// What this client calls itself.
+pub fn client_name() -> String {
+    format!("{NAME}/v{VERSION}")
+}
+
 const MOST_BODIES: u64 = 1024;
 /// How many requests can come at once.
 pub const MOST_IN_BATCH: usize = 100;
