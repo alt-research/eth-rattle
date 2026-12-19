@@ -86,8 +86,9 @@ the consensus client, as for any execution client.
 
 - **Whoever has the secret** in its file `jwt.hex` can tell it which chain to follow.
   Nothing proves that it refuses everyone else. Tests check it.
-- **Its own files.** After a restart it runs the blocks since the last saved state again,
-  but takes that state as it is. Someone who can write to its folder can change it.
+- **Its own files.** The state is there, and the client takes what it reads from them as it
+  is, without checking a hash. Someone who can write to its folder can change the state.
+  After a restart it runs the blocks since the last saved state again.
 - **Other nodes** aren't trusted. It asks them for blocks by the hash that the consensus
   client has named, checks every header and body against its hash, and then runs the block.
   They can still cost it time and memory. There are limits for that, but no tests of an

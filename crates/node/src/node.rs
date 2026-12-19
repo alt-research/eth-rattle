@@ -771,13 +771,11 @@ impl Node {
         Some((payload.number, payload.hash, status))
     }
 
-    /// Moves a state to the disk and forgets those of old blocks, if there are many
-    /// nodes in memory.
+    /// After each block: moves a state to the disk now and then, and forgets those of
+    /// old blocks if there are many nodes in memory.
     fn clean(&mut self) -> Result<(), String> {
-        if self.runner.state.size() < 2 * self.kept_nodes + SPARE_NODES {
-            return Ok(());
-        }
-        if !self.save()? {
+        let is_full = self.runner.state.size() >= 2 * self.kept_nodes + SPARE_NODES;
+        if !self.save()? && is_full {
             self.forget_old()?;
         }
         Ok(())

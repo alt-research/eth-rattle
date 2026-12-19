@@ -130,8 +130,8 @@ flowchart LR
 ```
 
 This is `stateless`, which checks one block at a time. `import` does the same for a
-chain of blocks, and keeps the whole state in memory. So does `client`, which gets its
-blocks from a consensus client and from other execution clients.
+chain of blocks, and keeps the whole state in memory. `client` gets its blocks from a
+consensus client and from other execution clients, and keeps the state on disk.
 
 ### What is in the core
 
@@ -142,7 +142,7 @@ blocks from a consensus client and from other execution clients.
 | ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6 |
 | ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
 | 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
-| 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
+| 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory. It hasn't been tried with one as large as mainnet's. |
 | 🟡 | Making blocks | Without blobs, and up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), but there are no filters, subscriptions or traces. |
 | 🟡 | Networking and sync between execution clients | `client` connects to nodes whose names it is given, gets all blocks from them and runs each one. It finds no nodes by itself yet, and has no snap sync. |
@@ -325,6 +325,7 @@ standard library.
 | [`crates/engine`](crates/engine) | What `engine_newPayload` checks, and the other parts of the Engine API's calls |
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
 | [`crates/p2p`](crates/p2p) | What execution clients say to each other: encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
+| [`crates/disk`](crates/disk) | Files for the state: pieces of data that are found by their hash, safe against a crash at any moment |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
 | [`crates/sphincs`](crates/sphincs) | leanSPHINCS signatures, which quantum computers aren't known to break |

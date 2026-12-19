@@ -13,8 +13,8 @@ execution clients.
 
 - It is research that nobody has audited. Never use it with a validator that has real
   money, and tell the user so if they ask for that.
-- It needs a genesis file in geth's format. Ask which network it is for. The state is kept
-  in memory, so mainnet is out of reach.
+- It needs a genesis file in geth's format. Ask which network it is for. It runs all
+  blocks from the first one, so mainnet is out of reach.
 - It knows the forks from Paris to Bogota. Bogota's rules are those of hegota-devnet-0, or
   those planned for hegota-devnet-1. It chooses by the contracts in the genesis file. Later
   test networks may have other rules. `docs/EIPS.md` has the versions.
