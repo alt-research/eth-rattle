@@ -1,6 +1,6 @@
 // The precompiled contract for modular exponentiation.
 
-use u256::{U256, bit_len, div_rem, mul_limbs};
+use u256::{U256, bit_len, pow_mod};
 
 use crate::env::Fork;
 use crate::{Halt, precompiles::padded};
@@ -70,20 +70,6 @@ fn to_limbs(bytes: &[u8]) -> Vec<u64> {
     limbs
 }
 
-fn power(base: &[u64], exponent: &[u64], modulus: &[u64]) -> Vec<u64> {
-    let base = div_rem(base, modulus).1;
-    let mut result = div_rem(&[1], modulus).1;
-    let mut i = bit_len(exponent);
-    while i > 0 {
-        i -= 1;
-        result = div_rem(&mul_limbs(&result, &result), modulus).1;
-        if (exponent[i / 64] >> (i % 64)) & 1 == 1 {
-            result = div_rem(&mul_limbs(&result, &base), modulus).1;
-        }
-    }
-    result
-}
-
 pub fn modexp(fork: Fork, input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt> {
     let header = padded(input, 0, 96);
     let base_length = U256::from_be_slice(&header[..32]).saturating_u64();
@@ -121,7 +107,7 @@ pub fn modexp(fork: Fork, input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt
     if bit_len(&modulus) == 0 {
         return Ok((gas, out));
     }
-    let result = power(&base, &exponent, &modulus);
+    let result = pow_mod(&base, &exponent, &modulus);
     let mut i = 0;
     while i < out.len() && i / 8 < result.len() {
         let at = out.len() - 1 - i;
