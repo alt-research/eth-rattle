@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use disk::Disk;
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes, TrieError};
@@ -55,6 +56,7 @@ pub struct Code {
     destinations: Vec<u64>,
     /// Whether there are just no bytes because they aren't known.
     is_missing: bool,
+    is_saved: bool,
 }
 
 impl Code {
@@ -76,6 +78,7 @@ impl Code {
             hash,
             destinations,
             is_missing: false,
+            is_saved: false,
         }
     }
 
@@ -87,6 +90,25 @@ impl Code {
 
     pub fn is_destination(&self, at: usize) -> bool {
         at < self.bytes.len() && (self.destinations[at / 64] >> (at % 64)) & 1 == 1
+    }
+}
+
+/// How many bytes of code stay in memory when all of it is on disk.
+const MOST_CODE: usize = 64 << 20;
+
+/// The root of an account's storage, and the hash of its code.
+fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
+    let mut reader = Reader::of_list(account)?;
+    reader.u64()?;
+    reader.u256()?;
+    Ok((reader.hash()?, reader.hash()?))
+}
+
+fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
+    if disk.has(hash)? {
+        Ok(())
+    } else {
+        disk.add(hash, bytes)
     }
 }
 
@@ -332,7 +354,7 @@ impl State {
         }))
     }
 
-    fn read_slot(&self, root: &Hash, key: &U256) -> Result<U256, TrieError> {
+    fn read_slot(&mut self, root: &Hash, key: &U256) -> Result<U256, TrieError> {
         match self.nodes.get(root, &keccak256(&key.to_be_bytes()))? {
             Some(raw) => Ok(Reader::new(&raw).u256()?),
             None => Ok(u256::ZERO),
@@ -512,38 +534,115 @@ impl State {
         self.nodes.len()
     }
 
-    /// The nodes of the tries of the states with these roots.
-    fn nodes_of(&self, roots: &[Hash]) -> Result<Nodes, TrieError> {
+    /// Forgets all states but those with these roots, and those on disk.
+    pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
         let mut kept = Nodes::new();
         for root in roots {
-            for account in self.nodes.copy_to(&mut kept, root)? {
-                let mut reader = Reader::of_list(&account)?;
-                reader.u64()?;
-                reader.u256()?;
-                let storage_root = reader.hash()?;
-                self.nodes.copy_to(&mut kept, &storage_root)?;
+            let accounts = self.nodes.move_to(&mut kept, root).map_err(Unknown::Trie)?;
+            for account in accounts {
+                let (storage_root, _) = parts_of(&account).map_err(Unknown::Trie)?;
+                self.nodes
+                    .move_to(&mut kept, &storage_root)
+                    .map_err(Unknown::Trie)?;
             }
         }
-        Ok(kept)
-    }
-
-    /// Forgets all states but those with these roots.
-    pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
-        self.nodes = self.nodes_of(roots).map_err(Unknown::Trie)?;
+        self.nodes.keep_only(kept);
         Ok(())
     }
 
-    /// All of the state with this root, as `at_root` takes it, and maybe more
-    /// code.
-    pub fn export(&self, root: &Hash) -> Result<(Nodes, Vec<Vec<u8>>), Unknown> {
-        let nodes = self.nodes_of(&[*root]).map_err(Unknown::Trie)?;
-        let mut codes = Vec::new();
-        for code in &self.codes {
-            if !code.is_missing {
-                codes.push(code.bytes.clone());
+    // The disk.
+
+    /// Takes a disk, from which and to which states can go.
+    pub fn set_disk(&mut self, disk: Disk) {
+        self.nodes.set_disk(disk);
+    }
+
+    /// Moves the state with this root to the disk, with a text that says what it is, and
+    /// forgets what isn't committed.
+    pub fn save(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
+        self.go_to(self.root);
+        let mut disk = match self.nodes.take_disk() {
+            Some(disk) => disk,
+            None => return Err(String::from("there is no disk for the state")),
+        };
+        let mut result = self.write(&mut disk, root);
+        // All code goes there, also that of other states.
+        for code in &mut self.codes {
+            if result.is_ok() && !code.is_saved && !code.is_missing {
+                result = write_code(&mut disk, &code.hash, &code.bytes);
             }
         }
-        Ok((nodes, codes))
+        if result.is_ok() {
+            result = disk.commit(label);
+        } else {
+            disk.forget();
+        }
+        self.nodes.set_disk(disk);
+        self.nodes.end_write(result.is_ok());
+        result?;
+        let mut size = 0;
+        for code in &mut self.codes {
+            code.is_saved = !code.is_missing;
+            size += code.bytes.len();
+        }
+        if size > MOST_CODE {
+            // It comes back from the disk when it is needed.
+            self.codes.truncate(1);
+            self.places.clear();
+            self.places.insert(EMPTY_CODE_HASH, EMPTY_CODE);
+            self.kept_codes = 1;
+        }
+        Ok(())
+    }
+
+    /// Puts what a state needs on a disk, without its code.
+    fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<(), String> {
+        for account in self.nodes.write(disk, root)? {
+            let (storage_root, _) = match parts_of(&account) {
+                Ok(parts) => parts,
+                Err(error) => return Err(format!("the state is damaged: {error:?}")),
+            };
+            self.nodes.write(disk, &storage_root)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the files on disk have become much larger than one state.
+    pub fn is_large(&self, spare: u64) -> bool {
+        self.nodes.is_large(spare)
+    }
+
+    /// Copies the state with this root, which is on the disk, to new files there, and
+    /// removes the old ones with all other states.
+    pub fn compact(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
+        let result = self.copy(root, label);
+        self.nodes.end_write(false);
+        result
+    }
+
+    fn copy(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
+        let mut copy = self.nodes.start_copy()?;
+        for account in self.nodes.write(&mut copy, root)? {
+            let (storage_root, code_hash) = match parts_of(&account) {
+                Ok(parts) => parts,
+                Err(error) => return Err(format!("the state is damaged: {error:?}")),
+            };
+            self.nodes.write(&mut copy, &storage_root)?;
+            if code_hash != EMPTY_CODE_HASH {
+                match self.nodes.read(&code_hash) {
+                    Ok(bytes) => write_code(&mut copy, &code_hash, &bytes)?,
+                    Err(error) => return Err(format!("some code is damaged: {error:?}")),
+                }
+            }
+        }
+        match self.nodes.take_disk() {
+            Some(mut disk) => {
+                let result = disk.replace(copy, label);
+                self.nodes.set_disk(disk);
+                result
+            }
+            None => Err(String::from("there is no disk for the state")),
+        }
     }
 
     // Code.
@@ -619,7 +718,14 @@ impl State {
             None => EMPTY_CODE,
         };
         if self.codes[place].is_missing {
-            self.note(Unknown::Trie(TrieError::Missing(self.codes[place].hash)));
+            let hash = self.codes[place].hash;
+            match self.nodes.read(&hash) {
+                Ok(bytes) => {
+                    self.codes[place] = Code::new(bytes, hash);
+                    self.codes[place].is_saved = true;
+                }
+                Err(problem) => self.note(Unknown::Trie(problem)),
+            }
         }
         place
     }
@@ -657,7 +763,7 @@ impl State {
     }
 
     /// The nodes that prove what a slot holds in the storage with this root.
-    pub fn prove_slot(&self, root: &Hash, key: &U256) -> Result<Vec<Vec<u8>>, TrieError> {
+    pub fn prove_slot(&mut self, root: &Hash, key: &U256) -> Result<Vec<Vec<u8>>, TrieError> {
         self.nodes.proof(root, &keccak256(&key.to_be_bytes()))
     }
 

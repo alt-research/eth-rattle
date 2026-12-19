@@ -4,14 +4,15 @@
 //   after another.
 // - `index` has, for each of them in the same order, the header, where the block
 //   is, and the hashes of its transactions.
-// - `state` has the whole state after one block. It is replaced now and then,
-//   so that a restart has to run only the blocks since.
+// - `tries` is a folder with the state after a finalized block, and what is left of
+//   the states before it. `crates/disk` says how. A restart has to run only the
+//   blocks since.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use chain::{decode_block, transaction_hash};
-use evm::{Fork, Hash};
+use evm::Fork;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 /// Where a block is in the file.
@@ -60,13 +61,6 @@ pub fn hashes_of(block: &[u8], fork: Fork) -> Vec<u8> {
     out
 }
 
-/// The state after a block.
-pub struct Saved {
-    pub block: Hash,
-    pub nodes: Vec<Vec<u8>>,
-    pub codes: Vec<Vec<u8>>,
-}
-
 pub struct Store {
     folder: String,
     blocks: File,
@@ -104,26 +98,6 @@ fn record(reader: &mut Reader) -> Result<Record, RlpError> {
         header,
         place,
         hashes,
-    })
-}
-
-fn saved(bytes: &[u8]) -> Result<Saved, RlpError> {
-    let mut reader = Reader::new(bytes);
-    let block = reader.hash()?;
-    let mut count = reader.u64()?;
-    let mut nodes = Vec::new();
-    while count > 0 {
-        nodes.push(reader.bytes()?.to_vec());
-        count -= 1;
-    }
-    let mut codes = Vec::new();
-    while !reader.is_empty() {
-        codes.push(reader.bytes()?.to_vec());
-    }
-    Ok(Saved {
-        block,
-        nodes,
-        codes,
     })
 }
 
@@ -255,41 +229,4 @@ impl Store {
         self.blocks.read_exact(&mut stored.block)?;
         self.blocks.read_exact(&mut stored.access_list)
     }
-
-    /// Replaces the saved state. A crash at any moment leaves the old one or the
-    /// new one.
-    pub fn save(&self, state: &Saved) -> Result<(), String> {
-        let mut bytes = Vec::new();
-        put_bytes(&mut bytes, &state.block);
-        put_u64(&mut bytes, state.nodes.len() as u64);
-        for node in &state.nodes {
-            put_bytes(&mut bytes, node);
-        }
-        for code in &state.codes {
-            put_bytes(&mut bytes, code);
-        }
-        let path = format!("{}/state", self.folder);
-        let fresh = format!("{path}.new");
-        write_whole(&fresh, &bytes).map_err(|error| format!("{fresh}: {error}"))?;
-        std::fs::rename(&fresh, &path).map_err(|error| format!("{path}: {error}"))
-    }
-
-    /// The saved state, if there is one.
-    pub fn saved(&self) -> Result<Option<Saved>, String> {
-        let path = format!("{}/state", self.folder);
-        if !std::fs::exists(&path).map_err(|error| format!("{path}: {error}"))? {
-            return Ok(None);
-        }
-        let bytes = std::fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
-        match saved(&bytes) {
-            Ok(state) => Ok(Some(state)),
-            Err(_) => Err(format!("{path}: this file is damaged, and has to go")),
-        }
-    }
-}
-
-fn write_whole(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
 }

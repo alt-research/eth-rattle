@@ -5,10 +5,14 @@
 // is on the way to a key has to be known, and also one next to it, if a removal
 // merges the two.
 //
+// Nodes can also be on disk, with all those below them. Then only the others are in
+// memory, with a few of those that were read last.
+//
 // All keys of a trie must have the same length, so no value sits in a branch.
 
 use std::collections::BTreeMap;
 
+use disk::Disk;
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
 
@@ -28,6 +32,8 @@ pub enum TrieError {
     Missing(Hash),
     /// A node isn't encoded as it should be.
     Node,
+    /// The disk can't be read, or is damaged.
+    Disk,
 }
 
 impl From<RlpError> for TrieError {
@@ -160,19 +166,57 @@ fn link_to(root: &Hash) -> Link {
     }
 }
 
+/// How many nodes from the disk stay in memory at most.
+const CACHE_SIZE: usize = 1 << 18;
+
 /// Nodes of any number of tries.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Nodes {
+    /// Those that aren't on disk, or not for sure.
     encoded: BTreeMap<Hash, Vec<u8>>,
+    disk: Option<Disk>,
+    /// Those that have just gone to a disk, until it is clear that they stay there.
+    written: Vec<Hash>,
+    /// The last node from the disk for each value of some bits of the hash.
+    cache: Vec<Option<(Hash, Vec<u8>)>>,
     /// Those that have come during the trial under way.
     added: Option<Vec<Hash>>,
+}
+
+/// A copy has only what is in memory.
+impl Clone for Nodes {
+    fn clone(&self) -> Nodes {
+        Nodes {
+            encoded: self.encoded.clone(),
+            added: self.added.clone(),
+            ..Nodes::new()
+        }
+    }
 }
 
 impl Nodes {
     pub fn new() -> Nodes {
         Nodes {
             encoded: BTreeMap::new(),
+            disk: None,
+            written: Vec::new(),
+            cache: Vec::new(),
             added: None,
+        }
+    }
+
+    /// The nodes on a disk.
+    pub fn on(disk: Disk) -> Nodes {
+        let mut nodes = Nodes::new();
+        nodes.set_disk(disk);
+        nodes
+    }
+
+    /// Lets nodes go to a disk, and come from there.
+    pub fn set_disk(&mut self, disk: Disk) {
+        self.disk = Some(disk);
+        if self.cache.is_empty() {
+            self.cache = vec![None; CACHE_SIZE];
         }
     }
 
@@ -202,39 +246,74 @@ impl Nodes {
         }
     }
 
-    pub fn len(&self) -> usize {
-        self.encoded.len()
-    }
+    // The disk.
 
-    pub fn is_empty(&self) -> bool {
-        self.encoded.is_empty()
-    }
-
-    /// The nodes in their encoded form.
-    pub fn to_vec(&self) -> Vec<Vec<u8>> {
-        let mut out = Vec::with_capacity(self.encoded.len());
-        for raw in self.encoded.values() {
-            out.push(raw.clone());
+    /// Something from the disk with this hash, which can also be a contract's code.
+    pub fn read(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        match &self.disk {
+            Some(disk) => match disk.get(hash) {
+                Ok(Some(raw)) => Ok(raw),
+                Ok(None) => Err(TrieError::Missing(*hash)),
+                Err(_) => Err(TrieError::Disk),
+            },
+            None => Err(TrieError::Missing(*hash)),
         }
-        out
     }
 
-    /// Copies a trie to where maybe parts of it are already, and returns the
-    /// values in the parts that weren't.
-    pub fn copy_to(&self, other: &mut Nodes, root: &Hash) -> Result<Vec<Vec<u8>>, TrieError> {
+    /// A node in its encoded form.
+    fn raw(&mut self, hash: &Hash) -> Result<&Vec<u8>, TrieError> {
+        if self.disk.is_none() || self.encoded.contains_key(hash) {
+            return self.encoded.get(hash).ok_or(TrieError::Missing(*hash));
+        }
+        let place = (hash[0] as usize | (hash[1] as usize) << 8 | (hash[2] as usize) << 16)
+            % self.cache.len();
+        let is_there = match &self.cache[place] {
+            Some((known, _)) => known == hash,
+            None => false,
+        };
+        if !is_there {
+            self.cache[place] = Some((*hash, self.read(hash)?));
+        }
+        match &self.cache[place] {
+            Some((_, raw)) => Ok(raw),
+            None => Err(TrieError::Disk),
+        }
+    }
+
+    /// Whether there is a disk whose files have become much larger than what they are
+    /// for.
+    pub fn is_large(&self, spare: u64) -> bool {
+        self.disk.as_ref().is_some_and(|disk| disk.is_large(spare))
+    }
+
+    /// Takes the disk away, to write to it. What is on it can't be found meanwhile.
+    pub fn take_disk(&mut self) -> Option<Disk> {
+        self.disk.take()
+    }
+
+    /// New files for a copy of what the disk has.
+    pub fn start_copy(&self) -> Result<Disk, String> {
+        match &self.disk {
+            Some(disk) => disk.start_copy(),
+            None => Err(String::from("there is no disk")),
+        }
+    }
+
+    /// Puts all nodes of a trie on a disk that aren't there yet, and returns the values
+    /// in those.
+    pub fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<Vec<Vec<u8>>, String> {
+        let damaged = |error: TrieError| format!("the state is damaged: {error:?}");
         let mut values = Vec::new();
         let mut links = vec![link_to(root)];
         while let Some(link) = links.pop() {
             if let Link::Hash(hash) = &link {
-                if other.encoded.contains_key(hash) {
+                if disk.has(hash)? {
                     continue;
                 }
-                match self.encoded.get(hash) {
-                    Some(raw) => other.encoded.insert(*hash, raw.clone()),
-                    None => return Err(TrieError::Missing(*hash)),
-                };
+                disk.add(hash, self.raw(hash).map_err(damaged)?)?;
+                self.written.push(*hash);
             }
-            match self.node(&link)? {
+            match self.node(&link).map_err(damaged)? {
                 None => (),
                 Some(Node::Leaf(_, value)) => values.push(value),
                 Some(Node::Extension(_, next)) => links.push(next),
@@ -244,13 +323,62 @@ impl Nodes {
         Ok(values)
     }
 
-    fn node(&self, link: &Link) -> Result<Option<Node>, TrieError> {
+    /// Forgets the nodes in memory that have gone to a disk since the last time, if they
+    /// stay there.
+    pub fn end_write(&mut self, has_worked: bool) {
+        for hash in std::mem::take(&mut self.written) {
+            if has_worked {
+                self.encoded.remove(&hash);
+            }
+        }
+    }
+
+    /// Moves the nodes of a trie to others, as far as they are in memory here and not
+    /// there yet. Returns the values in those.
+    pub fn move_to(&mut self, other: &mut Nodes, root: &Hash) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut values = Vec::new();
+        let mut links = vec![link_to(root)];
+        while let Some(link) = links.pop() {
+            let node = match &link {
+                Link::Empty => continue,
+                Link::Inline(raw) => decode_node(raw)?,
+                Link::Hash(hash) => match self.encoded.remove(hash) {
+                    Some(raw) => {
+                        let node = decode_node(&raw)?;
+                        other.encoded.insert(*hash, raw);
+                        node
+                    }
+                    None if self.disk.is_some() || other.encoded.contains_key(hash) => continue,
+                    None => return Err(TrieError::Missing(*hash)),
+                },
+            };
+            match node {
+                Node::Leaf(_, value) => values.push(value),
+                Node::Extension(_, next) => links.push(next),
+                Node::Branch(all) => links.extend(all),
+            }
+        }
+        Ok(values)
+    }
+
+    /// Forgets all nodes in memory but those, which have come from `move_to`.
+    pub fn keep_only(&mut self, kept: Nodes) {
+        self.encoded = kept.encoded;
+    }
+
+    /// How many nodes aren't on disk.
+    pub fn len(&self) -> usize {
+        self.encoded.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.encoded.is_empty()
+    }
+
+    fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError> {
         match link {
             Link::Empty => Ok(None),
-            Link::Hash(hash) => match self.encoded.get(hash) {
-                Some(raw) => Ok(Some(decode_node(raw)?)),
-                None => Err(TrieError::Missing(*hash)),
-            },
+            Link::Hash(hash) => Ok(Some(decode_node(self.raw(hash)?)?)),
             Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
         }
     }
@@ -265,7 +393,7 @@ impl Nodes {
     }
 
     /// The value at a key, if there is one.
-    pub fn get(&self, root: &Hash, key: &[u8]) -> Result<Option<Vec<u8>>, TrieError> {
+    pub fn get(&mut self, root: &Hash, key: &[u8]) -> Result<Option<Vec<u8>>, TrieError> {
         let path = nibbles(key);
         let mut at = 0;
         let mut link = link_to(root);
@@ -301,17 +429,14 @@ impl Nodes {
 
     /// The encoded nodes on the way to a key, from the root on. They prove what
     /// is there, or that nothing is.
-    pub fn proof(&self, root: &Hash, key: &[u8]) -> Result<Vec<Vec<u8>>, TrieError> {
+    pub fn proof(&mut self, root: &Hash, key: &[u8]) -> Result<Vec<Vec<u8>>, TrieError> {
         let path = nibbles(key);
         let mut at = 0;
         let mut link = link_to(root);
         let mut out = Vec::new();
         loop {
             if let Link::Hash(hash) = &link {
-                match self.encoded.get(hash) {
-                    Some(raw) => out.push(raw.clone()),
-                    None => return Err(TrieError::Missing(*hash)),
-                }
+                out.push(self.raw(hash)?.clone());
             }
             match self.node(&link)? {
                 None | Some(Node::Leaf(_, _)) => return Ok(out),

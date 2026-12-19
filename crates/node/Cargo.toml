@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 chain = { path = "../chain" }
+disk = { path = "../disk" }
 engine = { path = "../engine" }
 evm = { path = "../evm" }
 hashes = { path = "../hashes" }

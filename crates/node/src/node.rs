@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, transaction_hash};
+use disk::Disk;
 use engine::{Forkchoice, Payload};
 use evm::{Address, Fork, Hash, State, Uses};
 use hashes::{keccak256, sha256};
@@ -12,7 +13,7 @@ use rlp::Reader;
 use u256::U256;
 
 use crate::pool::Pool;
-use crate::store::{Place, Saved, Store, Stored, hashes_of};
+use crate::store::{Place, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
 const KEPT_STATES: u64 = 256;
@@ -21,8 +22,10 @@ const KEPT_STATES: u64 = 256;
 const KNOWN_HASHES: usize = 257;
 /// How many nodes of tries may pile up before the old ones go.
 const SPARE_NODES: usize = 1_000_000;
-/// After so many blocks the state is written to disk again.
-const SAVE_EVERY: u64 = 2048;
+/// After so many blocks the state goes to the disk again.
+const SAVE_EVERY: u64 = 64;
+/// How much larger than one state the files for it may be at a start.
+const SPARE_BYTES: u64 = 1 << 30;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
 const MOST_INVALID: usize = 4096;
@@ -193,39 +196,43 @@ impl Node {
             node.add_places(&header.hash, &hashes);
             node.add_known(header, rules.fork, Some(record.place), false);
         }
-        node.load_state()?;
+        node.load_state(folder)?;
         node.kept_nodes = node.runner.state.size();
         node.set_head(node.runner.header.hash);
         Ok((node, order))
     }
 
-    /// Goes on from the saved state, if there is one.
-    fn load_state(&mut self) -> Result<(), String> {
-        let saved = match self.store.saved()? {
-            Some(saved) => saved,
-            None => return Ok(()),
-        };
-        let known = match self.blocks.get_mut(&saved.block) {
-            Some(known) => known,
-            None => return Err(String::from("the saved state is for an unknown block")),
-        };
-        let root = known.header.state_root;
-        let header = known.header.clone();
-        known.has_state = true;
-        let mut nodes = trie::Nodes::new();
-        for node in saved.nodes {
-            nodes.add(node);
-        }
-        let mut state = State::at_root(root, nodes, saved.codes);
-        // This finds out whether all of it is there.
-        state
-            .keep(&[root])
-            .map_err(|problem| format!("the saved state is damaged: {problem:?}"))?;
-        self.saved = header.number;
+    /// Goes on from the state on disk, if there is one, or else puts the first one
+    /// there.
+    fn load_state(&mut self, folder: &str) -> Result<(), String> {
+        let (disk, label) = Disk::open(&format!("{folder}/tries"))?;
         let first = self.first;
-        if let Some(known) = self.blocks.get_mut(&first) {
-            known.has_state = first == saved.block;
+        let label = match label {
+            Some(label) => label,
+            None => {
+                let root = self.runner.header.state_root;
+                self.runner.state.set_disk(disk);
+                return self.runner.state.save(&root, &first);
+            }
+        };
+        let mut hash = [0; 32];
+        if label.len() == 32 {
+            hash.copy_from_slice(&label);
         }
+        let known = match self.blocks.get_mut(&hash) {
+            Some(known) => known,
+            None => return Err(String::from("the state on disk is for an unknown block")),
+        };
+        known.has_state = true;
+        let header = known.header.clone();
+        if let Some(known) = self.blocks.get_mut(&first) {
+            known.has_state = first == hash;
+        }
+        let mut state = State::at_root(header.state_root, trie::Nodes::on(disk), Vec::new());
+        if state.is_large(SPARE_BYTES) {
+            state.compact(&header.state_root, &label)?;
+        }
+        self.saved = header.number;
         self.runner = Head {
             hashes: self.hashes(&header),
             past: self.past(&header)?,
@@ -764,17 +771,20 @@ impl Node {
         Some((payload.number, payload.hash, status))
     }
 
-    /// Forgets the states of old blocks, if there are many nodes.
+    /// Moves a state to the disk and forgets those of old blocks, if there are many
+    /// nodes in memory.
     fn clean(&mut self) -> Result<(), String> {
         if self.runner.state.size() < 2 * self.kept_nodes + SPARE_NODES {
             return Ok(());
         }
-        let mut least = self.runner.header.number.saturating_sub(KEPT_STATES);
-        if let Some(known) = self.blocks.get(&self.finalized) {
-            if known.header.number < least {
-                least = known.header.number;
-            }
+        if !self.save()? {
+            self.forget_old()?;
         }
+        Ok(())
+    }
+
+    fn forget_old(&mut self) -> Result<(), String> {
+        let least = self.runner.header.number.saturating_sub(KEPT_STATES);
         let mut roots = Vec::new();
         for known in self.blocks.values_mut() {
             if known.has_state {
@@ -793,14 +803,14 @@ impl Node {
         Ok(())
     }
 
-    /// A block that stays in the chain: the finalized one, or one far enough before
-    /// the head while this node catches up.
+    /// A block that most likely stays in the chain: the finalized one, or one far enough
+    /// before the head if that one is older.
     fn sure(&self) -> Option<Hash> {
-        if !self.is_behind {
-            return Some(self.finalized);
+        let least = self.head_header().number.saturating_sub(KEPT_STATES / 2);
+        match self.blocks.get(&self.finalized) {
+            Some(known) if known.header.number >= least => Some(self.finalized),
+            _ => self.at_number(least),
         }
-        let number = self.head_header().number.checked_sub(KEPT_STATES / 2)?;
-        self.at_number(number)
     }
 
     // Blocks from other nodes.
@@ -844,31 +854,23 @@ impl Node {
         }
     }
 
-    /// Writes the state after the finalized block to disk, if the last time is
-    /// long ago.
+    /// Moves the state after a finalized block to the disk, if the last time is long
+    /// ago.
     pub fn save(&mut self) -> Result<bool, String> {
         let hash = match self.sure() {
             Some(hash) => hash,
             None => return Ok(false),
         };
         let header = match self.blocks.get(&hash) {
-            Some(known) if known.has_state => &known.header,
+            Some(known) if known.has_state => known.header.clone(),
             _ => return Ok(false),
         };
         if header.number < self.saved + SAVE_EVERY {
             return Ok(false);
         }
-        let (nodes, codes) = self
-            .runner
-            .state
-            .export(&header.state_root)
-            .map_err(|problem| format!("the state is damaged: {problem:?}"))?;
-        self.store.save(&Saved {
-            block: header.hash,
-            nodes: nodes.to_vec(),
-            codes,
-        })?;
+        self.runner.state.save(&header.state_root, &header.hash)?;
         self.saved = header.number;
+        self.forget_old()?;
         Ok(true)
     }
 

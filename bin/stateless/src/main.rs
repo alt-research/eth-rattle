@@ -104,6 +104,7 @@ fn missing(unknown: Unknown) -> String {
     match unknown {
         Unknown::Trie(TrieError::Missing(hash)) => format!("it lacks {}", hex(&hash)),
         Unknown::Trie(TrieError::Node) => "it has a bad node".to_string(),
+        Unknown::Trie(TrieError::Disk) => "the disk failed".to_string(),
         Unknown::BlockHash(number) => format!("it lacks the header of block {number}"),
     }
 }
