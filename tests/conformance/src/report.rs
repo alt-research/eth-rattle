@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 /// How many failures to print.
-const SHOWN: usize = 200;
+const SHOWN: usize = 1000;
 
 pub struct Report {
     file: String,

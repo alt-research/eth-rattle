@@ -137,7 +137,9 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
         hashes.push((earlier, keccak256(earlier.to_string().as_bytes())));
         back += 1;
     }
-    let prev_randao = if environment.get("currentRandom").is_some() {
+    let prev_randao = if rules.fork < Fork::Paris {
+        hash(environment, "currentDifficulty")?
+    } else if environment.get("currentRandom").is_some() {
         hash(environment, "currentRandom")?
     } else {
         [0; 32]
@@ -158,7 +160,11 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
         timestamp: small(environment, "currentTimestamp")?,
         coinbase: address(environment, "currentCoinbase")?,
         gas_limit: small(environment, "currentGasLimit")?,
-        base_fee: number(environment, "currentBaseFee")?,
+        base_fee: if rules.fork < Fork::London {
+            u256::ZERO
+        } else {
+            number(environment, "currentBaseFee")?
+        },
         prev_randao,
         blob_base_fee: rules.blob_base_fee(excess),
         slot_number,
@@ -215,8 +221,8 @@ pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
         };
         for (fork, entries) in post.members() {
             let rules = match rules(fork, bogota) {
-                Some(rules) if rules.fork >= Fork::Paris => rules,
-                _ => {
+                Some(rules) => rules,
+                None => {
                     report.skip(&format!("fork {fork}"));
                     continue;
                 }

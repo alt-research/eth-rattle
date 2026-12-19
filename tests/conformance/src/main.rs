@@ -2,13 +2,14 @@
 //
 //     conformance KIND [--hegota-devnet-0] PATH...
 //
-// KIND is `state`, `blockchain`, `engine`, `reorg` or `transaction`, for the tests
-// that Ethereum's clients share, or `opcodes` or `precompiles`, for the files in
-// geth's core/vm/testdata. A path can be a file or a folder. Tests for Bogota
-// are run with the rules of the test network hegota-devnet-1, or with those of
-// the one before it.
+// KIND is `state`, `blockchain`, `engine`, `reorg`, `transaction` or `difficulty`,
+// for the tests that Ethereum's clients share, or `opcodes` or `precompiles`, for
+// the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
+// for Bogota are run with the rules of the test network hegota-devnet-1, or with
+// those of the one before it.
 
 mod blockchain;
+mod difficulty;
 mod fixture;
 mod opcodes;
 mod payloads;
@@ -59,7 +60,8 @@ fn main() {
     if arguments.len() < 3 {
         eprintln!(
             "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
-             KIND: state, blockchain, engine, reorg, transaction, opcodes or precompiles"
+             KIND: state, blockchain, engine, reorg, transaction, difficulty, opcodes\n\
+             or precompiles"
         );
         std::process::exit(2);
     }
@@ -90,6 +92,7 @@ fn main() {
             "reorg" => reorg::run(&contents, bogota, &mut report),
             "transaction" => transaction::run(&contents, bogota, &mut report),
             "opcodes" => opcodes::run(file, &contents, &mut report),
+            "difficulty" => difficulty::run(&contents, &mut report),
             "precompiles" => precompiles::run(file, &contents, &mut report),
             _ => {
                 eprintln!("unknown kind: {}", arguments[1]);

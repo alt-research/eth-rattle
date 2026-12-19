@@ -2,56 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Error, Head, Header, NO_OMMERS, Rules, execute_block};
+use chain::{Config, Error, Head, Rules, execute_block};
 use engine::read_payload;
 use evm::Hash;
-use hashes::keccak256;
 use json::Json;
-use u256::U256;
 
-use crate::fixture::{address, bytes, chain_id, config, hash, number, small, state};
+use crate::fixture::{chain_id, config, hash, header, state};
 use crate::reasons;
 use crate::report::{Report, to_hex};
-
-/// Reads a header that a test gives field by field, and checks its hash.
-fn header(fields: &Json, config: &Config) -> Result<Header, String> {
-    let optional = |name: &str| match fields.get(name) {
-        Some(_) => number(fields, name),
-        None => Ok(u256::ZERO),
-    };
-    let to_small = |value: U256| value.to_u64().ok_or("a number is too large");
-    let header = Header {
-        hash: hash(fields, "hash")?,
-        parent_hash: hash(fields, "parentHash")?,
-        ommers_hash: hash(fields, "uncleHash")?,
-        coinbase: address(fields, "coinbase")?,
-        state_root: hash(fields, "stateRoot")?,
-        transactions_root: hash(fields, "transactionsTrie")?,
-        receipts_root: hash(fields, "receiptTrie")?,
-        logs_bloom: bytes(fields, "bloom")?,
-        difficulty: number(fields, "difficulty")?,
-        number: small(fields, "number")?,
-        gas_limit: small(fields, "gasLimit")?,
-        gas_used: small(fields, "gasUsed")?,
-        timestamp: small(fields, "timestamp")?,
-        extra_data: bytes(fields, "extraData")?,
-        prev_randao: hash(fields, "mixHash")?,
-        nonce: bytes(fields, "nonce")?,
-        base_fee: number(fields, "baseFeePerGas")?,
-        withdrawals_root: optional("withdrawalsRoot")?.to_be_bytes(),
-        blob_gas_used: to_small(optional("blobGasUsed")?)?,
-        excess_blob_gas: to_small(optional("excessBlobGas")?)?,
-        parent_beacon_root: optional("parentBeaconBlockRoot")?.to_be_bytes(),
-        requests_hash: optional("requestsHash")?.to_be_bytes(),
-        access_list_hash: optional("blockAccessListHash")?.to_be_bytes(),
-        slot_number: to_small(optional("slotNumber")?)?,
-    };
-    let rules = config.rules_at(header.timestamp).ok_or("no first fork")?;
-    if keccak256(&header.encode(rules.fork)) != header.hash || header.ommers_hash != NO_OMMERS {
-        return Err("the first header has another hash".to_string());
-    }
-    Ok(header)
-}
 
 /// A number that is written in base 10, as the methods' versions are.
 fn decimal<T: std::str::FromStr>(value: &Json) -> Option<T> {
