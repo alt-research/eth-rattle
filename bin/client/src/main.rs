@@ -406,6 +406,21 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
     }
 }
 
+/// Makes new tables of what is on the disk when it is time. That takes long if there is
+/// much, so it doesn't hold the node.
+fn tidy(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let merge = shared.node_after_others().start_merge();
+        if let Some(merge) = merge {
+            let result = merge.run();
+            if let Err(problem) = shared.node_after_others().end_merge(merge, result) {
+                tell(&[problem]);
+            }
+        }
+    }
+}
+
 /// Runs blocks whose parents have come after them, and saves the state now and
 /// then.
 fn work(shared: &Shared) {
@@ -548,7 +563,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         }
         let (key, address, udp) =
             network::read_name(name).ok_or(format!("{name}: not the name of a node"))?;
-        network.add_contact(Contact::new(key, address, true));
+        network.add_contact(Contact::new(key, address, true, true));
         let place = Place {
             ip: address.ip(),
             udp,
@@ -664,6 +679,8 @@ fn run(options: &Options) -> Result<(), String> {
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, rpc, false));
     connect(options, &shared)?;
+    let other = Arc::clone(&shared);
+    thread::spawn(move || tidy(&other));
     work(&shared);
     Ok(())
 }

@@ -57,7 +57,8 @@ const ASKERS: usize = 8;
 const MOST_SPARE: usize = 64 << 20;
 /// For how many seconds a node that doesn't have the state isn't asked again.
 const REST: u64 = 10;
-/// After how many seconds what has come is made safe again.
+/// After how many nodes or seconds what has come is made safe again.
+const MOST_WAITING: usize = 2 << 20;
 const SAVE_TIME: u64 = 600;
 /// After so many seconds without anything new, the sync starts again.
 const MOST_IDLE: u64 = 300;
@@ -156,12 +157,10 @@ fn shares_from(note: &[u8]) -> Vec<Share> {
     shares
 }
 
-/// Waits until files are on the disk, so that less is left for whoever holds the node.
-pub fn sync_files(files: &[String]) {
-    for file in files {
-        // If this doesn't work, the next step finds that too.
-        let _ = std::fs::File::open(file).and_then(|file| file.sync_all());
-    }
+/// Waits until a file is on the disk, so that less is left for whoever holds the node.
+pub fn sync_file(path: &str) {
+    // If this doesn't work, the next step finds that too.
+    let _ = std::fs::File::open(path).and_then(|file| file.sync_all());
 }
 
 /// The hash after this one, or the last one.
@@ -288,7 +287,8 @@ impl<'a> Task<'a> {
         let mut saved = Instant::now();
         while !self.is_over() {
             pause(50);
-            if saved.elapsed().as_secs() >= SAVE_TIME {
+            let waiting = self.shared.node_after_others().waiting_parts();
+            if waiting >= MOST_WAITING || saved.elapsed().as_secs() >= SAVE_TIME {
                 self.save();
                 saved = Instant::now();
             }
@@ -421,9 +421,9 @@ impl<'a> Task<'a> {
             note.push(share.is_done as u8);
             note.extend_from_slice(&share.next);
         }
-        let files = self.shared.node_after_others().end_parts();
-        let result = files.and_then(|files| {
-            sync_files(&files);
+        let path = self.shared.node_after_others().end_parts();
+        let result = path.and_then(|path| {
+            sync_file(&path);
             self.shared.node_after_others().save_parts(&note)
         });
         if let Err(problem) = result {

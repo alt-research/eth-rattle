@@ -193,14 +193,13 @@ impl Common {
 
     /// Hands a node at `ip` on if it has the same chain.
     pub fn add_contact(&self, record: &Record, ip: &IpAddr) {
-        let has_fork = record
-            .fork
-            .as_ref()
-            .is_some_and(|fork| self.network.has_fork(fork));
-        if has_fork && record.tcp != 0 {
-            let address = SocketAddr::new(*ip, record.tcp);
-            self.network
-                .add_contact(Contact::new(record.key, address, false));
+        if let Some(fork) = &record.fork {
+            if self.network.has_fork(fork) && record.tcp != 0 {
+                let address = SocketAddr::new(*ip, record.tcp);
+                let is_new = self.network.is_newest(fork);
+                self.network
+                    .add_contact(Contact::new(record.key, address, false, is_new));
+            }
         }
     }
 }

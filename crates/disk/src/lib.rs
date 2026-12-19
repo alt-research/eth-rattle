@@ -2,21 +2,23 @@
 // tries and the code of contracts are kept in this way.
 //
 // - `pieces-N` has the pieces, one after another. It only grows.
-// - `table-N` says where each of them is. It is a hash table of buckets with 256
-//   places each. A piece that finds its bucket full goes into the next one. Nothing
-//   in the table ever moves, so that a crash can't lose an entry. When the table is
-//   too full, a larger one replaces it.
-// - `head` says how much of the files counts, and has a text from the user of this
-//   crate that belongs to it. It is replaced last and as a whole. After a crash, what
-//   comes after that part of `pieces-N` is written over. The table may still point
-//   there, so each piece has its hash, which is checked when it is read.
+// - `table-N` says where each of them is, up to some piece. It is a hash table of
+//   buckets with 256 places each. A piece that finds its bucket full goes into the next
+//   one. Such a file never changes once it is complete.
+// - `head` says how much of `pieces-N` counts and how much of that the table has, and
+//   has a text from the user of this crate that belongs to it. It is replaced last and
+//   as a whole. What a crash leaves besides that is thrown away.
 //
-// The places of new pieces stay in memory until the next `commit`. If there are very many,
-// they go into a table beside the one that `head` names, which then takes its place.
+// The places of the pieces after those in the table are in memory. When the files are
+// opened again, they are found by going through the end of `pieces-N`. So a `commit`
+// only writes at the end of one file. When there are many such pieces, a `Merge` makes a
+// new table that has them too. It reads and writes the whole table once from its start to
+// its end, and others can use the pieces meanwhile.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::sync::Arc;
 
 pub type Hash = [u8; 32];
 
@@ -35,22 +37,36 @@ const MAX_SIZE: usize = (1 << 24) - 1;
 const BUFFER_SIZE: usize = 1 << 20;
 /// How many entries of a table to move at once.
 const MOVED_AT_ONCE: usize = 1 << 20;
-/// How many buckets are read and written at once when entries go into most of them.
+/// How many buckets are read and written at once if entries go into most of them.
 const MANY_BUCKETS: u64 = 256;
-/// How many new pieces are kept in memory, with their places. A table is written much
-/// faster if many go into it at once.
-const MOST_FRESH: usize = 1 << 22;
-/// How many tables there can be after the one that `head` names. Each is larger.
-const MOST_TABLES: u64 = 40;
-const VERSION: u64 = 1;
-const HEAD_SIZE: usize = 48;
+/// There is a merge when this part of all places is in memory, but not with fewer places
+/// than the first number, and always with the second one.
+const SHARE: u64 = 8;
+const LEAST_MERGED: usize = 1 << 20;
+const MOST_MERGED: usize = 1 << 24;
+/// A copy has fewer tables than this, one after another, before it is complete.
+const MOST_TABLES: u64 = 100;
+const VERSION: u64 = 2;
+const HEAD_SIZE: usize = 56;
+/// Files from before version 2 have no place of their own for how much the table has.
+const OLD_HEAD_SIZE: usize = 48;
 
 /// What a slot of the table has: the first bytes of the hash, and where the piece is,
 /// with its size in the last 24 bits. An empty one has no place.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 struct Slot {
     key: u64,
     place: u64,
+}
+
+impl Slot {
+    fn start(&self) -> u64 {
+        (self.place >> 24) * STEP
+    }
+
+    fn size(&self) -> usize {
+        self.place as usize & MAX_SIZE
+    }
 }
 
 fn key_of(hash: &Hash) -> u64 {
@@ -110,11 +126,19 @@ struct Table {
     bits: u32,
 }
 
+fn table_path(folder: &str, number: u64) -> String {
+    format!("{folder}/table-{number}")
+}
+
 impl Table {
     /// A new one, in which nothing is.
     fn new(path: &str, bits: u32) -> Result<Table, Error> {
         let file = File::create(path)?;
         file.set_len((BUCKET_SIZE as u64) << bits)?;
+        Table::open(path, bits)
+    }
+
+    fn open(path: &str, bits: u32) -> Result<Table, Error> {
         Ok(Table {
             file: open(path)?,
             bits,
@@ -144,7 +168,11 @@ impl Table {
 
     /// Adds entries, which have to be sorted.
     fn add(&self, entries: &[Slot]) -> Result<(), Error> {
-        let count = if entries.len() as u64 > self.buckets() / 4 {
+        let (first, last) = match (entries.first(), entries.last()) {
+            (Some(first), Some(last)) => (self.bucket_of(first.key), self.bucket_of(last.key)),
+            _ => return Ok(()),
+        };
+        let count = if entries.len() as u64 > (last - first) / 4 {
             std::cmp::min(MANY_BUCKETS, self.buckets())
         } else {
             1
@@ -172,8 +200,8 @@ impl Table {
             }
             self.write(first, &all)?;
         }
-        let mut bytes = vec![0; BUCKET_SIZE];
         // Those whose buckets are full.
+        let mut bytes = vec![0; BUCKET_SIZE];
         for entry in &left {
             let mut bucket = self.bucket_of(entry.key);
             let mut tried = 0;
@@ -188,7 +216,7 @@ impl Table {
                 bucket = self.after(bucket);
                 tried += 1;
                 if tried == self.buckets() {
-                    // This can't be, since the table grows before.
+                    // This can't be, since only 6 of 10 slots are used.
                     return Err(Error::from(ErrorKind::InvalidData));
                 }
             }
@@ -217,6 +245,70 @@ fn put_slot(bytes: &mut [u8], i: usize, slot: &Slot) {
     put_u64(bytes, i * SLOT_SIZE + 8, slot.place);
 }
 
+/// Places in memory, in sorted lists. Each has at least twice as many as the next, so
+/// there are only a few.
+#[derive(Default)]
+struct Lists {
+    lists: Vec<Vec<Slot>>,
+    count: usize,
+}
+
+impl Lists {
+    /// Adds a sorted list.
+    fn add(&mut self, mut new: Vec<Slot>) {
+        self.count += new.len();
+        while let Some(last) = self.lists.pop() {
+            if last.len() / 2 >= new.len() {
+                self.lists.push(last);
+                break;
+            }
+            new = merged(&last, &new);
+        }
+        self.lists.push(new);
+    }
+
+    /// Takes all of them as one.
+    fn take(&mut self) -> Vec<Slot> {
+        let mut all = Vec::new();
+        while let Some(last) = self.lists.pop() {
+            all = merged(&last, &all);
+        }
+        self.count = 0;
+        all
+    }
+}
+
+fn merged(a: &[Slot], b: &[Slot]) -> Vec<Slot> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() && j < b.len() {
+        if a[i] <= b[j] {
+            out.push(a[i]);
+            i += 1;
+        } else {
+            out.push(b[j]);
+            j += 1;
+        }
+    }
+    out.extend_from_slice(&a[i..]);
+    out.extend_from_slice(&b[j..]);
+    out
+}
+
+/// The index of the first entry with this key or a larger one.
+fn first_at(list: &[Slot], key: u64) -> usize {
+    let (mut low, mut high) = (0, list.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if list[middle].key < key {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
 /// What `head` says.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct Summary {
@@ -224,12 +316,21 @@ struct Summary {
     pieces: u64,
     table: u64,
     bits: u32,
-    /// How many pieces there are.
+    /// How many pieces the table has, and where the next one starts.
     count: u64,
-    /// Where the next one goes.
+    merged: u64,
+    /// Where the piece after the last one goes.
     end: u64,
     /// How large the pieces were when they were last copied.
     base: u64,
+}
+
+/// How many bits a table for so many pieces has. Up to 6 of 10 slots are used.
+fn bits_for(count: u64, mut bits: u32) -> u32 {
+    while count / 6 >= ((SLOTS as u64) << bits) / 10 {
+        bits += 1;
+    }
+    bits
 }
 
 /// Its files are too long to show.
@@ -243,16 +344,76 @@ pub struct Disk {
     folder: String,
     pieces: File,
     table: Table,
-    /// What is in the table.
+    /// As `head` has it, with the text.
     summary: Summary,
-    /// The table that `head` names and what `head` says, if that is older.
-    last: Option<(Table, Summary)>,
-    /// What isn't in the table yet: where the next piece goes, where each new one is,
-    /// and the last ones, which aren't in the file either.
+    label: Vec<u8>,
+    /// The places of pieces that aren't in the table yet.
+    recent: Lists,
+    /// Those of them that go into a new table just now, and up to where they are.
+    merging: Option<(Arc<Vec<Slot>>, u64)>,
+    /// What has come since the last `commit`: where the next piece goes, where each new
+    /// one is, and the last ones, which aren't in the file yet.
     end: u64,
     fresh: BTreeMap<Hash, u64>,
     buffer: Vec<u8>,
-    most_fresh: usize,
+    /// Whether no `head` names these files yet.
+    is_copy: bool,
+    least_merged: usize,
+}
+
+/// Makes a table that has more places than the last one.
+pub struct Merge {
+    folder: String,
+    /// The number and the bits of the last one.
+    old: (u64, u32),
+    new: (u64, u32),
+    entries: Arc<Vec<Slot>>,
+    /// How many pieces the new one has, and where the next one starts.
+    count: u64,
+    end: u64,
+}
+
+impl Merge {
+    /// This can take long, and doesn't need the `Disk`.
+    pub fn run(&self) -> Result<(), String> {
+        self.try_run()
+            .map_err(|error| format!("{}: {error}", self.folder))
+    }
+
+    fn try_run(&self) -> Result<(), Error> {
+        let old = Table::open(&table_path(&self.folder, self.old.0), self.old.1)?;
+        let new = Table::new(&table_path(&self.folder, self.new.0), self.new.1)?;
+        let at_once = std::cmp::min(MANY_BUCKETS, old.buckets());
+        let mut bytes = vec![0; BUCKET_SIZE * at_once as usize];
+        let mut entries = Vec::new();
+        let mut next = 0;
+        let mut bucket = 0;
+        while bucket < old.buckets() {
+            old.read(bucket, &mut bytes)?;
+            let mut i = 0;
+            while i < SLOTS * at_once as usize {
+                let slot = slot_at(&bytes, i);
+                if slot.place != 0 {
+                    entries.push(slot);
+                }
+                i += 1;
+            }
+            bucket += at_once;
+            let is_last = bucket == old.buckets();
+            while next < self.entries.len()
+                && (is_last || old.bucket_of(self.entries[next].key) < bucket)
+            {
+                entries.push(self.entries[next]);
+                next += 1;
+            }
+            if entries.len() >= MOVED_AT_ONCE || is_last {
+                entries.sort();
+                new.add(&entries)?;
+                entries.clear();
+            }
+        }
+        new.file.sync_all()
+    }
 }
 
 fn head_bytes(summary: &Summary, label: &[u8]) -> Vec<u8> {
@@ -263,17 +424,30 @@ fn head_bytes(summary: &Summary, label: &[u8]) -> Vec<u8> {
     put_u64(&mut out, 24, summary.count);
     put_u64(&mut out, 32, summary.end);
     put_u64(&mut out, 40, summary.base);
+    put_u64(&mut out, 48, summary.merged);
     out.extend_from_slice(label);
     out
 }
 
 fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
-    if bytes.len() < HEAD_SIZE {
+    if bytes.len() < OLD_HEAD_SIZE {
         return None;
     }
     let first = u64_at(bytes, 0);
     let bits = (first & 0xff) as u32;
-    if first != VERSION << 32 | bits as u64 || bits < FIRST_BITS || bits > 40 {
+    let version = first >> 32;
+    let size = if version == 1 {
+        OLD_HEAD_SIZE
+    } else {
+        HEAD_SIZE
+    };
+    let is_known = version == 1 || version == VERSION;
+    if !is_known || first != version << 32 | bits as u64 || bytes.len() < size {
+        return None;
+    }
+    let end = u64_at(bytes, 32);
+    let merged = if version == 1 { end } else { u64_at(bytes, 48) };
+    if bits < FIRST_BITS || bits > 40 || merged < STEP || merged > end {
         return None;
     }
     let summary = Summary {
@@ -281,10 +455,46 @@ fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
         pieces: u64_at(bytes, 8),
         table: u64_at(bytes, 16),
         count: u64_at(bytes, 24),
-        end: u64_at(bytes, 32),
+        merged,
+        end,
         base: u64_at(bytes, 40),
     };
-    Some((summary, bytes[HEAD_SIZE..].to_vec()))
+    Some((summary, bytes[size..].to_vec()))
+}
+
+/// The places of the pieces in a part of a file, sorted.
+fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
+    let mut slots = Vec::new();
+    let mut bytes = Vec::new();
+    // Where the bytes are in the file, and where the next piece is.
+    let (mut first, mut at) = (start, start);
+    while at < end {
+        let mut i = (at - first) as usize;
+        if i + PREFIX > bytes.len() {
+            let size = std::cmp::min(end - at, BUFFER_SIZE as u64) as usize;
+            bytes.resize(size, 0);
+            read_at(pieces, at, &mut bytes)?;
+            first = at;
+            i = 0;
+        }
+        if i + PREFIX > bytes.len() {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
+        let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let after = at + PREFIX as u64 + size as u64;
+        if size as usize > MAX_SIZE || after > end {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        slots.push(Slot {
+            key: key_of(&hash),
+            place: (at / STEP) << 24 | size as u64,
+        });
+        at = after.div_ceil(STEP) * STEP;
+    }
+    slots.sort();
+    Ok(slots)
 }
 
 impl Disk {
@@ -295,7 +505,7 @@ impl Disk {
         std::fs::create_dir_all(folder).map_err(fail)?;
         let head = format!("{folder}/head");
         if !std::fs::exists(&head).map_err(fail)? {
-            return Ok((Disk::new(folder, 0, 0).map_err(fail)?, None));
+            return Ok((Disk::new(folder, 0, 0, false).map_err(fail)?, None));
         }
         let bytes = std::fs::read(&head).map_err(fail)?;
         let (summary, label) = match read_head(&bytes) {
@@ -303,10 +513,10 @@ impl Disk {
             None => return Err(format!("{head}: this file is damaged")),
         };
         let pieces = open(&format!("{folder}/pieces-{}", summary.pieces)).map_err(fail)?;
-        let table = open(&format!("{folder}/table-{}", summary.table)).map_err(fail)?;
+        let table = Table::open(&table_path(folder, summary.table), summary.bits).map_err(fail)?;
         let size = size_of(&pieces).map_err(fail)?;
         if size < summary.end
-            || size_of(&table).map_err(fail)? != (BUCKET_SIZE as u64) << summary.bits
+            || size_of(&table.file).map_err(fail)? != (BUCKET_SIZE as u64) << summary.bits
         {
             return Err(format!("{folder}: a file is too short"));
         }
@@ -314,30 +524,35 @@ impl Disk {
         if size > summary.end {
             pieces.set_len(summary.end).map_err(fail)?;
         }
+        let _ = std::fs::remove_file(format!("{folder}/pieces-{}", summary.pieces + 1));
         let mut number = summary.table + 1;
         while number <= summary.table + MOST_TABLES {
-            let _ = std::fs::remove_file(format!("{folder}/table-{number}"));
+            let _ = std::fs::remove_file(table_path(folder, number));
             number += 1;
+        }
+        let mut recent = Lists::default();
+        if summary.merged < summary.end {
+            recent.add(places_in(&pieces, summary.merged, summary.end).map_err(fail)?);
         }
         let disk = Disk {
             folder: String::from(folder),
             pieces,
-            table: Table {
-                file: table,
-                bits: summary.bits,
-            },
+            table,
             end: summary.end,
             summary,
-            last: None,
+            label: label.clone(),
+            recent,
+            merging: None,
             fresh: BTreeMap::new(),
             buffer: Vec::new(),
-            most_fresh: MOST_FRESH,
+            is_copy: false,
+            least_merged: LEAST_MERGED,
         };
         Ok((disk, Some(label)))
     }
 
     /// New files, which nothing names yet.
-    fn new(folder: &str, pieces: u64, table: u64) -> Result<Disk, Error> {
+    fn new(folder: &str, pieces: u64, table: u64, is_copy: bool) -> Result<Disk, Error> {
         let path = format!("{folder}/pieces-{pieces}");
         File::create(&path)?;
         let summary = Summary {
@@ -345,38 +560,42 @@ impl Disk {
             table,
             bits: FIRST_BITS,
             count: 0,
+            merged: STEP,
             end: STEP,
             base: STEP,
         };
         Ok(Disk {
             folder: String::from(folder),
             pieces: open(&path)?,
-            table: Table::new(&format!("{folder}/table-{table}"), FIRST_BITS)?,
+            table: Table::new(&table_path(folder, table), FIRST_BITS)?,
             end: summary.end,
             summary,
-            last: None,
+            label: Vec::new(),
+            recent: Lists::default(),
+            merging: None,
             fresh: BTreeMap::new(),
             buffer: Vec::new(),
-            most_fresh: MOST_FRESH,
+            is_copy,
+            least_merged: LEAST_MERGED,
         })
     }
 
     /// How many pieces there are.
     pub fn len(&self) -> u64 {
-        self.summary.count
+        let merging = match &self.merging {
+            Some((entries, _)) => entries.len(),
+            None => 0,
+        };
+        self.summary.count + (self.recent.count + merging) as u64
     }
 
     pub fn is_empty(&self) -> bool {
-        self.summary.count == 0
+        self.len() == 0
     }
 
-    /// The files that the next `commit` has to sync. It takes less time if somebody else
-    /// has done that shortly before.
-    pub fn files(&self) -> [String; 2] {
-        [
-            format!("{}/pieces-{}", self.folder, self.summary.pieces),
-            format!("{}/table-{}", self.folder, self.summary.table),
-        ]
+    /// How many pieces have come since the last `commit`.
+    pub fn waiting(&self) -> usize {
+        self.fresh.len()
     }
 
     /// Takes all that is here for something that is still needed, so that the files count
@@ -397,13 +616,46 @@ impl Disk {
 
     // Reading.
 
-    /// Finds a piece from before the last `commit`. It may find newer ones too.
+    /// Finds a piece.
     pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
-        self.find(hash).map_err(|error| self.fail(error))
+        match self.find(hash) {
+            Ok(Some(slot)) => match self.read_piece(&slot) {
+                Ok(piece) => Ok(Some(piece)),
+                Err(error) => Err(self.fail(error)),
+            },
+            Ok(None) => Ok(None),
+            Err(error) => Err(self.fail(error)),
+        }
     }
 
-    fn find(&self, hash: &Hash) -> Result<Option<Vec<u8>>, Error> {
+    /// Whether a piece is here.
+    pub fn has(&self, hash: &Hash) -> Result<bool, String> {
+        match self.find(hash) {
+            Ok(found) => Ok(found.is_some()),
+            Err(error) => Err(self.fail(error)),
+        }
+    }
+
+    /// Whether a piece has come since the last `commit`. This never reads anything.
+    pub fn is_fresh(&self, hash: &Hash) -> bool {
+        self.fresh.contains_key(hash)
+    }
+
+    fn find(&self, hash: &Hash) -> Result<Option<Slot>, Error> {
         let key = key_of(hash);
+        if let Some(place) = self.fresh.get(hash) {
+            return Ok(Some(Slot { key, place: *place }));
+        }
+        for list in &self.recent.lists {
+            if let Some(slot) = self.find_in(list, key, hash)? {
+                return Ok(Some(slot));
+            }
+        }
+        if let Some((list, _)) = &self.merging {
+            if let Some(slot) = self.find_in(list, key, hash)? {
+                return Ok(Some(slot));
+            }
+        }
         let mut bucket = self.table.bucket_of(key);
         let mut bytes = vec![0; BUCKET_SIZE];
         let mut tried = 0;
@@ -415,10 +667,8 @@ impl Disk {
                 if slot.place == 0 {
                     return Ok(None);
                 }
-                if slot.key == key {
-                    if let Some(piece) = self.read_piece(&slot, hash)? {
-                        return Ok(Some(piece));
-                    }
+                if slot.key == key && self.is_at(&slot, hash)? {
+                    return Ok(Some(slot));
                 }
                 i += 1;
             }
@@ -428,31 +678,43 @@ impl Disk {
         Ok(None)
     }
 
-    /// The piece at a place, if it is there and has this hash.
-    fn read_piece(&self, slot: &Slot, hash: &Hash) -> Result<Option<Vec<u8>>, Error> {
-        let start = (slot.place >> 24) * STEP;
-        let size = slot.place as usize & MAX_SIZE;
-        if start + (PREFIX + size) as u64 > self.summary.end {
-            // This entry is from before a crash, or of a piece that was forgotten.
-            return Ok(None);
+    fn find_in(&self, list: &[Slot], key: u64, hash: &Hash) -> Result<Option<Slot>, Error> {
+        let mut i = first_at(list, key);
+        while i < list.len() && list[i].key == key {
+            if self.is_at(&list[i], hash)? {
+                return Ok(Some(list[i]));
+            }
+            i += 1;
         }
-        let mut bytes = vec![0; PREFIX + size];
+        Ok(None)
+    }
+
+    /// Whether the piece at a place has this hash.
+    fn is_at(&self, slot: &Slot, hash: &Hash) -> Result<bool, Error> {
+        let start = slot.start();
+        if start + (PREFIX + slot.size()) as u64 > self.summary.end {
+            // An older version has left entries from before a crash.
+            return Ok(false);
+        }
+        let mut bytes = [0; PREFIX];
         read_at(&self.pieces, start, &mut bytes)?;
-        if bytes[4..PREFIX] != hash[..] {
-            return Ok(None);
+        Ok(bytes[4..] == hash[..])
+    }
+
+    fn read_piece(&self, slot: &Slot) -> Result<Vec<u8>, Error> {
+        let start = slot.start() + PREFIX as u64;
+        let mut piece = vec![0; slot.size()];
+        let written = self.end - self.buffer.len() as u64;
+        if start >= written {
+            let at = (start - written) as usize;
+            piece.copy_from_slice(&self.buffer[at..at + slot.size()]);
+        } else {
+            read_at(&self.pieces, start, &mut piece)?;
         }
-        Ok(Some(bytes[PREFIX..].to_vec()))
+        Ok(piece)
     }
 
     // Writing.
-
-    /// Whether a piece is here, also since the last `commit`.
-    pub fn has(&self, hash: &Hash) -> Result<bool, String> {
-        if self.fresh.contains_key(hash) {
-            return Ok(true);
-        }
-        Ok(self.get(hash)?.is_some())
-    }
 
     /// Adds a piece that isn't here yet. It only lasts after the next `commit`.
     pub fn add(&mut self, hash: &Hash, piece: &[u8]) -> Result<(), String> {
@@ -470,29 +732,38 @@ impl Disk {
             self.buffer.push(0);
             self.end += 1;
         }
-        if self.fresh.len() >= self.most_fresh {
-            return self.spill();
-        }
         if self.buffer.len() >= BUFFER_SIZE {
-            self.flush().map_err(|error| self.fail(error))?;
+            self.flush()?;
+        }
+        // A copy needs no `commit` before the end, so it has to make room itself.
+        if self.is_copy && self.fresh.len() >= self.least_merged {
+            self.flush()?;
+            self.summary.end = self.end;
+            self.freeze();
+            if self.recent.count >= self.most_recent() {
+                return self.settle();
+            }
         }
         Ok(())
     }
 
-    fn flush(&mut self) -> Result<(), Error> {
+    /// Writes all pieces to the file, from where the computer brings them to the disk at
+    /// some time.
+    pub fn flush(&mut self) -> Result<(), String> {
         let start = self.end - self.buffer.len() as u64;
-        write_at(&self.pieces, start, &self.buffer)?;
+        write_at(&self.pieces, start, &self.buffer).map_err(|error| self.fail(error))?;
         self.buffer.clear();
         Ok(())
     }
 
+    /// The file with the pieces. If somebody syncs it after a `flush`, the next `commit`
+    /// takes less time.
+    pub fn path(&self) -> String {
+        format!("{}/pieces-{}", self.folder, self.summary.pieces)
+    }
+
     /// Forgets what has come since the last `commit`.
     pub fn forget(&mut self) {
-        if let Some((table, summary)) = self.last.take() {
-            self.remove_table(self.summary.table);
-            self.table = table;
-            self.summary = summary;
-        }
         self.end = self.summary.end;
         self.fresh.clear();
         self.buffer.clear();
@@ -502,50 +773,33 @@ impl Disk {
     /// nothing has come since the last `commit`.
     pub fn commit(&mut self, label: &[u8]) -> Result<(), String> {
         let result = self.try_commit(label);
-        self.forget();
-        result.map_err(|error| self.fail(error))
-    }
-
-    /// If this fails, the file is only in the way.
-    fn remove_table(&self, number: u64) {
-        let _ = std::fs::remove_file(format!("{}/table-{number}", self.folder));
-    }
-
-    /// Puts the places of the new pieces into a table, which makes nothing last yet. If
-    /// this fails, nothing has come since the last `commit`.
-    pub fn spill(&mut self) -> Result<(), String> {
-        let result = self.try_spill();
         if result.is_err() {
             self.forget();
         }
-        result.map_err(|error| self.fail(error))
-    }
-
-    fn try_spill(&mut self) -> Result<(), Error> {
-        self.flush()?;
-        let next = self.next_summary();
-        // After a crash, the table that `head` names has to be as it was.
-        if self.last.is_none() || next.bits != self.table.bits {
-            let larger = self.grow(self.summary.table + 1, next.bits)?;
-            let old = std::mem::replace(&mut self.table, larger);
-            let summary = self.summary.clone();
-            self.summary.table += 1;
-            self.summary.bits = next.bits;
-            if self.last.is_none() {
-                self.last = Some((old, summary));
-            } else {
-                self.remove_table(summary.table);
-            }
+        result?;
+        // Nobody else does this.
+        if self.recent.count >= 2 * self.most_recent() && self.merging.is_none() {
+            return self.settle();
         }
-        self.table.add(&self.entries())?;
-        self.summary.end = next.end;
-        self.summary.count = next.count;
-        self.fresh.clear();
         Ok(())
     }
 
-    /// The places of the new pieces, sorted.
-    fn entries(&self) -> Vec<Slot> {
+    fn try_commit(&mut self, label: &[u8]) -> Result<(), String> {
+        self.flush()?;
+        self.pieces.sync_all().map_err(|error| self.fail(error))?;
+        let mut next = self.summary.clone();
+        next.end = self.end;
+        self.write_head(&next, label)
+            .map_err(|error| self.fail(error))?;
+        self.summary = next;
+        self.label = label.to_vec();
+        self.is_copy = false;
+        self.freeze();
+        Ok(())
+    }
+
+    /// The pieces since the last `commit` are like the others from now on.
+    fn freeze(&mut self) {
         let mut entries = Vec::with_capacity(self.fresh.len());
         for (hash, place) in &self.fresh {
             entries.push(Slot {
@@ -553,98 +807,113 @@ impl Disk {
                 place: *place,
             });
         }
-        entries
+        self.fresh.clear();
+        self.recent.add(entries);
     }
 
-    /// What the table has with the new pieces. Its number is still the old one.
-    fn next_summary(&self) -> Summary {
-        let mut next = self.summary.clone();
-        next.end = self.end;
-        next.count += self.fresh.len() as u64;
-        // Up to 6 of 10 slots are used.
-        while next.count / 6 >= ((SLOTS as u64) << next.bits) / 10 {
-            next.bits += 1;
-        }
-        next
-    }
-
-    fn try_commit(&mut self, label: &[u8]) -> Result<(), Error> {
-        self.flush()?;
-        self.pieces.sync_all()?;
-        let mut next = self.next_summary();
-        let mut larger = None;
-        if next.bits != self.table.bits {
-            next.table += 1;
-            larger = Some(self.grow(next.table, next.bits)?);
-        }
-        let table = larger.as_ref().unwrap_or(&self.table);
-        table.add(&self.entries())?;
-        table.file.sync_all()?;
-
+    fn write_head(&self, summary: &Summary, label: &[u8]) -> Result<(), Error> {
         let path = format!("{}/head", self.folder);
         let new = format!("{path}.new");
         let mut file = File::create(&new)?;
-        file.write_all(&head_bytes(&next, label))?;
+        file.write_all(&head_bytes(summary, label))?;
         file.sync_all()?;
         std::fs::rename(&new, &path)?;
         // This is for the new name, before the files that the old one needs go.
-        File::open(&self.folder)?.sync_all()?;
+        File::open(&self.folder)?.sync_all()
+    }
 
-        let old = self.summary.table;
+    // Tables.
+
+    /// How many places are in memory until they go into a new table.
+    fn most_recent(&self) -> usize {
+        let share = (self.summary.count / SHARE) as usize;
+        share.clamp(self.least_merged, MOST_MERGED)
+    }
+
+    /// Starts to make a new table if many places are in memory and nobody does that yet.
+    /// The result has to go to `end_merge`.
+    pub fn start_merge(&mut self) -> Option<Merge> {
+        if self.merging.is_some() || self.recent.count < self.most_recent() {
+            return None;
+        }
+        Some(self.merge())
+    }
+
+    fn merge(&mut self) -> Merge {
+        let entries = Arc::new(self.recent.take());
+        let count = self.summary.count + entries.len() as u64;
+        self.merging = Some((Arc::clone(&entries), self.summary.end));
+        Merge {
+            folder: self.folder.clone(),
+            old: (self.summary.table, self.summary.bits),
+            new: (self.summary.table + 1, bits_for(count, self.summary.bits)),
+            entries,
+            count,
+            end: self.summary.end,
+        }
+    }
+
+    /// Goes over to the new table, if it has worked.
+    pub fn end_merge(&mut self, merge: Merge, result: Result<(), String>) -> Result<(), String> {
+        let is_mine = match &self.merging {
+            Some((_, end)) => *end == merge.end,
+            None => false,
+        };
+        if !is_mine {
+            return result;
+        }
+        let result = match result {
+            Ok(()) => self.use_table(&merge).map_err(|error| self.fail(error)),
+            Err(problem) => Err(problem),
+        };
+        self.merging = None;
+        if result.is_err() {
+            self.recent.add(merge.entries.to_vec());
+        }
+        result
+    }
+
+    fn use_table(&mut self, merge: &Merge) -> Result<(), Error> {
+        let (number, bits) = merge.new;
+        let table = Table::open(&table_path(&self.folder, number), bits)?;
+        let mut next = self.summary.clone();
+        next.table = number;
+        next.bits = bits;
+        next.count = merge.count;
+        next.merged = merge.end;
+        if !self.is_copy {
+            self.write_head(&next, &self.label)?;
+        }
         self.summary = next;
-        if let Some(table) = larger {
-            self.table = table;
-            self.remove_table(old);
-        }
-        if let Some((_, summary)) = self.last.take() {
-            self.remove_table(summary.table);
-        }
+        self.table = table;
+        // If this fails, the file is only in the way.
+        let _ = std::fs::remove_file(table_path(&self.folder, merge.old.0));
         Ok(())
     }
 
-    /// A larger table with the same entries.
-    fn grow(&self, number: u64, bits: u32) -> Result<Table, Error> {
-        let larger = Table::new(&format!("{}/table-{number}", self.folder), bits)?;
-        let mut bytes = vec![0; BUCKET_SIZE];
-        let mut entries = Vec::new();
-        let mut bucket = 0;
-        while bucket < self.table.buckets() {
-            self.table.read(bucket, &mut bytes)?;
-            let mut i = 0;
-            while i < SLOTS {
-                let slot = slot_at(&bytes, i);
-                if slot.place != 0 {
-                    entries.push(slot);
-                }
-                i += 1;
-            }
-            bucket += 1;
-            if entries.len() >= MOVED_AT_ONCE || bucket == self.table.buckets() {
-                entries.sort();
-                larger.add(&entries)?;
-                entries.clear();
-            }
-        }
-        Ok(larger)
+    /// Makes a new table at once.
+    fn settle(&mut self) -> Result<(), String> {
+        let merge = self.merge();
+        let result = merge.run();
+        self.end_merge(merge, result)
     }
+
+    // Copies.
 
     /// New files beside these, for a copy of what is still needed. `replace` has to put
     /// them in the place of the old ones.
     pub fn start_copy(&self) -> Result<Disk, String> {
         let (pieces, table) = (self.summary.pieces + 1, self.summary.table + 1);
-        Disk::new(&self.folder, pieces, table).map_err(|error| self.fail(error))
+        Disk::new(&self.folder, pieces, table, true).map_err(|error| self.fail(error))
     }
 
     /// Puts a finished copy in the place of these files.
     pub fn replace(&mut self, mut copy: Disk, label: &[u8]) -> Result<(), String> {
-        copy.summary.base = copy.end;
+        copy.need_all();
         copy.commit(label)?;
-        if let Some((_, summary)) = self.last.take() {
-            self.remove_table(summary.table);
-        }
         let old = std::mem::replace(self, copy).summary;
         let _ = std::fs::remove_file(format!("{}/pieces-{}", self.folder, old.pieces));
-        let _ = std::fs::remove_file(format!("{}/table-{}", self.folder, old.table));
+        let _ = std::fs::remove_file(table_path(&self.folder, old.table));
         Ok(())
     }
 }
@@ -700,6 +969,8 @@ mod tests {
             disk.commit(format!("up to {done}").as_bytes()).unwrap();
         }
         check(&disk, 0, done);
+        disk.settle().unwrap();
+        check(&disk, 0, done);
         assert!(disk.summary.bits > FIRST_BITS);
 
         // What isn't committed is gone after a restart, and can come again.
@@ -728,75 +999,136 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
-    /// More pieces than may wait in memory go to a table of their own.
+    fn add(disk: &mut Disk, from: u64, to: u64) {
+        for number in from..to {
+            assert!(!disk.has(&hash(number)).unwrap());
+            disk.add(&hash(number), &piece(number)).unwrap();
+            assert_eq!(disk.get(&hash(number)).unwrap(), Some(piece(number)));
+        }
+    }
+
+    fn open_again(disk: Disk) -> Disk {
+        let folder = disk.folder.clone();
+        drop(disk);
+        let mut disk = Disk::open(&folder).unwrap().0;
+        disk.least_merged = 1000;
+        disk
+    }
+
+    /// Commits leave the table alone. A new one is made beside them.
     #[test]
-    fn many_at_once() {
-        let folder = folder("disk-many");
+    fn makes_new_tables() {
+        let folder = folder("disk-tables");
         let count = || std::fs::read_dir(&folder).unwrap().count();
         let (mut disk, _) = Disk::open(&folder).unwrap();
-        for number in 0..100 {
-            disk.add(&hash(number), &piece(number)).unwrap();
+        disk.least_merged = 1000;
+        let empty = std::fs::read(table_path(&folder, 0)).unwrap();
+        for i in 0..4 {
+            add(&mut disk, i * 300, (i + 1) * 300);
+            assert!(i == 0 || disk.start_merge().is_none());
+            disk.commit(b"few").unwrap();
+            check(&disk, 0, (i + 1) * 300);
         }
-        disk.commit(b"few").unwrap();
-        let head = std::fs::read(format!("{folder}/head")).unwrap();
-        let table = std::fs::read(format!("{folder}/table-0")).unwrap();
-        let add = |disk: &mut Disk, from: u64, to: u64| {
-            disk.most_fresh = 1000;
-            for number in from..to {
-                assert!(!disk.has(&hash(number)).unwrap());
-                disk.add(&hash(number), &piece(number)).unwrap();
-                assert!(disk.fresh.len() < 1000);
-                assert!(disk.has(&hash(number)).unwrap() && disk.has(&hash(99)).unwrap());
-            }
-        };
-        let is_as_before = |disk: &Disk| {
-            check(disk, 0, 100);
-            for number in 100..60_000 {
-                assert!(!disk.has(&hash(number)).unwrap());
-            }
-            assert_eq!(disk.len(), 100);
-            assert_eq!(std::fs::read(format!("{folder}/head")).unwrap(), head);
-            assert_eq!(std::fs::read(format!("{folder}/table-0")).unwrap(), table);
-            assert_eq!(count(), 3);
-        };
+        assert_eq!(disk.recent.lists.len(), 1);
+        assert_eq!(std::fs::read(table_path(&folder, 0)).unwrap(), empty);
+        disk = open_again(disk);
+        check(&disk, 0, 1200);
+        assert_eq!((disk.len(), disk.summary.count), (1200, 0));
 
-        // They can be forgotten, also by a crash.
-        add(&mut disk, 100, 40_500);
-        assert!(disk.summary.table > 1 && disk.summary.bits > FIRST_BITS);
-        assert_eq!(count(), 4);
-        disk.forget();
-        is_as_before(&disk);
-        add(&mut disk, 100, 30_500);
-        drop(disk);
-        let (mut disk, label) = Disk::open(&folder).unwrap();
-        assert_eq!(label.unwrap(), b"few");
-        is_as_before(&disk);
-
-        add(&mut disk, 100, 50_500);
-        disk.commit(b"many").unwrap();
-        check(&disk, 0, 50_500);
-        assert_eq!((disk.len(), count()), (50_500, 3));
-        add(&mut disk, 50_500, 50_510);
+        // More comes, lasts and is forgotten meanwhile.
+        let merge = disk.start_merge().unwrap();
+        assert!(disk.start_merge().is_none());
+        check(&disk, 0, 1200);
+        add(&mut disk, 1200, 1500);
         disk.commit(b"more").unwrap();
-        drop(disk);
-        let (mut disk, label) = Disk::open(&folder).unwrap();
-        assert_eq!(label.unwrap(), b"more");
-        check(&disk, 0, 50_510);
+        merge.run().unwrap();
+        add(&mut disk, 1500, 1600);
+        disk.forget();
+        disk.end_merge(merge, Ok(())).unwrap();
+        check(&disk, 0, 1500);
+        assert_eq!((disk.len(), disk.summary.count), (1500, 1200));
+        assert_eq!(disk.summary.table, 1);
+        disk = open_again(disk);
+        check(&disk, 0, 1500);
+        assert_eq!((disk.len(), disk.recent.count, count()), (1500, 300, 3));
 
-        // A copy can have many too.
-        let mut copy = disk.start_copy().unwrap();
-        add_all(&mut copy, 2000, 9500);
-        disk.replace(copy, b"fewer").unwrap();
-        check(&disk, 2000, 9500);
-        assert_eq!((disk.len(), count()), (7500, 3));
+        // One that fails, and one that a crash ends.
+        add(&mut disk, 1500, 3000);
+        disk.commit(b"more").unwrap();
+        let merge = disk.start_merge().unwrap();
+        assert!(disk.end_merge(merge, Err(String::new())).is_err());
+        check(&disk, 0, 3000);
+        disk.start_merge().unwrap().run().unwrap();
+        assert_eq!(count(), 4);
+        disk = open_again(disk);
+        check(&disk, 0, 3000);
+        assert_eq!((disk.recent.count, count()), (1800, 3));
+
+        // If nobody makes new tables, it does so itself.
+        add(&mut disk, 3000, 3400);
+        disk.commit(b"more").unwrap();
+        assert_eq!((disk.recent.count, disk.summary.count), (0, 3400));
+        add(&mut disk, 3400, 50_500);
+        disk.commit(b"many").unwrap();
+        assert!(disk.recent.count == 0 && disk.summary.bits > FIRST_BITS);
+        check(&disk, 0, 50_500);
+        disk = open_again(disk);
+        check(&disk, 0, 50_500);
+        assert_eq!(
+            (disk.len(), disk.summary.count, count()),
+            (50_500, 50_500, 3)
+        );
+
+        // A copy with many pieces, also after a crash in the middle.
+        for is_complete in [false, true] {
+            let mut copy = disk.start_copy().unwrap();
+            copy.least_merged = 1000;
+            add(&mut copy, 2000, 19_700);
+            assert!(copy.summary.table > disk.summary.table + 3);
+            check(&copy, 2000, 19_700);
+            assert_eq!(count(), 5);
+            if is_complete {
+                disk.replace(copy, b"fewer").unwrap();
+                check(&disk, 2000, 19_700);
+            }
+            disk = open_again(disk);
+            assert_eq!(count(), 3);
+        }
+        check(&disk, 2000, 19_700);
+        assert_eq!(disk.len(), 17_700);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
-    fn add_all(disk: &mut Disk, from: u64, to: u64) {
-        disk.most_fresh = 1000;
-        for number in from..to {
-            disk.add(&hash(number), &piece(number)).unwrap();
-        }
+    /// What version 1 has written: all places are in the table, with some from before a
+    /// crash.
+    #[test]
+    fn older_files() {
+        let folder = folder("disk-older");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        add(&mut disk, 0, 1500);
+        disk.commit(b"old").unwrap();
+        disk.settle().unwrap();
+        let mut head = head_bytes(&disk.summary, b"");
+        put_u64(&mut head, 0, 1 << 32 | disk.summary.bits as u64);
+        head.truncate(OLD_HEAD_SIZE);
+        head.extend_from_slice(b"old");
+        let stale = Slot {
+            key: key_of(&hash(1700)),
+            place: (disk.end / STEP + 100) << 24 | 700,
+        };
+        disk.table.add(&[stale]).unwrap();
+        drop(disk);
+        std::fs::write(format!("{folder}/head"), head).unwrap();
+        let (mut disk, label) = Disk::open(&folder).unwrap();
+        assert_eq!(label.unwrap(), b"old");
+        check(&disk, 0, 1500);
+        add(&mut disk, 1500, 2000);
+        disk.commit(b"new").unwrap();
+        disk.settle().unwrap();
+        check(&disk, 0, 2000);
+        disk = open_again(disk);
+        check(&disk, 0, 2000);
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]
@@ -839,6 +1171,7 @@ mod tests {
             disk.add(&hash, &piece(number)).unwrap();
         }
         disk.commit(b"").unwrap();
+        disk.settle().unwrap();
         for (number, hash) in all.iter().enumerate() {
             assert_eq!(disk.get(hash).unwrap(), Some(piece(number as u64)));
         }

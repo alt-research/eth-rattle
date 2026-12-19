@@ -3,12 +3,12 @@
 // the consensus client wants and this node doesn't have.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chain::{Config, Header, decode_block, encode_block};
 use engine::Payload;
@@ -26,6 +26,11 @@ type Hash = [u8; 32];
 const MOST_PEERS: usize = 50;
 /// How many of them this node calls itself.
 const MOST_CALLED: usize = 25;
+/// How many of those may be nodes that don't say that they are in the newest fork. They may
+/// be behind, or never have heard of it.
+const MOST_OLD: usize = 5;
+/// After how many seconds a node is called again that had enough others.
+const FULL_WAIT: u64 = 40;
 /// How many it knows to call.
 const MOST_CONTACTS: usize = 1000;
 /// For how many seconds another node may stay silent.
@@ -91,6 +96,8 @@ pub struct Contact {
     address: SocketAddr,
     /// Whether the user has named it, so that it is never forgotten.
     is_fixed: bool,
+    /// Whether it may be in the newest fork.
+    is_new: bool,
     /// When the next call may be.
     next: Instant,
     failures: u32,
@@ -253,11 +260,12 @@ impl Peer {
 }
 
 impl Contact {
-    pub fn new(key: PublicKey, address: SocketAddr, is_fixed: bool) -> Contact {
+    pub fn new(key: PublicKey, address: SocketAddr, is_fixed: bool, is_new: bool) -> Contact {
         Contact {
             key,
             address,
             is_fixed,
+            is_new,
             next: Instant::now(),
             failures: 0,
             is_called: false,
@@ -317,6 +325,15 @@ impl Network {
 
     pub fn contact_count(&self) -> usize {
         lock(&self.contacts).len()
+    }
+
+    /// Whether this is the fork that the chain is in now, going by the clock.
+    pub fn is_newest(&self, fork: &ForkId) -> bool {
+        let now = match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(time) => time.as_secs(),
+            Err(_) => 0,
+        };
+        self.forks.at(u64::MAX, now).sum == fork.sum
     }
 
     /// Whether the chain has such a fork.
@@ -504,6 +521,9 @@ impl Network {
                 short(key),
                 peer.name
             )]);
+            if error.kind() == FULL {
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -693,7 +713,7 @@ impl Network {
             };
             for name in &to_call.unwrap_or_default() {
                 if let Some((key, address, _)) = read_name(name) {
-                    self.add_contact(Contact::new(key, address, true));
+                    self.add_contact(Contact::new(key, address, true, true));
                 }
             }
             for peer in &peers {
@@ -730,6 +750,11 @@ impl Network {
             .iter()
             .filter(|contact| contact.is_called && !peers.iter().any(|p| p.key == contact.key))
             .count();
+        let mut old = contacts
+            .iter()
+            .filter(|contact| !contact.is_new)
+            .filter(|contact| contact.is_called || peers.iter().any(|peer| peer.key == contact.key))
+            .count();
         for contact in contacts.iter_mut() {
             if count >= MOST_CALLED {
                 break;
@@ -737,11 +762,15 @@ impl Network {
             if contact.is_called || contact.next > Instant::now() {
                 continue;
             }
+            if !contact.is_new && old >= MOST_OLD {
+                continue;
+            }
             if peers.iter().any(|peer| peer.key == contact.key) {
                 continue;
             }
             contact.is_called = true;
             count += 1;
+            old += !contact.is_new as usize;
             let (key, address, is_fixed) = (contact.key, contact.address, contact.is_fixed);
             let network = Arc::clone(self);
             let shared = Arc::clone(shared);
@@ -754,10 +783,19 @@ impl Network {
                         short(&key)
                     )]);
                 }
+                // Some say so, and others just hang up.
+                let is_full = match &result {
+                    Err(error) => [FULL, ErrorKind::UnexpectedEof].contains(&error.kind()),
+                    Ok(()) => false,
+                };
                 let mut contacts = lock(&network.contacts);
                 for contact in contacts.iter_mut() {
                     if contact.key == key {
                         contact.is_called = false;
+                        if is_full {
+                            contact.next = Instant::now() + Duration::from_secs(FULL_WAIT);
+                            continue;
+                        }
                         if result.is_ok() && start.elapsed().as_secs() > 60 {
                             contact.failures = 0;
                         } else if contact.failures < 6 {
@@ -892,14 +930,14 @@ impl Network {
         if done < count {
             return None;
         }
-        let files = match shared.node_after_others().end_parts() {
-            Ok(files) => files,
+        let path = match shared.node_after_others().end_parts() {
+            Ok(path) => path,
             Err(problem) => {
                 tell(&[problem]);
                 return None;
             }
         };
-        sync::sync_files(&files);
+        sync::sync_file(&path);
         let started = shared.node().start_from(&hash);
         if let Err(problem) = started {
             tell(&[problem]);
@@ -1244,13 +1282,16 @@ fn read_message(
         .ok_or(broken("its message is wrong"))
 }
 
+/// The kind of the error when a node has enough others.
+const FULL: ErrorKind = ErrorKind::ConnectionAborted;
+
 fn refused(payload: &[u8]) -> std::io::Error {
     let why = match eth::read_reason(payload) {
         0 => "it was asked to",
         1 => "the connection failed",
         2 => "this node has broken the protocol",
         3 => "this node is of no use to it",
-        4 => "it has enough others",
+        4 => return std::io::Error::new(FULL, "it has enough others"),
         5 => "it is connected already",
         8 => "it stops",
         11 => "this node was silent for too long",

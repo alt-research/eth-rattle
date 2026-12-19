@@ -348,14 +348,19 @@ impl Nodes {
     }
 
     /// Puts all nodes of a trie on a disk that aren't there yet, and returns the values
-    /// in those.
+    /// in those. It is either the disk that was taken from here, which has all nodes that
+    /// aren't in memory, or a copy.
     pub fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<Vec<Vec<u8>>, String> {
         let damaged = |error: TrieError| format!("the state is damaged: {error:?}");
         let mut values = Vec::new();
         let mut links = vec![link_to(root)];
         while let Some(link) = links.pop() {
             if let Link::Hash(hash) = &link {
-                if disk.has(hash)? {
+                let is_there = match &self.disk {
+                    Some(_) => disk.has(hash)?,
+                    None => !self.encoded.contains_key(hash) || disk.is_fresh(hash),
+                };
+                if is_there {
                     continue;
                 }
                 disk.add(hash, self.raw(hash).map_err(damaged)?)?;

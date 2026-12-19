@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use chain::{Head, Header};
-use disk::Disk;
+use disk::{Disk, Merge};
 use engine::Payload;
 use evm::{EMPTY_CODE_HASH, Hash, State, has_code, parts_of, write_code};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
@@ -238,12 +238,37 @@ impl Node {
         &self.progress
     }
 
-    /// Prepares `save_parts` or `start_from`, and returns files whose content should reach
+    // Tables of what is on the disk.
+
+    /// Starts to make a new table of all that is on the disk, if it is time. This goes on
+    /// without the node, and the result has to go to `end_merge`.
+    pub fn start_merge(&mut self) -> Option<Merge> {
+        match self.disk() {
+            Ok(disk) => disk.start_merge(),
+            Err(_) => None,
+        }
+    }
+
+    pub fn end_merge(&mut self, merge: Merge, result: Result<(), String>) -> Result<(), String> {
+        self.disk()?.end_merge(merge, result)
+    }
+
+    // Parts of a state, all of which have to come before it counts.
+
+    /// How many parts aren't safe yet.
+    pub fn waiting_parts(&mut self) -> usize {
+        match self.disk() {
+            Ok(disk) => disk.waiting(),
+            Err(_) => 0,
+        }
+    }
+
+    /// Prepares `save_parts` or `start_from`, and returns a file whose content should reach
     /// the disk before. That can take long, and others can use the node meanwhile.
-    pub fn end_parts(&mut self) -> Result<[String; 2], String> {
+    pub fn end_parts(&mut self) -> Result<String, String> {
         let disk = self.disk()?;
-        disk.spill()?;
-        Ok(disk.files())
+        disk.flush()?;
+        Ok(disk.path())
     }
 
     /// Goes on from a block whose state has come from other nodes.
@@ -291,8 +316,9 @@ fn add_parts(
     for (hash, bytes) in codes {
         write_code(disk, hash, bytes)?;
     }
+    // Hardly any come twice, so it isn't worth it to look for older ones.
     for (hash, raw) in nodes {
-        if !disk.has(hash)? {
+        if !disk.is_fresh(hash) {
             disk.add(hash, raw)?;
         }
     }
