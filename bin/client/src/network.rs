@@ -17,7 +17,7 @@ use json::to_hex;
 use node::{Forks, Neighbor, Node, Status as BlockStatus, has_right_proofs};
 use p2p::eth::{self, Agreed, Body, ForkId, HeaderRequest, Hello, Start, Status};
 use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
-use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
+use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random, Record};
 
 use crate::{Shared, serve, sync, tell};
 
@@ -330,6 +330,17 @@ impl Network {
         let is_able = new.address.port() != 0 && new.key != self.key.public;
         if is_able && !is_known && contacts.len() < MOST_CONTACTS {
             contacts.push(new);
+        }
+    }
+
+    /// Adds the node with this record, at `ip`, if it has the same chain.
+    pub fn add_record(&self, record: &Record, ip: &IpAddr) {
+        if let Some(fork) = &record.fork {
+            if self.has_fork(fork) && record.tcp != 0 {
+                let address = SocketAddr::new(*ip, record.tcp);
+                let is_new = self.is_newest(fork);
+                self.add_contact(Contact::new(record.key, address, false, is_new));
+            }
         }
     }
 

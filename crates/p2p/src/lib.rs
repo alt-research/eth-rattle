@@ -7,6 +7,7 @@ pub mod discovery;
 pub mod discovery5;
 pub mod eth;
 mod gcm;
+pub mod lists;
 mod random;
 mod record;
 mod rlpx;

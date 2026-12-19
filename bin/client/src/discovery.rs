@@ -15,7 +15,7 @@ use p2p::eth::ForkId;
 use p2p::{PublicKey, Random, Record, make_record};
 
 use crate::discovery5::Table;
-use crate::network::{Contact, Network};
+use crate::network::Network;
 use crate::{Shared, tell};
 
 type Hash = [u8; 32];
@@ -193,14 +193,7 @@ impl Common {
 
     /// Hands a node at `ip` on if it has the same chain.
     pub fn add_contact(&self, record: &Record, ip: &IpAddr) {
-        if let Some(fork) = &record.fork {
-            if self.network.has_fork(fork) && record.tcp != 0 {
-                let address = SocketAddr::new(*ip, record.tcp);
-                let is_new = self.network.is_newest(fork);
-                self.network
-                    .add_contact(Contact::new(record.key, address, false, is_new));
-            }
-        }
+        self.network.add_record(record, ip);
     }
 }
 

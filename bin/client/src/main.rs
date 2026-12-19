@@ -19,6 +19,7 @@
 mod discovery;
 mod discovery5;
 mod http;
+mod lists;
 mod network;
 mod serve;
 mod socket;
@@ -35,9 +36,11 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use discovery::Discovery;
 use http::Connection;
 use json::{Json, to_hex};
+use lists::Finder;
 use network::{Contact, Network};
 use node::{Copier, Node, Round, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
+use p2p::lists::ListName;
 use p2p::{Key, Random};
 use socket::{Look, Socket};
 
@@ -580,7 +583,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     if options.listen.is_empty() && options.peers.is_empty() {
         return Ok(());
     }
-    let mut seeds = [[0u8; 32]; 3];
+    let mut seeds = [[0u8; 32]; 4];
     let mut source = std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?;
     for seed in seeds.iter_mut() {
         source.read_exact(seed).map_err(|error| error.to_string())?;
@@ -613,9 +616,13 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         options.history,
     ));
     shared.node().to_call = Some(Vec::new());
-    let mut first = Vec::new();
+    let (mut first, mut lists) = (Vec::new(), Vec::new());
     for name in options.peers.split(',') {
         if name.trim().is_empty() {
+            continue;
+        }
+        if let Some(list) = ListName::read(name.trim()) {
+            lists.push(list);
             continue;
         }
         let (key, address, udp) =
@@ -661,6 +668,10 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     if let Some(listener) = listener {
         let (network, shared) = (Arc::clone(&network), Arc::clone(shared));
         thread::spawn(move || network.listen(shared, listener));
+    }
+    if !lists.is_empty() {
+        let finder = Finder::new(Arc::clone(&network), lists, seeds[3]);
+        thread::spawn(move || finder.run());
     }
     let (manager, other) = (Arc::clone(&network), Arc::clone(shared));
     thread::spawn(move || manager.manage(other, &path));
