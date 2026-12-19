@@ -71,13 +71,19 @@ made-up parent can be valid too, so compare the block's hash with a source that 
 trust. If the witness lacks something that the block needs, the result is *can't be
 checked*, and never *valid* or *isn't valid*.
 
-The rules for mainnet end with BPO2, and the program doesn't know when the next fork
-starts. From then on it would call good blocks not valid.
+The rules for mainnet end with Amsterdam. It starts there on 26 January 2027, at time
+1800974423, which is from the configuration in the
+[consensus specs](https://github.com/ethereum/consensus-specs/blob/master/configs/mainnet.yaml).
+If that moves, or once the next fork starts, an old version of this program would call good
+blocks not valid, or bad ones valid.
 
-The rules of Amsterdam and Bogota are those of test networks. For hegota-devnet-0 they were
-checked with its blocks and their official tests, but those EIPs still change, and few others
-have read this code. For hegota-devnet-1 there were neither blocks nor official tests, so that
-version is the least certain part.
+For a block from before the merge, *valid* says even less: nothing checks its proof of work,
+and geth doesn't do that today either. Anybody can make such a block.
+
+The rules of Bogota are those of test networks. For hegota-devnet-0 they were checked with its
+blocks and their official tests, but those EIPs still change, and few others have read this
+code. For hegota-devnet-1 there were neither blocks nor official tests, so that version is the
+least certain part.
 
 ### What the client takes on trust
 
@@ -91,10 +97,13 @@ the consensus client, as for any execution client.
   After a restart it runs the blocks since the last saved state again.
 - **Other nodes** aren't trusted. It asks them for blocks by the hash that the consensus
   client has named, checks every header and body against its hash, and then runs the block.
-  They can still cost it time and memory. There are limits for that, but no tests of an
-  attack.
-- **Users** need no token. By default only programs on the same machine can connect. Put
-  nothing more on a public address, since there is no limit on how much work users cause.
+  They can still cost it time and memory. There are limits for that, and the code was read
+  with such an attack in mind, but nobody has tried a real one.
+- **Users** need no token. By default only programs on the same machine can connect. One
+  question can take 5 seconds and has to wait when the consensus client needs the node, but
+  nothing limits how many questions they ask. Don't put it on a public address.
+- **The way to the merge.** For a network with blocks from before the merge, the client adds up
+  their difficulty, and takes a block without any only after the total of the genesis file.
 
 ## Gap B: does the real system behave like the model?
 

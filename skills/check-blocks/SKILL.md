@@ -32,6 +32,10 @@ For blocks of a test network, give its genesis file: `stateless --genesis genesi
 blocks/*.json`. The URL can also be this repository's own client (see
 [run-client](../run-client/SKILL.md)), which keeps the states of the last 256 blocks.
 
+A node without `debug_executionWitness` will do for networks with Amsterdam, if it has
+`eth_getBlockAccessList`, `eth_getProof` and `eth_getRawTransactionByHash`:
+`python3 tools/build_witnesses.py URL blocks 5`.
+
 `OTHER_URL` should be another provider's node, and any node will do. Without this step a
 block is only known to follow from its parent, and not to be in the real chain.
 
@@ -40,7 +44,7 @@ block is only known to follow from its parent, and not to be in the real chain.
 | Output | Meaning |
 |---|---|
 | `N HASH is valid, with G gas` | It follows from its parent by the rules. |
-| `isn't valid: ERROR` | It breaks a rule, or eth-rattle has a bug, or it is from a fork after BPO2, which eth-rattle doesn't know. |
+| `isn't valid: ERROR` | It breaks a rule, or eth-rattle has a bug, or it is from a fork after Amsterdam, whose rules eth-rattle only has for test networks. |
 | `can't be checked: it lacks ..` | The witness is incomplete. This says nothing about the block. |
 | `can't be checked: it has a bad node` | The witness is damaged. |
 | `.. here, but .. there` | The two nodes disagree. Check the number with a third one. |

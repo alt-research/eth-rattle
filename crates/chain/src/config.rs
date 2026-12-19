@@ -264,6 +264,7 @@ impl Config {
                 (1_764_798_551, Rules::OSAKA),
                 (1_765_290_071, Rules::BPO1),
                 (1_767_747_671, Rules::BPO2),
+                (1_800_974_423, Rules::AMSTERDAM),
             ],
             end: None,
         }
