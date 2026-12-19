@@ -1,7 +1,9 @@
-// Checks single blocks of mainnet, each with a witness: the part of the state
-// that the block needs, as nodes of the tries.
+// Checks single blocks, each with a witness: the part of the state that the block
+// needs, as nodes of the tries.
 //
-//     stateless FILE...
+//     stateless [--genesis GENESIS] FILE...
+//
+// They are mainnet's, or those of the network with this genesis file.
 //
 // Each file is JSON with the members `block`, as `debug_getRawBlock` gives it,
 // and `witness`, as `debug_executionWitness` does. The witness needs no trust,
@@ -81,7 +83,7 @@ fn header(value: &Json, config: &Config) -> Result<Header, String> {
         access_list_hash: [0; 32],
         slot_number: 0,
     };
-    let rules = config.rules_at(header.timestamp);
+    let rules = config.rules_of(header.number, header.timestamp, &header.difficulty);
     let rules = rules.ok_or("a header is from an unsupported fork")?;
     if rules.fork >= Fork::Amsterdam {
         header.access_list_hash = hash("blockAccessListHash")?;
@@ -109,20 +111,23 @@ fn missing(unknown: Unknown) -> String {
     }
 }
 
-fn check(path: &str) -> Result<Head, String> {
+fn read_json(path: &str) -> Result<Json, String> {
     let text = std::fs::read(path).map_err(|error| error.to_string())?;
-    let file = json::parse(&text).map_err(|error| format!("not valid JSON at byte {}", error.0))?;
-    let config = Config::mainnet();
+    json::parse(&text).map_err(|error| format!("not valid JSON at byte {}", error.0))
+}
+
+fn check(config: &Config, path: &str) -> Result<Head, String> {
+    let file = read_json(path)?;
     let witness = file.get("witness").ok_or("no witness")?;
     let mut headers = Vec::new();
     for value in witness.get("headers").ok_or("no headers")?.items() {
-        headers.push(header(value, &config)?);
+        headers.push(header(value, config)?);
     }
     let codes = list(witness, "codes")?;
     let nodes = list(witness, "state")?;
     let parent = Head::from_witness(headers, nodes, codes)
         .ok_or("the witness has no unbroken chain of headers")?;
-    match execute_block(&config, &parent, &bytes(&file, "block")?) {
+    match execute_block(config, &parent, &bytes(&file, "block")?) {
         Ok(head) => Ok(head),
         Err(Error::Unknown(unknown)) => Err(format!("can't be checked: {}", missing(unknown))),
         Err(error) => Err(format!("isn't valid: {error:?}")),
@@ -131,13 +136,27 @@ fn check(path: &str) -> Result<Head, String> {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
-    if arguments.len() < 2 {
-        eprintln!("usage: stateless FILE...");
+    let (genesis, files) = if arguments.len() > 3 && arguments[1] == "--genesis" {
+        (Some(&arguments[2]), &arguments[3..])
+    } else if arguments.len() > 1 && !arguments[1].starts_with("--") {
+        (None, &arguments[1..])
+    } else {
+        eprintln!("usage: stateless [--genesis GENESIS] FILE...");
         std::process::exit(2);
-    }
+    };
+    let config = match genesis {
+        None => Config::mainnet(),
+        Some(path) => match read_json(path).and_then(|file| genesis::read(&file)) {
+            Ok((config, _)) => config,
+            Err(error) => {
+                eprintln!("{path}: {error}");
+                std::process::exit(2);
+            }
+        },
+    };
     let mut failed = false;
-    for path in &arguments[1..] {
-        match check(path) {
+    for path in files {
+        match check(&config, path) {
             Ok(head) => println!(
                 "{} {} is valid, with {} gas",
                 head.header.number,

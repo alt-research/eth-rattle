@@ -10,7 +10,7 @@
 //
 // All keys of a trie must have the same length, so no value sits in a branch.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use disk::Disk;
 use hashes::keccak256;
@@ -181,6 +181,8 @@ pub struct Nodes {
     cache: Vec<Option<(Hash, Vec<u8>)>>,
     /// Those that have come during the trial under way.
     added: Option<Vec<Hash>>,
+    /// Those that were read, if somebody wants to know.
+    used: Option<BTreeSet<Hash>>,
 }
 
 /// A copy has only what is in memory.
@@ -202,6 +204,7 @@ impl Nodes {
             written: Vec::new(),
             cache: Vec::new(),
             added: None,
+            used: None,
         }
     }
 
@@ -244,6 +247,27 @@ impl Nodes {
                 self.encoded.remove(&hash);
             }
         }
+    }
+
+    /// Starts to note which nodes are read.
+    pub fn start_uses(&mut self) {
+        self.used = Some(BTreeSet::new());
+    }
+
+    /// The encoded nodes that were read since then, without those that have only come
+    /// during the trial under way.
+    pub fn take_uses(&mut self) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut used = self.used.take().unwrap_or_default();
+        if let Some(added) = &self.added {
+            for hash in added {
+                used.remove(hash);
+            }
+        }
+        let mut out = Vec::with_capacity(used.len());
+        for hash in &used {
+            out.push(self.raw(hash)?.clone());
+        }
+        Ok(out)
     }
 
     // The disk.
@@ -378,7 +402,12 @@ impl Nodes {
     fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError> {
         match link {
             Link::Empty => Ok(None),
-            Link::Hash(hash) => Ok(Some(decode_node(self.raw(hash)?)?)),
+            Link::Hash(hash) => {
+                if let Some(used) = &mut self.used {
+                    used.insert(*hash);
+                }
+                Ok(Some(decode_node(self.raw(hash)?)?))
+            }
             Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
         }
     }

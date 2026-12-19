@@ -13,7 +13,7 @@
   <a href="#security"><img src="https://img.shields.io/badge/status-research%2C_unaudited-orange.svg" alt="Status: research, unaudited"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <br>
-  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Paris_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Paris to BPO2"></a>
+  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Frontier_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Frontier to BPO2"></a>
   <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-357%2C951_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 357,951 passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
@@ -35,8 +35,8 @@
 ---
 
 eth-rattle runs Ethereum blocks and checks them against their headers, under the
-rules of every fork from the merge (Paris) to Osaka with BPO1 and BPO2. For test networks of
-the Hegotá upgrade, it also has Amsterdam and Bogota, and a client with the Engine API. It
+rules of every fork from Frontier to Osaka with BPO1 and BPO2. For test networks of the
+Hegotá upgrade, it also has Amsterdam and Bogota, and a client with the Engine API. It
 is written in the Rust dialect of [Rattle][Rattle], a language whose compiler can prove the
 programs that it builds.
 
@@ -146,7 +146,7 @@ consensus client and from other execution clients, and keeps the state on disk.
 | 🟡 | Making blocks | Up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions. |
 | 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4), connects to them, gets all blocks from them and runs each one. It has no discovery v5 and no snap sync. |
-| ❌ | Forks before the merge | |
+| ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.
 eth-rattle hasn't run beside a real one yet: so far [a script](tools/feed_payloads.py) has
@@ -281,7 +281,7 @@ $C reorg --hegota-devnet-0 fixtures/blockchain_tests_engine_reorg
 
 - [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few
   samples that don't pass, and the controls with altered tests and blocks.
-- [docs/EIPS.md](docs/EIPS.md): each EIP since the merge, with its code and its tests.
+- [docs/EIPS.md](docs/EIPS.md): each EIP, with its code and its tests.
 
 ## Benchmarks
 

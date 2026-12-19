@@ -305,6 +305,28 @@ fn access_list_of(node: &mut Node, hash: &Hash) -> Result<Option<Vec<u8>>, Failu
     })
 }
 
+/// A block's witness, in the form that geth gives it and `stateless` takes.
+fn witness(node: &mut Node, hash: &Hash) -> Answer {
+    let parent = match node.block(hash) {
+        Some(known) => known.header.parent_hash,
+        None => return Err(no_state()),
+    };
+    let (_, bytes) = read_block(node, hash)?.ok_or(no_state())?;
+    if *hash == node.first {
+        return Err(fail(-32000, "the first block has no witness"));
+    }
+    match node.witness(&parent, &bytes) {
+        Ok(Some(witness)) => Ok(object(vec![
+            ("headers", show::list_of_data(&witness.headers)),
+            ("codes", show::list_of_data(&witness.codes)),
+            ("state", show::list_of_data(&witness.nodes)),
+            ("keys", Json::List(Vec::new())),
+        ])),
+        Ok(None) => Err(no_state()),
+        Err(error) => Err(broken(format!("the block can't run again: {error:?}"))),
+    }
+}
+
 /// The last blocks that this node found invalid, the newest first.
 fn bad_blocks(node: &Node) -> Answer {
     let mut out = Vec::new();
@@ -1177,6 +1199,14 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             Ok(data(&list))
         }
         "debug_getBadBlocks" => bad_blocks(node),
+        "debug_executionWitness" => {
+            let hash = need_block(node, Some(parameter(parameters, 0, "the block")?))?;
+            witness(node, &hash)
+        }
+        "debug_executionWitnessByBlockHash" => {
+            let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
+            witness(node, &hash)
+        }
         "eth_gasPrice" => gas_price(node),
         "eth_baseFee" => {
             let next = next_base_fee(node.head_header());

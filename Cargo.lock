@@ -51,6 +51,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "disk"
+version = "0.1.0"
+
+[[package]]
 name = "engine"
 version = "0.1.0"
 dependencies = [
@@ -68,6 +72,7 @@ name = "evm"
 version = "0.1.0"
 dependencies = [
  "curves",
+ "disk",
  "hashes",
  "rlp",
  "sphincs",
@@ -112,6 +117,7 @@ version = "0.1.0"
 dependencies = [
  "chain",
  "curves",
+ "disk",
  "engine",
  "evm",
  "genesis",
@@ -152,6 +158,7 @@ version = "0.1.0"
 dependencies = [
  "chain",
  "evm",
+ "genesis",
  "hashes",
  "json",
  "trie",
@@ -162,6 +169,7 @@ dependencies = [
 name = "trie"
 version = "0.1.0"
 dependencies = [
+ "disk",
  "hashes",
  "rlp",
 ]

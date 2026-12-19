@@ -724,6 +724,19 @@ fn shows_lists_and_bad_blocks() {
     let unknown = client.user("debug_getRawBlockAccessList", "[\"0x9\"]");
     assert_eq!(write(at(&unknown, &["error", "code"])), "-32001");
 
+    // What somebody without the state needs for the block, from the header before it on.
+    let witness = client.user("debug_executionWitness", "[\"0x1\"]");
+    let witness = at(&witness, &["result"]);
+    let headers = at(witness, &["headers"]).items();
+    assert_eq!(headers.len(), 1);
+    let parent = hex(headers[0].text().unwrap()).unwrap();
+    assert_eq!(to_hex(&keccak256(&parent)), first);
+    let first_block = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let root = at(&first_block, &["result", "stateRoot"]).text().unwrap();
+    let is_root = |node: &Json| to_hex(&keccak256(&hex(node.text().unwrap()).unwrap())) == root;
+    assert!(at(witness, &["state"]).items().iter().any(is_root));
+    assert!(!at(witness, &["codes"]).items().is_empty());
+
     // The same block with another state root, and the hash that this gives.
     let root = at(payload, &["stateRoot"]).text().unwrap();
     let other_root = format!("0x{}", "ab".repeat(32));

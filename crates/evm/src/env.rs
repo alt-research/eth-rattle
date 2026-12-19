@@ -54,11 +54,19 @@ pub struct Block {
 }
 
 impl Block {
+    /// The number if it is one of the last 256 blocks'.
+    pub fn in_reach(&self, number: &U256) -> Option<u64> {
+        match number.to_u64() {
+            Some(number) if number < self.number && self.number - number <= 256 => Some(number),
+            _ => None,
+        }
+    }
+
     /// The hash of one of the last 256 blocks, or zero for any other block.
     pub fn hash_of(&self, number: &U256) -> Result<U256, Unknown> {
-        let number = match number.to_u64() {
-            Some(number) if number < self.number && self.number - number <= 256 => number,
-            _ => return Ok(u256::ZERO),
+        let number = match self.in_reach(number) {
+            Some(number) => number,
+            None => return Ok(u256::ZERO),
         };
         for (known, hash) in &self.hashes {
             if *known == number {

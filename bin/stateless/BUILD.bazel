@@ -8,6 +8,7 @@ rattle_binary(
         "@rattle//library/std",
         "//crates/chain",
         "//crates/evm",
+        "//crates/genesis",
         "//crates/hashes",
         "//crates/json",
         "//crates/trie",

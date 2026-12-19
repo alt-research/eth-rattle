@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 chain = { path = "../../crates/chain" }
 evm = { path = "../../crates/evm" }
+genesis = { path = "../../crates/genesis" }
 hashes = { path = "../../crates/hashes" }
 json = { path = "../../crates/json" }
 trie = { path = "../../crates/trie" }

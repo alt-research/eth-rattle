@@ -6,7 +6,8 @@
 // for the tests that Ethereum's clients share, or `opcodes` or `precompiles`, for
 // the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
 // for Bogota are run with the rules of the test network hegota-devnet-1, or with
-// those of the one before it.
+// those of the one before it. The kind `witness` is for blockchain tests too, and runs
+// each valid block again from nothing but the parts of the state that it needs.
 //
 //     conformance rpc FOLDER
 //
@@ -66,8 +67,8 @@ fn main() {
     if arguments.len() < 3 {
         eprintln!(
             "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
-             KIND: state, blockchain, engine, reorg, transaction, difficulty, opcodes\n\
-             or precompiles\n\
+             KIND: state, blockchain, witness, engine, reorg, transaction, difficulty,\n\
+             opcodes or precompiles\n\
              or: conformance rpc FOLDER"
         );
         std::process::exit(2);
@@ -101,7 +102,8 @@ fn main() {
         };
         match arguments[1].as_str() {
             "state" => state::run(&contents, bogota, &mut report),
-            "blockchain" => blockchain::run(&contents, bogota, &mut report),
+            "blockchain" => blockchain::run(&contents, bogota, false, &mut report),
+            "witness" => blockchain::run(&contents, bogota, true, &mut report),
             "engine" => payloads::run(&contents, bogota, &mut report),
             "reorg" => reorg::run(&contents, bogota, &mut report),
             "transaction" => transaction::run(&contents, bogota, &mut report),

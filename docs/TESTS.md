@@ -107,6 +107,31 @@ hegota-devnet-1, and many of them fail. The other commands are the same as above
   No state root was wrong. In `crates/chain`, two checks moved or got a name of their own,
   so that a transaction with two faults is refused for the one that the specs name.
 
+## The forks before the merge
+
+The official tests for Frontier to London, and for all later forks in the same files. These
+ran with a program that rustc built, and not yet with one that has proofs.
+
+| Tests | From | Passed |
+|---|---|---|
+| State | `fixtures_develop.tar.gz` and `fixtures_hegota-devnet.tar.gz`, as above, now with all forks | 63,556 of 63,556 and 131,164 of 131,164 |
+| Blockchain | The same | 69,256 of 69,256 and 162,770 of 162,770 |
+| Transaction | The same | 106 of 106 and 923 of 923 |
+| State | [legacytests](https://github.com/ethereum/legacytests/tree/1f581b8c) 1f581b8c, `Constantinople` and `Cancun` | 31,291 of 31,291 and 108,593 of 108,593 |
+| Blockchain | The same | 32,615 of 32,615 and 111,983 of 111,983 |
+| Blockchain, transaction | [tests](https://github.com/ethereum/tests/tree/c67e485) c67e485 | 1,142 of 1,142 and 2,965 of 2,965 |
+| The difficulty | The same, `DifficultyTests` | 18,598 of 18,598 |
+
+```sh
+target/release/conformance blockchain legacytests/Cancun/BlockchainTests
+target/release/conformance difficulty tests/DifficultyTests
+```
+
+- Proofs of work [aren't checked](EIPS.md#before-the-merge), so a test that only has a wrong
+  one would be accepted. None of these does.
+- The old state tests expect that a miner gets no reward, but that its account is touched.
+  The runner does that for them, as geth's does.
+
 ## Blocks of mainnet
 
 `bin/stateless` runs a block on the part of the state that it needs, which is
@@ -124,8 +149,8 @@ compare them with any node. The 600 are all blocks in that range, with none left
 
 One more old block, 21304397, couldn't be checked. Public nodes don't make witnesses of
 old blocks, so these were put together by other means (see the end of this page), and a
-part of that one's state wasn't to be had. The first block after the merge, 15537394,
-isn't supported, since its parent is from before the merge.
+part of that one's state wasn't to be had. The first block after the merge, 15537394, wasn't
+tried.
 
 To run new blocks, use a node that has geth's `debug_executionWitness`:
 
@@ -227,6 +252,28 @@ CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
 `crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
 any one of its bytes, of the key's or of the message's, it has to be refused.
 
+## Witnesses
+
+`bin/client` can say what somebody needs of the state to run a block without having it, and
+`bin/stateless` can run a block from that. Both were put to the test together:
+
+| What | Result |
+|---|---|
+| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. | WITNESS_RESULT |
+| The last 240 of the first 12,366 blocks of hegota-devnet-0, from the client's JSON-RPC to `stateless` | WITNESS_DEVNET |
+
+```sh
+target/release/conformance witness fixtures/blockchain_tests
+python3 tools/fetch_blocks.py http://127.0.0.1:8545 blocks 240 12120
+target/release/stateless --genesis genesis.json blocks/*.json
+```
+
+## JSON-RPC
+
+[execution-apis](https://github.com/ethereum/execution-apis) has a chain of 60 blocks with
+recorded requests about it and geth's answers. `conformance rpc FOLDER` runs the chain, sends
+each request to the client's code, and compares the answers. RPC_RESULT
+
 ## Vectors from other clients' repositories
 
 | Vectors | From | Command | Passed |
@@ -237,7 +284,7 @@ any one of its bytes, of the key's or of the message's, it has to be refused.
 | Opcodes | geth 07542c4, `core/vm/testdata` | `conformance opcodes` | 1,701 of 1,701 |
 | Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,866 of 1,866 |
 | Precompiled contracts, with gas | nimbus 6f3b33a, `tests/fixtures/PrecompileTests` | `conformance precompiles` | 2,115 of 2,115 |
-| Blobs and cells with their proofs, kept in `crates/curves/src/kzg-tests.txt` | c-kzg-4844 a751e2d, `tests` | `cargo test --release -p curves` | 237 of 237 |
+| Blobs and cells with their proofs, kept in `crates/curves/tests/kzg.txt` | c-kzg-4844 a751e2d, `tests` | `cargo test --release -p curves` | 237 of 237 |
 | Blockchain tests | samples in execution-specs, revm, ethrex, erigon and nethermind | `conformance blockchain` | 9 of 12 |
 | State tests | samples in nimbus, execution-specs, ethrex, erigon and besu | `conformance state` | 17 of 21 |
 

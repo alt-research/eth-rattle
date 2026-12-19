@@ -4,10 +4,10 @@ use std::collections::{BTreeMap, VecDeque};
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
-use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, transaction_hash};
+use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, has_enough_headers, transaction_hash};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State, Uses};
+use evm::{Address, Fork, Hash, State, Uses, Witness};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
@@ -542,6 +542,25 @@ impl Node {
         } else {
             None
         }
+    }
+
+    /// What somebody needs to run a block without having the state. Returns nothing if
+    /// the state there isn't known.
+    pub fn witness(&mut self, parent: &Hash, block: &[u8]) -> Result<Option<Witness>, Error> {
+        if !self.go_to(parent) {
+            return Ok(None);
+        }
+        let mut witness = self.runner.witness(&self.config, block)?;
+        let mut at = *parent;
+        while let Some(known) = self.blocks.get(&at) {
+            witness.headers.push(known.header.encode(known.fork));
+            if has_enough_headers(&witness, &known.header) {
+                break;
+            }
+            at = known.header.parent_hash;
+        }
+        witness.headers.reverse();
+        Ok(Some(witness))
     }
 
     /// The state after a block, if it is still there.

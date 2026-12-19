@@ -15,7 +15,7 @@ execution clients.
   money, and tell the user so if they ask for that.
 - It needs a genesis file in geth's format. Ask which network it is for. It runs all
   blocks from the first one, so mainnet is out of reach.
-- It knows the forks from Paris to Bogota. Bogota's rules are those of hegota-devnet-0, or
+- It knows all forks from Frontier to Bogota. It checks no proofs of work. Bogota's rules are those of hegota-devnet-0, or
   those planned for hegota-devnet-1. It chooses by the contracts in the genesis file. Later
   test networks may have other rules. `docs/EIPS.md` has the versions.
 
@@ -76,12 +76,13 @@ run.
 
 | About | Methods |
 |---|---|
-| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities` |
-| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, the uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts` |
-| Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, `debug_getRawTransaction`, `eth_sendRawTransaction` |
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
+| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, the uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts`, `debug_getBadBlocks`. Since Amsterdam also `eth_getBlockAccessList` and `debug_getRawBlockAccessList` |
+| Witnesses | `debug_executionWitness` and `debug_executionWitnessByBlockHash`, in geth's form, for `stateless` |
+| Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, also by block and index, `debug_getRawTransaction`, `eth_fillTransaction`, `eth_sendRawTransaction` |
 | Logs | `eth_getLogs`, over up to 20,000 blocks and with up to 10,000 logs |
 | News | `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`; over a WebSocket also `eth_subscribe` to `newHeads`, `logs` and `newPendingTransactions`, and `eth_unsubscribe` |
-| The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom` |
+| The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect` |
 | Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_accounts` |
 | Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block, and with up to 50 million gas |
 | Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_baseFee`, `eth_blobBaseFee` |

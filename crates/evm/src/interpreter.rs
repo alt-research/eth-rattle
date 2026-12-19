@@ -254,6 +254,9 @@ impl<'a> Evm<'a> {
         if op == 0x40 {
             frame.charge(gas::BLOCK_HASH)?;
             let number = frame.pop()?;
+            if let Some(number) = self.block.in_reach(&number) {
+                self.state.use_block(number);
+            }
             let hash = match self.block.hash_of(&number) {
                 Ok(hash) => hash,
                 Err(unknown) => {

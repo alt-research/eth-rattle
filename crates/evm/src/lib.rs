@@ -22,7 +22,7 @@ pub use gas::{
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
-pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses};
+pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses, Witness};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];

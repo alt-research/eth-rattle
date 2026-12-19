@@ -241,6 +241,30 @@ pub struct State {
     shows_ether: bool,
     /// What the instructions name of the state, if somebody wants to know.
     uses: Option<Uses>,
+    /// What was read, if somebody wants a witness of that.
+    read: Option<Reads>,
+}
+
+/// The places of contracts' code that was read, and the lowest number of a block whose
+/// hash was.
+#[derive(Clone, Debug, Default)]
+struct Reads {
+    codes: BTreeSet<usize>,
+    oldest: Option<u64>,
+}
+
+/// Those parts of a state that something needs. Whoever has the state's root can check
+/// them, since all go by their hashes.
+#[derive(Clone, Debug, Default)]
+pub struct Witness {
+    /// Nodes of the tries.
+    pub nodes: Vec<Vec<u8>>,
+    pub codes: Vec<Vec<u8>>,
+    /// The lowest number of a block whose hash something has asked for.
+    pub oldest: Option<u64>,
+    /// The headers of the parent and of the blocks before it down to that one, encoded.
+    /// Only whoever knows the chain can add them.
+    pub headers: Vec<Vec<u8>>,
 }
 
 /// Accounts and slots that a call has used.
@@ -289,6 +313,7 @@ impl State {
             moved: BTreeMap::new(),
             shows_ether: false,
             uses: None,
+            read: None,
         }
     }
 
@@ -440,6 +465,7 @@ impl State {
         self.moved.clear();
         self.shows_ether = false;
         self.uses = None;
+        self.read = None;
         while self.codes.len() > self.kept_codes {
             if let Some(code) = self.codes.pop() {
                 self.places.remove(&code.hash);
@@ -461,6 +487,42 @@ impl State {
             self.kept_codes = count;
         }
         self.go_to(root);
+    }
+
+    /// Starts to note what is read of the state. It has to be in a trial, and nothing may
+    /// have been read yet since the last commit.
+    pub fn start_witness(&mut self) {
+        self.nodes.start_uses();
+        self.read = Some(Reads::default());
+    }
+
+    /// What was read since then and was there before the trial.
+    pub fn take_witness(&mut self) -> Result<Witness, TrieError> {
+        let nodes = self.nodes.take_uses()?;
+        let read = self.read.take().unwrap_or_default();
+        let before = self.codes_before.unwrap_or(0);
+        let mut codes = Vec::new();
+        for place in read.codes {
+            let code = &self.codes[place];
+            if place != EMPTY_CODE && (place < before || code.is_saved) {
+                codes.push(code.bytes.clone());
+            }
+        }
+        Ok(Witness {
+            nodes,
+            codes,
+            oldest: read.oldest,
+            headers: Vec::new(),
+        })
+    }
+
+    /// Notes that something asks for the hash of a block.
+    pub fn use_block(&mut self, number: u64) {
+        if let Some(read) = &mut self.read {
+            if read.oldest.is_none() || read.oldest > Some(number) {
+                read.oldest = Some(number);
+            }
+        }
     }
 
     // Changes that a call wants which isn't a transaction.
@@ -726,6 +788,9 @@ impl State {
                 }
                 Err(problem) => self.note(Unknown::Trie(problem)),
             }
+        }
+        if let Some(read) = &mut self.read {
+            read.codes.insert(place);
         }
         place
     }

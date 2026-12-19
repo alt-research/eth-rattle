@@ -1,6 +1,7 @@
 // Running a whole block and checking it against its header.
 
 use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses};
+use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list};
 use trie::{Nodes, ordered_root};
 use u256::U256;
@@ -14,7 +15,7 @@ use crate::dao::take_from_dao;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Limits, Trial, Usage, execute_transaction, try_transaction};
 use crate::header::Header;
-use crate::ommers::{Ommer, Past, check_ommers, pay_miners};
+use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
 use crate::transaction::Transaction;
@@ -354,6 +355,14 @@ pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Hea
     Ok(next)
 }
 
+/// Whether a witness has the headers of enough blocks. The last that came, and the oldest,
+/// is `header`.
+pub fn has_enough_headers(witness: &Witness, header: &Header) -> bool {
+    // Uncles need more blocks than the parent.
+    let has_ommers = header.difficulty.is_zero() || witness.headers.len() as u64 > MAX_AGE;
+    has_ommers && witness.oldest.is_none_or(|oldest| header.number <= oldest)
+}
+
 impl Head {
     /// The same without a copy of the parent, which this takes the place of. If
     /// the block isn't valid, nothing changes.
@@ -378,6 +387,21 @@ impl Head {
         self.past.add(&header, &ommers);
         self.header = header;
         Ok(traces)
+    }
+
+    /// Runs the block after this one, and returns what somebody needs to do the same who
+    /// doesn't have the state. Nothing changes here.
+    pub fn witness(&mut self, config: &Config, bytes: &[u8]) -> Result<Witness, Error> {
+        self.state.start_trial();
+        self.state.start_witness();
+        let result = run_block(config, self, bytes);
+        let problem = self.state.problem();
+        let witness = self.state.take_witness();
+        self.state.end_trial(self.header.state_root);
+        match problem {
+            Some(problem) => Err(Error::Unknown(problem)),
+            None => result.and(witness.map_err(|error| Error::Unknown(Unknown::Trie(error)))),
+        }
     }
 
     /// Finds out what a transaction would do that nobody has signed, on the state

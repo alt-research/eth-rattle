@@ -1,7 +1,8 @@
 # EIPs
 
-Each EIP that changed how blocks run or are checked since the merge, with where it
-is in the code, and how many of its own official tests pass. The idea for this
+Each EIP that changed how blocks run or are checked, with where it is in the code. Those
+since the merge come first, with how many of their own official tests pass, and then those
+[from before it](#before-the-merge). The idea for this
 table is from [eth2030](https://github.com/alt-research/eth2030/blob/master/docs/EIP_SPEC_IMPL.md).
 
 For the forks up to Osaka, the tests are those in the EIP's folder in `fixtures_develop.tar.gz` of
@@ -121,14 +122,56 @@ as above.
 | [8565](https://eips.ethereum.org/EIPS/eip-8565) | VOUCH, with which an account stands by one signature: `vouch` in [evm/state.rs](../crates/evm/src/state.rs) | [b178fd67](https://github.com/ethereum/EIPs/blob/b178fd67/EIPS/eip-8565.md) |
 
 [#12972](https://github.com/ethereum/EIPs/pull/12972) is in the plan too. It is about which
-transactions nodes pass on to each other, which this client doesn't do.
+transactions nodes pass on to each other. This client passes on all that its pool takes.
+
+## Before the merge
+
+The rules of mainnet from its first block on, for networks that have had these forks. All
+official tests for them that clients share [pass](TESTS.md#the-forks-before-the-merge).
+
+| Fork | EIP | What it adds | Code |
+|---|---|---|---|
+| Frontier | – | The first rules, with uncles, a reward for miners, and state roots in receipts | `pay_miners` in [chain/ommers.rs](../crates/chain/src/ommers.rs) |
+| Homestead | [2](https://eips.ethereum.org/EIPS/eip-2) | A higher price of contracts, and only one signature for each transaction | `intrinsic_gas` in [chain/execute.rs](../crates/chain/src/execute.rs) |
+| Homestead | [7](https://eips.ethereum.org/EIPS/eip-7) | DELEGATECALL | `prepare_call` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| DAO fork | [779](https://eips.ethereum.org/EIPS/eip-779) | The move of The DAO's ether | `take_from_dao` in [chain/dao.rs](../crates/chain/src/dao.rs) |
+| Tangerine Whistle | [150](https://eips.ethereum.org/EIPS/eip-150) | Higher prices, and 63 of 64 parts of the gas for calls | `before_berlin` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Spurious Dragon | [155](https://eips.ethereum.org/EIPS/eip-155) | The chain in signatures | `decode` in [chain/transaction.rs](../crates/chain/src/transaction.rs) |
+| Spurious Dragon | [160](https://eips.ethereum.org/EIPS/eip-160) | The price of EXP | `exp_byte` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Spurious Dragon | [161](https://eips.ethereum.org/EIPS/eip-161) | No empty accounts | `finish_transaction` in [evm/state.rs](../crates/evm/src/state.rs) |
+| Spurious Dragon | [170](https://eips.ethereum.org/EIPS/eip-170) | Limit of a contract's size | `deposit` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| Byzantium | [100](https://eips.ethereum.org/EIPS/eip-100) | Uncles in the difficulty | `next_difficulty` in [chain/header.rs](../crates/chain/src/header.rs) |
+| Byzantium | [140](https://eips.ethereum.org/EIPS/eip-140), [211](https://eips.ethereum.org/EIPS/eip-211), [214](https://eips.ethereum.org/EIPS/eip-214) | REVERT, RETURNDATASIZE, RETURNDATACOPY and STATICCALL | `added_in` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
+| Byzantium | [196](https://eips.ethereum.org/EIPS/eip-196), [197](https://eips.ethereum.org/EIPS/eip-197), [198](https://eips.ethereum.org/EIPS/eip-198) | Precompiled contracts for BN254 and MODEXP | `run_precompile` in [evm/precompiles.rs](../crates/evm/src/precompiles.rs) |
+| Byzantium | [649](https://eips.ethereum.org/EIPS/eip-649) | Less for miners, and a later difficulty bomb | `pay_miners` in [chain/ommers.rs](../crates/chain/src/ommers.rs) |
+| Byzantium | [658](https://eips.ethereum.org/EIPS/eip-658) | The status in receipts | `encode` in [chain/receipt.rs](../crates/chain/src/receipt.rs) |
+| Constantinople | [145](https://eips.ethereum.org/EIPS/eip-145), [1014](https://eips.ethereum.org/EIPS/eip-1014), [1052](https://eips.ethereum.org/EIPS/eip-1052) | SHL, SHR, SAR, CREATE2 and EXTCODEHASH | `added_in` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
+| Constantinople | [1234](https://eips.ethereum.org/EIPS/eip-1234) | Less for miners, and a later difficulty bomb | `pay_miners` in [chain/ommers.rs](../crates/chain/src/ommers.rs) |
+| Constantinople | [1283](https://eips.ethereum.org/EIPS/eip-1283) | Prices of SSTORE, which Petersburg took back ([1716](https://eips.ethereum.org/EIPS/eip-1716)) | `store_costs` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Istanbul | [152](https://eips.ethereum.org/EIPS/eip-152) | BLAKE2b | `blake2f` in [evm/precompiles.rs](../crates/evm/src/precompiles.rs) |
+| Istanbul | [1108](https://eips.ethereum.org/EIPS/eip-1108), [1884](https://eips.ethereum.org/EIPS/eip-1884), [2200](https://eips.ethereum.org/EIPS/eip-2200) | Prices of BN254, of reading the state, and of SSTORE | `store_costs` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Istanbul | [1344](https://eips.ethereum.org/EIPS/eip-1344) | CHAINID | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
+| Istanbul | [2028](https://eips.ethereum.org/EIPS/eip-2028) | A lower price of calldata | `intrinsic_gas` in [chain/execute.rs](../crates/chain/src/execute.rs) |
+| Berlin | [2565](https://eips.ethereum.org/EIPS/eip-2565) | The price of MODEXP | `price` in [evm/modexp.rs](../crates/evm/src/modexp.rs) |
+| Berlin | [2718](https://eips.ethereum.org/EIPS/eip-2718), [2930](https://eips.ethereum.org/EIPS/eip-2930) | Types of transactions, and access lists | `has_type` in [chain/transaction.rs](../crates/chain/src/transaction.rs) |
+| Berlin | [2929](https://eips.ethereum.org/EIPS/eip-2929) | Higher prices for what a transaction reads first | `access_cost` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| London | [1559](https://eips.ethereum.org/EIPS/eip-1559), [3198](https://eips.ethereum.org/EIPS/eip-3198) | The base fee, and BASEFEE | `next_base_fee` in [chain/header.rs](../crates/chain/src/header.rs) |
+| London | [3529](https://eips.ethereum.org/EIPS/eip-3529) | Lower refunds | `store_costs` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| London | [3541](https://eips.ethereum.org/EIPS/eip-3541) | No new code that starts with 0xEF | `deposit` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| Muir Glacier, London, Arrow Glacier, Gray Glacier | [2384](https://eips.ethereum.org/EIPS/eip-2384), [3554](https://eips.ethereum.org/EIPS/eip-3554), [4345](https://eips.ethereum.org/EIPS/eip-4345), [5133](https://eips.ethereum.org/EIPS/eip-5133) | Later difficulty bombs | `next_difficulty` in [chain/header.rs](../crates/chain/src/header.rs) |
+
+**Proofs of work aren't checked**, as in geth today. A block from before the merge only needs
+the right difficulty, uncles, gas, receipts and state. Anybody can make such blocks without
+any work, so compare their hashes with those of a node that you trust. The merge itself has
+to come at the right total difficulty
+([EIP-3675](https://eips.ethereum.org/EIPS/eip-3675)).
 
 ## Not here
 
 | EIP | Why |
 |---|---|
 | [7549](https://eips.ethereum.org/EIPS/eip-7549), [7917](https://eips.ethereum.org/EIPS/eip-7917) | They are for consensus clients. |
-| [7642](https://eips.ethereum.org/EIPS/eip-7642) | It is about networking. |
-| [7910](https://eips.ethereum.org/EIPS/eip-7910) | It is about JSON-RPC. |
+| [2124](https://eips.ethereum.org/EIPS/eip-2124), [6122](https://eips.ethereum.org/EIPS/eip-6122), [7642](https://eips.ethereum.org/EIPS/eip-7642) | They are about networking. `bin/client` follows them. |
+| [7910](https://eips.ethereum.org/EIPS/eip-7910) | It is about JSON-RPC, where `eth_config` follows it. |
 | [7935](https://eips.ethereum.org/EIPS/eip-7935) | It sets the gas limit that block builders aim for. Here that comes from the consensus client. |
 | [8015](https://eips.ethereum.org/EIPS/eip-8015), [8365](https://eips.ethereum.org/EIPS/eip-8365) | They are in the Hegotá upgrade, but for consensus clients. |

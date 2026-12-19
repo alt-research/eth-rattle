@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Error, Head, Header, Rules, execute_block};
+use chain::{Config, Error, Head, Header, Rules, execute_block, has_enough_headers};
 use evm::Hash;
 use json::Json;
 use rlp::Reader;
@@ -40,7 +40,64 @@ fn reason<'a>(entry: &'a Json, network: &str) -> Option<&'a str> {
     None
 }
 
-fn run_one(test: &Json, network: &str, mut config: Config) -> Result<(), String> {
+/// Runs a valid block again from nothing but its witness.
+fn check_witness(
+    config: &Config,
+    heads: &BTreeMap<Hash, Head>,
+    block: &[u8],
+    wanted: &Head,
+) -> Result<(), String> {
+    let parent = &heads[&wanted.header.parent_hash];
+    let mut witness = parent
+        .clone()
+        .witness(config, block)
+        .map_err(|error| format!("{error:?}"))?;
+    let mut headers = Vec::new();
+    let mut at = wanted.header.parent_hash;
+    while let Some(head) = heads.get(&at) {
+        let rules = config.rules_of(
+            head.header.number,
+            head.header.timestamp,
+            &head.header.difficulty,
+        );
+        let rules = rules.ok_or("no fork for a header")?;
+        witness.headers.push(head.header.encode(rules.fork));
+        headers.push(head.header.clone());
+        if has_enough_headers(&witness, &head.header) {
+            break;
+        }
+        at = head.header.parent_hash;
+    }
+    headers.reverse();
+    let run = |nodes: &[Vec<u8>]| {
+        let codes = witness.codes.clone();
+        match Head::from_witness(headers.clone(), nodes.to_vec(), codes) {
+            Some(parent) => execute_block(config, &parent, block),
+            None => Err(Error::ParentHash),
+        }
+    };
+    match run(&witness.nodes) {
+        Ok(head) if head.header.hash == wanted.header.hash => (),
+        Ok(_) => return Err("it gives another block".to_string()),
+        Err(error) => return Err(format!("{error:?}")),
+    }
+    if witness.nodes.is_empty() {
+        // An empty block may need nothing of the state.
+        return Ok(());
+    }
+    // With too little, nobody can say that the block is valid, or that it isn't.
+    match run(&witness.nodes[..witness.nodes.len() / 2]) {
+        Err(Error::Unknown(_)) => Ok(()),
+        other => Err(format!("half of it gives {:?}", other.err())),
+    }
+}
+
+fn run_one(
+    test: &Json,
+    network: &str,
+    mut config: Config,
+    with_witnesses: bool,
+) -> Result<(), String> {
     config.chain_id = chain_id(test)?;
     let mut state = state(test.get("pre").ok_or("no pre")?)?;
     let header = match test.get("genesisRLP") {
@@ -84,6 +141,10 @@ fn run_one(test: &Json, network: &str, mut config: Config) -> Result<(), String>
             }
             (Err(_), None) => {}
             (Ok(head), None) => {
+                if with_witnesses {
+                    check_witness(&config, &heads, &block, &head)
+                        .map_err(|why| format!("the witness of block {i}: {why}"))?;
+                }
                 last = head.header.hash;
                 heads.insert(last, head);
             }
@@ -99,7 +160,9 @@ fn run_one(test: &Json, network: &str, mut config: Config) -> Result<(), String>
     Ok(())
 }
 
-pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
+/// Runs the tests of a file. With witnesses, each valid block has to run again from what
+/// it needs of the state.
+pub fn run(contents: &Json, bogota: Rules, with_witnesses: bool, report: &mut Report) {
     for (name, test) in contents.members() {
         let network = match (test.get("network"), test.get("blocks")) {
             (Some(Json::Text(network)), Some(_)) => network,
@@ -109,7 +172,7 @@ pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
             }
         };
         match config(test, network, bogota) {
-            Some(config) => report.check(name, run_one(test, network, config)),
+            Some(config) => report.check(name, run_one(test, network, config, with_witnesses)),
             None => report.skip(&format!("network {network}")),
         }
     }

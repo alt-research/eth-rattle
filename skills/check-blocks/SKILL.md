@@ -28,6 +28,10 @@ python3 tools/fetch_blocks.py URL blocks 1 26664417   # or one block by its numb
 target/release/stateless blocks/*.json | python3 tools/compare_hashes.py OTHER_URL
 ```
 
+For blocks of a test network, give its genesis file: `stateless --genesis genesis.json
+blocks/*.json`. The URL can also be this repository's own client (see
+[run-client](../run-client/SKILL.md)), which keeps the states of the last 256 blocks.
+
 `OTHER_URL` should be another provider's node, and any node will do. Without this step a
 block is only known to follow from its parent, and not to be in the real chain.
 

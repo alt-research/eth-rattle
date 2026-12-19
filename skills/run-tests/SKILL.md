@@ -42,7 +42,6 @@ tools/test_eips.sh $C FIXTURES                      # a count for each EIP
   add up the counts.
 - For the archive for Hegotá, put `--hegota-devnet-0` after the kind of tests. Otherwise those
   for Bogota run with the rules of hegota-devnet-1.
-- Tests for forks before the merge are skipped, and counted as such.
 - The exit code is 1 if a test fails, and also if a folder has only skipped tests. Go by
   the last line.
 
