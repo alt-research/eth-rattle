@@ -61,7 +61,8 @@ run.
 `eth_getBlockByHash`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`,
 `eth_getStorageAt`, `eth_sendRawTransaction`, `net_version`, `net_listening`,
 `net_peerCount` and `web3_clientVersion`. There are no receipts, logs or `eth_call`. A
-transaction that is sent here only gets into blocks that this client makes itself.
+transaction that is sent here only gets into blocks that this client makes itself. One with
+blobs has to bring them, since Osaka with proofs of their cells (EIP-7594).
 
 ## What to say
 

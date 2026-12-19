@@ -139,12 +139,12 @@ blocks from a consensus client.
 |---|---|---|
 | ✅ | EVM, gas, precompiled contracts | All of it |
 | ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
-| ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6 |
+| ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6, `engine_getBlobs` to 4 |
 | ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
 | 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
 | 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
-| 🟡 | Making blocks | Without blobs, and up to 60 million gas |
-| 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here, and the [basic `eth_` methods](skills/run-client/SKILL.md#what-users-can-ask). No receipts, logs or `eth_call`. |
+| 🟡 | Making blocks | Up to 60 million gas |
+| 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here, also with blobs, and the [basic `eth_` methods](skills/run-client/SKILL.md#what-users-can-ask). No receipts, logs or `eth_call`. |
 | ❌ | Networking and sync between execution clients | |
 | ❌ | Forks before the merge | |
 

@@ -25,7 +25,7 @@ tools/test_eips.sh bazel-bin/tests/conformance/conformance fixtures
 | Shanghai | [4895](https://eips.ethereum.org/EIPS/eip-4895) | Withdrawals | `withdraw` in [chain/block.rs](../crates/chain/src/block.rs) | – | 196 |
 | Cancun | [1153](https://eips.ethereum.org/EIPS/eip-1153) | Transient storage | `storage` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 369 | 375 |
 | Cancun | [4788](https://eips.ethereum.org/EIPS/eip-4788) | Beacon block root | `run_block` in [chain/block.rs](../crates/chain/src/block.rs) | – | 194 |
-| Cancun | [4844](https://eips.ethereum.org/EIPS/eip-4844) | Blobs, KZG point evaluation | `blob_base_fee`, `excess_blob_gas` in [chain/config.rs](../crates/chain/src/config.rs) | 3,295 | 6,991 |
+| Cancun | [4844](https://eips.ethereum.org/EIPS/eip-4844) | Blobs, KZG point evaluation | `blob_base_fee`, `excess_blob_gas` in [chain/config.rs](../crates/chain/src/config.rs), `verify_blobs` in [curves/kzg.rs](../crates/curves/src/kzg.rs) | 3,295 | 6,991 |
 | Cancun | [5656](https://eips.ethereum.org/EIPS/eip-5656) | MCOPY | `memory_and_flow` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 279 | 279 |
 | Cancun | [6780](https://eips.ethereum.org/EIPS/eip-6780) | SELFDESTRUCT only in the same transaction | `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs) | 469 | 536 |
 | Cancun | [7516](https://eips.ethereum.org/EIPS/eip-7516) | BLOBBASEFEE | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 13 | 14 |
@@ -38,7 +38,7 @@ tools/test_eips.sh bazel-bin/tests/conformance/conformance fixtures
 | Prague | [7685](https://eips.ethereum.org/EIPS/eip-7685) | Requests | `requests_hash` in [chain/requests.rs](../crates/chain/src/requests.rs) | – | 108 |
 | Prague | [7691](https://eips.ethereum.org/EIPS/eip-7691) | More blobs | `mainnet` in [chain/config.rs](../crates/chain/src/config.rs) | – | – |
 | Prague | [7702](https://eips.ethereum.org/EIPS/eip-7702) | Code for accounts with a key | `authorize` in [chain/execute.rs](../crates/chain/src/execute.rs) | 1,100 | 1,210 |
-| Osaka | [7594](https://eips.ethereum.org/EIPS/eip-7594) | At most 6 blobs in a transaction | `check_in_place` in [chain/execute.rs](../crates/chain/src/execute.rs) | 10 | 12 |
+| Osaka | [7594](https://eips.ethereum.org/EIPS/eip-7594) | At most 6 blobs in a transaction, proofs of cells | `check_in_place` in [chain/execute.rs](../crates/chain/src/execute.rs), `verify_cells` in [curves/kzg.rs](../crates/curves/src/kzg.rs) | 10 | 12 |
 | Osaka | [7823](https://eips.ethereum.org/EIPS/eip-7823) | Limit of MODEXP's input | `modexp` in [evm/modexp.rs](../crates/evm/src/modexp.rs) | 23 | 24 |
 | Osaka | [7825](https://eips.ethereum.org/EIPS/eip-7825) | Gas limit of a transaction | `check_alone` in [chain/execute.rs](../crates/chain/src/execute.rs) | 40 | 44 |
 | Osaka | [7883](https://eips.ethereum.org/EIPS/eip-7883) | Price of MODEXP | `price` in [evm/modexp.rs](../crates/evm/src/modexp.rs) | 764 | 765 |

@@ -1,11 +1,13 @@
 // Blocks and transactions as JSON.
 
 use chain::{Access, Body, Built, Receipt, Rules, Transaction, logs_bloom, transaction_hash};
+use curves::compute_cells;
 use evm::{Fork, Hash, Log, TransactionFrame, create_address};
 use json::{Json, to_hex};
 use rlp::{Reader, RlpError};
 use u256::U256;
 
+use crate::blobs::Sidecar;
 use crate::node::Known;
 
 pub fn data(bytes: &[u8]) -> Json {
@@ -77,7 +79,7 @@ pub fn withdrawals(items: &[Vec<u8>]) -> Json {
 }
 
 /// What `engine_getPayload` returns.
-pub fn payload(version: u64, built: &Built) -> Json {
+pub fn payload(version: u64, built: &Built, blobs: &Sidecar) -> Json {
     let header = &built.header;
     let mut payload = vec![
         ("parentHash", data(&header.parent_hash)),
@@ -114,11 +116,10 @@ pub fn payload(version: u64, built: &Built) -> Json {
         ("blockValue", wide(&built.fees)),
     ];
     if version >= 3 {
-        // This node's own blocks have no blobs.
         let bundle = vec![
-            ("commitments", Json::List(Vec::new())),
-            ("proofs", Json::List(Vec::new())),
-            ("blobs", Json::List(Vec::new())),
+            ("commitments", list_of_data(&blobs.commitments)),
+            ("proofs", list_of_data(&blobs.proofs)),
+            ("blobs", list_of_data(&blobs.blobs)),
         ];
         out.push(("blobsBundle", object(bundle)));
         out.push(("shouldOverrideBuilder", Json::Bool(false)));
@@ -127,6 +128,30 @@ pub fn payload(version: u64, built: &Built) -> Json {
         out.push(("executionRequests", list_of_data(&built.requests)));
     }
     object(out)
+}
+
+/// One of the things that `engine_getBlobs` returns. From version 4 on it has only
+/// the cells in these columns.
+pub fn blob(version: u64, blobs: &Sidecar, index: usize, columns: &[usize]) -> Json {
+    let blob = &blobs.blobs[index];
+    let proofs = blobs.proofs_of(index);
+    if version == 1 {
+        return object(vec![("blob", data(blob)), ("proof", data(&proofs[0]))]);
+    }
+    if version < 4 {
+        return object(vec![("blob", data(blob)), ("proofs", list_of_data(proofs))]);
+    }
+    // A blob that has been checked has all cells.
+    let all = compute_cells(blob).unwrap_or_default();
+    let (mut cells, mut their_proofs) = (Vec::new(), Vec::new());
+    for column in columns {
+        cells.push(all.get(*column).map_or(Json::Null, |cell| data(cell)));
+        their_proofs.push(data(&proofs[*column]));
+    }
+    object(vec![
+        ("blob_cells", Json::List(cells)),
+        ("proofs", Json::List(their_proofs)),
+    ])
 }
 
 /// One of the things that `engine_getPayloadBodies` returns.

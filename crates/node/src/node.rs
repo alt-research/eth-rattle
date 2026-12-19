@@ -10,6 +10,7 @@ use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
 
+use crate::blobs::{Sidecar, wants_cells};
 use crate::pool::Pool;
 use crate::store::{Place, Saved, Store, Stored, hashes_of};
 
@@ -80,7 +81,8 @@ struct Job {
     id: [u8; 8],
     parent: Hash,
     wanted: Attributes,
-    built: Option<Built>,
+    /// The block and the blobs of its transactions.
+    built: Option<(Built, Sidecar)>,
 }
 
 pub struct Node {
@@ -720,7 +722,8 @@ impl Node {
             }
         }
         if !self.pool.is_empty() && self.go_to(&choice.head) {
-            self.pool.clean(&mut self.runner.state);
+            let Head { header, state, .. } = &mut self.runner;
+            self.pool.clean(header, fork, state);
         }
         Choice::Taken
     }
@@ -815,9 +818,9 @@ impl Node {
         id
     }
 
-    /// The block with this name, which is made when somebody fetches it, so that
-    /// it has the newest transactions.
-    pub fn build(&mut self, id: &[u8]) -> Result<Option<&Built>, String> {
+    /// The block with this name and its blobs. It is made when somebody fetches it,
+    /// so that it has the newest transactions.
+    pub fn build(&mut self, id: &[u8]) -> Result<Option<&(Built, Sidecar)>, String> {
         let mut at = 0;
         while at < self.jobs.len() && self.jobs[at].id != id {
             at += 1;
@@ -830,18 +833,20 @@ impl Node {
             if !self.go_to(&parent) {
                 return Err(String::from("the state after the parent isn't there"));
             }
+            let wanted = &self.jobs[at].wanted;
             let mut transactions = Vec::new();
-            if !self.pool.is_empty() {
+            if let Some(rules) = self.config.rules_at(wanted.timestamp) {
                 if let Some(base_fee) = chain::next_base_fee(&self.runner.header) {
-                    transactions = self.pool.best(&mut self.runner.state, &base_fee);
+                    let state = &mut self.runner.state;
+                    transactions = self.pool.best(state, &base_fee, rules.fork);
                 }
             }
-            let wanted = &self.jobs[at].wanted;
             let built = self
                 .runner
                 .build(&self.config, wanted, &transactions, OWN_BLOCK_GAS)
                 .map_err(|error| format!("no block can be made: {error:?}"))?;
-            self.jobs[at].built = Some(built);
+            let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+            self.jobs[at].built = Some((built, blobs));
         }
         Ok(self.jobs[at].built.as_ref())
     }
@@ -853,6 +858,19 @@ impl Node {
         }
         let Head { header, state, .. } = &mut self.runner;
         self.pool.add(&self.config, header, state, raw)
+    }
+
+    /// Whether blobs have a proof for each cell in the fork of the head.
+    pub fn has_cells(&self) -> bool {
+        match self.blocks.get(&self.head) {
+            Some(known) => wants_cells(known.fork),
+            None => false,
+        }
+    }
+
+    /// A blob by its hash, as its place in the blobs of a transaction.
+    pub fn blob(&self, hash: &Hash) -> Option<(&Sidecar, usize)> {
+        self.pool.blob(hash, self.has_cells())
     }
 
     pub fn pooled(&self) -> usize {

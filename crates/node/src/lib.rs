@@ -3,6 +3,7 @@
 // the consensus layer and to users.
 
 mod answer;
+mod blobs;
 mod node;
 mod pool;
 mod show;
