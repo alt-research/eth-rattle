@@ -1,5 +1,6 @@
 // What the protocol does with blocks and transactions, around the EVM.
 
+mod ahead;
 mod block;
 mod changes;
 mod config;

@@ -5,6 +5,7 @@
 // two parts that differ each time. That is enough for the key that names a node
 // to its peers, but don't sign transactions with this code.
 
+mod base;
 mod bls12381;
 mod bn254;
 mod constants;

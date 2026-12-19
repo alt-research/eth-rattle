@@ -81,6 +81,8 @@ pub struct TransactionFrame {
     pub state_gas: u64,
     pub value: U256,
     pub data: Vec<u8>,
+    /// Whether its proof holds, if that was checked before the transaction runs.
+    pub is_proved: Option<bool>,
 }
 
 /// What a frame transaction has besides the fields that other types have too.
@@ -207,6 +209,27 @@ impl FrameTransaction {
         Some(claim)
     }
 
+    /// Checks the proofs that the protocol checks itself, which takes no state, so
+    /// that it needn't be done while the transaction runs. `spend` gets the gas for
+    /// each and says whether to check it now.
+    pub fn check_proofs(&mut self, fork: Fork, mut spend: impl FnMut(u64) -> bool) {
+        let mut i = 0;
+        while i < self.frames.len() {
+            let frame = &self.frames[i];
+            if frame.mode == PROOF {
+                let verifier = self.target(frame);
+                let gas = verifier_gas(fork, &verifier);
+                if let Some(claim) = self.resolve(fork, &frame.data) {
+                    if gas > 0 && frame.gas >= gas && spend(gas) {
+                        let is_proved = holds(fork, &verifier, frame, &claim);
+                        self.frames[i].is_proved = Some(is_proved);
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
     /// What all proof frames prove. Each of them has to be valid.
     fn claims(&self, fork: Fork) -> Option<Vec<Claim>> {
         let mut claims = Vec::new();
@@ -242,6 +265,31 @@ pub fn is_signature_verifier(address: &Address) -> bool {
 /// Whether the protocol checks this kind of proof itself.
 pub fn is_protocol_verifier(fork: Fork, address: &Address) -> bool {
     fork >= Fork::Bogota && is_signature_verifier(address)
+}
+
+/// What a check by the protocol costs, or 0 for other verifiers.
+fn verifier_gas(fork: Fork, verifier: &Address) -> u64 {
+    if *verifier == SECP256K1_VERIFIER {
+        SECP256K1_VERIFIER_GAS
+    } else if *verifier == SPHINCS_VERIFIER {
+        sphincs_verifier_gas(fork)
+    } else {
+        0
+    }
+}
+
+/// Whether the proof of a frame holds, for a verifier of the protocol. The frame's data
+/// starts with as many bytes as the claim has.
+fn holds(fork: Fork, verifier: &Address, frame: &TransactionFrame, claim: &[u8]) -> bool {
+    if let Some(is_proved) = frame.is_proved {
+        return is_proved;
+    }
+    let proof = &frame.data[claim.len()..];
+    if *verifier == SECP256K1_VERIFIER {
+        is_key_proof(fork, claim, proof)
+    } else {
+        is_sphincs_proof(fork, claim, proof)
+    }
 }
 
 /// What a batch of frames goes back to if one of them fails.
@@ -448,19 +496,16 @@ impl<'a> Runner<'a> {
         if gas.charge(cost).is_err() || is_precompile {
             return false;
         }
-        let mut input = match self.transaction.resolve(self.fork, &frame.data) {
+        let input = match self.transaction.resolve(self.fork, &frame.data) {
             Some(claim) => claim,
             None => return false,
         };
-        let proof = &frame.data[input.len()..];
-        if verifier == SECP256K1_VERIFIER {
-            return gas.charge(SECP256K1_VERIFIER_GAS).is_ok()
-                && is_key_proof(self.fork, &input, proof);
-        }
         if is_known {
-            return gas.charge(sphincs_verifier_gas(self.fork)).is_ok()
-                && is_sphincs_proof(self.fork, &input, proof);
+            return gas.charge(verifier_gas(self.fork, &verifier)).is_ok()
+                && holds(self.fork, &verifier, frame, &input);
         }
+        let mut input = input;
+        let proof = &frame.data[input.len()..];
         let code = self.state.code_of(&verifier);
         let bytes = &self.state.code(code).bytes;
         if bytes.is_empty() || delegated_to(self.fork, bytes).is_some() {

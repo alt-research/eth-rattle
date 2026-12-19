@@ -608,8 +608,8 @@ fn ratio(part: u64, whole: u64) -> Json {
     if part >= whole {
         return Json::Number(String::from("1"));
     }
-    let digits = part as u128 * 10_000_000_000_000_000 / whole as u128;
-    let text = format!("0.{digits:016}");
+    let digits = part as u128 * 1_000_000_000_000_000_000 / whole as u128;
+    let text = format!("0.{digits:018}");
     Json::Number(String::from(
         text.trim_end_matches('0').trim_end_matches('.'),
     ))

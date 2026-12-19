@@ -7,6 +7,7 @@ use u256::U256;
 
 use hashes::keccak256;
 
+use crate::ahead::decode_all;
 use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
@@ -510,9 +511,10 @@ fn run_block(
     }
 
     let mut run = Run::start(config, &header, rules, hashes, state);
-    for (index, raw) in parts.transactions.iter().enumerate() {
+    let transactions = decode_all(&parts.transactions, rules.fork, header.gas_limit);
+    for (index, transaction) in transactions.into_iter().enumerate() {
         let fail = |error: TransactionError| Error::Transaction(index, error);
-        let transaction = Transaction::decode(raw, rules.fork).map_err(fail)?;
+        let transaction = transaction.map_err(fail)?;
         run.add(state, &transaction).map_err(fail)?;
     }
     if rules.fork < Fork::Paris {
