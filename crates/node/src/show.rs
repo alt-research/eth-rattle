@@ -612,3 +612,58 @@ pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64)
     }
     Some(object(out))
 }
+
+/// Changes in a block's access list, each with the number of the transaction that
+/// made it.
+fn changes(
+    mut list: Reader,
+    name: &str,
+    read: fn(&mut Reader) -> Result<Json, RlpError>,
+) -> Result<Json, RlpError> {
+    let mut out = Vec::new();
+    while !list.is_empty() {
+        let mut change = list.list()?;
+        let index = quantity(change.u64()?);
+        out.push(object(vec![("index", index), (name, read(&mut change)?)]));
+    }
+    Ok(Json::List(out))
+}
+
+/// A number as 32 bytes.
+fn word(reader: &mut Reader) -> Result<Json, RlpError> {
+    Ok(data(&reader.u256()?.to_be_bytes()))
+}
+
+/// All that a block has read and changed, from its encoding.
+pub fn block_access_list(bytes: &[u8]) -> Result<Json, RlpError> {
+    let mut accounts = Reader::of_list(bytes)?;
+    let mut out = Vec::new();
+    while !accounts.is_empty() {
+        let mut account = accounts.list()?;
+        let address = data(&account.address()?);
+        let (mut written, mut read) = (Vec::new(), Vec::new());
+        let mut slots = account.list()?;
+        while !slots.is_empty() {
+            let mut one = slots.list()?;
+            let key = word(&mut one)?;
+            let values = changes(one.list()?, "value", word)?;
+            written.push(object(vec![("key", key), ("changes", values)]));
+        }
+        let mut slots = account.list()?;
+        while !slots.is_empty() {
+            read.push(word(&mut slots)?);
+        }
+        let balances = changes(account.list()?, "value", |value| Ok(wide(&value.u256()?)))?;
+        let nonces = changes(account.list()?, "value", |value| Ok(quantity(value.u64()?)))?;
+        let codes = changes(account.list()?, "code", |value| Ok(data(value.bytes()?)))?;
+        out.push(object(vec![
+            ("address", address),
+            ("storageChanges", Json::List(written)),
+            ("storageReads", Json::List(read)),
+            ("balanceChanges", balances),
+            ("nonceChanges", nonces),
+            ("codeChanges", codes),
+        ]));
+    }
+    Ok(Json::List(out))
+}

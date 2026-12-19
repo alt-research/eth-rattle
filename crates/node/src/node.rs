@@ -1,6 +1,6 @@
 // The blocks that a node knows, and what it does with them.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
@@ -31,6 +31,8 @@ const SPARE_BYTES: u64 = 1 << 30;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
 const MOST_INVALID: usize = 4096;
+/// How many invalid blocks are kept whole, to look at them.
+const MOST_BAD_BLOCKS: usize = 10;
 const MOST_JOBS: usize = 16;
 /// How much gas the transactions of this node's own blocks may use, so that
 /// they are ready in time.
@@ -109,6 +111,8 @@ pub struct Node {
     pub finalized: Hash,
     /// Invalid blocks, each with the newest valid one before it.
     invalid: BTreeMap<Hash, Hash>,
+    /// The last of those that were found invalid by running them, encoded.
+    pub bad_blocks: VecDeque<Vec<u8>>,
     /// Blocks without a parent, by its hash.
     waiting: BTreeMap<Hash, Vec<Payload>>,
     waiting_size: usize,
@@ -170,6 +174,7 @@ impl Node {
             safe: NO_BLOCK,
             finalized: NO_BLOCK,
             invalid: BTreeMap::new(),
+            bad_blocks: VecDeque::new(),
             waiting: BTreeMap::new(),
             waiting_size: 0,
             ready: Vec::new(),
@@ -688,6 +693,10 @@ impl Node {
             }
             Err(error) => {
                 self.add_invalid(payload.hash, payload.parent_hash);
+                if self.bad_blocks.len() >= MOST_BAD_BLOCKS {
+                    self.bad_blocks.pop_front();
+                }
+                self.bad_blocks.push_back(payload.block.clone());
                 return Status::Invalid {
                     last_valid: payload.parent_hash,
                     reason: format!("{error:?}"),

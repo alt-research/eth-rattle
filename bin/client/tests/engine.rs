@@ -667,6 +667,81 @@ fn refuses_what_is_wrong() {
     assert_eq!(parse(body.as_bytes()).unwrap().items().len(), 2);
 }
 
+/// What else users ask about blocks and waiting transactions.
+#[test]
+fn shows_lists_and_bad_blocks() {
+    let client = Client::start("lists");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let empty = client.user("eth_getBlockAccessList", "[\"0x0\"]");
+    assert_eq!(at(&empty, &["result"]).items().len(), 0);
+
+    // A transaction with only its value and receiver, for its sender to sign.
+    let wanted = format!("[{{\"from\":\"{SENDER}\",\"to\":\"{RECEIVER}\",\"value\":\"0x3039\"}}]");
+    let filled = client.user("eth_fillTransaction", &wanted);
+    let filled = at(&filled, &["result"]);
+    let raw = hex(at(filled, &["raw"]).text().unwrap()).unwrap();
+    assert_eq!(raw[0], 2);
+    assert_eq!(at(filled, &["tx", "nonce"]).text(), Some("0x0"));
+    assert!(number(at(filled, &["tx", "gas"])) >= 21_000);
+    assert!(number(at(filled, &["tx", "maxFeePerGas"])) > 1_000_000_000);
+
+    let transfer = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let lines = client.user("txpool_inspect", "[]");
+    let lines = write(at(&lines, &["result", "pending"]));
+    assert!(
+        lines.contains("0x00000000000000000000000000000000C0FfeE00: 12345 wei + 300000 gas"),
+        "{lines}"
+    );
+    let made = client.make(&first, 1);
+    assert_eq!(status(&client.insert(&made)), "VALID");
+    client.choose(&hash_of(&made), "null");
+    let index = "[\"0x1\",\"0x0\"]";
+    let raw = client.text("eth_getRawTransactionByBlockNumberAndIndex", index);
+    assert_eq!(raw, TRANSFERS[0]);
+    assert_eq!(client.block_of(&transfer), Some(hash_of(&made)));
+
+    // What the transfer has changed.
+    let raw = client.text("debug_getRawBlockAccessList", "[\"latest\"]");
+    let payload = at(&made, &["executionPayload"]);
+    assert_eq!(Some(raw.as_str()), at(payload, &["blockAccessList"]).text());
+    let list = client.user("eth_getBlockAccessList", "[\"latest\"]");
+    let list = at(&list, &["result"]).items();
+    let account = |address: &str| {
+        let is_it = |account: &&Json| at(account, &["address"]).text() == Some(address);
+        list.iter().find(is_it).unwrap()
+    };
+    assert_eq!(
+        write(at(account(RECEIVER), &["balanceChanges"])),
+        "[{\"index\":\"0x1\",\"value\":\"0x3039\"}]"
+    );
+    assert_eq!(
+        write(at(account(SENDER), &["nonceChanges"])),
+        "[{\"index\":\"0x1\",\"value\":\"0x1\"}]"
+    );
+    let unknown = client.user("eth_getBlockAccessList", "[\"0x9\"]");
+    assert_eq!(at(&unknown, &["result"]), &Json::Null);
+    let unknown = client.user("debug_getRawBlockAccessList", "[\"0x9\"]");
+    assert_eq!(write(at(&unknown, &["error", "code"])), "-32001");
+
+    // The same block with another state root, and the hash that this gives.
+    let root = at(payload, &["stateRoot"]).text().unwrap();
+    let other_root = format!("0x{}", "ab".repeat(32));
+    let header = client.text("debug_getRawHeader", "[\"latest\"]");
+    let header = hex(&header.replace(&root[2..], &other_root[2..])).unwrap();
+    let bad = to_hex(&keccak256(&header));
+    let text = write(&made).replace(root, &other_root);
+    let text = text.replace(&hash_of(&made), &bad);
+    let answer = client.insert(&parse(text.as_bytes()).unwrap());
+    assert_eq!(status(&answer), "INVALID");
+    let found = client.user("debug_getBadBlocks", "[]");
+    let found = at(&found, &["result"]).items();
+    assert_eq!(found.len(), 1);
+    assert_eq!(at(&found[0], &["hash"]).text(), Some(bad.as_str()));
+    let shown = at(&found[0], &["block", "stateRoot"]).text();
+    assert_eq!(shown, Some(other_root.as_str()));
+}
+
 /// What users ask about transactions, with the two transfers in the second block.
 #[test]
 fn answers_users() {

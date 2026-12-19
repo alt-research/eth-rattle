@@ -1,7 +1,7 @@
 // The methods of JSON-RPC for users.
 
 use chain::{Body, Built, Header, Receipt, Rules, decode_block};
-use chain::{next_base_fee, transaction_hash};
+use chain::{encode_unsigned, next_base_fee, transaction_hash};
 use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
@@ -12,7 +12,7 @@ use crate::answer::{
     to_number, to_wide, wrong,
 };
 use crate::blobs::Sidecar;
-use crate::calls::{call, create_access_list, estimate};
+use crate::calls::{call, create_access_list, estimate, read_request};
 use crate::events::answer_filters;
 use crate::forks::{capabilities, show_config};
 use crate::node::{Known, Node};
@@ -82,6 +82,10 @@ pub fn need_block(node: &Node, value: Option<&Json>) -> Result<Hash, Failure> {
 
 pub fn no_state() -> Failure {
     fail(-32000, "the state after this block isn't kept")
+}
+
+fn no_access_list() -> Failure {
+    fail(-32001, "this block isn't known or has no access list")
 }
 
 pub fn no_receipts() -> Failure {
@@ -285,6 +289,41 @@ fn raw_transaction(node: &mut Node, hash: &Hash) -> Result<Option<Vec<u8>>, Fail
         },
         None => Ok(node.waiting_transaction(hash).map(|raw| raw.to_vec())),
     }
+}
+
+/// What a block has read and changed, encoded, or nothing if there was no such
+/// list yet.
+fn access_list_of(node: &mut Node, hash: &Hash) -> Result<Option<Vec<u8>>, Failure> {
+    let stored = node.body(hash).map_err(broken)?;
+    Ok(match node.block(hash) {
+        Some(known) if known.fork >= Fork::Amsterdam => Some(match stored {
+            Some(stored) => stored.access_list,
+            // The first block has run nothing.
+            None => vec![0xc0],
+        }),
+        _ => None,
+    })
+}
+
+/// The last blocks that this node found invalid, the newest first.
+fn bad_blocks(node: &Node) -> Answer {
+    let mut out = Vec::new();
+    for bytes in node.bad_blocks.iter().rev() {
+        let body = match decode_block(bytes) {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        // One with a header that can't be read has nothing to show.
+        if let Ok((header, rules)) = Header::decode(&body.header, &node.config) {
+            let block = show::block(View::of(&header, &rules), &body, bytes.len(), true);
+            out.push(object(vec![
+                ("block", block),
+                ("hash", data(&header.hash)),
+                ("rlp", data(bytes)),
+            ]));
+        }
+    }
+    Ok(Json::List(out))
 }
 
 /// The receipts of a block, or the one at a place in there.
@@ -590,6 +629,53 @@ fn gas_price(node: &mut Node) -> Answer {
     Ok(wide(&base_fee.wrapping_add(&tip)))
 }
 
+/// A transaction to sign, with everything that its sender has left out.
+fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
+    let wanted = parameter(parameters, 0, "the transaction")?;
+    let (call, at, _, fork) = read_request(node, &parameters[..1])?;
+    let mut transaction = call.transaction;
+    let sender = transaction.sender;
+    transaction.nonce = match call.nonce {
+        Some(nonce) => nonce,
+        None => match node.next_nonce(&sender) {
+            Some(nonce) => nonce,
+            None => node.state(&at).ok_or(no_state())?.nonce(&sender),
+        },
+    };
+    if transaction.kind == 3 && wanted.get("maxFeePerBlobGas").is_none() {
+        let price = next_blob_base_fee(node, &node.head_header().clone())?;
+        transaction.max_blob_fee = price.wrapping_add(&price);
+    }
+    let has_price = wanted.get("gasPrice").is_some();
+    if !has_price {
+        let tip = match wanted.get("maxPriorityFeePerGas") {
+            Some(tip) => to_wide(tip, "maxPriorityFeePerGas")?,
+            None => good_tip(node)?,
+        };
+        transaction.max_priority_fee = tip;
+        if wanted.get("maxFeePerGas").is_none() {
+            let base_fee = next_base_fee(node.head_header()).unwrap_or(u256::ZERO);
+            let twice = base_fee.wrapping_add(&base_fee);
+            transaction.max_fee = twice.wrapping_add(&tip);
+        } else if transaction.max_fee < tip {
+            return Err(fail(
+                -32000,
+                "maxFeePerGas is less than maxPriorityFeePerGas",
+            ));
+        }
+    }
+    if call.gas.is_none() {
+        transaction.gas = to_number(&estimate(node, &parameters[..1])?)?;
+    }
+    let raw = encode_unsigned(&transaction);
+    let hash = transaction_hash(&raw, fork);
+    let shown = show::transaction_parts(fork, &transaction, &hash, &[u256::ZERO; 3], None);
+    Ok(object(vec![
+        ("raw", data(&raw)),
+        ("tx", shown.unwrap_or(Json::Null)),
+    ]))
+}
+
 /// The price of blob gas in the block after this one, if that has the same
 /// rules.
 fn next_blob_base_fee(node: &Node, header: &Header) -> Result<U256, Failure> {
@@ -780,6 +866,55 @@ fn pool_content(node: &mut Node, only: Option<Address>) -> Answer {
     Ok(object(out))
 }
 
+/// A number in base 10.
+fn decimal(mut value: U256) -> String {
+    let ten = U256::from_u64(10);
+    let mut digits = Vec::new();
+    loop {
+        let (rest, digit) = value.div_rem(&ten);
+        digits.push(b'0' + digit.saturating_u64() as u8);
+        value = rest;
+        if value.is_zero() {
+            break;
+        }
+    }
+    digits.iter().rev().map(|digit| *digit as char).collect()
+}
+
+/// The waiting transactions of all accounts as short lines for people.
+fn inspect_pool(node: &mut Node) -> Answer {
+    let content = pool_content(node, None)?;
+    let mut out = Vec::new();
+    for (name, group) in content.members() {
+        let mut accounts = Vec::new();
+        for (sender, transactions) in group.members() {
+            let mut lines = Vec::new();
+            for (nonce, shown) in transactions.members() {
+                let number = |name: &str| -> Result<U256, Failure> {
+                    match shown.get(name) {
+                        Some(value) => to_wide(value, name),
+                        None => Ok(u256::ZERO),
+                    }
+                };
+                let line = format!(
+                    "{}: {} wei + {} gas × {} wei",
+                    match shown.get("to").and_then(Json::text) {
+                        Some(to) => show::address(&to_address(&text(to))?),
+                        None => String::from("contract creation"),
+                    },
+                    decimal(number("value")?),
+                    decimal(number("gas")?),
+                    decimal(number("gasPrice")?),
+                );
+                lines.push((nonce.clone(), Json::Text(line)));
+            }
+            accounts.push((sender.clone(), Json::Object(lines)));
+        }
+        out.push((name.clone(), Json::Object(accounts)));
+    }
+    Ok(Json::Object(out))
+}
+
 fn pool_status(node: &mut Node) -> Answer {
     let mut counts = [0, 0];
     for (_, _, is_blocked, _) in node.pool_content() {
@@ -890,6 +1025,15 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             let bytes = to_bytes(parameter(parameters, 0, "the data")?, "the data")?;
             Ok(data(&keccak256(&bytes)))
         }
+        "rpc_modules" => {
+            let mut out = Vec::new();
+            for name in [
+                "admin", "debug", "engine", "eth", "net", "rpc", "txpool", "web3",
+            ] {
+                out.push((name, text("1.0")));
+            }
+            Ok(object(out))
+        }
         "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
         "net_listening" => Ok(Json::Bool(node.enode.is_some())),
         "admin_nodeInfo" => Ok(object(vec![
@@ -961,6 +1105,16 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 None => Ok(Json::Null),
             }
         }
+        "eth_getRawTransactionByBlockNumberAndIndex"
+        | "eth_getRawTransactionByBlockHashAndIndex" => {
+            let index = to_number(parameter(parameters, 1, "the index")?)?;
+            let found = match named(node, method, parameters)? {
+                Some(hash) => read_block(node, &hash)?,
+                None => None,
+            };
+            let raw = found.and_then(|(body, _)| body.transactions.get(index as usize).cloned());
+            Ok(raw.map_or(Json::Null, |raw| data(&raw)))
+        }
         "eth_getTransactionByHash" => {
             let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
             if let Some((block, index)) = node.find_transaction(&hash) {
@@ -1004,6 +1158,25 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_estimateGas" => estimate(node, parameters),
         "eth_createAccessList" => create_access_list(node, parameters),
         "eth_simulateV1" => simulate(node, parameters),
+        "eth_fillTransaction" => fill(node, parameters),
+        "eth_getBlockAccessList" => {
+            // The pending block's isn't known yet.
+            let name = parameter(parameters, 0, "the block")?;
+            let hash = match find_block(node, Some(name))? {
+                Some(hash) if name.text() != Some("pending") => hash,
+                _ => return Ok(Json::Null),
+            };
+            let list = access_list_of(node, &hash)?.ok_or(no_access_list())?;
+            show::block_access_list(&list)
+                .map_err(|_| broken(String::from("a block on disk is damaged")))
+        }
+        "debug_getRawBlockAccessList" => {
+            let name = parameter(parameters, 0, "the block")?;
+            let hash = find_block(node, Some(name))?.ok_or(no_access_list())?;
+            let list = access_list_of(node, &hash)?.ok_or(no_access_list())?;
+            Ok(data(&list))
+        }
+        "debug_getBadBlocks" => bad_blocks(node),
         "eth_gasPrice" => gas_price(node),
         "eth_baseFee" => {
             let next = next_base_fee(node.head_header());
@@ -1015,6 +1188,7 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_config" => show_config(node),
         "eth_capabilities" => capabilities(node),
         "txpool_status" => pool_status(node),
+        "txpool_inspect" => inspect_pool(node),
         "txpool_content" => pool_content(node, None),
         "txpool_contentFrom" => {
             let sender = to_address(parameter(parameters, 0, "the address")?)?;
