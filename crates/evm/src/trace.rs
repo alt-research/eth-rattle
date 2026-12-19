@@ -814,7 +814,7 @@ fn only_adds(op: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::Purpose;
+    use crate::frame::{Input, Purpose};
     use crate::{Block, State, Transaction};
 
     const OWN: Address = [1; 20];
@@ -846,7 +846,7 @@ mod tests {
             gas: Meter::new(1_000_000, 0),
             stack: vec![u256::ZERO; size],
             memory: Vec::new(),
-            input: Vec::new(),
+            input: Input::default(),
             returned: Vec::new(),
             address: OWN,
             caller: OWN,

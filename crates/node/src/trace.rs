@@ -2,6 +2,7 @@
 // same form as those of go-ethereum's tracers.
 
 use std::collections::BTreeMap;
+use std::mem::take;
 
 use evm::{
     Address, Fork, Hash, REVERTED, Step, Trace, TraceOptions, TracedAccount, TracedAccounts,
@@ -186,7 +187,7 @@ fn number(value: u64) -> Json {
     Json::Number(format!("{value}"))
 }
 
-fn show(view: &View, options: &TraceOptions, fork: Fork, trace: Trace) -> Answer {
+fn show(view: &View, options: &TraceOptions, fork: Fork, mut trace: Trace) -> Answer {
     if trace.is_full {
         return Err(fail(
             -32000,
@@ -196,22 +197,22 @@ fn show(view: &View, options: &TraceOptions, fork: Fork, trace: Trace) -> Answer
     match view {
         View::Steps => Ok(steps(options, fork, trace)),
         View::Calls => Ok(calls(fork, trace)),
-        View::Accounts(view) => Ok(accounts(view, trace.accounts)),
+        View::Accounts(view) => Ok(accounts(view, take(&mut trace.accounts))),
     }
 }
 
 /// What the default tracer shows.
-fn steps(options: &TraceOptions, fork: Fork, trace: Trace) -> Json {
+fn steps(options: &TraceOptions, fork: Fork, mut trace: Trace) -> Json {
     let gas = trace.gas;
     let mut output = Vec::new();
     let mut is_failed = false;
-    if let Some(call) = trace.calls.into_iter().next() {
+    if let Some(call) = take(&mut trace.calls).into_iter().next() {
         output = call.output;
         is_failed = call.error.is_some();
     }
     // One tree for all steps would take much more memory than their text.
     let mut out = String::from("[");
-    for step in trace.steps {
+    for step in take(&mut trace.steps) {
         if out.len() > 1 {
             out.push(',');
         }

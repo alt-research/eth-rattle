@@ -27,6 +27,28 @@ pub enum Purpose {
     Create { adds_account: bool },
 }
 
+/// What a call gets. A call from a contract borrows the caller's whole memory until it
+/// ends, since nobody has paid for a copy.
+#[derive(Debug, Default)]
+pub struct Input {
+    pub memory: Vec<u8>,
+    pub region: Region,
+}
+
+impl Input {
+    pub fn new(bytes: Vec<u8>) -> Input {
+        let size = bytes.len();
+        Input {
+            memory: bytes,
+            region: Region { start: 0, size },
+        }
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.memory[self.region.start..self.region.start + self.region.size]
+    }
+}
+
 #[derive(Debug)]
 pub struct Frame {
     /// The place of the code that runs.
@@ -36,7 +58,7 @@ pub struct Frame {
     pub gas: Meter,
     pub stack: Vec<U256>,
     pub memory: Vec<u8>,
-    pub input: Vec<u8>,
+    pub input: Input,
     /// What the last call from here returned.
     pub returned: Vec<u8>,
     /// Whose storage and balance this is about.
@@ -50,7 +72,7 @@ pub struct Frame {
 }
 
 /// A range of memory that has been paid for.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Region {
     pub start: usize,
     pub size: usize,

@@ -8,7 +8,7 @@ use rlp::{put_bytes, put_list, put_u64};
 use u256::U256;
 
 use crate::env::{Block, Fork, Transaction};
-use crate::frame::{Frame, Purpose, cost_of_words};
+use crate::frame::{Frame, Input, Purpose, cost_of_words};
 use crate::frames::{FrameRun, is_protocol_verifier};
 use crate::gas::Meter;
 use crate::interpreter::Action;
@@ -55,7 +55,7 @@ pub struct Call {
     /// Whether the value moves, or is only what the code sees.
     pub transfers: bool,
     pub is_static: bool,
-    pub input: Vec<u8>,
+    pub input: Input,
     pub purpose: Purpose,
 }
 
@@ -145,7 +145,7 @@ impl<'a> Evm<'a> {
             // The access list has the code's account even if nothing runs.
             self.state.code_of(&code_address);
         }
-        let started = self.start_call(Call {
+        let mut call = Call {
             gas,
             code_address,
             is_delegated,
@@ -154,13 +154,14 @@ impl<'a> Evm<'a> {
             value,
             transfers: true,
             is_static,
-            input,
+            input: Input::new(input),
             purpose: Purpose::Call {
                 offset: 0,
                 size: 0,
                 adds_account: false,
             },
-        });
+        };
+        let started = self.start_call(&mut call);
         Ok(self.run_to_end(started))
     }
 
@@ -219,9 +220,13 @@ impl<'a> Evm<'a> {
         let mut waiting: Vec<Frame> = Vec::new();
         loop {
             let started = match self.run_frame(&mut current, waiting.len()) {
-                Action::Call(call) => {
+                Action::Call(mut call) => {
                     let purpose = call.purpose;
-                    (self.start_call(call), purpose, None)
+                    let started = self.start_call(&mut call);
+                    if let Started::Ended(_) = started {
+                        current.memory = call.input.memory;
+                    }
+                    (started, purpose, None)
                 }
                 Action::Create(create) => {
                     let address = create.address;
@@ -231,11 +236,15 @@ impl<'a> Evm<'a> {
                 ended => {
                     let purpose = current.purpose;
                     let address = current.address;
+                    let borrowed = std::mem::take(&mut current.input.memory);
                     let outcome = self.finish(current, ended);
                     match waiting.pop() {
                         None => return outcome,
                         Some(parent) => {
                             current = parent;
+                            if let Purpose::Call { .. } = purpose {
+                                current.memory = borrowed;
+                            }
                             self.resume(&mut current, outcome, purpose, &address);
                             continue;
                         }
@@ -258,7 +267,8 @@ impl<'a> Evm<'a> {
         transfer(self.state, self.fork, from, to, value)
     }
 
-    fn start_call(&mut self, call: Call) -> Started {
+    /// Starts a call. If it runs, it takes the input along.
+    fn start_call(&mut self, call: &mut Call) -> Started {
         let snapshot = self.state.snapshot();
         if self.fork < Fork::Paris {
             self.state.touch(&call.address);
@@ -272,7 +282,7 @@ impl<'a> Evm<'a> {
             });
         }
         if !call.is_delegated && self.is_builtin(&call.code_address) {
-            return Started::Ended(match self.run_builtin(&call) {
+            return Started::Ended(match self.run_builtin(call) {
                 Ok((gas_left, output)) => {
                     let mut gas = call.gas;
                     gas.left = gas_left;
@@ -310,7 +320,7 @@ impl<'a> Evm<'a> {
             gas: call.gas,
             stack: Vec::new(),
             memory: Vec::new(),
-            input: call.input,
+            input: std::mem::take(&mut call.input),
             returned: Vec::new(),
             address: call.address,
             caller: call.caller,
@@ -348,7 +358,7 @@ impl<'a> Evm<'a> {
             gas: create.gas,
             stack: Vec::new(),
             memory: Vec::new(),
-            input: Vec::new(),
+            input: Input::default(),
             returned: Vec::new(),
             address: create.address,
             caller: create.caller,
@@ -454,9 +464,9 @@ impl<'a> Evm<'a> {
         let gas = call.gas.left;
         let moved = self.state.precompile_at(self.fork, &call.code_address);
         let address = moved.ok_or(Halt)?;
-        let (left, output) = run_precompile(self.fork, &address, &call.input, gas)?;
+        let (left, output) = run_precompile(self.fork, &address, call.input.bytes(), gas)?;
         if self.fork >= Fork::Bogota && is_ecrecover(&address) && !output.is_empty() {
-            return self.check_recovered(&call.input, left, output);
+            return self.check_recovered(call.input.bytes(), left, output);
         }
         Ok((left, output))
     }
@@ -638,7 +648,10 @@ impl<'a> Evm<'a> {
             value: seen_value,
             transfers: op == CALL,
             is_static: frame.is_static || op == STATICCALL,
-            input: frame.read(input).to_vec(),
+            input: Input {
+                memory: std::mem::take(&mut frame.memory),
+                region: input,
+            },
             purpose: Purpose::Call {
                 offset: output.start,
                 size: output.size,

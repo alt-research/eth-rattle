@@ -208,7 +208,7 @@ impl<'a> Evm<'a> {
                 let offset = frame.pop()?;
                 let mut word = [0u8; 32];
                 let whole = Region { start: 0, size: 32 };
-                copy_padded(&mut word, whole, &frame.input, &offset);
+                copy_padded(&mut word, whole, frame.input.bytes(), &offset);
                 frame.push(U256::from_be_slice(&word))
             }
             0x37 | 0x39 | 0x3c | 0x3e => self.copy(frame, op),
@@ -219,7 +219,7 @@ impl<'a> Evm<'a> {
                     0x32 => U256::from_be_slice(&self.transaction.origin),
                     0x33 => U256::from_be_slice(&frame.caller),
                     0x34 => frame.value,
-                    0x36 => U256::from_u64(frame.input.len() as u64),
+                    0x36 => U256::from_u64(frame.input.region.size as u64),
                     0x38 => U256::from_u64(self.state.code(frame.code).bytes.len() as u64),
                     0x3a => self.transaction.gas_price,
                     _ => U256::from_u64(frame.returned.len() as u64),
@@ -254,7 +254,7 @@ impl<'a> Evm<'a> {
         cost += cost_of_words(&size, gas::COPY_WORD)?;
         let region = frame.region(&to, &size, cost)?;
         if op == 0x37 {
-            copy_padded(&mut frame.memory, region, &frame.input, &from);
+            copy_padded(&mut frame.memory, region, frame.input.bytes(), &from);
         } else if op == 0x3e {
             // Unlike the others, this can't read past the end.
             let end = from.checked_add(&size).ok_or(Halt)?;
