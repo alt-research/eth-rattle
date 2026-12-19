@@ -131,7 +131,7 @@ flowchart LR
 
 This is `stateless`, which checks one block at a time. `import` does the same for a
 chain of blocks, and keeps the whole state in memory. So does `client`, which gets its
-blocks from a consensus client.
+blocks from a consensus client and from other execution clients.
 
 ### What is in the core
 
@@ -144,12 +144,12 @@ blocks from a consensus client.
 | 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
 | 🟡 | Making blocks | Without blobs, and up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), but there are no filters, subscriptions or traces. |
-| ❌ | Networking and sync between execution clients | |
+| 🟡 | Networking and sync between execution clients | `client` connects to nodes whose names it is given, gets all blocks from them and runs each one. It finds no nodes by itself yet, and has no snap sync. |
 | ❌ | Forks before the merge | |
 
-So eth-rattle can't follow a chain by itself. A consensus client has to bring every block,
-and say which of them are in the chain. It hasn't run beside a real one yet: so far
-[a script](tools/feed_payloads.py) has taken that place.
+A consensus client has to say which blocks are in the chain, as for every execution client.
+eth-rattle hasn't run beside a real one yet: so far [a script](tools/feed_payloads.py) has
+taken that place.
 
 ## Usage
 
@@ -302,6 +302,7 @@ flowchart TD
     stateless["bin/stateless"] --> chain
     import["bin/import"] --> genesis["genesis"] --> chain
     client["bin/client"] --> node["node<br/>chain, storage, Engine API"] --> engine
+    client --> p2p["p2p<br/>RLPx, eth messages"] --> curves
     conformance["tests/conformance"] --> engine["engine<br/>payloads"] --> chain
     chain["chain<br/>blocks, transactions, receipts"] --> evm
     evm["evm<br/>interpreter, state, precompiled contracts"] --> curves["curves<br/>signatures, pairings, KZG"]
@@ -320,6 +321,7 @@ standard library.
 | [`crates/chain`](crates/chain) | Transactions, headers, fees, receipts, withdrawals, requests, and whole blocks |
 | [`crates/engine`](crates/engine) | What `engine_newPayload` checks, and the other parts of the Engine API's calls |
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
+| [`crates/p2p`](crates/p2p) | What execution clients say to each other: encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
 | [`crates/sphincs`](crates/sphincs) | leanSPHINCS signatures, which quantum computers aren't known to break |
@@ -336,11 +338,12 @@ standard library.
 invalid. It could stop with a panic, or run out of memory. The proofs rule out
 none of these, so the tests look for them.
 
-**The client.** Don't put its ports on a public address, and never use it for a validator with
+**The client.** Don't put its ports for the consensus client and for users on a public address, and never use it for a validator with
 real money. [SOUNDNESS.md](SOUNDNESS.md#what-the-client-takes-on-trust) says what it trusts.
 
 **Side channels.** Nothing here runs in constant time. That is fine for checking blocks,
-which are public, but never sign with this code.
+which are public. The only secrets are the key that names the node to others and the one for
+the consensus client. Never sign transactions with this code.
 
 **Reporting.** Please report security problems in private, as
 [SECURITY.md](SECURITY.md) says.

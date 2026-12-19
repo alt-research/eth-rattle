@@ -5,8 +5,9 @@ description: Run eth-rattle's client with the Engine API, by itself, on blocks o
 
 # Run the client
 
-`client` is an execution client without a network of its own. A consensus client, or
-`tools/feed_payloads.py` in its place, has to hand it every block.
+`client` is an execution client. A consensus client, or `tools/feed_payloads.py` in its
+place, says which block is the newest. The others come from there too, or from other
+execution clients.
 
 ## Before you start
 
@@ -29,11 +30,23 @@ It makes a secret in `data/jwt.hex`, unless `--jwt` names a file. Never print th
 `--engine` and `--rpc` change the addresses, which are 127.0.0.1:8551 and 127.0.0.1:8545.
 Don't put either on a public address.
 
+## Connect it to other nodes
+
+```sh
+target/release/client --genesis genesis.json --data data \
+    --listen 0.0.0.0:30303 --peers enode://KEY@ADDRESS:PORT,enode://...
+```
+
+It then gets the blocks from them that the consensus client wants and it doesn't have, back
+to the first one, and runs all of them. Networks publish the names of their first nodes, and
+`--peers` takes any number of them, with commas between. It doesn't look for more nodes by
+itself. `--listen` lets others connect to it, and `admin_nodeInfo` gives its own name.
+
 ## Give it blocks
 
 With a consensus client for the same network, give that the address `http://127.0.0.1:8551`
-and the same secret file, and have it sync from the first block. Blocks before a checkpoint
-would be missing here, and nothing could fetch them.
+and the same secret file. If it syncs from a checkpoint, the client needs `--peers` for the
+blocks before that.
 
 Without one, from the beacon API of a node that has all blocks since Amsterdam:
 
@@ -52,13 +65,15 @@ run.
 | `block N HASH is valid` | It follows from its parent by the rules. |
 | `is invalid: REASON` | It breaks a rule, or eth-rattle has a bug, or the network has other rules. |
 | `waits for those before it` | Its parent isn't here. The consensus client has to send it. |
+| `peer NAME … is at block N` | It is connected to another node. |
+| `gets N blocks up to M from other nodes` | It catches up. |
 | `saved the state` | A restart goes on from here. It runs all later blocks again. |
 
 ## What users can ask
 
 | About | Methods |
 |---|---|
-| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `web3_clientVersion`, `web3_sha3` |
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `web3_clientVersion`, `web3_sha3` |
 | Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts` |
 | Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, `debug_getRawTransaction`, `eth_sendRawTransaction` |
 | Logs | `eth_getLogs`, over up to 20,000 blocks and with up to 10,000 logs |
