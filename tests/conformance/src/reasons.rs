@@ -83,6 +83,7 @@ fn of_transaction(error: &TransactionError) -> &'static [&'static str] {
             "Transaction without funds",
         ],
         TransactionError::SenderIsContract => &["TransactionException.SENDER_NOT_EOA"],
+        TransactionError::Frames(_) | TransactionError::Frame(_) => &[],
     }
 }
 
@@ -127,6 +128,11 @@ fn of_block(error: &Error) -> &'static [&'static str] {
         Error::LogsBloom => &["BlockException.INVALID_LOG_BLOOM"],
         Error::WithdrawalsRoot => &["BlockException.INVALID_WITHDRAWALS_ROOT"],
         Error::RequestsHash => &["BlockException.INVALID_REQUESTS"],
+        Error::AccessListHash => &[
+            "BlockException.INVALID_BLOCK_ACCESS_LIST",
+            "BlockException.INVALID_BAL_HASH",
+        ],
+        Error::AccessListSize => &["BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"],
         Error::StateRoot => &["BlockException.INVALID_STATE_ROOT"],
         Error::Unknown(_) => &[],
     }

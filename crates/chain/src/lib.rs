@@ -4,6 +4,7 @@ mod block;
 mod config;
 mod error;
 mod execute;
+mod frames;
 mod header;
 mod receipt;
 mod requests;

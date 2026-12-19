@@ -60,6 +60,14 @@ impl Rules {
         blob_max: 21,
         blob_fraction: 11_684_671,
     };
+    pub const AMSTERDAM: Rules = Rules {
+        fork: Fork::Amsterdam,
+        ..Rules::BPO2
+    };
+    pub const BOGOTA: Rules = Rules {
+        fork: Fork::Bogota,
+        ..Rules::BPO2
+    };
 
     /// The price of one unit of blob gas.
     pub fn blob_base_fee(&self, excess_blob_gas: u64) -> U256 {

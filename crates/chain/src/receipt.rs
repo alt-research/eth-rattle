@@ -1,6 +1,6 @@
 // Receipts, and the bloom filters over their logs.
 
-use evm::{Hash, Log};
+use evm::{Address, FrameReceipt, Hash, Log};
 use hashes::keccak256;
 use rlp::{put_bytes, put_list, put_u64};
 
@@ -13,6 +13,8 @@ pub struct Receipt {
     /// The gas used by the block up to the end of the transaction.
     pub cumulative_gas: u64,
     pub logs: Vec<Log>,
+    /// Who has paid, and what each frame has done, for type 6.
+    pub frames: Option<(Address, Vec<FrameReceipt>)>,
 }
 
 fn add_to_bloom(bloom: &mut [u8], item: &[u8]) {
@@ -60,6 +62,9 @@ pub fn logs_hash(logs: &[Log]) -> Hash {
 
 impl Receipt {
     pub fn encode(&self) -> Vec<u8> {
+        if let Some((payer, frames)) = &self.frames {
+            return self.encode_frames(payer, frames);
+        }
         let mut bloom = vec![0u8; 256];
         logs_bloom(&mut bloom, &self.logs);
         let mut fields = Vec::new();
@@ -71,6 +76,27 @@ impl Receipt {
         if self.kind != 0 {
             out.push(self.kind);
         }
+        put_list(&mut out, &fields);
+        out
+    }
+
+    fn encode_frames(&self, payer: &Address, frames: &[FrameReceipt]) -> Vec<u8> {
+        let mut items = Vec::new();
+        for frame in frames {
+            let mut gas = Vec::new();
+            put_u64(&mut gas, frame.gas);
+            put_u64(&mut gas, frame.state_gas);
+            let mut fields = Vec::new();
+            put_u64(&mut fields, frame.status as u64);
+            put_list(&mut fields, &gas);
+            put_logs(&mut fields, &frame.logs);
+            put_list(&mut items, &fields);
+        }
+        let mut fields = Vec::new();
+        put_u64(&mut fields, self.cumulative_gas);
+        put_bytes(&mut fields, payer);
+        put_list(&mut fields, &items);
+        let mut out = vec![self.kind];
         put_list(&mut out, &fields);
         out
     }

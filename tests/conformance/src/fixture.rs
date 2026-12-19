@@ -80,6 +80,8 @@ pub fn rules(name: &str) -> Option<Rules> {
         "Osaka" => Rules::OSAKA,
         "BPO1" => Rules::BPO1,
         "BPO2" => Rules::BPO2,
+        "Amsterdam" => Rules::AMSTERDAM,
+        "Bogota" => Rules::BOGOTA,
         _ => return None,
     })
 }

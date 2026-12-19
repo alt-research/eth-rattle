@@ -144,7 +144,7 @@ fn check_blobs(transactions: &[Vec<u8>], expected: &[Json]) -> Result<(), Payloa
     }
     let mut found = Vec::new();
     for bytes in transactions {
-        if bytes.is_empty() || bytes[0] != 3 {
+        if bytes.is_empty() || (bytes[0] != 3 && bytes[0] != 6) {
             continue;
         }
         match Transaction::decode(bytes) {
@@ -165,10 +165,11 @@ fn is_for(version: u64, fork: Fork) -> bool {
         Fork::Shanghai => version == 2,
         Fork::Cancun => version == 3,
         Fork::Prague | Fork::Osaka => version == 4,
+        Fork::Amsterdam | Fork::Bogota => version == 5,
     }
 }
 
-/// Reads the parameters of a version of `engine_newPayload`, from 1 to 4, and
+/// Reads the parameters of a version of `engine_newPayload`, from 1 to 5, and
 /// checks what can be checked without the parent.
 pub fn read_payload(
     config: &Config,
@@ -178,7 +179,7 @@ pub fn read_payload(
     let count = match version {
         1 | 2 => 1,
         3 => 3,
-        4 => 4,
+        4 | 5 => 4,
         _ => return Err(PayloadError::UnsupportedFork),
     };
     if parameters.len() != count {
@@ -192,6 +193,11 @@ pub fn read_payload(
     }
     if has_blobs != (version >= 3) || member(payload, "excessBlobGas").is_some() != has_blobs {
         return Err(PayloadError::Parameters("blobGasUsed or excessBlobGas"));
+    }
+    if member(payload, "slotNumber").is_some() != (version >= 5)
+        || member(payload, "blockAccessList").is_some() != (version >= 5)
+    {
+        return Err(PayloadError::Parameters("slotNumber or blockAccessList"));
     }
 
     let transactions = list_of_bytes(member(payload, "transactions"), "transactions")?;
@@ -218,6 +224,8 @@ pub fn read_payload(
         excess_blob_gas: 0,
         parent_beacon_root: [0; 32],
         requests_hash: [0; 32],
+        access_list_hash: [0; 32],
+        slot_number: 0,
     };
     header
         .coinbase
@@ -236,6 +244,10 @@ pub fn read_payload(
         let requests = list_of_bytes(Some(&parameters[3]), "executionRequests")?;
         check_requests(&requests)?;
         header.requests_hash = requests_hash(&requests);
+    }
+    if version >= 5 {
+        header.access_list_hash = keccak256(&bytes(payload, "blockAccessList")?);
+        header.slot_number = small(payload, "slotNumber")?;
     }
 
     let fork = match config.rules_at(header.timestamp) {

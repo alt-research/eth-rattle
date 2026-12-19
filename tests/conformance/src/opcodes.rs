@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use evm::{Block, Evm, Fork, State, Transaction};
+use evm::{Block, Evm, Fork, Meter, State, Transaction};
 use json::Json;
 
 use crate::report::{Report, to_hex};
@@ -70,6 +70,7 @@ fn run_one(op: u8, test: &Json) -> Result<(), String> {
         base_fee: u256::ZERO,
         prev_randao: [0; 32],
         blob_base_fee: u256::ONE,
+        slot_number: 0,
         hashes: Vec::new(),
     };
     let transaction = Transaction {
@@ -82,8 +83,17 @@ fn run_one(op: u8, test: &Json) -> Result<(), String> {
         block: &block,
         transaction: &transaction,
         fork: Fork::Osaka,
+        frames: None,
     }
-    .call([0x22; 20], address, u256::ZERO, Vec::new(), 100_000);
+    .call(
+        [0x22; 20],
+        address,
+        u256::ZERO,
+        Vec::new(),
+        Meter::new(100_000, 0),
+        false,
+    )
+    .map_err(|_| "it didn't start")?;
     let expected = word(test, "Expected");
     if !outcome.success || outcome.output != expected {
         return Err(format!(

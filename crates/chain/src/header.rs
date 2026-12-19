@@ -42,6 +42,10 @@ pub struct Header {
     pub excess_blob_gas: u64,
     pub parent_beacon_root: Hash,
     pub requests_hash: Hash,
+    /// The hash of the list of what the block reads and changes, from EIP-7928.
+    pub access_list_hash: Hash,
+    /// The number of the consensus layer's slot, from EIP-7843.
+    pub slot_number: u64,
 }
 
 fn sized(reader: &mut Reader, size: usize) -> Result<Vec<u8>, RlpError> {
@@ -79,6 +83,8 @@ impl Header {
             excess_blob_gas: 0,
             parent_beacon_root: [0; 32],
             requests_hash: [0; 32],
+            access_list_hash: [0; 32],
+            slot_number: 0,
         };
         let rules = match config.rules_at(header.timestamp) {
             Some(rules) => rules,
@@ -94,6 +100,10 @@ impl Header {
         }
         if rules.fork >= Fork::Prague {
             header.requests_hash = reader.hash()?;
+        }
+        if rules.fork >= Fork::Amsterdam {
+            header.access_list_hash = reader.hash()?;
+            header.slot_number = reader.u64()?;
         }
         reader.finish()?;
         Ok((header, rules))
@@ -128,6 +138,10 @@ impl Header {
         }
         if fork >= Fork::Prague {
             put_bytes(&mut fields, &self.requests_hash);
+        }
+        if fork >= Fork::Amsterdam {
+            put_bytes(&mut fields, &self.access_list_hash);
+            put_u64(&mut fields, self.slot_number);
         }
         let mut out = Vec::new();
         put_list(&mut out, &fields);

@@ -51,6 +51,7 @@ dependencies = [
  "curves",
  "hashes",
  "rlp",
+ "sphincs",
  "trie",
  "u256",
 ]
@@ -91,6 +92,13 @@ name = "rlp"
 version = "0.1.0"
 dependencies = [
  "u256",
+]
+
+[[package]]
+name = "sphincs"
+version = "0.1.0"
+dependencies = [
+ "hashes",
 ]
 
 [[package]]

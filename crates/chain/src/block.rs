@@ -1,9 +1,11 @@
 // Running a whole block and checking it against its header.
 
-use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, State};
+use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, Meter, NEW_SLOT_STATE, State};
 use rlp::Reader;
 use trie::{Nodes, ordered_root};
 use u256::U256;
+
+use hashes::keccak256;
 
 use crate::config::{Config, Rules};
 use crate::error::{Error, TransactionError};
@@ -19,7 +21,12 @@ const MAX_BLOCK_SIZE: usize = 8 << 20;
 const KNOWN_HASHES: usize = 256;
 const GWEI: u64 = 1_000_000_000;
 
+/// How much of the block's gas limit each item of its access list takes.
+const ACCESS_LIST_ITEM_GAS: u64 = 2000;
+
 const SYSTEM_GAS: u64 = 30_000_000;
+/// For as many new slots as a block can have requests of one kind.
+const SYSTEM_STATE_GAS: u64 = 16 * NEW_SLOT_STATE;
 const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
     0xff, 0xff, 0xff, 0xfe,
@@ -43,6 +50,25 @@ const WITHDRAWAL_REQUESTS: Address = [
 const CONSOLIDATION_REQUESTS: Address = [
     0x00, 0x00, 0xbb, 0xdd, 0xc7, 0xce, 0x48, 0x86, 0x42, 0xfb, 0x57, 0x9f, 0x8b, 0x00, 0xf3, 0xa5,
     0x90, 0x00, 0x72, 0x51,
+];
+/// EIP-8282.
+const BUILDER_DEPOSITS: Address = [
+    0x00, 0x00, 0xbf, 0xf4, 0x69, 0x84, 0xe3, 0x72, 0x56, 0x91, 0xfa, 0x54, 0x0a, 0x8c, 0x75, 0x89,
+    0x30, 0x0d, 0x82, 0x82,
+];
+const BUILDER_EXITS: Address = [
+    0x00, 0x00, 0x64, 0xd6, 0x78, 0x50, 0x5a, 0xd4, 0x8f, 0x8c, 0xcb, 0x09, 0x3b, 0xc6, 0x56, 0x13,
+    0x80, 0x0e, 0x82, 0x82,
+];
+/// EIP-8483, by which validators and builders get keys that quantum computers
+/// can't break.
+const VALIDATOR_KEYS: Address = [
+    0x00, 0x00, 0xa0, 0x87, 0xe1, 0x82, 0x01, 0xad, 0xfa, 0xb5, 0xf0, 0x3b, 0x33, 0xcb, 0x57, 0x1f,
+    0x7e, 0x15, 0x83, 0x44,
+];
+const BUILDER_KEYS: Address = [
+    0x00, 0x00, 0x1d, 0x22, 0x5e, 0x8c, 0x11, 0x48, 0xb8, 0xf9, 0xc4, 0x12, 0xa5, 0x14, 0x72, 0x7f,
+    0x98, 0x08, 0xee, 0x20,
 ];
 
 /// A block that has been run, or the first one, with the state after it.
@@ -154,6 +180,7 @@ fn system_call(
     input: &[u8],
 ) -> Option<Vec<u8>> {
     if state.code_of(contract) == EMPTY_CODE {
+        state.finish_transaction(rules.fork);
         return None;
     }
     let environment = evm::Transaction {
@@ -161,24 +188,30 @@ fn system_call(
         gas_price: block.base_fee,
         blob_hashes: Vec::new(),
     };
+    let gas = if rules.fork < Fork::Amsterdam {
+        Meter::new(SYSTEM_GAS, 0)
+    } else {
+        Meter::new(SYSTEM_GAS, SYSTEM_STATE_GAS)
+    };
     let outcome = Evm {
         state,
         block,
         transaction: &environment,
         fork: rules.fork,
+        frames: None,
     }
     .call(
         SYSTEM_ADDRESS,
         *contract,
         u256::ZERO,
         input.to_vec(),
-        SYSTEM_GAS,
+        gas,
+        false,
     );
-    state.finish_transaction();
-    if outcome.success {
-        Some(outcome.output)
-    } else {
-        None
+    state.finish_transaction(rules.fork);
+    match outcome {
+        Ok(outcome) if outcome.success => Some(outcome.output),
+        _ => None,
     }
 }
 
@@ -212,7 +245,17 @@ fn collect_requests(
     deposits: Vec<u8>,
 ) -> Result<Hash, Error> {
     let mut requests = vec![deposits];
-    for (kind, contract) in [(1, WITHDRAWAL_REQUESTS), (2, CONSOLIDATION_REQUESTS)] {
+    for (kind, first, contract) in [
+        (1, Fork::Prague, WITHDRAWAL_REQUESTS),
+        (2, Fork::Prague, CONSOLIDATION_REQUESTS),
+        (3, Fork::Amsterdam, BUILDER_DEPOSITS),
+        (4, Fork::Amsterdam, BUILDER_EXITS),
+        (5, Fork::Bogota, VALIDATOR_KEYS),
+        (6, Fork::Bogota, BUILDER_KEYS),
+    ] {
+        if rules.fork < first {
+            continue;
+        }
         let output =
             system_call(state, block, rules, &contract, &[]).ok_or(Error::SystemContract)?;
         let mut request = vec![kind];
@@ -225,29 +268,41 @@ fn collect_requests(
 /// Runs an encoded block on top of `parent`, and checks everything that its
 /// header says about it.
 pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Head, Error> {
-    let mut state = parent.state.clone();
-    let result = run_block(config, parent, &mut state, bytes);
-    // If the state isn't known well enough, the block is neither valid nor not.
-    if let Some(problem) = state.problem() {
-        return Err(Error::Unknown(problem));
+    let mut next = parent.clone();
+    next.advance(config, bytes)?;
+    Ok(next)
+}
+
+impl Head {
+    /// The same without a copy of the parent, which this takes the place of. If
+    /// the block isn't valid, nothing changes.
+    pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<(), Error> {
+        let result = run_block(config, &self.header, &self.hashes, &mut self.state, bytes);
+        // If the state isn't known well enough, the block is neither valid nor
+        // not.
+        let problem = self.state.problem();
+        let header = match (problem, result) {
+            (None, Ok(header)) => header,
+            (problem, result) => {
+                self.state.go_to(self.header.state_root);
+                return match (problem, result) {
+                    (Some(problem), _) => Err(Error::Unknown(problem)),
+                    (None, Err(error)) => Err(error),
+                    (None, Ok(_)) => Err(Error::StateRoot),
+                };
+            }
+        };
+        self.hashes.insert(0, (header.number, header.hash));
+        self.hashes.truncate(KNOWN_HASHES);
+        self.header = header;
+        Ok(())
     }
-    let header = result?;
-    let mut hashes = vec![(header.number, header.hash)];
-    for known in &parent.hashes {
-        if hashes.len() < KNOWN_HASHES {
-            hashes.push(*known);
-        }
-    }
-    Ok(Head {
-        header,
-        hashes,
-        state,
-    })
 }
 
 fn run_block(
     config: &Config,
-    parent: &Head,
+    parent: &Header,
+    hashes: &[(u64, Hash)],
     state: &mut State,
     bytes: &[u8],
 ) -> Result<Header, Error> {
@@ -256,7 +311,7 @@ fn run_block(
     if rules.fork >= Fork::Osaka && bytes.len() > MAX_BLOCK_SIZE {
         return Err(Error::BlockTooLarge);
     }
-    header.validate(&parent.header, &rules)?;
+    header.validate(parent, &rules)?;
     if parts.has_ommers {
         return Err(Error::ProofOfWork);
     }
@@ -273,8 +328,12 @@ fn run_block(
         base_fee: header.base_fee,
         prev_randao: header.prev_randao,
         blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
-        hashes: parent.hashes.clone(),
+        slot_number: header.slot_number,
+        hashes: hashes.to_vec(),
     };
+    if rules.fork >= Fork::Amsterdam {
+        state.start_accesses();
+    }
     // These two may be missing or fail.
     if rules.fork >= Fork::Cancun {
         let root = header.parent_beacon_root;
@@ -284,6 +343,7 @@ fn run_block(
         let hash = header.parent_hash;
         system_call(state, &block, &rules, &HISTORY, &hash);
     }
+    state.end_part();
 
     let mut used = Usage::default();
     let mut receipts = Vec::new();
@@ -299,12 +359,13 @@ fn run_block(
             add_deposits(&mut deposits, &config.deposit_contract, &receipt.logs)?;
         }
         receipts.push(receipt.encode());
+        state.end_part();
     }
     if let Some(withdrawals) = &parts.withdrawals {
         for raw in withdrawals {
             withdraw(state, raw)?;
         }
-        state.finish_transaction();
+        state.finish_transaction(rules.fork);
         if ordered_root(to_vectors(withdrawals)) != header.withdrawals_root {
             return Err(Error::WithdrawalsRoot);
         }
@@ -314,8 +375,18 @@ fn run_block(
     {
         return Err(Error::RequestsHash);
     }
+    if rules.fork >= Fork::Amsterdam {
+        state.end_part();
+        let accesses = state.take_accesses();
+        if accesses.count() > header.gas_limit / ACCESS_LIST_ITEM_GAS {
+            return Err(Error::AccessListSize);
+        }
+        if keccak256(&accesses.encode()) != header.access_list_hash {
+            return Err(Error::AccessListHash);
+        }
+    }
 
-    if used.gas != header.gas_used {
+    if used.in_header() != header.gas_used {
         return Err(Error::GasUsed);
     }
     if used.blob_gas != header.blob_gas_used {

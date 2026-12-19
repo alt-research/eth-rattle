@@ -9,10 +9,12 @@ use u256::U256;
 
 use crate::env::{Block, Fork, Transaction};
 use crate::frame::{Frame, Purpose, cost_of_words};
+use crate::frames::{FrameRun, is_protocol_verifier};
+use crate::gas::Meter;
 use crate::interpreter::Action;
 use crate::precompiles::{is_precompile, run_precompile};
-use crate::state::{EMPTY_CODE, State};
-use crate::{Address, Halt, Hash, MAX_CODE_SIZE, MAX_INIT_CODE_SIZE, gas};
+use crate::state::{EMPTY_CODE, Log, State};
+use crate::{Address, Halt, Hash, gas, max_code_size, max_init_code_size};
 
 /// How many calls may wait for another one.
 const DEPTH_LIMIT: usize = 1024;
@@ -23,10 +25,21 @@ const CALLCODE: u8 = 0xf2;
 const DELEGATECALL: u8 = 0xf4;
 const STATICCALL: u8 = 0xfa;
 
+/// Where the logs of EIP-7708 come from, which tell of ether that moves.
+const SYSTEM_ADDRESS: Address = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xfe,
+];
+/// The hash of `Transfer(address,address,uint256)`.
+const TRANSFER: Hash = [
+    0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
+    0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
+];
+
 /// A call that is about to start.
 #[derive(Debug)]
 pub struct Call {
-    pub gas: u64,
+    pub gas: Meter,
     /// Whose code to run, after following a delegation.
     pub code_address: Address,
     /// Whether that came from a delegation, which can't lead to a precompiled
@@ -45,18 +58,20 @@ pub struct Call {
 /// A contract that is about to be created.
 #[derive(Debug)]
 pub struct Create {
-    pub gas: u64,
+    pub gas: Meter,
     pub address: Address,
     pub caller: Address,
     pub value: U256,
     pub code: Vec<u8>,
+    pub purpose: Purpose,
 }
 
 /// How a call ended.
 #[derive(Debug)]
 pub struct Outcome {
     pub success: bool,
-    pub gas_left: u64,
+    /// What is left of the gas.
+    pub gas: Meter,
     pub output: Vec<u8>,
 }
 
@@ -70,24 +85,59 @@ pub struct Evm<'a> {
     pub block: &'a Block,
     pub transaction: &'a Transaction,
     pub fork: Fork,
+    /// The transaction's frames, if it is one of EIP-8141.
+    pub frames: Option<FrameRun<'a>>,
 }
 
 impl<'a> Evm<'a> {
-    /// Runs a whole transaction's call, or a system call.
+    fn is_amsterdam(&self) -> bool {
+        self.fork >= Fork::Amsterdam
+    }
+
+    /// Pays for what adds to the state. Each frame of a frame transaction has
+    /// gas of its own for that.
+    pub fn charge_state(&mut self, gas: &mut Meter, amount: u64) -> Result<(), Halt> {
+        if self.frames.is_some() {
+            return self.state.charge_pool(amount);
+        }
+        gas.charge_state(amount)
+    }
+
+    fn refund_state(&mut self, gas: &mut Meter, amount: u64) {
+        if self.frames.is_some() {
+            self.state.set_pool(self.state.pool() + amount);
+        } else {
+            gas.refund_state(amount);
+        }
+    }
+
+    /// Runs a whole transaction's call, or a system call. It can halt before it
+    /// starts, which nothing undoes here.
     pub fn call(
         &mut self,
         caller: Address,
         to: Address,
         value: U256,
         input: Vec<u8>,
-        gas: u64,
-    ) -> Outcome {
+        mut gas: Meter,
+        is_static: bool,
+    ) -> Result<Outcome, Halt> {
+        if self.is_amsterdam() && !value.is_zero() && !self.state.is_alive(&to) {
+            self.charge_state(&mut gas, gas::NEW_ACCOUNT_STATE)?;
+        }
         let mut code_address = to;
         let mut is_delegated = false;
         if let Some(target) = self.delegate_of(&to) {
             code_address = target;
             is_delegated = true;
-            self.state.warm_address(&target);
+            let cost = self.access_cost(&target);
+            if self.is_amsterdam() {
+                gas.charge(cost)?;
+            }
+        }
+        if self.is_amsterdam() {
+            // The access list has the code's account even if nothing runs.
+            self.state.code_of(&code_address);
         }
         let started = self.start_call(Call {
             gas,
@@ -97,28 +147,32 @@ impl<'a> Evm<'a> {
             caller,
             value,
             transfers: true,
-            is_static: false,
+            is_static,
             input,
-            purpose: Purpose::Call { offset: 0, size: 0 },
+            purpose: Purpose::Call {
+                offset: 0,
+                size: 0,
+                adds_account: false,
+            },
         });
-        self.run(started)
+        Ok(self.run_to_end(started))
     }
 
-    /// Runs a whole transaction's creation of a contract at `address`.
+    /// Runs a whole transaction's creation of a contract at `address`. Like a
+    /// call it can halt before it starts.
     pub fn create(
         &mut self,
         caller: Address,
         address: Address,
         value: U256,
         code: Vec<u8>,
-        gas: u64,
-    ) -> Outcome {
-        if !self.state.is_vacant(&address) {
-            return Outcome {
-                success: false,
-                gas_left: 0,
-                output: Vec::new(),
-            };
+        mut gas: Meter,
+    ) -> Result<Outcome, Halt> {
+        if !self.state.is_free(self.fork, &address) {
+            return Err(Halt);
+        }
+        if self.is_amsterdam() && !self.state.is_alive(&address) {
+            self.charge_state(&mut gas, gas::NEW_ACCOUNT_STATE)?;
         }
         let started = self.start_create(Create {
             gas,
@@ -126,8 +180,19 @@ impl<'a> Evm<'a> {
             caller,
             value,
             code,
+            purpose: Purpose::Create {
+                adds_account: false,
+            },
         });
-        self.run(started)
+        Ok(self.run_to_end(started))
+    }
+
+    fn run_to_end(&mut self, started: Started) -> Outcome {
+        let outcome = self.run(started);
+        if outcome.success {
+            self.state.commit_delegations();
+        }
+        outcome
     }
 
     fn run(&mut self, started: Started) -> Outcome {
@@ -144,7 +209,8 @@ impl<'a> Evm<'a> {
                 }
                 Action::Create(create) => {
                     let address = create.address;
-                    (self.start_create(create), Purpose::Create, Some(address))
+                    let purpose = create.purpose;
+                    (self.start_create(create), purpose, Some(address))
                 }
                 ended => {
                     let purpose = current.purpose;
@@ -154,7 +220,7 @@ impl<'a> Evm<'a> {
                         None => return outcome,
                         Some(parent) => {
                             current = parent;
-                            resume(&mut current, outcome, purpose, &address);
+                            self.resume(&mut current, outcome, purpose, &address);
                             continue;
                         }
                     }
@@ -166,38 +232,52 @@ impl<'a> Evm<'a> {
                     current = child;
                 }
                 (Started::Ended(outcome), purpose, address) => {
-                    resume(&mut current, outcome, purpose, &address.unwrap_or([0; 20]));
+                    self.resume(&mut current, outcome, purpose, &address.unwrap_or([0; 20]));
                 }
             }
         }
     }
 
+    /// Moves ether, and since Amsterdam logs that.
+    fn transfer(&mut self, from: &Address, to: &Address, value: &U256) -> bool {
+        if !self.state.transfer(from, to, value) {
+            return false;
+        }
+        if self.is_amsterdam() && !value.is_zero() && from != to {
+            self.state.add_log(Log {
+                address: SYSTEM_ADDRESS,
+                topics: vec![TRANSFER, to_word(from), to_word(to)],
+                data: value.to_be_bytes().to_vec(),
+            });
+        }
+        true
+    }
+
     fn start_call(&mut self, call: Call) -> Started {
         let snapshot = self.state.snapshot();
-        if call.transfers
-            && !self
-                .state
-                .transfer(&call.caller, &call.address, &call.value)
-        {
+        if call.transfers && !self.transfer(&call.caller, &call.address, &call.value) {
             return Started::Ended(Outcome {
                 success: false,
-                gas_left: call.gas,
+                gas: call.gas,
                 output: Vec::new(),
             });
         }
-        if !call.is_delegated && is_precompile(self.fork, &call.code_address) {
-            let result = run_precompile(self.fork, &call.code_address, &call.input, call.gas);
-            return Started::Ended(match result {
-                Ok((gas_left, output)) => Outcome {
-                    success: true,
-                    gas_left,
-                    output,
-                },
+        if !call.is_delegated && self.is_builtin(&call.code_address) {
+            return Started::Ended(match self.run_builtin(&call) {
+                Ok((gas_left, output)) => {
+                    let mut gas = call.gas;
+                    gas.left = gas_left;
+                    Outcome {
+                        success: true,
+                        gas,
+                        output,
+                    }
+                }
                 Err(Halt) => {
                     self.state.revert(&snapshot);
                     Outcome {
                         success: false,
-                        gas_left: 0,
+                        gas: call.gas.after_failure(false),
                         output: Vec::new(),
                     }
                 }
@@ -207,7 +287,7 @@ impl<'a> Evm<'a> {
         if code == EMPTY_CODE {
             return Started::Ended(Outcome {
                 success: true,
-                gas_left: call.gas,
+                gas: call.gas,
                 output: Vec::new(),
             });
         }
@@ -230,16 +310,16 @@ impl<'a> Evm<'a> {
 
     fn start_create(&mut self, create: Create) -> Started {
         let snapshot = self.state.snapshot();
+        if self.is_amsterdam() {
+            self.state.clear_storage(&create.address);
+        }
         self.state.mark_created(&create.address);
         self.state.set_nonce(&create.address, 1);
-        if !self
-            .state
-            .transfer(&create.caller, &create.address, &create.value)
-        {
+        if !self.transfer(&create.caller, &create.address, &create.value) {
             self.state.revert(&snapshot);
             return Started::Ended(Outcome {
                 success: false,
-                gas_left: create.gas,
+                gas: create.gas,
                 output: Vec::new(),
             });
         }
@@ -256,50 +336,46 @@ impl<'a> Evm<'a> {
             caller: create.caller,
             value: create.value,
             is_static: false,
-            purpose: Purpose::Create,
+            purpose: create.purpose,
             snapshot,
         })
     }
 
     /// Ends a frame, and undoes what it did if it failed.
     fn finish(&mut self, mut frame: Frame, how: Action) -> Outcome {
-        let failure = match how {
-            Action::Return(output) => match frame.purpose {
+        let mut is_revert = false;
+        let mut output = Vec::new();
+        match how {
+            Action::Return(returned) => match frame.purpose {
                 Purpose::Call { .. } => {
                     return Outcome {
                         success: true,
-                        gas_left: frame.gas,
-                        output,
+                        gas: frame.gas,
+                        output: returned,
                     };
                 }
-                Purpose::Create => {
-                    if self.deposit(&mut frame, output).is_ok() {
+                Purpose::Create { .. } => {
+                    if self.deposit(&mut frame, returned).is_ok() {
                         return Outcome {
                             success: true,
-                            gas_left: frame.gas,
+                            gas: frame.gas,
                             output: Vec::new(),
                         };
                     }
-                    Outcome {
-                        success: false,
-                        gas_left: 0,
-                        output: Vec::new(),
-                    }
                 }
             },
-            Action::Revert(output) => Outcome {
-                success: false,
-                gas_left: frame.gas,
-                output,
-            },
-            _ => Outcome {
-                success: false,
-                gas_left: 0,
-                output: Vec::new(),
-            },
-        };
+            Action::Revert(returned) => {
+                is_revert = true;
+                output = returned;
+            }
+            _ => {}
+        }
         self.state.revert(&frame.snapshot);
-        failure
+        Outcome {
+            success: false,
+            gas: frame.gas.after_failure(is_revert),
+            output,
+        }
     }
 
     /// Stores the code of a new contract.
@@ -308,28 +384,83 @@ impl<'a> Evm<'a> {
         if !code.is_empty() && code[0] == 0xef {
             return Err(Halt);
         }
-        frame.charge(gas::CODE_BYTE * code.len() as u64)?;
-        if code.len() > MAX_CODE_SIZE {
-            return Err(Halt);
+        let size = code.len() as u64;
+        if self.is_amsterdam() {
+            if code.len() > max_code_size(self.fork) {
+                return Err(Halt);
+            }
+            frame.charge(gas::KECCAK_WORD * gas::words(size))?;
+            self.charge_state(&mut frame.gas, gas::STATE_BYTE * size)?;
+        } else {
+            frame.charge(gas::CODE_BYTE * size)?;
+            if code.len() > max_code_size(self.fork) {
+                return Err(Halt);
+            }
         }
         self.state.set_code(&frame.address, code);
         Ok(())
     }
 
+    /// Whether the protocol itself has what runs at this address.
+    fn is_builtin(&self, address: &Address) -> bool {
+        is_precompile(self.fork, address) || is_protocol_verifier(self.fork, address)
+    }
+
+    /// Runs a precompiled contract.
+    fn run_builtin(&mut self, call: &Call) -> Result<(u64, Vec<u8>), Halt> {
+        // Only a proof frame can make use of a verifier.
+        if is_protocol_verifier(self.fork, &call.code_address) {
+            return Err(Halt);
+        }
+        let gas = call.gas.left;
+        let (left, output) = run_precompile(self.fork, &call.code_address, &call.input, gas)?;
+        if self.fork >= Fork::Bogota && is_ecrecover(&call.code_address) && !output.is_empty() {
+            return self.check_recovered(&call.input, left, output);
+        }
+        Ok((left, output))
+    }
+
+    /// Holds back a recovered address if that account has code of its own, or
+    /// has turned off its key, unless it vouches for this signature. From
+    /// EIP-8151.
+    fn check_recovered(
+        &mut self,
+        input: &[u8],
+        left: u64,
+        output: Vec<u8>,
+    ) -> Result<(u64, Vec<u8>), Halt> {
+        let address = U256::from_be_slice(&output).to_address();
+        // One more access is for the code.
+        let cost = self.access_cost(&address) + gas::WARM_ACCESS;
+        let left = left.checked_sub(cost).ok_or(Halt)?;
+        let code = self.state.code_of(&address);
+        let bytes = &self.state.code(code).bytes;
+        let is_open = bytes.is_empty() || (bytes.len() == 23 && bytes[..3] == [0xef, 0x01, 0x00]);
+        if !is_open {
+            let mut message = keccak256(b"EIP-8151 vouch").to_vec();
+            message.extend_from_slice(&crate::precompiles::padded(input, 0, 128));
+            let key = U256::from_be_slice(&keccak256(&message));
+            if self.state.transient(&address, &key).is_zero() {
+                return Ok((left, Vec::new()));
+            }
+        }
+        Ok((left, output))
+    }
+
     /// Where the account's code points to, by EIP-7702.
     fn delegate_of(&mut self, address: &Address) -> Option<Address> {
-        if self.fork < Fork::Prague {
+        if self.fork < Fork::Prague || is_protocol_verifier(self.fork, address) {
             return None;
         }
         let code = self.state.code_of(address);
-        delegated_to(&self.state.code(code).bytes)
+        delegated_to(self.fork, &self.state.code(code).bytes)
     }
 
-    fn access_cost(&mut self, address: &Address) -> u64 {
+    pub fn access_cost(&mut self, address: &Address) -> u64 {
         if self.state.warm_address(address) {
             gas::WARM_ACCESS
         } else {
-            gas::COLD_ACCOUNT
+            gas::cold_account(self.fork)
         }
     }
 
@@ -355,14 +486,23 @@ impl<'a> Evm<'a> {
         if op == CALL && frame.is_static && !value.is_zero() {
             return Err(Halt);
         }
+        // What checks a proof can call nothing that looks at the state.
+        if self.is_pure() && (!is_precompile(self.fork, &to) || is_ecrecover(&to)) {
+            return Err(Halt);
+        }
         // What doesn't depend on the account is charged before it is read, so
         // that a call that can't pay for it needs less of the state.
         let mut cost = self.access_cost(&to);
         if !value.is_zero() {
-            cost += gas::CALL_VALUE;
+            cost += if self.is_amsterdam() {
+                gas::CALL_VALUE_SINCE_AMSTERDAM
+            } else {
+                gas::CALL_VALUE
+            };
         }
         frame.charge(cost)?;
-        if op == CALL && !value.is_zero() && !self.state.is_alive(&to) {
+        let may_add = op == CALL && !value.is_zero();
+        if may_add && !self.is_amsterdam() && !self.state.is_alive(&to) {
             frame.charge(gas::NEW_ACCOUNT)?;
         }
         let mut code_address = to;
@@ -374,8 +514,18 @@ impl<'a> Evm<'a> {
             is_delegated = true;
         }
 
+        let mut adds_account = false;
+        if self.is_amsterdam() {
+            // The access list has the code's account even if nothing runs.
+            self.state.code_of(&code_address);
+            if may_add && !self.state.is_alive(&to) {
+                self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
+                adds_account = true;
+            }
+        }
+
         // At least a 64th of the gas stays here.
-        let available = frame.gas - frame.gas / 64;
+        let available = frame.gas.left - frame.gas.left / 64;
         let wanted = wanted.saturating_u64();
         let mut sent = if wanted < available {
             wanted
@@ -388,7 +538,10 @@ impl<'a> Evm<'a> {
         }
         frame.returned = Vec::new();
         if depth >= DEPTH_LIMIT || self.state.balance(&frame.address) < value {
-            frame.gas += sent;
+            frame.gas.left += sent;
+            if adds_account {
+                self.refund_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE);
+            }
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
@@ -399,8 +552,9 @@ impl<'a> Evm<'a> {
         } else {
             (to, frame.address, value)
         };
+        let reservoir = std::mem::take(&mut frame.gas.reservoir);
         Ok(Some(Call {
-            gas: sent,
+            gas: Meter::new(sent, reservoir),
             code_address,
             is_delegated,
             address,
@@ -412,6 +566,7 @@ impl<'a> Evm<'a> {
             purpose: Purpose::Call {
                 offset: output.start,
                 size: output.size,
+                adds_account,
             },
         }))
     }
@@ -427,7 +582,11 @@ impl<'a> Evm<'a> {
         let value = frame.pop()?;
         let offset = frame.pop()?;
         let size = frame.pop()?;
-        let mut cost = gas::CREATE;
+        let mut cost = if self.is_amsterdam() {
+            gas::CREATE_ACCESS
+        } else {
+            gas::CREATE
+        };
         let mut salt = None;
         if op == CREATE2 {
             salt = Some(frame.pop()?);
@@ -437,21 +596,18 @@ impl<'a> Evm<'a> {
             cost += cost_of_words(&size, gas::INIT_CODE_WORD)?;
         }
         let region = frame.region(&offset, &size, cost)?;
-        if self.fork >= Fork::Shanghai && region.size > MAX_INIT_CODE_SIZE {
+        if self.fork >= Fork::Shanghai && region.size > max_init_code_size(self.fork) {
             return Err(Halt);
         }
         if frame.is_static {
             return Err(Halt);
         }
         let code = frame.read(region).to_vec();
-        let sent = frame.gas - frame.gas / 64;
-        frame.charge(sent)?;
         frame.returned = Vec::new();
 
         let caller = frame.address;
         let nonce = self.state.nonce(&caller);
         if self.state.balance(&caller) < value || nonce == u64::MAX || depth >= DEPTH_LIMIT {
-            frame.gas += sent;
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
@@ -460,17 +616,25 @@ impl<'a> Evm<'a> {
             None => create_address(&caller, nonce),
         };
         self.state.warm_address(&address);
+        let adds_account = self.is_amsterdam() && !self.state.is_alive(&address);
+        if adds_account {
+            self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
+        }
+        let sent = frame.gas.left - frame.gas.left / 64;
+        frame.charge(sent)?;
         self.state.set_nonce(&caller, nonce + 1);
-        if !self.state.is_vacant(&address) {
+        if !self.state.is_free(self.fork, &address) {
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
+        let reservoir = std::mem::take(&mut frame.gas.reservoir);
         Ok(Some(Create {
-            gas: sent,
+            gas: Meter::new(sent, reservoir),
             address,
             caller,
             value,
             code,
+            purpose: Purpose::Create { adds_account },
         }))
     }
 
@@ -480,50 +644,74 @@ impl<'a> Evm<'a> {
         if frame.is_static {
             return Err(Halt);
         }
-        let balance = self.state.balance(&own);
         let mut cost = gas::SELF_DESTRUCT;
         if !self.state.warm_address(&heir) {
-            cost += gas::COLD_ACCOUNT;
+            cost += gas::cold_account(self.fork);
         }
         frame.charge(cost)?;
-        if !balance.is_zero() && !self.state.is_alive(&heir) {
-            frame.charge(gas::NEW_ACCOUNT)?;
+        let balance = self.state.balance(&own);
+        if !self.state.is_alive(&heir) && !balance.is_zero() {
+            if self.is_amsterdam() {
+                frame.charge(gas::ACCOUNT_WRITE)?;
+                self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
+            } else {
+                frame.charge(gas::NEW_ACCOUNT)?;
+            }
         }
-        self.state.transfer(&own, &heir, &balance);
+        self.transfer(&own, &heir, &balance);
         // Since EIP-6780 only a contract that is as young as the transaction
         // goes away.
         if self.fork < Fork::Cancun || self.state.was_created(&own) {
-            // This burns what it left to itself.
-            self.state.set_balance(&own, u256::ZERO);
+            // This burns what it left to itself, until EIP-8246 in Amsterdam.
+            if !self.is_amsterdam() {
+                self.state.set_balance(&own, u256::ZERO);
+            }
             self.state.mark_destroyed(&own);
         }
         Ok(())
     }
+
+    /// Gives the result of a call to the frame that made it.
+    fn resume(&mut self, frame: &mut Frame, outcome: Outcome, purpose: Purpose, address: &Address) {
+        frame.gas.absorb(&outcome.gas, outcome.success);
+        let (result, added_account) = match purpose {
+            Purpose::Call {
+                offset,
+                size,
+                adds_account,
+            } => {
+                let mut count = outcome.output.len();
+                if count > size {
+                    count = size;
+                }
+                frame.memory[offset..offset + count].copy_from_slice(&outcome.output[..count]);
+                (U256::from_bool(outcome.success), adds_account)
+            }
+            Purpose::Create { adds_account } => {
+                let result = if outcome.success {
+                    U256::from_be_slice(address)
+                } else {
+                    u256::ZERO
+                };
+                (result, adds_account)
+            }
+        };
+        if added_account && !outcome.success {
+            self.refund_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE);
+        }
+        frame.returned = outcome.output;
+        // The arguments of the call have left room for it.
+        frame.stack.push(result);
+    }
 }
 
-/// Gives the result of a call to the frame that made it.
-fn resume(frame: &mut Frame, outcome: Outcome, purpose: Purpose, address: &Address) {
-    frame.gas += outcome.gas_left;
-    let result = match purpose {
-        Purpose::Call { offset, size } => {
-            let mut count = outcome.output.len();
-            if count > size {
-                count = size;
-            }
-            frame.memory[offset..offset + count].copy_from_slice(&outcome.output[..count]);
-            U256::from_bool(outcome.success)
-        }
-        Purpose::Create => {
-            if outcome.success {
-                U256::from_be_slice(address)
-            } else {
-                u256::ZERO
-            }
-        }
-    };
-    frame.returned = outcome.output;
-    // The arguments of the call have left room for it.
-    frame.stack.push(result);
+fn is_ecrecover(address: &Address) -> bool {
+    U256::from_be_slice(address) == u256::ONE
+}
+
+/// An address in a word of 32 bytes.
+pub fn to_word(address: &Address) -> Hash {
+    U256::from_be_slice(address).to_be_bytes()
 }
 
 pub fn create_address(caller: &Address, nonce: u64) -> Address {
@@ -549,9 +737,13 @@ fn last_20(hash: &Hash) -> Address {
     out
 }
 
-/// The address in an EIP-7702 delegation, if the code is one.
-pub fn delegated_to(code: &[u8]) -> Option<Address> {
-    if code.len() != 23 || code[0] != 0xef || code[1] != 0x01 || code[2] != 0x00 {
+/// The address in an EIP-7702 delegation, if the code is one. Since Bogota it can
+/// also be one of EIP-7851.
+pub fn delegated_to(fork: Fork, code: &[u8]) -> Option<Address> {
+    if code.len() != 23 || code[0] != 0xef || code[1] != 0x01 {
+        return None;
+    }
+    if code[2] != 0x00 && !(code[2] == 0x01 && fork >= Fork::Bogota) {
         return None;
     }
     let mut out = [0u8; 20];
@@ -562,6 +754,13 @@ pub fn delegated_to(code: &[u8]) -> Option<Address> {
 /// The code that delegates to an address.
 pub fn delegation_to(address: &Address) -> Vec<u8> {
     let mut code = vec![0xef, 0x01, 0x00];
+    code.extend_from_slice(address);
+    code
+}
+
+/// The same for an account whose own key counts no longer, from EIP-7851.
+pub fn keyless_delegation_to(address: &Address) -> Vec<u8> {
+    let mut code = vec![0xef, 0x01, 0x01];
     code.extend_from_slice(address);
     code
 }

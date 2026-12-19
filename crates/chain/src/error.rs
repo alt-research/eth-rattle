@@ -1,6 +1,6 @@
 // Why a block isn't valid.
 
-use evm::Unknown;
+use evm::{FrameError, Unknown};
 use rlp::RlpError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,6 +32,9 @@ pub enum Error {
     LogsBloom,
     WithdrawalsRoot,
     RequestsHash,
+    AccessListHash,
+    /// More items in the access list than the gas limit allows.
+    AccessListSize,
     StateRoot,
     /// Not about the block: too little is known to run it.
     Unknown(Unknown),
@@ -72,8 +75,12 @@ pub enum TransactionError {
     BlobHashVersion,
     NoAuthorizations,
     Funds,
-    /// The sender has code of its own.
+    /// The sender has code of its own, or has turned off its key.
     SenderIsContract,
+    /// The frames break a rule of EIP-8141, which the text names.
+    Frames(&'static str),
+    /// A frame has failed that must not.
+    Frame(FrameError),
 }
 
 impl From<RlpError> for TransactionError {

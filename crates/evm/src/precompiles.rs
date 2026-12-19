@@ -5,7 +5,7 @@ use hashes::{blake2b_compress, keccak256, ripemd160, sha256};
 
 use crate::env::Fork;
 use crate::modexp::modexp;
-use crate::{Address, Halt, gas};
+use crate::{Address, Halt, State, gas};
 
 /// What a pair costs in a sum of a given number of products, in thousandths
 /// of a single one. EIP-2537 has these tables.
@@ -44,11 +44,25 @@ pub fn is_precompile(fork: Fork, address: &Address) -> bool {
     let last = match fork {
         Fork::Paris | Fork::Shanghai => 0x09,
         Fork::Cancun => 0x0a,
-        Fork::Prague | Fork::Osaka => 0x11,
+        _ => 0x11,
     };
     match number_of(address) {
         Some(number) => (number >= 1 && number <= last) || (number == 0x100 && fork >= Fork::Osaka),
         None => false,
+    }
+}
+
+/// Marks the precompiled contracts as accessed.
+pub fn warm_precompiles(state: &mut State, fork: Fork) {
+    let mut number = 0u16;
+    while number <= 0x100 {
+        let mut address = [0u8; 20];
+        address[18] = (number >> 8) as u8;
+        address[19] = number as u8;
+        if is_precompile(fork, &address) {
+            state.warm_address(&address);
+        }
+        number += 1;
     }
 }
 

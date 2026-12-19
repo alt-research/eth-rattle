@@ -43,6 +43,8 @@ fn header(fields: &Json, config: &Config) -> Result<Header, String> {
         excess_blob_gas: to_small(optional("excessBlobGas")?)?,
         parent_beacon_root: optional("parentBeaconBlockRoot")?.to_be_bytes(),
         requests_hash: optional("requestsHash")?.to_be_bytes(),
+        access_list_hash: optional("blockAccessListHash")?.to_be_bytes(),
+        slot_number: to_small(optional("slotNumber")?)?,
     };
     let rules = config.rules_at(header.timestamp).ok_or("no first fork")?;
     if keccak256(&header.encode(rules.fork)) != header.hash || header.ommers_hash != NO_OMMERS {

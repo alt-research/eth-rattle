@@ -12,6 +12,8 @@ pub enum Fork {
     Cancun,
     Prague,
     Osaka,
+    Amsterdam,
+    Bogota,
 }
 
 #[derive(Clone, Debug)]
@@ -24,6 +26,8 @@ pub struct Block {
     pub base_fee: U256,
     pub prev_randao: Hash,
     pub blob_base_fee: U256,
+    /// The number of the consensus layer's slot, since Amsterdam.
+    pub slot_number: u64,
     /// Hashes of earlier blocks, with their numbers.
     pub hashes: Vec<(u64, Hash)>,
 }
