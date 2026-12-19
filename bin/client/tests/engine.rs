@@ -111,6 +111,10 @@ impl Client {
     }
 
     fn start_in(folder: PathBuf) -> Client {
+        Client::start_with(folder, &[])
+    }
+
+    fn start_with(folder: PathBuf, options: &[&str]) -> Client {
         let built = String::from(env!("CARGO_BIN_EXE_client"));
         let program = std::env::var("CLIENT").unwrap_or(built);
         let start = Instant::now();
@@ -119,6 +123,7 @@ impl Client {
             let mut process = Command::new(&program)
                 .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
                 .args(["--engine", &engine, "--rpc", &rpc])
+                .args(options)
                 .stdout(Stdio::null())
                 .spawn()
                 .unwrap();
@@ -444,6 +449,59 @@ fn waits_for_missing_blocks() {
     }
     assert_eq!(client.text("eth_blockNumber", "[]"), "0x6");
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
+}
+
+/// One client has the blocks, and the other is only told of the last one.
+#[test]
+fn gets_blocks_and_transactions_from_others() {
+    let wait = |what: &str, is_done: &dyn Fn() -> bool| {
+        let start = Instant::now();
+        while !is_done() {
+            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let folder = |name: &str| {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    };
+    let maker = Client::start_with(folder("server"), &["--listen", &next_address()]);
+    let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let mut last = Json::Null;
+    for slot in 1..=200 {
+        if slot == 150 {
+            maker.user("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+        }
+        last = maker.make(&parent, slot);
+        maker.insert(&last);
+        parent = hash_of(&last);
+    }
+    maker.choose(&parent, "null");
+
+    let info = maker.user("admin_nodeInfo", "[]");
+    let name = at(&info, &["result", "enode"]).text().unwrap();
+    let client = Client::start_with(folder("follower"), &["--peers", name]);
+    assert_eq!(status(&client.insert(&last)), "SYNCING");
+    wait("it doesn't catch up", &|| {
+        let chosen = client.choose(&parent, "null");
+        status(at(&chosen, &["result", "payloadStatus"])) == "VALID"
+    });
+    for client in [&maker, &client] {
+        assert_eq!(client.text("eth_blockNumber", "[]"), "0xc8");
+        assert_eq!(client.text("net_peerCount", "[]"), "0x1");
+    }
+    let latest = format!("[\"{RECEIVER}\",\"latest\"]");
+    assert_eq!(client.text("eth_getBalance", &latest), "0x3039");
+    let receipts = |client: &Client| write(&client.user("eth_getBlockReceipts", "[\"0x96\"]"));
+    assert_eq!(receipts(&maker), receipts(&client));
+
+    let sent = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
+    wait("the transaction doesn't arrive", &|| {
+        let answer = maker.user("eth_getTransactionByHash", &format!("[\"{sent}\"]"));
+        at(&answer, &["result"]) != &Json::Null
+    });
 }
 
 #[test]

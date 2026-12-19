@@ -8,7 +8,7 @@ use json::Json;
 use u256::U256;
 
 use crate::answer::{
-    Answer, Failure, NAME, VERSION, broken, fail, parameter, to_hash, to_number, wrong,
+    Answer, Failure, broken, client_name, fail, parameter, to_hash, to_number, wrong,
 };
 use crate::node::Node;
 use crate::show;
@@ -931,7 +931,7 @@ fn named(node: &Node, method: &str, parameters: &[Json]) -> Result<Option<Hash>,
 
 pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
     match method {
-        "web3_clientVersion" => Ok(Json::Text(format!("{NAME}/v{VERSION}"))),
+        "web3_clientVersion" => Ok(Json::Text(client_name())),
         "web3_sha3" => {
             let bytes = parameter(parameters, 0, "the data")?.bytes();
             Ok(data(&keccak256(&bytes.ok_or(wrong("the data"))?)))
@@ -939,7 +939,17 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
         // It finds no others, and none can find it.
         "net_listening" => Ok(Json::Bool(false)),
-        "net_peerCount" => Ok(quantity(0)),
+        "admin_nodeInfo" => Ok(object(vec![
+            (
+                "enode",
+                match &node.enode {
+                    Some(name) => text(name),
+                    None => Json::Null,
+                },
+            ),
+            ("name", Json::Text(client_name())),
+        ])),
+        "net_peerCount" => Ok(quantity(node.peers as u64)),
         // It has no keys.
         "eth_accounts" => Ok(Json::List(Vec::new())),
         "eth_chainId" => Ok(quantity(node.config.chain_id)),

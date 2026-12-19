@@ -2,11 +2,13 @@
 //
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
+//            [--listen ADDRESS:PORT] [--peers ENODE,...]
 //
-// It has no peers of its own, so it knows only what the consensus client tells
-// it and what users send to it.
+// With `--listen` or `--peers` it also connects to other execution clients, and
+// gets the blocks from them that the consensus client wants and it doesn't have.
 
 mod http;
+mod network;
 mod token;
 
 use std::io::{Read, Write};
@@ -18,7 +20,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use http::Connection;
 use json::{Json, to_hex};
+use network::Network;
 use node::{Node, Status};
+use p2p::{Key, Random};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
@@ -33,6 +37,10 @@ struct Options {
     jwt: String,
     engine: String,
     rpc: String,
+    /// Where other nodes can connect to this one, or nothing.
+    listen: String,
+    /// The names of other nodes.
+    peers: String,
 }
 
 /// What all connections use.
@@ -219,6 +227,8 @@ fn options(arguments: &[String]) -> Option<Options> {
         jwt: String::new(),
         engine: String::from("127.0.0.1:8551"),
         rpc: String::from("127.0.0.1:8545"),
+        listen: String::new(),
+        peers: String::new(),
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -229,6 +239,8 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--jwt" => options.jwt = value,
             "--engine" => options.engine = value,
             "--rpc" => options.rpc = value,
+            "--listen" => options.listen = value,
+            "--peers" => options.peers = value,
             _ => return None,
         }
         i += 2;
@@ -257,6 +269,62 @@ fn secret(path: &str) -> Result<Vec<u8>, String> {
         Some(secret) if secret.len() == 32 => Ok(secret),
         _ => Err(format!("{path}: this has to be 32 bytes in hexadecimal")),
     }
+}
+
+/// Starts the connections to other nodes.
+fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
+    if options.listen.is_empty() && options.peers.is_empty() {
+        return Ok(());
+    }
+    let mut seeds = [[0u8; 32]; 2];
+    let mut source = std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?;
+    for seed in seeds.iter_mut() {
+        source.read_exact(seed).map_err(|error| error.to_string())?;
+    }
+    let path = format!("{}/nodekey.hex", options.data);
+    let mut key = [0u8; 32];
+    key.copy_from_slice(&secret(&path)?);
+    let key = Key::new(key, &mut Random::new(seeds[0])).ok_or(format!("{path}: not a key"))?;
+
+    let mut listener = None;
+    let mut port = 0;
+    if !options.listen.is_empty() {
+        let address = &options.listen;
+        let bound =
+            TcpListener::bind(address.as_str()).map_err(|error| format!("{address}: {error}"))?;
+        port = match bound.local_addr() {
+            Ok(address) => address.port(),
+            Err(error) => return Err(format!("{address}: {error}")),
+        };
+        listener = Some(bound);
+    }
+    let network = Arc::new(Network::new(key, port as u64, &shared.node(), seeds[1]));
+    for name in options.peers.split(',') {
+        if name.trim().is_empty() {
+            continue;
+        }
+        let (key, address) =
+            p2p::eth::read_enode(name).ok_or(format!("{name}: not the name of a node"))?;
+        let address = address
+            .parse()
+            .map_err(|_| format!("{address}: not an address with a port"))?;
+        network.add_contact(key, address);
+    }
+    if port != 0 {
+        let address = &options.listen;
+        let name = format!("enode://{}@{address}", &to_hex(network.key())[2..]);
+        tell(&[format!("other nodes can connect to {name}")]);
+        shared.node().enode = Some(name);
+    }
+    if let Some(listener) = listener {
+        let (network, shared) = (Arc::clone(&network), Arc::clone(shared));
+        thread::spawn(move || network.listen(shared, listener));
+    }
+    let (manager, other) = (Arc::clone(&network), Arc::clone(shared));
+    thread::spawn(move || manager.manage(other));
+    let other = Arc::clone(shared);
+    thread::spawn(move || network.catch_up(other));
+    Ok(())
 }
 
 /// Writes a new file that only its owner can read.
@@ -318,6 +386,7 @@ fn run(options: &Options) -> Result<(), String> {
     thread::spawn(move || listen(other, engine, true));
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, rpc, false));
+    connect(options, &shared)?;
     work(&shared);
     Ok(())
 }
@@ -329,7 +398,8 @@ fn main() {
         None => {
             eprintln!(
                 "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
-                 \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]"
+                 \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
+                 \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]"
             );
             std::process::exit(2);
         }

@@ -162,6 +162,27 @@ impl Receipt {
         out
     }
 
+    /// The form in which nodes send receipts to each other: a list in any case, and
+    /// without the filter for logs, which follows from the rest.
+    pub fn encode_for_peers(&self) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put_u64(&mut fields, self.kind as u64);
+        if let Some((payer, frames)) = &self.frames {
+            let whole = self.encode_frames(payer, frames);
+            // The same fields after the type.
+            if let Ok(rest) = Reader::of_list(&whole[1..]) {
+                fields.extend_from_slice(rest.rest());
+            }
+        } else {
+            put_u64(&mut fields, self.success as u64);
+            put_u64(&mut fields, self.cumulative_gas);
+            put_logs(&mut fields, &self.logs);
+        }
+        let mut out = Vec::new();
+        put_list(&mut out, &fields);
+        out
+    }
+
     fn encode_frames(&self, payer: &Address, frames: &[FrameReceipt]) -> Vec<u8> {
         let mut items = Vec::new();
         for frame in frames {

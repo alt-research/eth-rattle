@@ -102,6 +102,14 @@ pub struct Node {
     ready: Vec<Hash>,
     /// Whether the last choice of a head was one that isn't known.
     pub is_behind: bool,
+    /// The last head that the consensus layer has chosen, also if it isn't known.
+    target: Hash,
+    /// The name by which other nodes can call this one, if they can.
+    pub enode: Option<String>,
+    /// How many other nodes this one is connected to.
+    pub peers: usize,
+    /// Transactions that other nodes haven't been told of.
+    fresh: Vec<(u8, usize, Hash)>,
     /// The highest number of a block that this node has been told of.
     pub highest: u64,
     pool: Pool,
@@ -145,6 +153,10 @@ impl Node {
             waiting_size: 0,
             ready: Vec::new(),
             is_behind: false,
+            target: NO_BLOCK,
+            enode: None,
+            peers: 0,
+            fresh: Vec::new(),
             highest: 0,
             pool: Pool::new(),
             jobs: Vec::new(),
@@ -409,6 +421,20 @@ impl Node {
 
     // Blocks from the consensus layer.
 
+    /// Whether these are the transactions and withdrawals that a header stands for.
+    pub fn fits(
+        header: &Header,
+        transactions: &[Vec<u8>],
+        withdrawals: Option<&[Vec<u8>]>,
+    ) -> bool {
+        let withdrawals = match withdrawals {
+            Some(items) => trie::ordered_root(items.to_vec()),
+            None => [0; 32],
+        };
+        trie::ordered_root(transactions.to_vec()) == header.transactions_root
+            && withdrawals == header.withdrawals_root
+    }
+
     /// Takes a block. If its parent isn't here yet, the block waits for it.
     pub fn insert(&mut self, payload: Payload) -> Status {
         if payload.number > self.highest {
@@ -558,10 +584,65 @@ impl Node {
         Ok(())
     }
 
+    /// A block that stays in the chain: the finalized one, or one far enough before
+    /// the head while this node catches up.
+    fn sure(&self) -> Option<Hash> {
+        if !self.is_behind {
+            return Some(self.finalized);
+        }
+        let number = self.head_header().number.checked_sub(KEPT_STATES / 2)?;
+        self.at_number(number)
+    }
+
+    // Blocks from other nodes.
+
+    /// The block that has to come from other nodes first: the last head that was
+    /// chosen, or the oldest one before it that hasn't come.
+    pub fn wanted(&self) -> Option<Hash> {
+        if !self.ready.is_empty() {
+            return None;
+        }
+        let mut parents = BTreeMap::new();
+        let mut newest = None;
+        for (parent, payloads) in &self.waiting {
+            for payload in payloads {
+                parents.insert(payload.hash, *parent);
+                if newest.is_none_or(|(number, _)| number < payload.number) {
+                    newest = Some((payload.number, payload.hash));
+                }
+            }
+        }
+        let mut at = if self.is_behind {
+            self.target
+        } else {
+            newest?.1
+        };
+        while let Some(parent) = parents.get(&at) {
+            at = *parent;
+        }
+        if self.blocks.contains_key(&at) || self.invalid.contains_key(&at) {
+            None
+        } else {
+            Some(at)
+        }
+    }
+
+    /// Makes a valid block the head until the one that the consensus layer has chosen
+    /// is here, if it comes after the head.
+    pub fn follow(&mut self, hash: &Hash) {
+        if self.is_behind && self.is_before(&self.head, hash) {
+            self.set_head(*hash);
+        }
+    }
+
     /// Writes the state after the finalized block to disk, if the last time is
     /// long ago.
     pub fn save(&mut self) -> Result<bool, String> {
-        let header = match self.blocks.get(&self.finalized) {
+        let hash = match self.sure() {
+            Some(hash) => hash,
+            None => return Ok(false),
+        };
+        let header = match self.blocks.get(&hash) {
             Some(known) if known.has_state => &known.header,
             _ => return Ok(false),
         };
@@ -588,6 +669,7 @@ impl Node {
         if choice.head == NO_BLOCK {
             return Choice::Invalid(None);
         }
+        self.target = choice.head;
         if let Some(last_valid) = self.invalid.get(&choice.head) {
             return Choice::Invalid(Some(*last_valid));
         }
@@ -752,8 +834,18 @@ impl Node {
         if !self.go_to(&head) {
             return Err(String::from("the state after the head isn't there"));
         }
+        let (kind, size) = (if raw[0] < 0xc0 { raw[0] } else { 0 }, raw.len());
         let Head { header, state, .. } = &mut self.runner;
-        self.pool.add(&self.config, header, state, raw)
+        let hash = self.pool.add(&self.config, header, state, raw)?;
+        if self.peers > 0 {
+            self.fresh.push((kind, size, hash));
+        }
+        Ok(hash)
+    }
+
+    /// The type, size and hash of each transaction that has come since the last call.
+    pub fn take_fresh(&mut self) -> Vec<(u8, usize, Hash)> {
+        std::mem::take(&mut self.fresh)
     }
 
     pub fn pooled(&self) -> usize {
