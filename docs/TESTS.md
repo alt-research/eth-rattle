@@ -96,9 +96,9 @@ hegota-devnet-1, and many of them fail. The other commands are the same as above
 - Skipped are 31,478 state tests, 34,254 blockchain tests and 351 transaction tests for
   forks before the merge, and 12 tests that need a network of clients.
 - The tests of changes of the chain go to the code of `bin/client` that answers the
-  consensus client, without HTTP. They also ask for receipts, logs and the status of
-  transactions, which the client has no methods for. These 270 questions are left out.
-  Where a test allows several answers, any of them counts.
+  consensus client, without HTTP. Since the client has receipts, the 270 questions of
+  these tests about receipts, logs and the status of transactions are asked too. Where a
+  test allows several answers, any of them counts.
 - As a control, one expected answer was changed in copies of those tests: a head, a block,
   an account, a status, a latest valid block or an error. All 1,380 copies failed.
 - When these tests first ran, 1,411 failed and 1,718 were skipped, almost all because of the
@@ -236,6 +236,7 @@ any one of its bytes, of the key's or of the message's, it has to be refused.
 | Opcodes | geth 07542c4, `core/vm/testdata` | `conformance opcodes` | 1,701 of 1,701 |
 | Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,866 of 1,866 |
 | Precompiled contracts, with gas | nimbus 6f3b33a, `tests/fixtures/PrecompileTests` | `conformance precompiles` | 2,115 of 2,115 |
+| Blobs and cells with their proofs, kept in `crates/curves/tests` | c-kzg-4844 a751e2d, `tests` | `cargo test --release -p curves` | 237 of 237 |
 | Blockchain tests | samples in execution-specs, revm, ethrex, erigon and nethermind | `conformance blockchain` | 9 of 12 |
 | State tests | samples in nimbus, execution-specs, ethrex, erigon and besu | `conformance state` | 17 of 21 |
 

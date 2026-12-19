@@ -167,6 +167,12 @@ fn config(fields: &Json) -> Result<Config, String> {
         None => MAINNET_DEPOSIT_CONTRACT,
         Some(value) => to_address(value.text().ok_or("a bad deposit contract")?)?,
     };
+    let mut other_blocks = Vec::new();
+    for name in ["daoForkBlock", "mergeNetsplitBlock"] {
+        if member(fields, name).is_some() {
+            other_blocks.push(small(fields, name, 0)?);
+        }
+    }
     let terminal_difficulty = number(fields, "terminalTotalDifficulty", u256::ZERO)?;
     let mut before_merge = Vec::new();
     let mut dao_block = None;
@@ -182,6 +188,7 @@ fn config(fields: &Json) -> Result<Config, String> {
         before_merge,
         terminal_difficulty,
         dao_block,
+        other_blocks,
         forks,
         end,
     })

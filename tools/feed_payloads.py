@@ -244,6 +244,10 @@ def main():
         answer = engine.call("engine_newPayloadV5", *params)
         if answer["status"] != "VALID":
             sys.exit(f"slot {slot}, block {block_hash}: {answer}")
+        # A block can take the place of others, which can't be safe any more.
+        parent = params[0]["parentHash"]
+        while recent and recent[-1] != parent:
+            recent.pop()
         recent.append(block_hash)
         recent = recent[-97:]
         # The consensus layer would say which blocks are safe and finalized.

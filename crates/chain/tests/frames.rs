@@ -203,6 +203,7 @@ fn run_with(rules: &Rules, state: &mut State, raw: &[u8]) -> Result<Receipt, Tra
         blob_base_fee: U256::from_u64(1),
         slot_number: 1,
         hashes: Vec::new(),
+        has_all_hashes: false,
     };
     let transaction = Transaction::decode(raw, rules.fork)?;
     execute_transaction(state, &block, rules, &transaction, &mut Usage::default())

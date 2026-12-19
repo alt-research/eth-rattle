@@ -114,6 +114,11 @@ fn list_of_bytes(value: Option<&Json>, name: &'static str) -> Result<Vec<Vec<u8>
 }
 
 /// The encodings of the withdrawals.
+/// Encodes withdrawals as the trie of them has them.
+pub fn read_withdrawals(value: &Json) -> Result<Vec<Vec<u8>>, PayloadError> {
+    withdrawals(Some(value))
+}
+
 fn withdrawals(value: Option<&Json>) -> Result<Vec<Vec<u8>>, PayloadError> {
     let mut out = Vec::new();
     for item in list(value, "withdrawals")? {

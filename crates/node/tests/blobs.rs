@@ -4,7 +4,7 @@
 use chain::BLOB_GAS;
 use hashes::{keccak256, sha256};
 use json::{Json, hex, parse, to_hex, write};
-use node::{Node, respond};
+use node::{Node, has_right_proofs, respond};
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
@@ -390,8 +390,22 @@ fn makes_blocks_with_blobs() {
     let bytes = tester.call("eth_getRawTransactionByHash", &format!("[\"{hash}\"]"));
     assert_eq!(text(&bytes), raw);
 
+    // Other clients only count it there, since they have another pool for blobs.
+    let content = write(&tester.call("txpool_content", "[]"));
+    assert_eq!(content, "{\"pending\":{},\"queued\":{}}");
+    let count = write(&tester.call("txpool_status", "[]"));
+    assert_eq!(count, "{\"pending\":\"0x2\",\"queued\":\"0x0\"}");
+
     // The block has both, with their blobs in the same order.
     let all = [&one, &twos, &zeros];
+    tester.node.is_for_tests = true;
+    let wanted = format!(
+        "[\"{first}\",{{\"timestamp\":\"{:#x}\",\"prevRandao\":\"{NO_BLOCK}\",\"withdrawals\":[],\
+         \"suggestedFeeRecipient\":\"{SENDER}\",\"parentBeaconBlockRoot\":\"{NO_BLOCK}\",\
+         \"slotNumber\":\"0x1\",\"targetGasLimit\":\"0x3938700\"}}]",
+        GENESIS_TIME + SLOT_TIME,
+    );
+    check_bundle(&tester.call("testing_buildBlockV1", &wanted), &all, true);
     let block = tester.make(&first, 1);
     let transactions = at(&block, &["executionPayload", "transactions"]).items();
     assert_eq!(transactions.len(), 2);
@@ -575,4 +589,40 @@ fn makes_blocks_with_older_proofs() {
     let block = tester.make(&hash_of(&block), 4);
     check_bundle(&block, &[&one], true);
     tester.insert(&block, &[&one]);
+}
+
+/// As `bin/client` does it for other nodes.
+#[test]
+fn passes_blobs_on() {
+    let (twos, one) = (simple(2), real());
+    let mut tester = Tester::start("peers", &[], [4, 6, 5]);
+    tester.node.peers = 1;
+    let sent = hex(&wrapped(0, 1, &[&one, &twos])).unwrap();
+    let mut wrong = real();
+    wrong.cell_proofs[5] = twos.cell_proofs[5].clone();
+    let wrong = hex(&wrapped(0, 1, &[&wrong, &twos])).unwrap();
+
+    // Nothing is taken before somebody has checked the proofs.
+    for raw in [&sent, &wrong] {
+        assert_eq!(tester.node.offer_transaction(raw, false), Ok(None));
+    }
+    assert_eq!(tester.node.pooled(), 0);
+    assert!(has_right_proofs(&sent) && !has_right_proofs(&wrong));
+    assert!(!has_right_proofs(&sent[..sent.len() - 1]) && !has_right_proofs(&[3]));
+    let added = tester.node.offer_transaction(&sent, true);
+    let hash = added.unwrap().unwrap();
+    // Now they are known.
+    let again = tester.node.offer_transaction(&sent, false);
+    assert_eq!(again, Ok(Some(hash)));
+    let plain = hex(&plain(0, 1, &[&one, &twos])).unwrap();
+    assert_eq!(tester.node.waiting_transaction(&hash), Some(&plain[..]));
+    assert!(tester.node.whole_transaction(&hash) == Some(sent.clone()));
+    let announced = tester.node.take_fresh();
+    assert_eq!(announced, vec![(3, sent.len(), hash); 2]);
+
+    // Neither nothing nor any part of a transaction is one.
+    tester.refuses("0x", "not a transaction");
+    for size in [1, 2, 5, 300, 131_500, sent.len() - 1] {
+        assert!(tester.node.add_transaction(sent[..size].to_vec()).is_err());
+    }
 }

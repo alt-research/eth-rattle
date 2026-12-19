@@ -3,21 +3,23 @@
 use std::collections::BTreeMap;
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
+use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, transaction_hash};
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State};
+use evm::{Address, Fork, Hash, State, Uses};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
 
-use crate::blobs::{Sidecar, wants_cells};
+use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
 use crate::pool::Pool;
 use crate::store::{Place, Saved, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
 const KEPT_STATES: u64 = 256;
-/// How many blocks a contract can ask about.
-const KNOWN_HASHES: usize = 256;
+/// How many blocks a contract can ask about, and one more for a call in the
+/// newest block itself.
+const KNOWN_HASHES: usize = 257;
 /// How many nodes of tries may pile up before the old ones go.
 const SPARE_NODES: usize = 1_000_000;
 /// After so many blocks the state is written to disk again.
@@ -87,6 +89,8 @@ struct Job {
 
 pub struct Node {
     pub config: Config,
+    /// Whether users may make any block that they like.
+    pub is_for_tests: bool,
     /// Runs the blocks. It has the states after many of them, and is at one.
     runner: Head,
     blocks: BTreeMap<Hash, Known>,
@@ -108,6 +112,14 @@ pub struct Node {
     ready: Vec<Hash>,
     /// Whether the last choice of a head was one that isn't known.
     pub is_behind: bool,
+    /// The last head that the consensus layer has chosen, also if it isn't known.
+    target: Hash,
+    /// The name by which other nodes can call this one, if they can.
+    pub enode: Option<String>,
+    /// How many other nodes this one is connected to.
+    pub peers: usize,
+    /// Transactions that other nodes haven't been told of.
+    fresh: Vec<(u8, usize, Hash)>,
     /// The highest number of a block that this node has been told of.
     pub highest: u64,
     pool: Pool,
@@ -142,6 +154,7 @@ impl Node {
         let hash = first.header.hash;
         let mut node = Node {
             config,
+            is_for_tests: false,
             runner: first,
             blocks: BTreeMap::new(),
             chain: BTreeMap::new(),
@@ -155,6 +168,10 @@ impl Node {
             waiting_size: 0,
             ready: Vec::new(),
             is_behind: false,
+            target: NO_BLOCK,
+            enode: None,
+            peers: 0,
+            fresh: Vec::new(),
             highest: 0,
             pool: Pool::new(),
             jobs: Vec::new(),
@@ -349,6 +366,11 @@ impl Node {
         self.pool.find(hash)
     }
 
+    /// The same as nodes send it to each other, which is with its blobs.
+    pub fn whole_transaction(&self, hash: &Hash) -> Option<Vec<u8>> {
+        self.pool.find_whole(hash)
+    }
+
     /// The nonce of the next transaction of an account after those that wait.
     pub fn next_nonce(&mut self, address: &Address) -> Option<u64> {
         let head = self.head;
@@ -384,10 +406,122 @@ impl Node {
     pub fn attempt(
         &mut self,
         block: &Hash,
+        changes: &Changes,
         transaction: &Transaction,
+        limits: Limits,
     ) -> Option<Result<Trial, Error>> {
         if self.go_to(block) {
-            Some(self.runner.attempt(&self.config, transaction))
+            let runner = &mut self.runner;
+            Some(runner.attempt(&self.config, changes, transaction, limits))
+        } else {
+            None
+        }
+    }
+
+    /// The same, and adds what the call uses of the state.
+    pub fn find_uses(
+        &mut self,
+        block: &Hash,
+        changes: &Changes,
+        transaction: &Transaction,
+        uses: &mut Uses,
+    ) -> Option<Result<Trial, Error>> {
+        if self.go_to(block) {
+            let runner = &mut self.runner;
+            Some(runner.find_uses(&self.config, changes, transaction, uses))
+        } else {
+            None
+        }
+    }
+
+    /// Makes a block on top of any other, with just these transactions, or else
+    /// with the best of those that wait. Also returns the blobs that it knows. Only
+    /// tests want that.
+    pub fn build_on(
+        &mut self,
+        parent: &Hash,
+        wanted: &Attributes,
+        transactions: Option<&[Vec<u8>]>,
+        extra_data: Vec<u8>,
+    ) -> Result<(Built, Sidecar), String> {
+        if !self.go_to(parent) {
+            return Err(String::from("the state after the parent isn't there"));
+        }
+        let mut best = Vec::new();
+        if transactions.is_none() {
+            best = self.best_transactions(wanted.timestamp);
+        }
+        let choice = Choosing {
+            has_all: transactions.is_some(),
+            most_gas: u64::MAX,
+            extra_data,
+        };
+        let all = transactions.unwrap_or(&best);
+        let built = self
+            .runner
+            .build(&self.config, wanted, all, choice)
+            .map_err(|error| format!("no block can be made: {error:?}"))?;
+        let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+        Ok((built, blobs))
+    }
+
+    /// Adds a block of this node's own to the chain, as its new head. Only tests
+    /// want that.
+    pub fn commit(&mut self, built: &Built) -> Result<Hash, String> {
+        let withdrawals: &[Vec<u8>] = &built.withdrawals;
+        let has_withdrawals = built.fork >= Fork::Shanghai;
+        let block = chain::encode_block(
+            &built.header.encode(built.fork),
+            &built.transactions,
+            has_withdrawals.then_some(withdrawals),
+        );
+        let hash = self.add_block(&block)?;
+        self.set_head(hash);
+        self.clean_pool();
+        Ok(hash)
+    }
+
+    /// The transactions that wait, with their senders, nonces and whether one
+    /// before them is missing.
+    pub fn pool_content(&mut self) -> Vec<(Address, u64, bool, Vec<u8>)> {
+        let head = self.head;
+        if !self.go_to(&head) {
+            return Vec::new();
+        }
+        self.pool.content(&mut self.runner.state)
+    }
+
+    /// The fork that the head is in.
+    pub fn fork(&self) -> Fork {
+        let head = self.blocks.get(&self.head);
+        head.map_or(Fork::Paris, |known| known.fork)
+    }
+
+    /// The number of the oldest block before the head whose state is here.
+    pub fn oldest_state(&self) -> u64 {
+        let mut oldest = self.head_header().number;
+        while oldest > 0 {
+            match self
+                .chain
+                .get(&(oldest - 1))
+                .and_then(|hash| self.blocks.get(hash))
+            {
+                Some(known) if known.has_state => oldest -= 1,
+                _ => break,
+            }
+        }
+        oldest
+    }
+
+    /// Runs blocks of calls after a block, none of which stays. Returns nothing if
+    /// the state there isn't known.
+    pub fn simulate(
+        &mut self,
+        block: &Hash,
+        wanted: &Simulation,
+    ) -> Option<Result<Vec<Simulated>, SimulationError>> {
+        if self.go_to(block) {
+            Some(self.runner.simulate(&self.config, wanted))
         } else {
             None
         }
@@ -459,6 +593,20 @@ impl Node {
     }
 
     // Blocks from the consensus layer.
+
+    /// Whether these are the transactions and withdrawals that a header stands for.
+    pub fn fits(
+        header: &Header,
+        transactions: &[Vec<u8>],
+        withdrawals: Option<&[Vec<u8>]>,
+    ) -> bool {
+        let withdrawals = match withdrawals {
+            Some(items) => trie::ordered_root(items.to_vec()),
+            None => [0; 32],
+        };
+        trie::ordered_root(transactions.to_vec()) == header.transactions_root
+            && withdrawals == header.withdrawals_root
+    }
 
     /// Takes a block. If its parent isn't here yet, the block waits for it.
     pub fn insert(&mut self, payload: Payload) -> Status {
@@ -652,10 +800,65 @@ impl Node {
         Ok(())
     }
 
+    /// A block that stays in the chain: the finalized one, or one far enough before
+    /// the head while this node catches up.
+    fn sure(&self) -> Option<Hash> {
+        if !self.is_behind {
+            return Some(self.finalized);
+        }
+        let number = self.head_header().number.checked_sub(KEPT_STATES / 2)?;
+        self.at_number(number)
+    }
+
+    // Blocks from other nodes.
+
+    /// The block that has to come from other nodes first: the last head that was
+    /// chosen, or the oldest one before it that hasn't come.
+    pub fn wanted(&self) -> Option<Hash> {
+        if !self.ready.is_empty() {
+            return None;
+        }
+        let mut parents = BTreeMap::new();
+        let mut newest = None;
+        for (parent, payloads) in &self.waiting {
+            for payload in payloads {
+                parents.insert(payload.hash, *parent);
+                if newest.is_none_or(|(number, _)| number < payload.number) {
+                    newest = Some((payload.number, payload.hash));
+                }
+            }
+        }
+        let mut at = if self.is_behind {
+            self.target
+        } else {
+            newest?.1
+        };
+        while let Some(parent) = parents.get(&at) {
+            at = *parent;
+        }
+        if self.blocks.contains_key(&at) || self.invalid.contains_key(&at) {
+            None
+        } else {
+            Some(at)
+        }
+    }
+
+    /// Makes a valid block the head until the one that the consensus layer has chosen
+    /// is here, if it comes after the head.
+    pub fn follow(&mut self, hash: &Hash) {
+        if self.is_behind && self.is_before(&self.head, hash) {
+            self.set_head(*hash);
+        }
+    }
+
     /// Writes the state after the finalized block to disk, if the last time is
     /// long ago.
     pub fn save(&mut self) -> Result<bool, String> {
-        let header = match self.blocks.get(&self.finalized) {
+        let hash = match self.sure() {
+            Some(hash) => hash,
+            None => return Ok(false),
+        };
+        let header = match self.blocks.get(&hash) {
             Some(known) if known.has_state => &known.header,
             _ => return Ok(false),
         };
@@ -682,6 +885,7 @@ impl Node {
         if choice.head == NO_BLOCK {
             return Choice::Invalid(None);
         }
+        self.target = choice.head;
         if let Some(last_valid) = self.invalid.get(&choice.head) {
             return Choice::Invalid(Some(*last_valid));
         }
@@ -706,10 +910,7 @@ impl Node {
         }
         let returned = self.leaving(&choice.head);
         self.set_head(choice.head);
-        let fork = self
-            .blocks
-            .get(&choice.head)
-            .map_or(Fork::Paris, |known| known.fork);
+        let fork = self.fork();
         self.safe = choice.safe;
         self.finalized = choice.finalized;
         for raw in returned {
@@ -721,11 +922,32 @@ impl Node {
                 let _ = self.add_transaction(raw);
             }
         }
-        if !self.pool.is_empty() && self.go_to(&choice.head) {
+        self.clean_pool();
+        Choice::Taken
+    }
+
+    /// Drops what can't wait any more after the head.
+    fn clean_pool(&mut self) {
+        let (head, fork) = (self.head, self.fork());
+        if !self.pool.is_empty() && self.go_to(&head) {
             let Head { header, state, .. } = &mut self.runner;
             self.pool.clean(header, fork, state);
         }
-        Choice::Taken
+    }
+
+    /// The transactions that wait, in the order for a block at this time after the
+    /// one that the runner is at.
+    fn best_transactions(&mut self, time: u64) -> Vec<Vec<u8>> {
+        match (
+            self.config.rules_at(time),
+            chain::next_base_fee(&self.runner.header),
+        ) {
+            (Some(rules), Some(base_fee)) => {
+                let state = &mut self.runner.state;
+                self.pool.best(state, &base_fee, rules.fork)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The transactions of the blocks that leave the chain if this becomes its
@@ -833,17 +1055,16 @@ impl Node {
             if !self.go_to(&parent) {
                 return Err(String::from("the state after the parent isn't there"));
             }
+            let transactions = self.best_transactions(self.jobs[at].wanted.timestamp);
             let wanted = &self.jobs[at].wanted;
-            let mut transactions = Vec::new();
-            if let Some(rules) = self.config.rules_at(wanted.timestamp) {
-                if let Some(base_fee) = chain::next_base_fee(&self.runner.header) {
-                    let state = &mut self.runner.state;
-                    transactions = self.pool.best(state, &base_fee, rules.fork);
-                }
-            }
             let built = self
                 .runner
-                .build(&self.config, wanted, &transactions, OWN_BLOCK_GAS)
+                .build(
+                    &self.config,
+                    wanted,
+                    &transactions,
+                    Choosing::most(OWN_BLOCK_GAS),
+                )
                 .map_err(|error| format!("no block can be made: {error:?}"))?;
             let blobs = self.pool.blobs_of(&built.transactions, built.fork);
             self.jobs[at].built = Some((built, blobs));
@@ -851,13 +1072,47 @@ impl Node {
         Ok(self.jobs[at].built.as_ref())
     }
 
+    /// Takes a transaction into the pool, or says why not.
     pub fn add_transaction(&mut self, raw: Vec<u8>) -> Result<Hash, String> {
+        if let Some(hash) = self.offer_transaction(&raw, false)? {
+            return Ok(hash);
+        }
+        let problem = String::from("the proofs of the blobs are wrong");
+        if !has_right_proofs(&raw) {
+            return Err(problem);
+        }
+        self.offer_transaction(&raw, true)?.ok_or(problem)
+    }
+
+    /// The same, but returns nothing if the proofs of the blobs have to be checked
+    /// first. That takes long, so whoever shares the node does it without holding it.
+    pub fn offer_transaction(
+        &mut self,
+        raw: &[u8],
+        are_checked: bool,
+    ) -> Result<Option<Hash>, String> {
         let head = self.head;
         if !self.go_to(&head) {
             return Err(String::from("the state after the head isn't there"));
         }
         let Head { header, state, .. } = &mut self.runner;
-        self.pool.add(&self.config, header, state, raw)
+        let added = self
+            .pool
+            .add(&self.config, header, state, raw, are_checked)?;
+        if let Some(hash) = added {
+            if self.peers > 0 {
+                if let Some(whole) = self.pool.find_whole(&hash) {
+                    let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
+                    self.fresh.push((kind, whole.len(), hash));
+                }
+            }
+        }
+        Ok(added)
+    }
+
+    /// The type, size and hash of each transaction that has come since the last call.
+    pub fn take_fresh(&mut self) -> Vec<(u8, usize, Hash)> {
+        std::mem::take(&mut self.fresh)
     }
 
     /// Whether blobs have a proof for each cell in the fork of the head.

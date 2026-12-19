@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use curves::{BLOB_SIZE, CELLS, verify_blobs, verify_blobs_by_cells};
 use evm::{Fork, Hash};
 use hashes::sha256;
-use rlp::{Reader, RlpError};
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 const POINT_SIZE: usize = 48;
 /// How many transactions can have their blobs here, and how many bytes.
@@ -31,13 +31,13 @@ pub fn wants_cells(fork: Fork) -> bool {
 
 /// Splits what users send into the transaction as blocks have it and its blobs, if
 /// they are there.
-pub fn split(raw: Vec<u8>) -> Result<(Vec<u8>, Option<Sidecar>), RlpError> {
+pub fn split(raw: &[u8]) -> Result<(Vec<u8>, Option<Sidecar>), RlpError> {
     if raw.is_empty() || raw[0] != 3 && raw[0] != 6 {
-        return Ok((raw, None));
+        return Ok((raw.to_vec(), None));
     }
     let mut fields = Reader::of_list(&raw[1..])?;
     if !fields.next_is_list() {
-        return Ok((raw, None));
+        return Ok((raw.to_vec(), None));
     }
     let mut transaction = vec![raw[0]];
     transaction.extend_from_slice(fields.raw()?);
@@ -61,6 +61,35 @@ pub fn split(raw: Vec<u8>) -> Result<(Vec<u8>, Option<Sidecar>), RlpError> {
     Ok((transaction, Some(sidecar)))
 }
 
+/// The same together again, which is how nodes send it to each other. The first
+/// part has to be a transaction with a type.
+pub fn join(raw: &[u8], blobs: &Sidecar) -> Vec<u8> {
+    let mut fields = raw[1..].to_vec();
+    if blobs.has_cells() {
+        put_u64(&mut fields, 1);
+    }
+    for items in [&blobs.blobs, &blobs.commitments, &blobs.proofs] {
+        let mut list = Vec::new();
+        for item in items {
+            put_bytes(&mut list, item);
+        }
+        put_list(&mut fields, &list);
+    }
+    let mut out = vec![raw[0]];
+    put_list(&mut out, &fields);
+    out
+}
+
+/// Whether the proofs that come with a transaction are right. This takes long and
+/// needs no node.
+pub fn has_right_proofs(raw: &[u8]) -> bool {
+    match split(raw) {
+        Ok((_, Some(blobs))) => blobs.has_right_proofs(),
+        Ok((_, None)) => true,
+        Err(_) => false,
+    }
+}
+
 fn read_items(mut list: Reader, size: usize) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut out = Vec::new();
     while !list.is_empty() {
@@ -80,7 +109,7 @@ impl Sidecar {
     }
 
     /// The hashes by which transactions name the blobs.
-    fn hashes(&self) -> Vec<Hash> {
+    pub fn hashes(&self) -> Vec<Hash> {
         let mut out = Vec::with_capacity(self.commitments.len());
         for commitment in &self.commitments {
             let mut hash = sha256(commitment);
@@ -90,21 +119,15 @@ impl Sidecar {
         out
     }
 
-    /// Checks whether these are the blobs with these hashes. This takes about 50
+    /// Whether these are the blobs of the commitments. This takes about 50
     /// milliseconds for each blob, if the proofs are those of cells.
-    pub fn check(&self, hashes: &[Hash]) -> Result<(), String> {
-        if self.hashes() != hashes {
-            return Err(String::from("the blobs have other hashes"));
-        }
+    fn has_right_proofs(&self) -> bool {
         let result = if self.has_cells() {
             verify_blobs_by_cells(&self.blobs, &self.commitments, &self.proofs)
         } else {
             verify_blobs(&self.blobs, &self.commitments, &self.proofs)
         };
-        match result {
-            Ok(true) => Ok(()),
-            _ => Err(String::from("the proofs of the blobs are wrong")),
-        }
+        result == Ok(true)
     }
 
     fn size(&self) -> usize {

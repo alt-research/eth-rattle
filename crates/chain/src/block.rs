@@ -1,26 +1,28 @@
 // Running a whole block and checking it against its header.
 
-use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State};
+use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses};
 use rlp::{Reader, put_bytes, put_list};
 use trie::{Nodes, ordered_root};
 use u256::U256;
 
 use hashes::keccak256;
 
+use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
 use crate::error::{Error, TransactionError};
-use crate::execute::{Trial, Usage, execute_transaction, try_transaction};
+use crate::execute::{Limits, Trial, Usage, execute_transaction, try_transaction};
 use crate::header::Header;
 use crate::ommers::{Ommer, Past, check_ommers, pay_miners};
-use crate::receipt::logs_bloom;
+use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
 const MAX_BLOCK_SIZE: usize = 8 << 20;
-/// How many earlier blocks a contract can ask about.
-const KNOWN_HASHES: usize = 256;
+/// How many earlier blocks a contract can ask about, and one more for a call in
+/// the newest block itself.
+const KNOWN_HASHES: usize = 257;
 const GWEI: u64 = 1_000_000_000;
 
 /// How much of the block's gas limit each item of its access list takes.
@@ -85,6 +87,46 @@ const BUILDER_KEYS: Address = [
     0xb0, 0x2e, 0x5e, 0x35, 0x2e, 0x1a, 0xbb, 0xd1, 0x4e, 0xbb, 0x69, 0x68, 0x11, 0x0c, 0xac, 0x90,
     0x27, 0x0b, 0x84, 0x83,
 ];
+
+/// The contracts of the protocol in a block with these rules, by the names that
+/// EIP-7910 gives them.
+pub fn system_contracts(config: &Config, rules: &Rules) -> Vec<(&'static str, Address)> {
+    let mut out = Vec::new();
+    if rules.fork >= Fork::Cancun {
+        out.push(("BEACON_ROOTS_ADDRESS", BEACON_ROOTS));
+    }
+    if rules.fork >= Fork::Prague {
+        out.extend_from_slice(&[
+            (
+                "CONSOLIDATION_REQUEST_PREDEPLOY_ADDRESS",
+                CONSOLIDATION_REQUESTS,
+            ),
+            ("DEPOSIT_CONTRACT_ADDRESS", config.deposit_contract),
+            ("HISTORY_STORAGE_ADDRESS", HISTORY),
+            ("WITHDRAWAL_REQUEST_PREDEPLOY_ADDRESS", WITHDRAWAL_REQUESTS),
+        ]);
+    }
+    if rules.fork >= Fork::Amsterdam {
+        out.push(("BUILDER_DEPOSIT_CONTRACT_ADDRESS", BUILDER_DEPOSITS));
+        out.push(("BUILDER_EXIT_CONTRACT_ADDRESS", BUILDER_EXITS));
+    }
+    if rules.fork >= Fork::Bogota {
+        let (validators, builders) = if rules.fork >= Fork::Bogota1 {
+            (VALIDATOR_KEYS, BUILDER_KEYS)
+        } else {
+            (VALIDATOR_KEYS_0, BUILDER_KEYS_0)
+        };
+        out.push((
+            "BUILDER_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+            builders,
+        ));
+        out.push((
+            "VALIDATOR_PQ_REGISTRATION_REQUEST_PREDEPLOY_ADDRESS",
+            validators,
+        ));
+    }
+    out
+}
 
 /// A block that has been run, or the first one, with the state after it.
 #[derive(Clone, Debug)]
@@ -253,7 +295,7 @@ fn withdraw(state: &mut State, raw: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
-fn to_vectors(items: &[&[u8]]) -> Vec<Vec<u8>> {
+pub(crate) fn to_vectors(items: &[&[u8]]) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
     for item in items {
         out.push(item.to_vec());
@@ -338,12 +380,55 @@ impl Head {
     }
 
     /// Finds out what a transaction would do that nobody has signed, on the state
-    /// after this block and with this block's number and time. The state stays
-    /// where it is.
-    pub fn attempt(&mut self, config: &Config, transaction: &Transaction) -> Result<Trial, Error> {
-        let header = &self.header;
-        let rules = config
-            .rules_of(header.number, header.timestamp, &header.difficulty)
+    /// after this block and with this block's number and time, as far as `changes`
+    /// doesn't say otherwise. The state stays where it is.
+    pub fn attempt(
+        &mut self,
+        config: &Config,
+        changes: &Changes,
+        transaction: &Transaction,
+        limits: Limits,
+    ) -> Result<Trial, Error> {
+        let result = self.try_changed(config, changes, transaction, limits);
+        let problem = self.state.problem();
+        self.state.go_to(self.header.state_root);
+        match problem {
+            Some(problem) => Err(Error::Unknown(problem)),
+            None => result,
+        }
+    }
+
+    /// The same, and adds what the call uses of the state.
+    pub fn find_uses(
+        &mut self,
+        config: &Config,
+        changes: &Changes,
+        transaction: &Transaction,
+        uses: &mut Uses,
+    ) -> Result<Trial, Error> {
+        self.state.start_uses();
+        let result = self.try_changed(config, changes, transaction, Limits::default());
+        let found = self.state.take_uses();
+        uses.addresses.extend(found.addresses);
+        uses.slots.extend(found.slots);
+        let problem = self.state.problem();
+        self.state.go_to(self.header.state_root);
+        match problem {
+            Some(problem) => Err(Error::Unknown(problem)),
+            None => result,
+        }
+    }
+
+    fn try_changed(
+        &mut self,
+        config: &Config,
+        changes: &Changes,
+        transaction: &Transaction,
+        limits: Limits,
+    ) -> Result<Trial, Error> {
+        let rules = changes
+            .block
+            .rules(config, &self.header)
             .ok_or(Error::UnknownFork)?;
         // A block doesn't know its own hash.
         let older = if self.hashes.is_empty() {
@@ -351,20 +436,31 @@ impl Head {
         } else {
             &self.hashes[1..]
         };
-        let block = block_values(config, &self.header, &rules, older);
-        let result = try_transaction(&mut self.state, block, &rules, transaction);
-        let problem = self.state.problem();
-        self.state.go_to(self.header.state_root);
-        match (problem, result) {
-            (Some(problem), _) => Err(Error::Unknown(problem)),
-            (None, Ok(trial)) => Ok(trial),
-            (None, Err(error)) => Err(Error::Transaction(0, error)),
+        let mut block = block_values(config, &self.header, &rules, older);
+        block.has_all_hashes = true;
+        change_block(&mut block, &rules, &changes.block);
+        if transaction.max_fee.is_zero() {
+            block.base_fee = u256::ZERO;
         }
+        if transaction.max_blob_fee.is_zero() {
+            block.blob_base_fee = u256::ZERO;
+        }
+        let state = &mut self.state;
+        change_accounts(state, rules.fork, &changes.accounts).map_err(Error::Change)?;
+        let mut used = Usage::default();
+        try_transaction(state, &block, &rules, transaction, limits, &mut used)
+            .map(|(_, trial)| trial)
+            .map_err(|error| Error::Transaction(0, error))
     }
 }
 
 /// What contracts can ask about a block.
-fn block_values(config: &Config, header: &Header, rules: &Rules, hashes: &[(u64, Hash)]) -> Block {
+pub(crate) fn block_values(
+    config: &Config,
+    header: &Header,
+    rules: &Rules,
+    hashes: &[(u64, Hash)],
+) -> Block {
     Block {
         chain_id: config.chain_id,
         number: header.number,
@@ -380,6 +476,7 @@ fn block_values(config: &Config, header: &Header, rules: &Rules, hashes: &[(u64,
         blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
         slot_number: header.slot_number,
         hashes: hashes.to_vec(),
+        has_all_hashes: false,
     }
 }
 
@@ -473,21 +570,21 @@ fn run_block(
 }
 
 /// What running a block gives, besides its state.
-struct Results {
-    used: Usage,
+pub(crate) struct Results {
+    pub used: Usage,
     /// Encoded.
-    receipts: Vec<Vec<u8>>,
-    bloom: Vec<u8>,
-    requests: Vec<Vec<u8>>,
-    access_list: Vec<u8>,
+    pub receipts: Vec<Vec<u8>>,
+    pub bloom: Vec<u8>,
+    pub requests: Vec<Vec<u8>>,
+    pub access_list: Vec<u8>,
     access_list_count: u64,
 }
 
 /// A block that is being run.
-struct Run {
-    block: Block,
-    rules: Rules,
-    used: Usage,
+pub(crate) struct Run {
+    pub block: Block,
+    pub rules: Rules,
+    pub used: Usage,
     receipts: Vec<Vec<u8>>,
     bloom: Vec<u8>,
     logs: Vec<Log>,
@@ -496,7 +593,7 @@ struct Run {
 impl Run {
     /// Does what comes before the transactions. Of the header, this takes only
     /// what is known from the start.
-    fn start(
+    pub fn start(
         config: &Config,
         header: &Header,
         rules: Rules,
@@ -537,8 +634,14 @@ impl Run {
         state: &mut State,
         transaction: &Transaction,
     ) -> Result<(), TransactionError> {
-        let mut receipt =
+        let receipt =
             execute_transaction(state, &self.block, &self.rules, transaction, &mut self.used)?;
+        self.keep(state, receipt);
+        Ok(())
+    }
+
+    /// Ends a transaction that has run.
+    pub fn keep(&mut self, state: &mut State, mut receipt: Receipt) {
         if self.rules.fork < Fork::Byzantium {
             // If this fails, the state remembers the problem.
             receipt.state_root = state.commit().ok();
@@ -547,11 +650,10 @@ impl Run {
         self.receipts.push(receipt.encode());
         self.logs.extend(receipt.logs);
         state.end_part();
-        Ok(())
     }
 
     /// Does what comes after the transactions.
-    fn finish(
+    pub fn finish(
         self,
         config: &Config,
         state: &mut State,
@@ -608,20 +710,41 @@ pub struct Built {
     pub fees: U256,
 }
 
+/// How to choose the transactions of a new block.
+#[derive(Clone, Debug)]
+pub struct Choosing {
+    /// Whether it has to have all of them, or else there is no block.
+    pub has_all: bool,
+    /// After so much gas there comes no other.
+    pub most_gas: u64,
+    pub extra_data: Vec<u8>,
+}
+
+impl Choosing {
+    /// Those that can be in the block, up to about so much gas.
+    pub fn most(gas: u64) -> Choosing {
+        Choosing {
+            has_all: false,
+            most_gas: gas,
+            extra_data: b"eth-rattle".to_vec(),
+        }
+    }
+}
+
 /// How much room a new block leaves for what isn't its transactions.
 const SPARE_SIZE: usize = 1 << 20;
 
 impl Head {
-    /// Makes a block on top of this one, with those of the transactions that
-    /// can be in it, in their order, and up to about so much gas. The state
-    /// stays where it is.
+    /// Makes a block on top of this one from the transactions, in their order. The
+    /// state stays where it is.
     pub fn build(
         &mut self,
         config: &Config,
         wanted: &Attributes,
         transactions: &[Vec<u8>],
-        most_gas: u64,
+        choosing: Choosing,
     ) -> Result<Built, Error> {
+        self.state.start_trial();
         let result = build_block(
             config,
             &self.header,
@@ -629,10 +752,10 @@ impl Head {
             &mut self.state,
             wanted,
             transactions,
-            most_gas,
+            choosing,
         );
         let problem = self.state.problem();
-        self.state.go_to(self.header.state_root);
+        self.state.end_trial(self.header.state_root);
         match problem {
             Some(problem) => Err(Error::Unknown(problem)),
             None => result,
@@ -647,17 +770,26 @@ fn build_block(
     state: &mut State,
     wanted: &Attributes,
     candidates: &[Vec<u8>],
-    most_gas: u64,
+    choosing: Choosing,
 ) -> Result<Built, Error> {
     let rules = config
         .rules_at(wanted.timestamp)
         .ok_or(Error::UnknownFork)?;
     let mut header = Header::after(parent, &rules, wanted)?;
+    header.extra_data = choosing.extra_data;
     let mut run = Run::start(config, &header, rules, hashes, state);
     let mut transactions: Vec<Vec<u8>> = Vec::new();
     let mut size = 0;
     for raw in candidates {
-        if run.used.in_header() >= most_gas {
+        if choosing.has_all {
+            let index = transactions.len();
+            let fail = |error: TransactionError| Error::Transaction(index, error);
+            let transaction = Transaction::decode(raw, rules.fork).map_err(fail)?;
+            run.add(state, &transaction).map_err(fail)?;
+            transactions.push(raw.clone());
+            continue;
+        }
+        if run.used.in_header() >= choosing.most_gas {
             break;
         }
         if size + raw.len() > MAX_BLOCK_SIZE - SPARE_SIZE {
@@ -677,29 +809,20 @@ fn build_block(
         withdrawals.push(raw);
     }
     let found = run.finish(config, state, &withdrawals)?;
+    finish_header(
+        &mut header,
+        &rules,
+        state,
+        &transactions,
+        &wanted.withdrawals,
+        &found,
+    )?;
     let mut requests = Vec::new();
     for request in found.requests {
         if request.len() > 1 {
             requests.push(request);
         }
     }
-
-    header.transactions_root = ordered_root(transactions.clone());
-    header.receipts_root = ordered_root(found.receipts);
-    header.logs_bloom = found.bloom;
-    header.gas_used = found.used.in_header();
-    header.blob_gas_used = found.used.blob_gas;
-    if rules.fork >= Fork::Shanghai {
-        header.withdrawals_root = ordered_root(wanted.withdrawals.clone());
-    }
-    if rules.fork >= Fork::Prague {
-        header.requests_hash = requests_hash(&requests);
-    }
-    if rules.fork >= Fork::Amsterdam {
-        header.access_list_hash = keccak256(&found.access_list);
-    }
-    header.state_root = state.commit().map_err(Error::Unknown)?;
-    header.hash = keccak256(&header.encode(rules.fork));
     Ok(Built {
         header,
         fork: rules.fork,
@@ -709,6 +832,34 @@ fn build_block(
         access_list: found.access_list,
         fees: found.used.fees,
     })
+}
+
+/// Fills in what the header of a new block says about it, once it has run.
+pub(crate) fn finish_header(
+    header: &mut Header,
+    rules: &Rules,
+    state: &mut State,
+    transactions: &[Vec<u8>],
+    withdrawals: &[Vec<u8>],
+    found: &Results,
+) -> Result<(), Error> {
+    header.transactions_root = ordered_root(transactions.to_vec());
+    header.receipts_root = ordered_root(found.receipts.clone());
+    header.logs_bloom = found.bloom.clone();
+    header.gas_used = found.used.in_header();
+    header.blob_gas_used = found.used.blob_gas;
+    if rules.fork >= Fork::Shanghai {
+        header.withdrawals_root = ordered_root(withdrawals.to_vec());
+    }
+    if rules.fork >= Fork::Prague {
+        header.requests_hash = requests_hash(&found.requests);
+    }
+    if rules.fork >= Fork::Amsterdam {
+        header.access_list_hash = keccak256(&found.access_list);
+    }
+    header.state_root = state.commit().map_err(Error::Unknown)?;
+    header.hash = keccak256(&header.encode(rules.fork));
+    Ok(())
 }
 
 /// Puts a block together from its encoded parts. Before Shanghai it has no list

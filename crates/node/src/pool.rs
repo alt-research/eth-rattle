@@ -1,5 +1,5 @@
-// Transactions that wait for a block. They come only from this node's users,
-// since it has no peers.
+// Transactions that wait for a block. They come from this node's users and from
+// other nodes. Their blobs are kept apart.
 
 use std::collections::BTreeMap;
 
@@ -8,7 +8,7 @@ use chain::{check_alone, transaction_hash};
 use evm::{Address, Fork, Hash, State};
 use u256::U256;
 
-use crate::blobs::{Blobs, Sidecar, split, wants_cells};
+use crate::blobs::{Blobs, Sidecar, join, split, wants_cells};
 
 const MOST_TRANSACTIONS: usize = 4096;
 /// How far ahead of its account's nonce a transaction may be.
@@ -87,6 +87,9 @@ fn check_blobs(rules: &Rules, transaction: &Transaction, blobs: &Sidecar) -> Res
     if blobs.has_cells() != wants_cells(rules.fork) {
         return Err(String::from("the blobs have proofs for another fork"));
     }
+    if blobs.hashes() != transaction.blob_hashes {
+        return Err(String::from("the blobs have other hashes"));
+    }
     Ok(())
 }
 
@@ -142,6 +145,15 @@ impl Pool {
         None
     }
 
+    /// The same as nodes send it to each other, which is with its blobs.
+    pub fn find_whole(&self, hash: &Hash) -> Option<Vec<u8>> {
+        let raw = self.find(hash)?;
+        Some(match self.blobs.of(hash) {
+            Some(blobs) => join(raw, blobs),
+            None => raw.to_vec(),
+        })
+    }
+
     /// The first nonce from this one on that no transaction of the account has.
     pub fn next_nonce(&self, sender: &Address, nonce: u64) -> u64 {
         let mut next = nonce;
@@ -152,14 +164,17 @@ impl Pool {
     }
 
     /// Takes a transaction, or says why not. `state` is the one after `head`. One
-    /// with blobs has to come together with them, unless they are still here.
+    /// with blobs has to come together with them, unless they are still here. If only
+    /// a check of their proofs is missing, this returns nothing: that takes long, and
+    /// doesn't need the pool.
     pub fn add(
         &mut self,
         config: &Config,
         head: &Header,
         state: &mut State,
-        raw: Vec<u8>,
-    ) -> Result<Hash, String> {
+        raw: &[u8],
+        are_checked: bool,
+    ) -> Result<Option<Hash>, String> {
         let (raw, sent) = split(raw).map_err(|error| format!("not a transaction: {error:?}"))?;
         if raw.len() > MOST_BYTES {
             return Err(String::from("the transaction is too long"));
@@ -226,7 +241,7 @@ impl Pool {
         };
         let key = (transaction.sender, transaction.nonce);
         match self.waiting.get(&key) {
-            Some(old) if old.hash == new.hash => return Ok(new.hash),
+            Some(old) if old.hash == new.hash => return Ok(Some(hash)),
             Some(old) if !new.is_worth_more(old) => {
                 return Err(String::from("replacement transaction underpriced"));
             }
@@ -236,24 +251,24 @@ impl Pool {
             }
             None => (),
         }
-        if has_blobs {
-            self.add_blobs(&key, hash, sent, &transaction.blob_hashes)?;
+        if has_blobs && !self.add_blobs(&key, hash, sent, are_checked)? {
+            return Ok(None);
         }
         if let Some(old) = self.waiting.insert(key, new) {
             self.blobs.remove(&old.hash);
         }
-        Ok(hash)
+        Ok(Some(hash))
     }
 
-    /// Keeps the blobs of a transaction that is about to wait, after a check of
-    /// their proofs, which takes longest and so comes last.
+    /// Keeps the blobs of a transaction that is about to wait. Returns whether they
+    /// are here, or their proofs have to be checked first.
     fn add_blobs(
         &mut self,
         key: &(Address, u64),
         transaction: Hash,
         sent: Option<Sidecar>,
-        hashes: &[Hash],
-    ) -> Result<(), String> {
+        are_checked: bool,
+    ) -> Result<bool, String> {
         let mut count = 0;
         for ((sender, nonce), waiting) in self.waiting.range((key.0, 0)..=(key.0, u64::MAX)) {
             if waiting.max_blob_fee.is_some() && (*sender, *nonce) != *key {
@@ -272,16 +287,37 @@ impl Pool {
             };
             if is_same {
                 self.blobs.mark(&transaction, None);
-                return Ok(());
+                return Ok(true);
             }
         }
         let sent = sent.ok_or(String::from("the transaction came without its blobs"))?;
         if !self.blobs.has_room(&sent) {
             return Err(String::from("too many blobs are waiting"));
         }
-        sent.check(hashes)?;
-        self.blobs.add(transaction, sent);
-        Ok(())
+        if are_checked {
+            self.blobs.add(transaction, sent);
+        }
+        Ok(are_checked)
+    }
+
+    /// All transactions with their senders and nonces, and whether one before them
+    /// is missing.
+    pub fn content(&self, state: &mut State) -> Vec<(Address, u64, bool, Vec<u8>)> {
+        let mut out = Vec::with_capacity(self.waiting.len());
+        let mut sender = None;
+        let mut next = 0;
+        for (key, waiting) in &self.waiting {
+            if sender != Some(key.0) {
+                sender = Some(key.0);
+                next = state.nonce(&key.0);
+            }
+            let is_next = key.1 == next;
+            if is_next {
+                next += 1;
+            }
+            out.push((key.0, key.1, !is_next, waiting.raw.clone()));
+        }
+        out
     }
 
     /// Drops the transactions whose nonces have been used, and those whose blobs

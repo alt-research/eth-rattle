@@ -1,14 +1,38 @@
 // Blocks and transactions as JSON.
 
-use chain::{Access, Body, Built, Receipt, Rules, Transaction, logs_bloom, transaction_hash};
+use chain::{
+    Access, Body, Built, Header, Receipt, Rules, Transaction, frame_gas_price, logs_bloom,
+    most_frame_gas, transaction_hash,
+};
 use curves::compute_cells;
-use evm::{Fork, Hash, Log, TransactionFrame, create_address};
+use evm::{Address, Fork, Hash, Log, TransactionFrame, create_address};
+use hashes::keccak256;
 use json::{Json, to_hex};
 use rlp::{Reader, RlpError};
 use u256::U256;
 
 use crate::blobs::Sidecar;
-use crate::node::Known;
+
+/// The block that something is in.
+#[derive(Clone, Copy)]
+pub struct View<'a> {
+    pub header: &'a Header,
+    pub fork: Fork,
+    pub prices: Prices,
+}
+
+impl<'a> View<'a> {
+    pub fn of(header: &'a Header, rules: &Rules) -> View<'a> {
+        View {
+            header,
+            fork: rules.fork,
+            prices: Prices {
+                base_fee: header.base_fee,
+                blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
+            },
+        }
+    }
+}
 
 pub fn data(bytes: &[u8]) -> Json {
     Json::Text(to_hex(bytes))
@@ -177,9 +201,29 @@ pub fn body(version: u64, body: &Body, access_list: &[u8]) -> Json {
     object(out)
 }
 
-/// A block as users see it.
-pub fn block(known: &Known, body: &Body, size: usize, with_transactions: bool) -> Json {
-    let header = &known.header;
+/// An address with the capital letters of EIP-55, which are a sum of it.
+pub fn address(address: &Address) -> String {
+    let small = json::to_hex(address);
+    let sum = keccak256(&small.as_bytes()[2..]);
+    let mut out = String::with_capacity(42);
+    out.push_str("0x");
+    let mut i = 0;
+    while i < 40 {
+        let digit = sum[i / 2] >> (4 - 4 * (i % 2)) & 15;
+        let letter = small.as_bytes()[2 + i];
+        out.push(char::from(if digit >= 8 {
+            letter.to_ascii_uppercase()
+        } else {
+            letter
+        }));
+        i += 1;
+    }
+    out
+}
+
+/// The header of a block as users see it, as members of an object.
+pub fn header(block: View) -> Vec<(&'static str, Json)> {
+    let View { header, fork, .. } = block;
     let mut out = vec![
         ("number", quantity(header.number)),
         ("hash", data(&header.hash)),
@@ -197,37 +241,59 @@ pub fn block(known: &Known, body: &Body, size: usize, with_transactions: bool) -
         ("timestamp", quantity(header.timestamp)),
         ("transactionsRoot", data(&header.transactions_root)),
         ("receiptsRoot", data(&header.receipts_root)),
-        ("baseFeePerGas", wide(&header.base_fee)),
     ];
-    if known.fork >= Fork::Shanghai {
+    if fork >= Fork::London {
+        out.push(("baseFeePerGas", wide(&header.base_fee)));
+    }
+    if fork >= Fork::Shanghai {
         out.push(("withdrawalsRoot", data(&header.withdrawals_root)));
     }
-    if known.fork >= Fork::Cancun {
+    if fork >= Fork::Cancun {
         out.push(("blobGasUsed", quantity(header.blob_gas_used)));
         out.push(("excessBlobGas", quantity(header.excess_blob_gas)));
         out.push(("parentBeaconBlockRoot", data(&header.parent_beacon_root)));
     }
-    if known.fork >= Fork::Prague {
+    if fork >= Fork::Prague {
         out.push(("requestsHash", data(&header.requests_hash)));
     }
-    if known.fork >= Fork::Amsterdam {
+    if fork >= Fork::Amsterdam {
         out.push(("blockAccessListHash", data(&header.access_list_hash)));
         out.push(("slotNumber", quantity(header.slot_number)));
     }
+    out
+}
+
+/// What became a block's uncle, as users see it.
+pub fn ommer(block: View) -> Json {
+    let mut out = header(block);
+    // Its size is that of a block with nothing in it.
+    let encoded = chain::encode_block(&block.header.encode(block.fork), &[], None);
+    out.push(("size", quantity(encoded.len() as u64)));
+    out.push(("uncles", Json::List(Vec::new())));
+    object(out)
+}
+
+/// A block as users see it.
+pub fn block(block: View, body: &Body, size: usize, with_transactions: bool) -> Json {
+    let mut out = header(block);
     out.push(("size", quantity(size as u64)));
     let mut transactions = Vec::with_capacity(body.transactions.len());
     let mut index = 0;
     while index < body.transactions.len() {
         let raw = &body.transactions[index];
         transactions.push(if with_transactions {
-            transaction(raw, known.fork, Some((known, index))).unwrap_or(Json::Null)
+            transaction(raw, block.fork, Some((block, index))).unwrap_or(Json::Null)
         } else {
-            data(&transaction_hash(raw, known.fork))
+            data(&transaction_hash(raw, block.fork))
         });
         index += 1;
     }
     out.push(("transactions", Json::List(transactions)));
-    out.push(("uncles", Json::List(Vec::new())));
+    let mut ommers = Vec::with_capacity(body.ommers.len());
+    for ommer in &body.ommers {
+        ommers.push(keccak256(ommer));
+    }
+    out.push(("uncles", hashes(&ommers)));
     if let Some(items) = &body.withdrawals {
         out.push(("withdrawals", withdrawals(items)));
     }
@@ -259,7 +325,7 @@ fn last_bytes(bytes: &[u8]) -> &[u8] {
     }
 }
 
-fn access_list(list: &[Access]) -> Json {
+pub fn access_list(list: &[Access]) -> Json {
     let mut out = Vec::with_capacity(list.len());
     for access in list {
         let mut slots = Vec::with_capacity(access.slots.len());
@@ -311,11 +377,29 @@ fn frames(all: &[TransactionFrame]) -> Json {
     Json::List(out)
 }
 
-/// What a transaction pays for each unit of gas. For type 6 this is the price
-/// without what its limit for the whole fee may take off.
-fn gas_price(transaction: &Transaction, base_fee: &U256) -> Option<U256> {
-    if let Some(all) = &transaction.frames {
-        return base_fee.checked_add(&all.max_priority_fee);
+/// What gas costs in a block.
+#[derive(Clone, Copy)]
+pub struct Prices {
+    pub base_fee: U256,
+    pub blob_base_fee: U256,
+}
+
+/// What a transaction pays for each unit of gas. For type 6, which has a limit for
+/// its whole fee, it depends on how much gas it has used. Without that this is the
+/// price that contracts see.
+fn gas_price(
+    fork: Fork,
+    transaction: &Transaction,
+    prices: &Prices,
+    gas_used: Option<u64>,
+) -> Option<U256> {
+    let base_fee = &prices.base_fee;
+    if transaction.frames.is_some() {
+        let gas = match gas_used {
+            Some(gas) => gas,
+            None => most_frame_gas(fork, transaction)?,
+        };
+        return frame_gas_price(fork, transaction, gas, base_fee, &prices.blob_base_fee);
     }
     let price = base_fee.checked_add(&transaction.max_priority_fee)?;
     Some(if price > transaction.max_fee {
@@ -326,19 +410,40 @@ fn gas_price(transaction: &Transaction, base_fee: &U256) -> Option<U256> {
 }
 
 /// The same for an encoded transaction.
-pub fn price_of(raw: &[u8], fork: Fork, base_fee: &U256) -> Option<U256> {
-    gas_price(&Transaction::decode(raw, fork).ok()?, base_fee)
+pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Option<U256> {
+    gas_price(
+        fork,
+        &Transaction::decode(raw, fork).ok()?,
+        prices,
+        Some(gas_used),
+    )
 }
 
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
-pub fn transaction(raw: &[u8], fork: Fork, place: Option<(&Known, usize)>) -> Option<Json> {
+pub fn transaction(raw: &[u8], fork: Fork, place: Option<(View, usize)>) -> Option<Json> {
     let transaction = Transaction::decode(raw, fork).ok()?;
+    let signature = match transaction.frames {
+        Some(_) => [u256::ZERO; 3],
+        None => signature(raw).ok()?,
+    };
+    let hash = transaction_hash(raw, fork);
+    transaction_parts(fork, &transaction, &hash, &signature, place)
+}
+
+/// The same when its parts are known already.
+pub fn transaction_parts(
+    fork: Fork,
+    transaction: &Transaction,
+    hash: &Hash,
+    [v, r, s]: &[U256; 3],
+    place: Option<(View, usize)>,
+) -> Option<Json> {
     let mut out = match place {
-        Some((known, index)) => vec![
-            ("blockHash", data(&known.header.hash)),
-            ("blockNumber", quantity(known.header.number)),
-            ("blockTimestamp", quantity(known.header.timestamp)),
+        Some((block, index)) => vec![
+            ("blockHash", data(&block.header.hash)),
+            ("blockNumber", quantity(block.header.number)),
+            ("blockTimestamp", quantity(block.header.timestamp)),
             ("transactionIndex", quantity(index as u64)),
         ],
         None => vec![
@@ -349,10 +454,10 @@ pub fn transaction(raw: &[u8], fork: Fork, place: Option<(&Known, usize)>) -> Op
         ],
     };
     out.extend(vec![
-        ("hash", data(&transaction_hash(raw, fork))),
+        ("hash", data(hash)),
         ("type", small(transaction.kind)),
         ("from", data(&transaction.sender)),
-        ("to", target(&transaction)),
+        ("to", target(transaction)),
         ("nonce", quantity(transaction.nonce)),
         ("value", wide(&transaction.value)),
         ("input", data(&transaction.data)),
@@ -360,18 +465,21 @@ pub fn transaction(raw: &[u8], fork: Fork, place: Option<(&Known, usize)>) -> Op
     if let Some(id) = transaction.chain_id {
         out.push(("chainId", quantity(id)));
     }
-    if !transaction.blob_hashes.is_empty() {
+    if !transaction.blob_hashes.is_empty() && transaction.frames.is_none() {
         out.push(("maxFeePerBlobGas", wide(&transaction.max_blob_fee)));
+    }
+    if !transaction.blob_hashes.is_empty() || transaction.frames.is_some() {
         out.push(("blobVersionedHashes", hashes(&transaction.blob_hashes)));
     }
     // What each unit of gas has cost, or may cost.
     let price = match (place, &transaction.frames) {
-        (Some((known, _)), _) => gas_price(&transaction, &known.header.base_fee)?,
+        (Some((block, _)), _) => gas_price(fork, transaction, &block.prices, None)?,
         (None, Some(all)) => all.max_priority_fee,
         (None, None) => transaction.max_fee,
     };
     out.push(("gasPrice", wide(&price)));
     if let Some(all) = &transaction.frames {
+        out.push(("gas", quantity(most_frame_gas(fork, transaction)?)));
         out.push(("maxFee", wide(&all.max_fee)));
         out.push(("maxPriorityFeePerGas", wide(&all.max_priority_fee)));
         out.push(("sender", data(&transaction.sender)));
@@ -385,16 +493,15 @@ pub fn transaction(raw: &[u8], fork: Fork, place: Option<(&Known, usize)>) -> Op
         out.push(("maxPriorityFeePerGas", tip));
     }
     if transaction.kind == 4 {
-        out.push(("authorizationList", authorizations(&transaction)));
+        out.push(("authorizationList", authorizations(transaction)));
     }
-    let [v, r, s] = signature(raw).ok()?;
     if transaction.kind >= 1 {
         out.push(("accessList", access_list(&transaction.access_list)));
-        out.push(("yParity", wide(&v)));
+        out.push(("yParity", wide(v)));
     }
-    out.push(("v", wide(&v)));
-    out.push(("r", wide(&r)));
-    out.push(("s", wide(&s)));
+    out.push(("v", wide(v)));
+    out.push(("r", wide(r)));
+    out.push(("s", wide(s)));
     Some(object(out))
 }
 
@@ -406,8 +513,9 @@ fn target(transaction: &Transaction) -> Json {
 }
 
 /// Where a log is.
+#[derive(Clone, Copy)]
 pub struct LogPlace<'a> {
-    pub block: &'a Known,
+    pub block: View<'a>,
     pub transaction: Hash,
     /// The transaction's place in the block.
     pub index: usize,
@@ -416,7 +524,7 @@ pub struct LogPlace<'a> {
 }
 
 pub fn log(log: &Log, place: &LogPlace, index: usize) -> Json {
-    let header = &place.block.header;
+    let header = place.block.header;
     object(vec![
         ("address", data(&log.address)),
         ("topics", hashes(&log.topics)),
@@ -433,15 +541,9 @@ pub fn log(log: &Log, place: &LogPlace, index: usize) -> Json {
 
 /// The receipt of a transaction as users see it. `gas_before` is what the
 /// transactions before it have used.
-pub fn receipt(
-    raw: &[u8],
-    receipt: &Receipt,
-    place: &LogPlace,
-    gas_before: u64,
-    rules: &Rules,
-) -> Option<Json> {
+pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64) -> Option<Json> {
     let transaction = Transaction::decode(raw, place.block.fork).ok()?;
-    let header = &place.block.header;
+    let header = place.block.header;
     let mut logs = Vec::with_capacity(receipt.logs.len());
     for (index, item) in receipt.logs.iter().enumerate() {
         logs.push(log(item, place, index));
@@ -454,9 +556,14 @@ pub fn receipt(
         Json::Null
     };
     let gas_used = receipt.cumulative_gas.checked_sub(gas_before)?;
+    let prices = place.block.prices;
     let mut out = vec![
         ("type", small(transaction.kind)),
-        ("status", quantity(receipt.success as u64)),
+        match &receipt.state_root {
+            // Before Byzantium, receipts don't say whether it has failed.
+            Some(root) => ("root", data(root)),
+            None => ("status", quantity(receipt.success as u64)),
+        },
         ("cumulativeGasUsed", quantity(receipt.cumulative_gas)),
         ("logs", Json::List(logs)),
         ("logsBloom", data(&bloom)),
@@ -467,17 +574,21 @@ pub fn receipt(
         ("gasUsed", quantity(gas_used)),
         (
             "effectiveGasPrice",
-            wide(&gas_price(&transaction, &header.base_fee)?),
+            wide(&gas_price(
+                place.block.fork,
+                &transaction,
+                &prices,
+                Some(gas_used),
+            )?),
         ),
         ("from", data(&transaction.sender)),
         ("to", target(&transaction)),
         ("contractAddress", created),
     ];
     let blobs = transaction.blob_hashes.len() as u64;
-    if blobs > 0 {
-        let price = rules.blob_base_fee(header.excess_blob_gas);
+    if blobs > 0 || transaction.frames.is_some() {
         out.push(("blobGasUsed", quantity(blobs * chain::BLOB_GAS)));
-        out.push(("blobGasPrice", wide(&price)));
+        out.push(("blobGasPrice", wide(&prices.blob_base_fee)));
     }
     if let Some((payer, frames)) = &receipt.frames {
         let mut all = Vec::with_capacity(frames.len());

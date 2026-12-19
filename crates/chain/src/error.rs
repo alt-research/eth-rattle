@@ -1,6 +1,6 @@
 // Why a block isn't valid.
 
-use evm::{FrameError, Unknown};
+use evm::{Address, FrameError, Unknown};
 use rlp::RlpError;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -44,6 +44,17 @@ pub enum Error {
     StateRoot,
     /// Not about the block: too little is known to run it.
     Unknown(Unknown),
+    /// Not about the block: an account can't be changed before a call.
+    Change(ChangeError),
+}
+
+/// Why an account can't be changed as somebody wants for a call.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ChangeError {
+    /// Only a precompiled contract can move.
+    NotPrecompile(Address),
+    /// A precompiled contract can't move to an account that has changes too.
+    AlreadyChanged(Address),
 }
 
 impl From<RlpError> for Error {

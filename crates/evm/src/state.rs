@@ -15,6 +15,7 @@ use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
+use crate::precompiles::is_precompile;
 use crate::{Address, Fork, Halt, Hash};
 
 #[derive(Clone, Debug)]
@@ -206,6 +207,25 @@ pub struct State {
 
     /// What the block does, if somebody wants to know.
     accesses: Option<Accesses>,
+
+    /// How much of `codes` belongs to accounts in the tries.
+    kept_codes: usize,
+    /// The same from before the trial under way.
+    codes_before: Option<usize>,
+    /// Which precompiled contract runs at an address, or that none does. Only a
+    /// call that isn't a transaction can want that.
+    moved: BTreeMap<Address, Option<Address>>,
+    /// Whether ether that moves leaves a log before Amsterdam too.
+    shows_ether: bool,
+    /// What the instructions name of the state, if somebody wants to know.
+    uses: Option<Uses>,
+}
+
+/// Accounts and slots that a call has used.
+#[derive(Clone, Debug, Default)]
+pub struct Uses {
+    pub addresses: BTreeSet<Address>,
+    pub slots: BTreeSet<(Address, U256)>,
 }
 
 impl Default for State {
@@ -242,6 +262,11 @@ impl State {
             state_gas: Vec::new(),
             slot_payers: BTreeMap::new(),
             accesses: None,
+            kept_codes: 1,
+            codes_before: None,
+            moved: BTreeMap::new(),
+            shows_ether: false,
+            uses: None,
         }
     }
 
@@ -253,6 +278,7 @@ impl State {
         for code in codes {
             state.add_code(code);
         }
+        state.kept_codes = state.codes.len();
         state
     }
 
@@ -375,6 +401,7 @@ impl State {
         }
         self.root = self.nodes.update(&self.root, changes)?;
         self.accounts.clear();
+        self.kept_codes = self.codes.len();
         Ok(self.root)
     }
 
@@ -388,7 +415,96 @@ impl State {
         self.accesses = None;
         self.problem = None;
         self.accounts.clear();
+        self.moved.clear();
+        self.shows_ether = false;
+        self.uses = None;
+        while self.codes.len() > self.kept_codes {
+            if let Some(code) = self.codes.pop() {
+                self.places.remove(&code.hash);
+            }
+        }
         self.root = root;
+    }
+
+    /// After this, `end_trial` can forget all that gets committed.
+    pub fn start_trial(&mut self) {
+        self.nodes.start_trial();
+        self.codes_before = Some(self.kept_codes);
+    }
+
+    /// Goes back to the state with this root, from before the trial.
+    pub fn end_trial(&mut self, root: Hash) {
+        self.nodes.end_trial();
+        if let Some(count) = self.codes_before.take() {
+            self.kept_codes = count;
+        }
+        self.go_to(root);
+    }
+
+    // Changes that a call wants which isn't a transaction.
+
+    /// Lets ether that moves leave a log before Amsterdam too.
+    pub fn show_ether(&mut self) {
+        self.shows_ether = true;
+    }
+
+    pub fn shows_ether(&self) -> bool {
+        self.shows_ether
+    }
+
+    /// Starts to note which accounts and slots the instructions name.
+    pub fn start_uses(&mut self) {
+        self.uses = Some(Uses::default());
+    }
+
+    /// Drops what was noted so far, if anything is.
+    pub fn restart_uses(&mut self) {
+        if self.uses.is_some() {
+            self.uses = Some(Uses::default());
+        }
+    }
+
+    pub fn take_uses(&mut self) -> Uses {
+        self.uses.take().unwrap_or_default()
+    }
+
+    /// Notes that an instruction names an account.
+    pub fn use_address(&mut self, address: &Address) {
+        if let Some(uses) = &mut self.uses {
+            uses.addresses.insert(*address);
+        }
+    }
+
+    /// Gives an account these slots and no others.
+    pub fn set_storage(&mut self, address: &Address, slots: &[(U256, U256)]) {
+        self.clear_storage(address);
+        for (key, value) in slots {
+            self.set_slot(address, *key, *value);
+        }
+    }
+
+    /// Lets a precompiled contract run at an address, or none.
+    pub fn move_precompile(&mut self, address: &Address, code: Option<Address>) {
+        self.moved.insert(*address, code);
+    }
+
+    /// Puts them all back.
+    pub fn restore_precompiles(&mut self) {
+        self.moved.clear();
+    }
+
+    /// The precompiled contract that runs at an address, if one does.
+    pub fn precompile_at(&self, fork: Fork, address: &Address) -> Option<Address> {
+        if !self.moved.is_empty() {
+            if let Some(moved) = self.moved.get(address) {
+                return *moved;
+            }
+        }
+        if is_precompile(fork, address) {
+            Some(*address)
+        } else {
+            None
+        }
     }
 
     /// How many nodes the tries have, over all roots.
@@ -722,6 +838,9 @@ impl State {
 
     /// Marks the slot as accessed, and returns whether it was before.
     pub fn warm_slot(&mut self, address: &Address, key: &U256) -> bool {
+        if let Some(uses) = &mut self.uses {
+            uses.slots.insert((*address, *key));
+        }
         let slot = (*address, *key);
         if self.warm_slots.contains(&slot) {
             return true;

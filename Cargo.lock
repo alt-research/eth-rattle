@@ -18,10 +18,13 @@ dependencies = [
 name = "client"
 version = "0.1.0"
 dependencies = [
+ "chain",
+ "engine",
  "genesis",
  "hashes",
  "json",
  "node",
+ "p2p",
 ]
 
 [[package]]
@@ -113,9 +116,19 @@ dependencies = [
  "genesis",
  "hashes",
  "json",
+ "p2p",
  "rlp",
  "trie",
  "u256",
+]
+
+[[package]]
+name = "p2p"
+version = "0.1.0"
+dependencies = [
+ "curves",
+ "hashes",
+ "rlp",
 ]
 
 [[package]]

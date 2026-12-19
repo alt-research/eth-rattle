@@ -4,11 +4,17 @@
 
 mod answer;
 mod blobs;
+mod calls;
+mod forks;
 mod node;
+mod overrides;
 mod pool;
 mod show;
+mod simulate;
 mod store;
 mod users;
 
-pub use answer::{MOST_IN_BATCH, respond};
+pub use answer::{MOST_IN_BATCH, client_name, respond};
+pub use blobs::has_right_proofs;
+pub use forks::Forks;
 pub use node::{Choice, Node, Status};

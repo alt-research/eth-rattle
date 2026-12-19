@@ -28,6 +28,8 @@ fn of_transaction(error: &TransactionError) -> &'static [&'static str] {
         ],
         TransactionError::Type => &[
             "TransactionException.TYPE_NOT_SUPPORTED",
+            "TransactionException.TYPE_1_TX_PRE_FORK",
+            "TransactionException.TYPE_2_TX_PRE_FORK",
             "TransactionException.TYPE_3_TX_PRE_FORK",
             "TransactionException.TYPE_3_TX_ZERO_BLOBS_PRE_FORK",
             "TransactionException.TYPE_4_TX_PRE_FORK",
@@ -122,6 +124,8 @@ fn of_block(error: &Error) -> &'static [&'static str] {
             "BlockException.INVALID_DIFFICULTY",
         ],
         Error::UnknownFork => &[],
+        // Only calls have changes.
+        Error::Change(_) => &[],
         Error::BlockTooLarge => &["BlockException.RLP_BLOCK_LIMIT_EXCEEDED"],
         Error::ParentHash => &["BlockException.UNKNOWN_PARENT*"],
         Error::Number => &["BlockException.INVALID_BLOCK_NUMBER"],
