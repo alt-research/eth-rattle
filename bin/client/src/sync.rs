@@ -8,7 +8,7 @@
 // Several threads get the accounts in ranges of their hashes, with their codes and slots.
 // A node of a trie goes to the disk only after all that is below it. Those on the edges
 // of the ranges, which have others below them, stay in memory and are used at the end,
-// when one thread goes down from the root and gets what is still missing.
+// to go down from the root and get what is still missing.
 //
 // Now and then, and after the ranges, all that has come is made safe together with how far
 // each range is, so that a restart goes on from there.
@@ -51,6 +51,8 @@ const FAST: u64 = 2_000;
 const STORAGES_AT_ONCE: usize = 128;
 const CODES_AT_ONCE: usize = 64;
 const NODES_AT_ONCE: usize = 384;
+/// How many requests for nodes are under way at the end, when there are no ranges any more.
+const ASKERS: usize = 8;
 /// How many bytes of nodes from the edges are kept.
 const MOST_SPARE: usize = 64 << 20;
 /// For how many seconds a node that doesn't have the state isn't asked again.
@@ -659,7 +661,7 @@ impl<'a> Task<'a> {
                 lock(&self.shares)[share].large.insert(account.0, next);
             }
         }
-        self.heal(Part::Storage(account.0), &account.1, root)
+        self.heal(Part::Storage(account.0), &account.1, root, 1)
     }
 
     /// Asks for slots, the first account's from `start` on. Returns those of at least one
@@ -706,7 +708,7 @@ impl<'a> Task<'a> {
         while !self.is_over() {
             let pivot = self.pivot();
             if self
-                .heal(Part::Accounts, &pivot.root, &pivot.root)
+                .heal(Part::Accounts, &pivot.root, &pivot.root, ASKERS)
                 .is_some()
             {
                 return Some(pivot);
@@ -715,15 +717,16 @@ impl<'a> Task<'a> {
         None
     }
 
-    /// Gets all that isn't here below the root of a trie in the state with the root `root`.
-    fn heal(&self, part: Part, top: &Hash, root: &Hash) -> Option<()> {
+    /// Gets all that isn't here below the root of a trie in the state with the root `root`,
+    /// with up to so many requests at once.
+    fn heal(&self, part: Part, top: &Hash, root: &Hash, askers: usize) -> Option<()> {
         let mut healer = Healer::new(part, *top);
         while !healer.is_done() {
             if !self.wants(root) {
                 self.keep(healer.rest());
                 return None;
             }
-            let batch = healer.take(NODES_AT_ONCE);
+            let batch = healer.take(NODES_AT_ONCE * askers);
             let found = self.shared.node_after_others().has_all(&batch);
             let found = match found {
                 Ok(found) => found,
@@ -767,17 +770,46 @@ impl<'a> Task<'a> {
         }
     }
 
-    /// Asks for nodes by the ways to them, and for codes.
+    /// Gets some of these nodes and codes, and gives the others back.
     fn get_missing(
         &self,
         healer: &mut Healer,
         mut wanted: BTreeMap<Hash, Missing>,
         root: &Hash,
     ) -> Option<()> {
+        let mut all = Vec::with_capacity(wanted.len());
+        for one in wanted.values() {
+            all.push(one.clone());
+        }
+        let mut answers = Vec::new();
+        thread::scope(|scope| {
+            let mut askers = Vec::new();
+            for some in all.chunks(NODES_AT_ONCE) {
+                askers.push(scope.spawn(move || self.ask_for_nodes(some, root)));
+            }
+            for asker in askers {
+                match asker.join() {
+                    Ok(some) => answers.extend(some),
+                    Err(_) => std::process::exit(1),
+                }
+            }
+        });
+        for (peer, answer) in answers {
+            self.take(healer, &mut wanted, root, &peer, &answer)?;
+        }
+        for (_, one) in wanted {
+            healer.give_back(one);
+        }
+        Some(())
+    }
+
+    /// Asks for nodes by the ways to them, and for codes.
+    fn ask_for_nodes(&self, wanted: &[Missing], root: &Hash) -> Vec<(Arc<Peer>, Vec<u8>)> {
+        let mut answers = Vec::new();
         let mut groups = Vec::new();
         let mut storages: BTreeMap<Hash, Vec<Vec<u8>>> = BTreeMap::new();
         let mut codes = Vec::new();
-        for one in wanted.values() {
+        for one in wanted {
             match one.part {
                 Part::Accounts => groups.push(vec![write_path(&one.path)]),
                 Part::Storage(account) => {
@@ -799,19 +831,14 @@ impl<'a> Task<'a> {
                 groups,
                 most: MOST_SIZE as u64,
             };
-            let asked = self.ask(snap::GET_NODES, |id| request.encode(id));
-            self.take(healer, &mut wanted, root, asked)?;
+            answers.extend(self.ask(snap::GET_NODES, |id| request.encode(id)));
         }
         if !codes.is_empty() {
             codes.truncate(CODES_AT_ONCE);
             let most = MOST_SIZE as u64;
-            let asked = self.ask(snap::GET_CODES, |id| snap::ask_by_hash(id, &codes, most));
-            self.take(healer, &mut wanted, root, asked)?;
+            answers.extend(self.ask(snap::GET_CODES, |id| snap::ask_by_hash(id, &codes, most)));
         }
-        for (_, one) in wanted {
-            healer.give_back(one);
-        }
-        Some(())
+        answers
     }
 
     /// Takes what is wanted out of an answer. Returns nothing if the sync is over.
@@ -820,13 +847,10 @@ impl<'a> Task<'a> {
         healer: &mut Healer,
         wanted: &mut BTreeMap<Hash, Missing>,
         root: &Hash,
-        asked: Option<(Arc<Peer>, Vec<u8>)>,
+        peer: &Peer,
+        answer: &[u8],
     ) -> Option<()> {
-        let (peer, answer) = match asked {
-            Some(asked) => asked,
-            None => return Some(()),
-        };
-        let pieces = snap::read_answer_strings(&answer).unwrap_or(vec![vec![0]]);
+        let pieces = snap::read_answer_strings(answer).unwrap_or(vec![vec![0]]);
         let (mut count, mut is_right) = (0, true);
         for raw in pieces {
             // It says that it doesn't have this one.
@@ -845,9 +869,9 @@ impl<'a> Task<'a> {
         if !is_right {
             peer.blame();
         } else if count == 0 {
-            self.let_rest(&peer, root);
+            self.let_rest(peer, root);
         } else {
-            self.praise(&peer);
+            self.praise(peer);
         }
         Some(())
     }
