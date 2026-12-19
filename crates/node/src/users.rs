@@ -12,7 +12,7 @@ use crate::answer::{
 };
 use crate::node::Node;
 use crate::show;
-use crate::show::{LogPlace, data, object, quantity, text, wide};
+use crate::show::{LogPlace, Prices, data, object, quantity, text, wide};
 
 /// How much gas a call can use that isn't a transaction.
 const MOST_CALL_GAS: u64 = 50_000_000;
@@ -117,7 +117,11 @@ fn show_block(node: &mut Node, hash: Option<Hash>, parameters: &[Json]) -> Answe
         None => return Ok(Json::Null),
     };
     match node.block(&hash) {
-        Some(known) => Ok(show::block(known, &body, bytes.len(), with_transactions)),
+        Some(known) => {
+            let rules = rules(node, &known.header)?;
+            let size = bytes.len();
+            Ok(show::block(known, &body, size, with_transactions, &rules))
+        }
         None => Ok(Json::Null),
     }
 }
@@ -227,7 +231,8 @@ fn show_transaction(node: &mut Node, block: &Hash, index: usize) -> Answer {
     };
     match (body.transactions.get(index), node.block(block)) {
         (Some(raw), Some(known)) => {
-            Ok(show::transaction(raw, Some((known, index))).unwrap_or(Json::Null))
+            let prices = Prices::of(&known.header, &rules(node, &known.header)?);
+            Ok(show::transaction(raw, Some((known, index, &prices))).unwrap_or(Json::Null))
         }
         _ => Ok(Json::Null),
     }
@@ -711,16 +716,17 @@ fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
         Some(found) => found,
         None => return Ok(Vec::new()),
     };
-    let base_fee = match node.block(hash) {
-        Some(known) => known.header.base_fee,
+    let prices = match node.block(hash) {
+        Some(known) => Prices::of(&known.header, &rules(node, &known.header)?),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(receipts.len());
     let mut before = 0;
     for (raw, receipt) in body.transactions.iter().zip(&receipts) {
-        if let Some(price) = show::price_of(raw, &base_fee) {
-            let tip = price.checked_sub(&base_fee).unwrap_or(u256::ZERO);
-            out.push((tip, receipt.cumulative_gas - before));
+        let gas_used = receipt.cumulative_gas - before;
+        if let Some(price) = show::price_of(raw, &prices, gas_used) {
+            let tip = price.checked_sub(&prices.base_fee).unwrap_or(u256::ZERO);
+            out.push((tip, gas_used));
         }
         before = receipt.cumulative_gas;
     }

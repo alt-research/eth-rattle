@@ -4,6 +4,8 @@ use evm::{Address, FrameReceipt, Hash, Log};
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
+use crate::frames::all_succeeded;
+
 /// What a transaction leaves behind besides its changes to the state.
 #[derive(Clone, Debug)]
 pub struct Receipt {
@@ -134,7 +136,7 @@ impl Receipt {
         }
         Ok(Receipt {
             kind: 6,
-            success: true,
+            success: all_succeeded(&frames),
             cumulative_gas,
             logs,
             frames: Some((payer, frames)),

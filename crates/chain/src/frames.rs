@@ -1,8 +1,8 @@
 // Running a transaction of EIP-8141, with its fees.
 
 use evm::{
-    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, CLAIM_SIZE, FrameTransaction,
-    PROOF, SENDER, State, VERIFY, run_frames,
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, CLAIM_SIZE, FrameReceipt,
+    FrameTransaction, PROOF, SENDER, State, VERIFY, run_frames,
 };
 use u256::U256;
 
@@ -161,6 +161,100 @@ fn least(a: U256, b: U256) -> U256 {
     if a < b { a } else { b }
 }
 
+/// Whether a transaction has succeeded as a whole, which its receipt doesn't say.
+pub fn all_succeeded(receipts: &[FrameReceipt]) -> bool {
+    for receipt in receipts {
+        if receipt.status != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// A transaction's limit for everything that it pays, in a block with its prices.
+struct Budget<'a> {
+    frames: &'a FrameTransaction,
+    base_fee: U256,
+    blob_fee: U256,
+    /// What has to be there in the beginning.
+    max_cost: U256,
+    /// How much of that is for the block's builder.
+    tip: U256,
+}
+
+impl<'a> Budget<'a> {
+    /// `gas` is the most that the transaction can use. Gives nothing if it can't pay
+    /// that.
+    fn new(
+        frames: &'a FrameTransaction,
+        gas: u64,
+        blob_gas: u64,
+        base_fee: &U256,
+        blob_base_fee: &U256,
+    ) -> Option<Budget<'a>> {
+        let mut budget = Budget {
+            frames,
+            base_fee: *base_fee,
+            blob_fee: times(blob_base_fee, blob_gas),
+            max_cost: u256::ZERO,
+            tip: u256::ZERO,
+        };
+        let required = budget.cost(gas)?;
+        let room = frames.max_fee.checked_sub(&required)?;
+        budget.tip = budget.tip(gas, room);
+        budget.max_cost = required.wrapping_add(&budget.tip);
+        Some(budget)
+    }
+
+    /// The fee for so much gas and the blobs, without a tip.
+    fn cost(&self, gas: u64) -> Option<U256> {
+        let fee = self.base_fee.checked_mul(&U256::from_u64(gas))?;
+        fee.checked_add(&self.blob_fee)
+    }
+
+    fn tip(&self, gas: u64, most: U256) -> U256 {
+        match self
+            .frames
+            .max_priority_fee
+            .checked_mul(&U256::from_u64(gas))
+        {
+            Some(tip) => least(tip, most),
+            None => most,
+        }
+    }
+
+    /// What is left of the cost after the fees for so much gas, and the tip that is
+    /// taken from that.
+    fn settle(&self, gas: u64) -> (U256, U256) {
+        let cost = self.cost(gas).unwrap_or(self.max_cost);
+        let rest = self.max_cost.wrapping_sub(&cost);
+        (rest, self.tip(gas, rest))
+    }
+}
+
+/// The most gas that a transaction of frames can use.
+pub fn most_frame_gas(transaction: &Transaction) -> Option<u64> {
+    Some(check_frames(transaction).ok()?.most())
+}
+
+/// What a transaction of frames pays for each unit of gas if it uses so much.
+pub fn frame_gas_price(
+    transaction: &Transaction,
+    gas_used: u64,
+    base_fee: &U256,
+    blob_base_fee: &U256,
+) -> Option<U256> {
+    let frames = transaction.frames.as_ref()?;
+    let most = most_frame_gas(transaction)?;
+    if gas_used == 0 {
+        return None;
+    }
+    let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
+    let budget = Budget::new(frames, most, blob_gas, base_fee, blob_base_fee)?;
+    let (_, tip) = budget.settle(gas_used);
+    base_fee.checked_add(&tip.div(&U256::from_u64(gas_used)))
+}
+
 /// Runs a transaction, and adds what it uses to `used`. After an error the
 /// state may have changed.
 pub fn execute_frames(
@@ -185,28 +279,18 @@ pub fn execute_frames(
         limits.state_gas,
         blob_gas,
     )?;
-    // What has to be paid, and what can be on top for the block's builder.
-    let blob_fee = times(&block.blob_base_fee, blob_gas);
-    let cost = |gas: u64| -> Option<U256> {
-        let fee = block.base_fee.checked_mul(&U256::from_u64(gas))?;
-        fee.checked_add(&blob_fee)
-    };
-    let room = match cost(most) {
-        Some(required) => frames.max_fee.checked_sub(&required),
-        None => None,
-    };
-    let room = room.ok_or(TransactionError::MaxFeeUnderBaseFee)?;
-    let tip = |gas: u64, most: U256| -> U256 {
-        match frames.max_priority_fee.checked_mul(&U256::from_u64(gas)) {
-            Some(tip) => least(tip, most),
-            None => most,
-        }
-    };
-    let most_tip = tip(most, room);
-    let max_cost = frames.max_fee.wrapping_sub(&room).wrapping_add(&most_tip);
+    let budget = Budget::new(
+        frames,
+        most,
+        blob_gas,
+        &block.base_fee,
+        &block.blob_base_fee,
+    )
+    .ok_or(TransactionError::MaxFeeUnderBaseFee)?;
+    let max_cost = budget.max_cost;
     let gas_price = block
         .base_fee
-        .wrapping_add(&most_tip.div(&U256::from_u64(most)));
+        .wrapping_add(&budget.tip.div(&U256::from_u64(most)));
 
     let nonce = state.nonce(&transaction.sender);
     if transaction.nonce < nonce {
@@ -247,9 +331,7 @@ pub fn execute_frames(
     }
     let gas_used = paid_gas + state_gas;
 
-    let base_cost = cost(gas_used).unwrap_or(max_cost);
-    let rest = max_cost.wrapping_sub(&base_cost);
-    let tip = tip(gas_used, rest);
+    let (rest, tip) = budget.settle(gas_used);
     state.add_balance(&payer, &rest.wrapping_sub(&tip));
     state.add_balance(&block.coinbase, &tip);
 
@@ -261,7 +343,7 @@ pub fn execute_frames(
     state.finish_transaction(rules.fork);
     Ok(Receipt {
         kind: transaction.kind,
-        success: true,
+        success: all_succeeded(&receipts),
         cumulative_gas: used.paid_gas,
         logs,
         frames: Some((payer, receipts)),

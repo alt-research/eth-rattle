@@ -1,6 +1,9 @@
 // Blocks and transactions as JSON.
 
-use chain::{Access, Body, Built, Receipt, Rules, Transaction, logs_bloom, transaction_hash};
+use chain::{
+    Access, Body, Built, Header, Receipt, Rules, Transaction, frame_gas_price, logs_bloom,
+    most_frame_gas, transaction_hash,
+};
 use evm::{Fork, Hash, Log, TransactionFrame, create_address};
 use json::{Json, to_hex};
 use rlp::{Reader, RlpError};
@@ -153,8 +156,15 @@ pub fn body(version: u64, body: &Body, access_list: &[u8]) -> Json {
 }
 
 /// A block as users see it.
-pub fn block(known: &Known, body: &Body, size: usize, with_transactions: bool) -> Json {
+pub fn block(
+    known: &Known,
+    body: &Body,
+    size: usize,
+    with_transactions: bool,
+    rules: &Rules,
+) -> Json {
     let header = &known.header;
+    let prices = Prices::of(header, rules);
     let mut out = vec![
         ("number", quantity(header.number)),
         ("hash", data(&header.hash)),
@@ -195,7 +205,7 @@ pub fn block(known: &Known, body: &Body, size: usize, with_transactions: bool) -
     while index < body.transactions.len() {
         let raw = &body.transactions[index];
         transactions.push(if with_transactions {
-            transaction(raw, Some((known, index))).unwrap_or(Json::Null)
+            transaction(raw, Some((known, index, &prices))).unwrap_or(Json::Null)
         } else {
             data(&transaction_hash(raw))
         });
@@ -286,11 +296,32 @@ fn frames(all: &[TransactionFrame]) -> Json {
     Json::List(out)
 }
 
-/// What a transaction pays for each unit of gas. For type 6 this is the price
-/// without what its limit for the whole fee may take off.
-fn gas_price(transaction: &Transaction, base_fee: &U256) -> Option<U256> {
-    if let Some(all) = &transaction.frames {
-        return base_fee.checked_add(&all.max_priority_fee);
+/// What gas costs in a block.
+pub struct Prices {
+    pub base_fee: U256,
+    pub blob_base_fee: U256,
+}
+
+impl Prices {
+    pub fn of(header: &Header, rules: &Rules) -> Prices {
+        Prices {
+            base_fee: header.base_fee,
+            blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
+        }
+    }
+}
+
+/// What a transaction pays for each unit of gas. For type 6, which has a limit for
+/// its whole fee, it depends on how much gas it has used. Without that this is the
+/// price that contracts see.
+fn gas_price(transaction: &Transaction, prices: &Prices, gas_used: Option<u64>) -> Option<U256> {
+    let base_fee = &prices.base_fee;
+    if transaction.frames.is_some() {
+        let gas = match gas_used {
+            Some(gas) => gas,
+            None => most_frame_gas(transaction)?,
+        };
+        return frame_gas_price(transaction, gas, base_fee, &prices.blob_base_fee);
     }
     let price = base_fee.checked_add(&transaction.max_priority_fee)?;
     Some(if price > transaction.max_fee {
@@ -301,16 +332,16 @@ fn gas_price(transaction: &Transaction, base_fee: &U256) -> Option<U256> {
 }
 
 /// The same for an encoded transaction.
-pub fn price_of(raw: &[u8], base_fee: &U256) -> Option<U256> {
-    gas_price(&Transaction::decode(raw).ok()?, base_fee)
+pub fn price_of(raw: &[u8], prices: &Prices, gas_used: u64) -> Option<U256> {
+    gas_price(&Transaction::decode(raw).ok()?, prices, Some(gas_used))
 }
 
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
-pub fn transaction(raw: &[u8], place: Option<(&Known, usize)>) -> Option<Json> {
+pub fn transaction(raw: &[u8], place: Option<(&Known, usize, &Prices)>) -> Option<Json> {
     let transaction = Transaction::decode(raw).ok()?;
     let mut out = match place {
-        Some((known, index)) => vec![
+        Some((known, index, _)) => vec![
             ("blockHash", data(&known.header.hash)),
             ("blockNumber", quantity(known.header.number)),
             ("blockTimestamp", quantity(known.header.timestamp)),
@@ -335,18 +366,21 @@ pub fn transaction(raw: &[u8], place: Option<(&Known, usize)>) -> Option<Json> {
     if let Some(id) = transaction.chain_id {
         out.push(("chainId", quantity(id)));
     }
-    if !transaction.blob_hashes.is_empty() {
+    if !transaction.blob_hashes.is_empty() && transaction.frames.is_none() {
         out.push(("maxFeePerBlobGas", wide(&transaction.max_blob_fee)));
+    }
+    if !transaction.blob_hashes.is_empty() || transaction.frames.is_some() {
         out.push(("blobVersionedHashes", hashes(&transaction.blob_hashes)));
     }
     // What each unit of gas has cost, or may cost.
     let price = match (place, &transaction.frames) {
-        (Some((known, _)), _) => gas_price(&transaction, &known.header.base_fee)?,
+        (Some((_, _, prices)), _) => gas_price(&transaction, prices, None)?,
         (None, Some(all)) => all.max_priority_fee,
         (None, None) => transaction.max_fee,
     };
     out.push(("gasPrice", wide(&price)));
     if let Some(all) = &transaction.frames {
+        out.push(("gas", quantity(most_frame_gas(&transaction)?)));
         out.push(("maxFee", wide(&all.max_fee)));
         out.push(("maxPriorityFeePerGas", wide(&all.max_priority_fee)));
         out.push(("sender", data(&transaction.sender)));
@@ -429,6 +463,7 @@ pub fn receipt(
         Json::Null
     };
     let gas_used = receipt.cumulative_gas.checked_sub(gas_before)?;
+    let prices = Prices::of(header, rules);
     let mut out = vec![
         ("type", small(transaction.kind)),
         ("status", quantity(receipt.success as u64)),
@@ -442,17 +477,16 @@ pub fn receipt(
         ("gasUsed", quantity(gas_used)),
         (
             "effectiveGasPrice",
-            wide(&gas_price(&transaction, &header.base_fee)?),
+            wide(&gas_price(&transaction, &prices, Some(gas_used))?),
         ),
         ("from", data(&transaction.sender)),
         ("to", target(&transaction)),
         ("contractAddress", created),
     ];
     let blobs = transaction.blob_hashes.len() as u64;
-    if blobs > 0 {
-        let price = rules.blob_base_fee(header.excess_blob_gas);
+    if blobs > 0 || transaction.frames.is_some() {
         out.push(("blobGasUsed", quantity(blobs * chain::BLOB_GAS)));
-        out.push(("blobGasPrice", wide(&price)));
+        out.push(("blobGasPrice", wide(&prices.blob_base_fee)));
     }
     if let Some((payer, frames)) = &receipt.frames {
         let mut all = Vec::with_capacity(frames.len());
