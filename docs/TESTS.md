@@ -5,16 +5,20 @@ are tests and not proofs: see [the README](../README.md#formal-verification) for
 is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
-The programs are from these sources, and have these SHA-256 hashes. Two builds in
-different folders made the same files:
+The programs are from the sources with these SHA-256 hashes. They ran the develop archive,
+all blocks of mainnet, and the first six sets of vectors from other clients. The stable
+archive, the altered blocks and the last two sets ran with an earlier build, from before
+Amsterdam was added.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# e4a914989fec1b9b8ee497e5ed7587a9cfb790ad23b15b47b3ad7dca00047897
+# f43419b458d5542a542df0ab32f7f5e841b09b5282bb7f7e47b69e16233254c0
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 12902e3bdd663b4bd7068743fea8093df2202f0ef1e239d69d95370b1dc93b65
-# b0ec184ac0f110d289327adcab868abbb6330386d7aff383c8d1c5d8a9e70d28
-# be985b6e1feb12d0f748777a19acb76ab6243da2036fe420395f138fa7404fbb
+# 73c8080fbc7bb8c282d6376c6b0a3753d7ed54a4288cf6077270a52d06ca5195
+# a06ea1cdd14e91f2085c7782999a4165b30a15dae923b47d9f307ca3b5be4305
+# 5700248dc041e2ea43c42757e746a13ace5dff1db1c0111725368b442961e257
+sha256sum bazel-bin/bin/client/client
+# d32a396043cbeff6871d4c1964dde46ca8961e98762fe6e1436d2d239381710b
 ```
 
 The same sources were also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -104,12 +108,58 @@ python3 tools/alter_block.py blocks/N.json altered
 bazel-bin/bin/stateless/stateless altered/*.json
 ```
 
+## Blocks of a test network
+
+`bin/client` was given the blocks of hegota-devnet-0, a public test network for the
+Hegotá upgrade, with `tools/feed_payloads.py`. This stands in for a consensus client: it
+calls `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` for each block. The network
+starts with Amsterdam and goes on to Bogota at slot 645.
+
+| What | Result |
+|---|---|
+| Blocks of slots 1 to 4,471, with 26.3 billion gas | 4,460 of 4,460 valid |
+| The same up to slot 2800, with the client built with proofs | 2,790 of 2,790 valid |
+| Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
+| Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
+
+A block is valid only if its hash, state root, receipts root, gas, requests and access list
+are all as the network has them. These blocks have 131,153 frame transactions, with 54,043
+leanSPHINCS proofs. They can't show that a wrong block is refused.
+
+To run them again, with the network's
+[genesis file](https://config.hegota-devnet-0.ethpandaops.io/el/genesis.json):
+
+```sh
+bazel-bin/bin/client/client --genesis genesis.json --data data &
+python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 2800 \
+    --beacon https://beacon.hegota-devnet-0.ethpandaops.io
+```
+
+What is missing:
+
+- The official tests for these forks, release `tests-hegota-devnet@v0.1.0` of the
+  execution specs, haven't been run.
+- The client hasn't run beside a real consensus client.
+
+## The client
+
+`bin/client/tests/engine.rs` starts the program and talks to it over HTTP. It goes through
+tokens, making blocks, two forks of a chain, blocks that come before their parents, a
+crash, wrong calls, and more connections than it takes. To test the program with proofs:
+
+```sh
+CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
+```
+
+`crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
+any one of its bytes, of the key's or of the message's, it has to be refused.
+
 ## Vectors from other clients' repositories
 
 | Vectors | From | Command | Passed |
 |---|---|---|---|
 | A chain of 24 Osaka blocks with 208 million gas | ethrex 0e65a28, `fixtures/pgo` | `import` | all 24 blocks |
-| A chain from Shanghai to BPO2, with each fork on the way | geth 07542c4, `cmd/devp2p/internal/ethtest/testdata` | `import` | all 35 blocks before Amsterdam |
+| A chain of 600 blocks from Shanghai to Amsterdam, with each fork on the way | geth 07542c4, `cmd/devp2p/internal/ethtest/testdata` | `import` | all 600 blocks, of which 565 are of Amsterdam |
 | Blockchain tests | phant 32ff91d, `src/tests/fixtures` | `conformance blockchain` | 84 of 84 |
 | Opcodes | geth 07542c4, `core/vm/testdata` | `conformance opcodes` | 1,701 of 1,701 |
 | Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,866 of 1,866 |
@@ -159,6 +209,10 @@ These were done once, with scripts that aren't here, so take them as notes.
   68,405 tries, none made the program panic. 5,499 changed nothing, 58 were valid because
   the block never needed what had changed, and all others were refused. An earlier run had
   found a panic, which is fixed.
+- Two more fuzzers are for the new forks. One made blocks of random frame transactions and
+  code, and ran each block again: 2.4 million blocks with 3.0 million accepted transactions,
+  with no panic and the same result each time. The other sent 2.0 million altered calls to
+  the client, which went on working.
 - Before that, with slightly older sources: 5.8 million altered blocks, 230 million
   random programs and 17 million calls of precompiled contracts, with no panic.
 - The witnesses of old blocks were put together from `eth_getProof` and traces of
