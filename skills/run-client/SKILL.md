@@ -56,11 +56,20 @@ run.
 
 ## What users can ask
 
-`eth_chainId`, `eth_blockNumber`, `eth_syncing`, `eth_getBlockByNumber`,
-`eth_getBlockByHash`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode`,
-`eth_getStorageAt`, `eth_sendRawTransaction`, `net_version`, `net_listening`,
-`net_peerCount` and `web3_clientVersion`. There are no receipts, logs or `eth_call`. A
-transaction that is sent here only gets into blocks that this client makes itself.
+| About | Methods |
+|---|---|
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `web3_clientVersion`, `web3_sha3` |
+| Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts` |
+| Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, `debug_getRawTransaction`, `eth_sendRawTransaction` |
+| Logs | `eth_getLogs`, over up to 20,000 blocks and with up to 10,000 logs |
+| Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getProof`, `eth_accounts` |
+| Calls | `eth_call` and `eth_estimateGas`, with up to 50 million gas |
+| Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_blobBaseFee` |
+
+- Accounts and calls work for the newest 256 blocks or more, since older states aren't kept.
+- There are no filters (`eth_newFilter`), subscriptions, traces, or changes of the state in
+  `eth_call`.
+- A transaction that is sent here only gets into blocks that this client makes itself.
 
 ## What to say
 

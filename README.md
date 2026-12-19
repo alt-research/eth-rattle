@@ -143,7 +143,7 @@ blocks from a consensus client.
 | ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota), and later test networks may differ |
 | 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
 | 🟡 | Making blocks | Without blobs, and up to 60 million gas |
-| 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here, and the [basic `eth_` methods](skills/run-client/SKILL.md#what-users-can-ask). No receipts, logs or `eth_call`. |
+| 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), but there are no filters, subscriptions or traces. |
 | ❌ | Networking and sync between execution clients | |
 | ❌ | Forks before the merge | |
 
