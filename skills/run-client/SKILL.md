@@ -57,9 +57,10 @@ Without one, from the beacon API of a node that has all blocks since Amsterdam:
 python3 tools/feed_payloads.py --jwt data/jwt.hex --beacon URL --first 1 --last 2800
 ```
 
-Without `--last` it goes on with each new block. It checks no signatures and no votes, so the
-client then follows whatever that node says. `--keep FOLDER` keeps the blocks for another
-run.
+Without `--last` it goes on with each new block. If the client has `--peers`, a first slot
+close to the newest one is enough, since it gets the blocks before that by itself. The
+script checks no signatures and no votes, so the client then follows whatever that node
+says. `--keep FOLDER` keeps the blocks for another run.
 
 ## What its lines mean
 
