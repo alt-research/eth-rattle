@@ -497,9 +497,15 @@ fn work(shared: &Shared) {
                 tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
             }
             None => {
-                let saved = shared.node_after_others().save();
+                let mut node = shared.node_after_others();
+                let start = Instant::now();
+                let saved = node.save();
+                drop(node);
                 match saved {
-                    Ok(true) => tell(&[String::from("saved the state")]),
+                    Ok(true) => {
+                        let milliseconds = start.elapsed().as_millis();
+                        tell(&[format!("saved the state in {milliseconds} ms")]);
+                    }
                     Ok(false) => (),
                     Err(problem) => tell(&[problem]),
                 }
