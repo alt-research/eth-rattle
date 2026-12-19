@@ -756,6 +756,41 @@ fn gets_a_state_from_others() {
     assert!(receipts(&newest, 100) != receipts(&maker, 100));
 }
 
+/// A new one can do without most of the blocks before that state.
+#[test]
+fn leaves_out_old_blocks() {
+    let genesis = genesis("history");
+    let options = ["--listen", &next_address()];
+    let maker = Client::start_with(folder("history-maker"), &genesis, &options);
+    let last = grow(&maker, 1..=400, 5);
+    let peers = enode(&maker);
+    let options = ["--peers", &peers, "--sync", "snap", "--history", "256"];
+    let place = folder("history-new");
+    let mut client = Client::start_with(place.clone(), &genesis, &options);
+    for is_again in [false, true] {
+        if is_again {
+            client.stop();
+            let new = Client::start_with(place.clone(), &genesis, &options);
+            std::mem::forget(std::mem::replace(&mut client, new));
+        } else {
+            assert_eq!(status(&client.insert(&last)), "SYNCING");
+        }
+        wait_until("it doesn't get the state", &|| is_at(&client, &last));
+        assert_eq!(client.text("eth_blockNumber", "[]"), "0x190");
+        compare(&maker, &client, 400, 5);
+        // The state is that of block 399 - 64.
+        let oldest = 399 - 64 - 256;
+        for (block, is_here) in [(0, true), (1, false), (oldest - 1, false), (oldest, true)] {
+            let parameters = format!("[\"{block:#x}\",false]");
+            let answer = client.user("eth_getBlockByNumber", &parameters);
+            assert_eq!(*at(&answer, &["result"]) != Json::Null, is_here, "{block}");
+        }
+        let able = client.user("eth_capabilities", "[]");
+        let found = at(&able, &["result", "blocks", "oldestBlock"]).text();
+        assert_eq!(found, Some(&format!("{oldest:#x}")[..]));
+    }
+}
+
 /// A short chain is run from its start.
 #[test]
 fn runs_a_short_chain() {

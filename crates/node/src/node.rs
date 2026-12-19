@@ -201,6 +201,7 @@ impl Node {
         }
 
         let hash = first.header.hash;
+        let first_number = first.header.number;
         let mut node = Node {
             config,
             is_for_tests: false,
@@ -258,6 +259,8 @@ impl Node {
         }
         node.load_state(folder)?;
         node.kept_nodes = node.runner.state.size();
+        // There may be no blocks right after it.
+        node.chain.insert(first_number, hash);
         node.set_head(node.runner.header.hash);
         Ok((node, order))
     }

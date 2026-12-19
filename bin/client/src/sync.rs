@@ -260,7 +260,10 @@ impl<'a> Task<'a> {
         if headers.iter().rev().any(|one| one.header.hash == target) {
             return;
         }
-        let new = match self.network.headers_before(self.shared, &target, headers) {
+        let new = self
+            .network
+            .headers_before(self.shared, &target, headers, usize::MAX);
+        let new = match new {
             Some(new) => new,
             None => return,
         };

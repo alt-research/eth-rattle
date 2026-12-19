@@ -114,6 +114,8 @@ pub struct Network {
     serving: Mutex<()>,
     /// Whether a new node gets a state from the others.
     is_snap: bool,
+    /// How many blocks before that state it gets too.
+    history: usize,
 }
 
 /// Another thread that has died holding this ends the program.
@@ -262,7 +264,14 @@ impl Contact {
 }
 
 impl Network {
-    pub fn new(key: Key, port: u64, node: &Node, seed: [u8; 32], is_snap: bool) -> Network {
+    pub fn new(
+        key: Key,
+        port: u64,
+        node: &Node,
+        seed: [u8; 32],
+        is_snap: bool,
+        history: usize,
+    ) -> Network {
         let first = node.first;
         let start = match node.block(&first) {
             Some(known) => known.header.timestamp,
@@ -281,6 +290,7 @@ impl Network {
             picky: Mutex::new(BTreeSet::new()),
             serving: Mutex::new(()),
             is_snap,
+            history,
         }
     }
 
@@ -818,7 +828,12 @@ impl Network {
                     tell(&[problem]);
                 }
             }
-            let mut headers = match self.headers_before(&shared, &target, &[]) {
+            let most = if is_new {
+                self.history.saturating_add(1 + sync::DISTANCE)
+            } else {
+                usize::MAX
+            };
+            let mut headers = match self.headers_before(&shared, &target, &[], most) {
                 Some(headers) => headers,
                 None => {
                     pause(2000);
@@ -854,8 +869,8 @@ impl Network {
         }
     }
 
-    /// Gets the state after a block close to the last of these, and all blocks before it
-    /// without running them. Returns the headers that are left.
+    /// Gets the state after a block close to the last of these, and those before it without
+    /// running them. Returns the headers that are left.
     fn skip_blocks(
         self: &Arc<Network>,
         shared: &Arc<Shared>,
@@ -914,13 +929,15 @@ impl Network {
         Some(able.swap_remove(index))
     }
 
-    /// The headers from the first unknown block up to the target, from the oldest on.
-    /// `known` are headers that are here already, from the oldest on.
+    /// The headers from the first unknown block up to the target, from the oldest on, or the
+    /// last ones if there are more than `most`. `known` are headers that are here already,
+    /// from the oldest on.
     pub fn headers_before(
         &self,
         shared: &Shared,
         target: &Hash,
         known: &[Wanted],
+        most: usize,
     ) -> Option<Vec<Wanted>> {
         let mut out: Vec<Wanted> = Vec::new();
         let mut next = *target;
@@ -988,6 +1005,10 @@ impl Network {
                 if number == 0 {
                     tell(&[String::from("the wanted block is in another chain")]);
                     return None;
+                }
+                if out.len() >= most {
+                    out.reverse();
+                    return Some(out);
                 }
             }
             if out.len() == before {

@@ -102,6 +102,15 @@ impl Node {
         std::cmp::min(self.receipts_from, self.head_header().number)
     }
 
+    /// From which block on all are here, besides the first one.
+    pub fn blocks_from(&self) -> u64 {
+        let first = self.blocks[&self.first].header.number;
+        match self.chain.range(first + 1..).next() {
+            Some((number, _)) if *number > first + 1 => *number,
+            _ => first,
+        }
+    }
+
     // From others.
 
     /// Whether this node has run no blocks yet, so that it can start anywhere.

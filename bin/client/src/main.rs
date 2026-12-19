@@ -3,7 +3,7 @@
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--peers ENODE,...] [--import CHAIN.rlp]
-//            [--sync full|snap]
+//            [--sync full|snap] [--history BLOCKS]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -13,7 +13,8 @@
 // With both, it starts from those peers to find more.
 //
 // With `--sync snap`, a new node gets the state after a recent block from them, and runs
-// only the blocks after it.
+// only the blocks after it. It also gets all blocks before that one, or with `--history`
+// only so many of them.
 
 mod discovery;
 mod discovery5;
@@ -72,6 +73,8 @@ struct Options {
     hosts: String,
     /// Whether a new node gets a state from others.
     is_snap: bool,
+    /// How many blocks before that state it gets.
+    history: usize,
 }
 
 /// What all connections use.
@@ -443,6 +446,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         peers: String::new(),
         hosts: String::new(),
         is_snap: false,
+        history: usize::MAX,
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -464,11 +468,16 @@ fn options(arguments: &[String]) -> Option<Options> {
                     _ => return None,
                 }
             }
+            "--history" => options.history = value.parse().ok()?,
             _ => return None,
         }
         i += 2;
     }
     if options.genesis.is_empty() || options.data.is_empty() {
+        return None;
+    }
+    // Contracts can ask for the hashes of so many blocks.
+    if options.history < 256 {
         return None;
     }
     if options.jwt.is_empty() {
@@ -529,6 +538,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         &shared.node(),
         seeds[1],
         options.is_snap,
+        options.history,
     ));
     shared.node().to_call = Some(Vec::new());
     let mut first = Vec::new();
@@ -668,7 +678,8 @@ fn main() {
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
                  \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]\n\
-                 \x20             [--import CHAIN.rlp] [--sync full|snap]"
+                 \x20             [--import CHAIN.rlp] [--sync full|snap]\n\
+                 \x20             [--history BLOCKS]"
             );
             std::process::exit(2);
         }

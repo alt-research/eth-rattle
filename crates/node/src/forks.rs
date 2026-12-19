@@ -21,6 +21,7 @@ pub fn capabilities(node: &Node) -> Answer {
     let header = node.head_header();
     let state = node.oldest_state();
     let receipts = node.oldest();
+    let blocks = node.blocks_from();
     Ok(object(vec![
         (
             "head",
@@ -30,10 +31,10 @@ pub fn capabilities(node: &Node) -> Answer {
             ]),
         ),
         ("state", since(state)),
-        ("tx", since(0)),
+        ("tx", since(blocks)),
         ("logs", since(receipts)),
         ("receipts", since(receipts)),
-        ("blocks", since(0)),
+        ("blocks", since(blocks)),
         ("stateproofs", since(state)),
     ]))
 }
