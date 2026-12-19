@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 
 use hashes::sha1;
 
-/// How long one look for new bytes takes. So often the connection can look for other
-/// things too.
-const TURN: Duration = Duration::from_millis(100);
+/// How many milliseconds one look for new bytes takes. So often the connection can
+/// look for other things too.
+const TURN: u64 = 100;
 /// After so many silent seconds the other side is asked whether it is still there.
 const QUIET: u64 = 30;
 /// And after so many it is gone.
@@ -162,7 +162,7 @@ impl Socket {
             answer_to(key)
         );
         stream.write_all(head.as_bytes())?;
-        stream.set_read_timeout(Some(TURN))?;
+        stream.set_read_timeout(Some(Duration::from_millis(TURN)))?;
         let now = Instant::now();
         Ok(Socket {
             stream,

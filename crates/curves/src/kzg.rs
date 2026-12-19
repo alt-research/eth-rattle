@@ -423,8 +423,11 @@ pub fn verify_blobs_by_cells(
 mod tests {
     use super::*;
 
-    /// All tests that c-kzg-4844 has for the functions here.
-    const TESTS: &str = include_str!("kzg-tests.txt");
+    /// All tests that c-kzg-4844 has for the functions here. Rattle can't prove
+    /// anything yet about a constant of this size, so it is read from its file.
+    fn tests() -> String {
+        std::fs::read_to_string("tests/kzg.txt").unwrap()
+    }
 
     fn hex(text: &str) -> Vec<u8> {
         assert_eq!(text.len() % 2, 0);
@@ -583,7 +586,7 @@ mod tests {
     fn passes_the_tests_of_c_kzg() {
         let kzg = Kzg::new();
         let mut count = 0;
-        for line in TESTS.lines() {
+        for line in tests().lines() {
             if !line.starts_with('#') {
                 let parts: Vec<&str> = line.split(' ').collect();
                 let found = run(&kzg, parts[0], &parts[3..]);
@@ -598,7 +601,8 @@ mod tests {
     /// tests.
     fn official(test: &str) -> (Vec<u8>, Vec<u8>, Vec<Vec<u8>>) {
         let start = format!("verify_cell_kzg_proof_batch {test} true ");
-        let line = TESTS.lines().find(|line| line.starts_with(&start)).unwrap();
+        let tests = tests();
+        let line = tests.lines().find(|line| line.starts_with(&start)).unwrap();
         let parts: Vec<&str> = line.split(' ').collect();
         let name = parts[5].strip_suffix("@0-127").unwrap();
         (blob(name), bytes(parts[3])[0].clone(), bytes(parts[6]))
