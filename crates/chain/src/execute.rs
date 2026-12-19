@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 
 use evm::{
     ACCOUNT_WRITE, Address, Block, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, EMPTY_CODE, Evm,
-    Fork, Halt, Log, Meter, NEW_ACCOUNT_STATE, NEW_DELEGATION_STATE, Outcome, State,
+    Fork, Halt, Log, Meter, NEW_ACCOUNT_STATE, NEW_DELEGATION_STATE, Outcome, State, TracedGas,
     create_address, delegated_to, delegation_to, init_code_cost, max_init_code_size,
     warm_precompiles,
 };
@@ -14,6 +14,7 @@ use crate::config::{BLOB_GAS, Rules};
 use crate::error::TransactionError;
 use crate::frames::{check_frames, execute_frames};
 use crate::receipt::Receipt;
+use crate::trace::{end_trace, start_trace};
 use crate::transaction::{Authorization, Transaction, has_type};
 
 const BASE_GAS: u64 = 21_000;
@@ -483,7 +484,8 @@ pub fn try_transaction(
     if transaction.max_fee.is_zero() {
         block.base_fee = u256::ZERO;
     }
-    if transaction.max_blob_fee.is_zero() {
+    // Without blobs, the call can ask what they would cost.
+    if transaction.max_blob_fee.is_zero() && !transaction.blob_hashes.is_empty() {
         block.blob_base_fee = u256::ZERO;
     }
     let gas_price = price(&block, &transaction)?;
@@ -542,6 +544,9 @@ fn pay_and_run(
     used: &mut Usage,
 ) -> (Receipt, Vec<u8>) {
     let sender = transaction.sender;
+    if state.trace.is_some() {
+        start_trace(state, block, rules, transaction, transaction.gas);
+    }
 
     // The sender pays for all of the gas first.
     let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
@@ -610,6 +615,15 @@ fn pay_and_run(
     used.paid_gas += gas_used;
     used.fees = used.fees.wrapping_add(&tips);
     used.blob_gas += blob_gas;
+    if state.trace.is_some() {
+        let gas = TracedGas {
+            paid: gas_used,
+            gas,
+            state_gas,
+            refund,
+        };
+        end_trace(state, transaction, outcome.success, &outcome.output, gas);
+    }
     let receipt = Receipt {
         kind: transaction.kind,
         success: outcome.success,
@@ -642,6 +656,9 @@ fn run(
     if rules.fork < Fork::Amsterdam {
         let all = &transaction.authorizations;
         refund = authorize(state, rules.fork, block.chain_id, all);
+        if let Some(trace) = &mut state.trace {
+            trace.set_refund(refund);
+        }
     } else {
         authorize_since_amsterdam(state, rules.fork, block.chain_id, transaction, &mut gas)?;
     }

@@ -7,6 +7,7 @@ mod node;
 mod pool;
 mod show;
 mod store;
+mod trace;
 mod users;
 
 pub use answer::{MOST_IN_BATCH, respond};

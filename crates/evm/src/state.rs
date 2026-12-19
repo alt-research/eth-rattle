@@ -15,6 +15,7 @@ use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
+use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
 
 #[derive(Clone, Debug)]
@@ -206,6 +207,8 @@ pub struct State {
 
     /// What the block does, if somebody wants to know.
     accesses: Option<Accesses>,
+    /// Where to write down what the transaction does, if somebody wants to see it.
+    pub trace: Option<Box<Trace>>,
 }
 
 impl Default for State {
@@ -242,6 +245,7 @@ impl State {
             state_gas: Vec::new(),
             slot_payers: BTreeMap::new(),
             accesses: None,
+            trace: None,
         }
     }
 
@@ -857,11 +861,17 @@ impl State {
     }
 
     pub fn add_log(&mut self, log: Log) {
+        if let Some(trace) = &mut self.trace {
+            trace.add_log(&log, self.logs.len());
+        }
         self.logs.push(log);
     }
 
     /// Takes the logs so far. Nothing from before can be undone after this.
     pub fn take_logs(&mut self) -> Vec<Log> {
+        if let Some(trace) = &mut self.trace {
+            trace.skip_logs(self.logs.len());
+        }
         std::mem::take(&mut self.logs)
     }
 
@@ -947,10 +957,100 @@ impl State {
         self.accounts.get_mut(address).unwrap().as_mut().unwrap()
     }
 
-    /// Ends the transaction: removes the accounts that it destroyed and, since
-    /// EIP-161, those that it left empty, and returns its logs. Since Amsterdam a
-    /// destroyed account keeps its balance.
+    /// Ends the transaction, and returns its logs.
     pub fn finish_transaction(&mut self, fork: Fork) -> Vec<Log> {
+        let mut trace = self.trace.take();
+        if let Some(trace) = &mut trace {
+            trace.accounts.before = self.traced_accounts(trace, true);
+            trace.accounts.destroyed = self.destroyed.clone();
+        }
+        let logs = self.clean_up(fork);
+        if let Some(trace) = &mut trace {
+            trace.accounts.after = self.traced_accounts(trace, false);
+        }
+        self.trace = trace;
+        logs
+    }
+
+    /// The accounts that a trace asks for, as they were before the transaction or as
+    /// they are.
+    fn traced_accounts(
+        &mut self,
+        trace: &mut Trace,
+        is_before: bool,
+    ) -> BTreeMap<Address, TracedAccount> {
+        let mut out = BTreeMap::new();
+        let mut codes = BTreeMap::new();
+        // This isn't something that the block does.
+        let accesses = self.accesses.take();
+        for (address, keys) in trace.touched() {
+            let mut account = TracedAccount {
+                balance: self.balance(address),
+                nonce: self.nonce(address),
+                ..TracedAccount::default()
+            };
+            for key in keys {
+                account.slots.insert(*key, self.slot(address, key));
+            }
+            codes.insert(*address, self.code_of(address));
+            out.insert(*address, account);
+        }
+        self.accesses = accesses;
+        if is_before {
+            self.look_back(&mut out, &mut codes);
+        }
+        for (address, account) in &mut out {
+            let code = match codes.get(address) {
+                Some(place) => &self.codes[*place].bytes,
+                None => continue,
+            };
+            if trace.takes(code.len()) {
+                account.code = code.clone();
+            }
+        }
+        out
+    }
+
+    /// Takes accounts back to what they were before the transaction, with the
+    /// places of their codes.
+    fn look_back(
+        &self,
+        accounts: &mut BTreeMap<Address, TracedAccount>,
+        codes: &mut BTreeMap<Address, usize>,
+    ) {
+        for change in self.journal.iter().rev() {
+            match change {
+                Change::Balance(address, old) => {
+                    if let Some(account) = accounts.get_mut(address) {
+                        account.balance = *old;
+                    }
+                }
+                Change::Nonce(address, old) => {
+                    if let Some(account) = accounts.get_mut(address) {
+                        account.nonce = *old;
+                    }
+                }
+                Change::Code(address, old) => {
+                    if let Some(code) = codes.get_mut(address) {
+                        *code = *old;
+                    }
+                }
+                Change::Slot(address, key, old) => {
+                    if let Some(account) = accounts.get_mut(address) {
+                        if let Some(value) = account.slots.get_mut(key) {
+                            *value = *old;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Removes the accounts that the transaction destroyed and, since EIP-161,
+    /// those that it left empty. Since Amsterdam a destroyed account keeps its
+    /// balance.
+    fn clean_up(&mut self, fork: Fork) -> Vec<Log> {
         for address in std::mem::take(&mut self.destroyed) {
             if fork < Fork::Amsterdam {
                 self.accounts.insert(address, None);

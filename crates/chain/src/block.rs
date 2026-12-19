@@ -147,16 +147,16 @@ impl Head {
 }
 
 /// The parts of an encoded block.
-struct Parts<'a> {
-    header: &'a [u8],
+pub struct Parts<'a> {
+    pub header: &'a [u8],
     /// Each as the trie of transactions has it.
-    transactions: Vec<&'a [u8]>,
+    pub transactions: Vec<&'a [u8]>,
     /// The whole list, encoded.
     ommers: &'a [u8],
     withdrawals: Option<Vec<&'a [u8]>>,
 }
 
-fn split(block: &[u8]) -> Result<Parts<'_>, Error> {
+pub fn split(block: &[u8]) -> Result<Parts<'_>, Error> {
     let mut reader = Reader::of_list(block)?;
     let header = reader.raw()?;
     let mut items = reader.list()?;
@@ -484,7 +484,7 @@ struct Results {
 }
 
 /// A block that is being run.
-struct Run {
+pub struct Run {
     block: Block,
     rules: Rules,
     used: Usage,
@@ -496,7 +496,7 @@ struct Run {
 impl Run {
     /// Does what comes before the transactions. Of the header, this takes only
     /// what is known from the start.
-    fn start(
+    pub fn start(
         config: &Config,
         header: &Header,
         rules: Rules,
@@ -531,8 +531,13 @@ impl Run {
         }
     }
 
+    /// How many logs the transactions have made so far.
+    pub fn log_count(&self) -> usize {
+        self.logs.len()
+    }
+
     /// Runs the next transaction. If it isn't valid, nothing changes.
-    fn add(
+    pub fn add(
         &mut self,
         state: &mut State,
         transaction: &Transaction,

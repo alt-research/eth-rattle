@@ -13,6 +13,9 @@ pub enum Json {
     List(Vec<Json>),
     /// The members in their order.
     Object(Vec<(String, Json)>),
+    /// Some value that is written already, since it would take much more memory as
+    /// a tree. Reading gives no such thing.
+    Written(String),
 }
 
 /// The place in the text where it isn't valid.
@@ -91,6 +94,7 @@ fn put(out: &mut String, value: &Json) {
         Json::Bool(false) => out.push_str("false"),
         Json::Number(digits) => out.push_str(digits),
         Json::Text(text) => put_text(out, text),
+        Json::Written(text) => out.push_str(text),
         Json::List(items) => {
             let mut before = '[';
             for item in items {

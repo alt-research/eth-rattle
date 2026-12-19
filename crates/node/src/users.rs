@@ -13,6 +13,7 @@ use crate::answer::{
 use crate::node::Node;
 use crate::show;
 use crate::show::{LogPlace, data, object, quantity, text, wide};
+use crate::trace::{trace_call, trace_transaction, trace_whole_block};
 
 /// How much gas a call can use that isn't a transaction.
 const MOST_CALL_GAS: u64 = 50_000_000;
@@ -68,14 +69,14 @@ fn find_block(node: &Node, value: Option<&Json>) -> Result<Option<Hash>, Failure
 }
 
 /// The same for a question that has no answer without the block.
-fn need_block(node: &Node, value: Option<&Json>) -> Result<Hash, Failure> {
+pub fn need_block(node: &Node, value: Option<&Json>) -> Result<Hash, Failure> {
     match find_block(node, value)? {
         Some(hash) => Ok(hash),
         None => Err(fail(-32000, "this block isn't known")),
     }
 }
 
-fn no_state() -> Failure {
+pub fn no_state() -> Failure {
     fail(-32000, "the state after this block isn't kept")
 }
 
@@ -84,7 +85,7 @@ fn no_receipts() -> Failure {
 }
 
 /// What is in a block, and its encoding.
-fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
+pub fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
     let stored = node.body(hash).map_err(broken)?;
     let known = match node.block(hash) {
         Some(known) => known,
@@ -501,7 +502,7 @@ fn access_list(value: &Json) -> Result<Vec<Access>, Failure> {
 }
 
 /// Reads what a call is to do. It is like a transaction without a signature.
-fn read_call(node: &Node, value: &Json) -> Result<Transaction, Failure> {
+pub fn read_call(node: &Node, value: &Json) -> Result<Transaction, Failure> {
     if value.members().is_empty() {
         return Err(wrong("the call"));
     }
@@ -569,7 +570,7 @@ fn read_call(node: &Node, value: &Json) -> Result<Transaction, Failure> {
 }
 
 /// The text of a failure that a contract has written with `require`.
-fn reason(output: &[u8]) -> Option<&str> {
+pub fn reason(output: &[u8]) -> Option<&str> {
     if output.len() < 68 || output[..4] != [0x08, 0xc3, 0x79, 0xa0] {
         return None;
     }
@@ -1030,6 +1031,11 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 Some(raw) => data(&raw),
                 None => Json::Null,
             })
+        }
+        "debug_traceCall" => trace_call(node, parameters),
+        "debug_traceTransaction" => trace_transaction(node, parameters),
+        "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
+            trace_whole_block(node, method, parameters)
         }
         "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
             let hash = need_block(node, parameters.first())?;

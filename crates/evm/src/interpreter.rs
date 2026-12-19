@@ -21,7 +21,7 @@ pub enum Action {
 }
 
 /// What to do after an instruction.
-enum Flow {
+pub enum Flow {
     Next,
     Leave(Action),
 }
@@ -30,6 +30,9 @@ impl<'a> Evm<'a> {
     /// Runs until the frame ends or makes a call. `depth` is the number of
     /// frames that wait for this one.
     pub fn run_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
+        if self.state.trace.is_some() {
+            return self.trace_frame(frame, depth);
+        }
         let is_pure = self.is_pure();
         let is_old = self.fork < Fork::London;
         loop {
@@ -50,7 +53,8 @@ impl<'a> Evm<'a> {
         }
     }
 
-    fn step(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
+    /// Runs one instruction.
+    pub fn step(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
         match op >> 4 {
             0x0 | 0x1 => {
                 if op == 0x00 {
@@ -688,14 +692,14 @@ impl<'a> Evm<'a> {
 
 /// Whether the result of an instruction depends on nothing but the call's input
 /// and gas. Those that write halt in a static call anyway.
-fn is_pure_instruction(op: u8) -> bool {
+pub fn is_pure_instruction(op: u8) -> bool {
     matches!(op, 0x00..=0x0b | 0x10..=0x1e | 0x20 | 0x34..=0x39 | 0x3d | 0x3e | 0x50..=0x53
         | 0x56..=0x5b | 0x5e..=0x9f | 0xe6..=0xe8 | 0xf3 | 0xfa | 0xfd)
 }
 
 /// The fork that an instruction came with, as far as London. Later ones are
 /// checked where they run.
-fn added_in(op: u8) -> Fork {
+pub fn added_in(op: u8) -> Fork {
     match op {
         // DELEGATECALL
         0xf4 => Fork::Homestead,

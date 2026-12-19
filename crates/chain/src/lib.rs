@@ -10,6 +10,7 @@ mod header;
 mod ommers;
 mod receipt;
 mod requests;
+mod trace;
 mod transaction;
 
 pub use block::{Attributes, Body, Built, Head, Traces, decode_block, encode_block, execute_block};

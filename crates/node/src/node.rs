@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, transaction_hash};
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State};
+use evm::{Address, Fork, Hash, State, Trace, TraceOptions};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
@@ -386,6 +386,40 @@ impl Node {
     ) -> Option<Result<Trial, Error>> {
         if self.go_to(block) {
             Some(self.runner.attempt(&self.config, transaction))
+        } else {
+            None
+        }
+    }
+
+    /// The same, with a trace of what it does.
+    pub fn trace_attempt(
+        &mut self,
+        block: &Hash,
+        transaction: &Transaction,
+        options: &TraceOptions,
+    ) -> Option<Result<Trace, Error>> {
+        if self.go_to(block) {
+            Some(
+                self.runner
+                    .trace_attempt(&self.config, transaction, options),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Runs an encoded block again after its parent, and returns the traces of its
+    /// transactions, or only of the one at some place. Returns nothing if the state
+    /// there isn't known.
+    pub fn trace_block(
+        &mut self,
+        parent: &Hash,
+        block: &[u8],
+        only: Option<usize>,
+        options: &TraceOptions,
+    ) -> Option<Result<Vec<Trace>, Error>> {
+        if self.go_to(parent) {
+            Some(self.runner.trace_block(&self.config, block, only, options))
         } else {
             None
         }

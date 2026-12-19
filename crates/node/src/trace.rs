@@ -1,0 +1,547 @@
+// Showing what transactions do, step by step or call by call. The answers have the
+// same form as those of go-ethereum's tracers.
+
+use std::collections::BTreeMap;
+
+use chain::{Error, Transaction};
+use evm::{
+    Address, Fork, Hash, REVERTED, Step, Trace, TraceOptions, TracedAccount, TracedAccounts,
+    TracedCall, instruction_name, is_known, unknown_name,
+};
+use hashes::keccak256;
+use json::{Json, write};
+use u256::U256;
+
+use crate::answer::{Answer, Failure, broken, fail, parameter, to_hash, wrong};
+use crate::node::Node;
+use crate::show::{data, object, quantity, text, wide};
+use crate::users::{need_block, no_state, read_block, read_call, reason};
+
+/// What to show of a transaction.
+#[derive(Clone, Copy)]
+enum View {
+    Steps,
+    Calls,
+    Accounts(AccountsView),
+}
+
+/// What to show of the accounts that a transaction looks at.
+#[derive(Clone, Copy)]
+struct AccountsView {
+    /// Only what has changed, with what it was before.
+    only_changes: bool,
+    with_empty: bool,
+    with_code: bool,
+    with_storage: bool,
+}
+
+// Reading what somebody wants to see.
+
+fn is_on(options: &Json, name: &str) -> Result<bool, Failure> {
+    match options.get(name) {
+        None | Some(Json::Null) => Ok(false),
+        Some(Json::Bool(value)) => Ok(*value),
+        Some(_) => Err(wrong(name)),
+    }
+}
+
+fn read_options(value: Option<&Json>) -> Result<(View, TraceOptions), Failure> {
+    let empty = Json::Null;
+    let value = match value {
+        None => &empty,
+        Some(value @ (Json::Null | Json::Object(_))) => value,
+        Some(_) => return Err(wrong("the options of the trace")),
+    };
+    let tracer = match value.get("tracer") {
+        None | Some(Json::Null) => "",
+        Some(Json::Text(name)) => name.as_str(),
+        Some(_) => return Err(wrong("the tracer")),
+    };
+    let own = value.get("tracerConfig").unwrap_or(&empty);
+    let mut options = TraceOptions::default();
+    let view = match tracer {
+        "" => {
+            options.steps = true;
+            options.stack = !is_on(value, "disableStack")?;
+            options.storage = !is_on(value, "disableStorage")?;
+            options.memory = is_on(value, "enableMemory")?;
+            options.returned = is_on(value, "enableReturnData")?;
+            options.limit = match value.get("limit") {
+                None | Some(Json::Null) => 0,
+                Some(Json::Number(number)) => number.parse().map_err(|_| wrong("the limit"))?,
+                Some(_) => return Err(wrong("the limit")),
+            };
+            View::Steps
+        }
+        "callTracer" => {
+            options.nested = !is_on(own, "onlyTopCall")?;
+            options.logs = is_on(own, "withLog")?;
+            View::Calls
+        }
+        "prestateTracer" => {
+            options.accounts = true;
+            let view = AccountsView {
+                only_changes: is_on(own, "diffMode")?,
+                with_empty: is_on(own, "includeEmpty")?,
+                with_code: !is_on(own, "disableCode")?,
+                with_storage: !is_on(own, "disableStorage")?,
+            };
+            if view.only_changes && view.with_empty {
+                return Err(wrong("diffMode has no empty accounts"));
+            }
+            View::Accounts(view)
+        }
+        _ => return Err(fail(-32000, "this tracer isn't known here")),
+    };
+    Ok((view, options))
+}
+
+// The methods.
+
+fn failed(error: Error) -> Failure {
+    match error {
+        Error::Unknown(problem) => broken(format!("the state is damaged: {problem:?}")),
+        Error::Transaction(_, error) => fail(-32000, &format!("the call can't run: {error:?}")),
+        error => fail(-32000, &format!("{error:?}")),
+    }
+}
+
+/// `debug_traceCall`.
+pub fn trace_call(node: &mut Node, parameters: &[Json]) -> Answer {
+    let mut call = read_call(node, parameter(parameters, 0, "the call")?)?;
+    let at = need_block(node, parameters.get(1))?;
+    let (view, options) = read_options(parameters.get(2))?;
+    // TODO: overrides go here. They have to change the state after `at` and the
+    // values of its block before the call runs, in `Head::attempt`, and withdrawals
+    // in there are an error with this same code.
+    if let Some(value) = parameters.get(2) {
+        for name in ["stateOverrides", "blockOverrides"] {
+            if value.get(name).is_some_and(|it| !it.members().is_empty()) {
+                return Err(wrong("the state can't be changed before a call here"));
+            }
+        }
+    }
+    let fork = match node.block(&at) {
+        Some(known) => known.fork,
+        None => return Err(no_state()),
+    };
+    fit_kind(&mut call, fork);
+    match node.trace_attempt(&at, &call, &options) {
+        Some(Ok(trace)) => show(&view, &options, fork, trace),
+        Some(Err(error)) => Err(failed(error)),
+        None => Err(no_state()),
+    }
+}
+
+/// Makes a call one that its fork has.
+fn fit_kind(call: &mut Transaction, fork: Fork) {
+    if fork < Fork::Berlin {
+        call.kind = 0;
+        call.access_list = Vec::new();
+    } else if fork < Fork::London {
+        call.kind = 1;
+    }
+}
+
+/// `debug_traceTransaction`.
+pub fn trace_transaction(node: &mut Node, parameters: &[Json]) -> Answer {
+    let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
+    let (view, options) = read_options(parameters.get(1))?;
+    let (block, index) = match node.find_transaction(&hash) {
+        Some(found) => found,
+        None => return Err(fail(-32000, "this transaction isn't in the chain")),
+    };
+    let (fork, traces) = trace_block(node, &block, Some(index), &options)?;
+    match traces.into_iter().next() {
+        Some(trace) => show(&view, &options, fork, trace),
+        None => Err(fail(-32000, "this transaction isn't in the chain")),
+    }
+}
+
+/// `debug_traceBlockByNumber` and `debug_traceBlockByHash`.
+pub fn trace_whole_block(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
+    let name = parameter(parameters, 0, "the block")?;
+    let is_hash = method == "debug_traceBlockByHash";
+    if is_hash {
+        to_hash(name)?;
+    } else if name.text().is_none_or(|name| {
+        !name.starts_with("0x") && name.starts_with(|c: char| c.is_ascii_digit())
+    }) {
+        return Err(wrong("the block"));
+    }
+    let block = need_block(node, Some(name))?;
+    let (view, options) = read_options(parameters.get(1))?;
+    let (fork, traces) = trace_block(node, &block, None, &options)?;
+    let transactions = match read_block(node, &block)? {
+        Some((body, _)) => body.transactions,
+        None => Vec::new(),
+    };
+    let mut out = Vec::with_capacity(traces.len());
+    for (raw, trace) in transactions.iter().zip(traces) {
+        out.push(object(vec![
+            ("txHash", data(&chain::transaction_hash(raw, fork))),
+            ("result", show(&view, &options, fork, trace)?),
+        ]));
+    }
+    Ok(Json::List(out))
+}
+
+fn trace_block(
+    node: &mut Node,
+    block: &Hash,
+    only: Option<usize>,
+    options: &TraceOptions,
+) -> Result<(Fork, Vec<Trace>), Failure> {
+    let (fork, parent) = match node.block(block) {
+        Some(known) if *block != node.first => (known.fork, known.header.parent_hash),
+        _ => return Err(fail(-32000, "the first block can't be traced")),
+    };
+    let stored = match node.body(block).map_err(broken)? {
+        Some(stored) => stored,
+        None => return Err(fail(-32000, "this block isn't known")),
+    };
+    match node.trace_block(&parent, &stored.block, only, options) {
+        Some(Ok(traces)) => Ok((fork, traces)),
+        Some(Err(error)) => Err(failed(error)),
+        None => Err(fail(-32000, "the state before this block isn't kept")),
+    }
+}
+
+// Showing it.
+
+fn number(value: u64) -> Json {
+    Json::Number(format!("{value}"))
+}
+
+fn show(view: &View, options: &TraceOptions, fork: Fork, trace: Trace) -> Answer {
+    if trace.is_full {
+        return Err(fail(
+            -32000,
+            "the trace is too large: set a limit, or leave out the stack, memory or storage",
+        ));
+    }
+    match view {
+        View::Steps => Ok(steps(options, fork, trace)),
+        View::Calls => Ok(calls(fork, trace)),
+        View::Accounts(view) => Ok(accounts(view, trace.accounts)),
+    }
+}
+
+/// What the default tracer shows.
+fn steps(options: &TraceOptions, fork: Fork, trace: Trace) -> Json {
+    let gas = trace.gas;
+    let mut output = Vec::new();
+    let mut is_failed = false;
+    if let Some(call) = trace.calls.into_iter().next() {
+        output = call.output;
+        is_failed = call.error.is_some();
+    }
+    // One tree for all steps would take much more memory than their text.
+    let mut out = String::from("[");
+    for step in trace.steps {
+        if out.len() > 1 {
+            out.push(',');
+        }
+        out.push_str(&write(&show_step(options, fork, &step)));
+    }
+    out.push(']');
+    let mut members = vec![
+        ("gas", number(gas.paid)),
+        ("failed", Json::Bool(is_failed)),
+        ("returnValue", data(&output)),
+        ("structLogs", Json::Written(out)),
+    ];
+    if fork >= Fork::Amsterdam {
+        members.push(("regularGasUsed", number(gas.gas)));
+        members.push(("stateGasUsed", number(gas.state_gas)));
+        members.push(("gasRefund", number(gas.refund)));
+    }
+    object(members)
+}
+
+fn show_step(options: &TraceOptions, fork: Fork, step: &Step) -> Json {
+    let name = match instruction_name(fork, step.op) {
+        Some(name) if is_known(fork, step.op) || step.op == 0xfe => name,
+        _ => unknown_name(step.op),
+    };
+    let mut members = vec![
+        ("pc", number(step.pc as u64)),
+        ("op", Json::Text(name)),
+        ("gas", number(step.gas)),
+        ("gasCost", number(step.cost)),
+        ("depth", number(step.depth as u64)),
+    ];
+    if step.state_cost != 0 {
+        let cost = Json::Number(format!("{}", step.state_cost));
+        members.push(("stateGasCost", cost));
+    }
+    if step.reservoir != 0 {
+        members.push(("stateGasReservoir", number(step.reservoir)));
+    }
+    if let Some(error) = &step.error {
+        members.push(("error", text(error)));
+    }
+    if options.stack {
+        let mut items = Vec::with_capacity(step.stack.len());
+        for item in &step.stack {
+            items.push(wide(item));
+        }
+        members.push(("stack", Json::List(items)));
+    }
+    if !step.returned.is_empty() {
+        members.push(("returnData", data(&step.returned)));
+    }
+    if !step.memory.is_empty() {
+        let mut words = Vec::with_capacity(step.memory.len() / 32);
+        for word in step.memory.chunks(32) {
+            words.push(data(word));
+        }
+        members.push(("memory", Json::List(words)));
+    }
+    if let Some(slots) = &step.storage {
+        members.push(("storage", show_slots(slots)));
+    }
+    if step.refund != 0 {
+        members.push(("refund", number(step.refund)));
+    }
+    object(members)
+}
+
+fn show_slots(slots: &BTreeMap<U256, U256>) -> Json {
+    let mut out = Vec::with_capacity(slots.len());
+    for (key, value) in slots {
+        out.push((json::to_hex(&key.to_be_bytes()), data(&value.to_be_bytes())));
+    }
+    Json::Object(out)
+}
+
+/// What `callTracer` shows: the transaction's call, with those that it made in it.
+fn calls(fork: Fork, trace: Trace) -> Json {
+    let gas = trace.gas;
+    // A log counts only if no call around it has failed.
+    let mut lost = Vec::with_capacity(trace.calls.len());
+    for call in &trace.calls {
+        let is_inside = match call.parent {
+            Some(parent) => lost[parent],
+            None => false,
+        };
+        lost.push(is_inside || call.error.is_some());
+    }
+    // Each call comes after the one that made it, so from the end on all that it
+    // has made is there already, the last one first.
+    let mut inside: Vec<Vec<Json>> = Vec::new();
+    inside.resize(trace.calls.len(), Vec::new());
+    let mut place = trace.calls.len();
+    while place > 0 {
+        place -= 1;
+        let call = &trace.calls[place];
+        let mut members = show_call(fork, call, !lost[place]);
+        let mut made = std::mem::take(&mut inside[place]);
+        if !made.is_empty() {
+            made.reverse();
+            members.push(("calls", Json::List(made)));
+        }
+        match call.parent {
+            Some(parent) => inside[parent].push(object(members)),
+            None => {
+                if fork >= Fork::Amsterdam && place == 0 {
+                    members.push(("regularGasUsed", quantity(gas.gas)));
+                    members.push(("stateGasUsed", quantity(gas.state_gas)));
+                    members.push(("gasRefund", quantity(gas.refund)));
+                }
+                return object(members);
+            }
+        }
+    }
+    Json::Null
+}
+
+fn show_call(fork: Fork, call: &TracedCall, with_logs: bool) -> Vec<(&'static str, Json)> {
+    let mut members = vec![
+        (
+            "type",
+            Json::Text(instruction_name(fork, call.op).unwrap_or_default()),
+        ),
+        ("from", data(&call.from)),
+        ("gas", quantity(call.gas)),
+        ("gasUsed", quantity(call.gas_used)),
+        ("input", data(&call.input)),
+    ];
+    if let Some(to) = &call.to {
+        members.push(("to", data(to)));
+    }
+    // STATICCALL has no value.
+    if call.op != 0xfa {
+        members.push(("value", wide(&call.value)));
+    }
+    if !call.output.is_empty() {
+        members.push(("output", data(&call.output)));
+    }
+    if let Some(error) = &call.error {
+        members.push(("error", text(error)));
+        if error.as_str() == REVERTED {
+            if let Some(reason) = revert_reason(&call.output) {
+                members.push(("revertReason", Json::Text(reason)));
+            }
+        }
+    }
+    if with_logs && !call.logs.is_empty() {
+        let mut logs = Vec::with_capacity(call.logs.len());
+        for log in &call.logs {
+            let mut topics = Vec::with_capacity(log.log.topics.len());
+            for topic in &log.log.topics {
+                topics.push(data(topic));
+            }
+            logs.push(object(vec![
+                ("address", data(&log.log.address)),
+                ("topics", Json::List(topics)),
+                ("data", data(&log.log.data)),
+                ("index", quantity(log.index as u64)),
+                ("position", quantity(log.position as u64)),
+            ]));
+        }
+        members.push(("logs", Json::List(logs)));
+    }
+    members
+}
+
+/// What Solidity says about a failure, with `require` or for its own checks.
+fn revert_reason(output: &[u8]) -> Option<String> {
+    if let Some(reason) = reason(output) {
+        return (!reason.is_empty()).then(|| String::from(reason));
+    }
+    if output.len() < 36 || output[..4] != [0x4e, 0x48, 0x7b, 0x71] {
+        return None;
+    }
+    let code = U256::from_be_slice(&output[4..36]);
+    let name = match code.to_u64() {
+        Some(0x00) => "generic panic",
+        Some(0x01) => "assert(false)",
+        Some(0x11) => "arithmetic underflow or overflow",
+        Some(0x12) => "division or modulo by zero",
+        Some(0x21) => "enum overflow",
+        Some(0x22) => "invalid encoded storage byte array accessed",
+        Some(0x31) => "out-of-bounds array access; popped on an empty array",
+        Some(0x32) => "out-of-bounds access of an array or bytesN",
+        Some(0x41) => "out of memory",
+        Some(0x51) => "uninitialized function",
+        _ => return Some(format!("unknown panic code: {}", hex_of(&code))),
+    };
+    Some(String::from(name))
+}
+
+fn hex_of(value: &U256) -> String {
+    match wide(value) {
+        Json::Text(digits) => digits,
+        _ => String::new(),
+    }
+}
+
+// What `prestateTracer` shows.
+
+fn accounts(view: &AccountsView, accounts: TracedAccounts) -> Json {
+    if view.only_changes {
+        return changes(view, &accounts);
+    }
+    let mut out = Vec::new();
+    for (address, account) in &accounts.before {
+        if view.with_empty || !is_empty(account) {
+            out.push((address, show_account(view, account, &account.slots)));
+        }
+    }
+    by_address(out)
+}
+
+fn by_address(accounts: Vec<(&Address, Json)>) -> Json {
+    let mut out = Vec::with_capacity(accounts.len());
+    for (address, account) in accounts {
+        out.push((json::to_hex(address), account));
+    }
+    Json::Object(out)
+}
+
+fn is_empty(account: &TracedAccount) -> bool {
+    account.nonce == 0 && account.balance.is_zero() && account.code.is_empty()
+}
+
+/// An account with some of its slots. What is zero isn't shown, but for the balance.
+fn show_account(
+    view: &AccountsView,
+    account: &TracedAccount,
+    slots: &BTreeMap<U256, U256>,
+) -> Json {
+    let mut members = vec![("balance", wide(&account.balance))];
+    if account.nonce != 0 {
+        members.push(("nonce", number(account.nonce)));
+    }
+    if !account.code.is_empty() {
+        if view.with_code {
+            members.push(("code", data(&account.code)));
+        }
+        members.push(("codeHash", data(&keccak256(&account.code))));
+    }
+    if view.with_storage && !slots.is_empty() {
+        members.push(("storage", show_slots(slots)));
+    }
+    object(members)
+}
+
+/// The accounts that have changed, as they were, and what is new about them.
+fn changes(view: &AccountsView, accounts: &TracedAccounts) -> Json {
+    let mut before = Vec::new();
+    let mut after = Vec::new();
+    for (address, old) in &accounts.before {
+        if accounts.destroyed.contains(address) {
+            if !is_empty(old) {
+                before.push((address, show_account(view, old, &old.slots)));
+            }
+            continue;
+        }
+        let new = match accounts.after.get(address) {
+            Some(new) => new,
+            None => continue,
+        };
+        let mut members = Vec::new();
+        if new.balance != old.balance {
+            members.push(("balance", wide(&new.balance)));
+        }
+        if new.nonce != old.nonce {
+            members.push(("nonce", number(new.nonce)));
+        }
+        if new.code != old.code {
+            if view.with_code {
+                members.push(("code", data(&new.code)));
+            }
+            members.push(("codeHash", data(&keccak256(&new.code))));
+        }
+        let (mut old_slots, mut new_slots) = (BTreeMap::new(), BTreeMap::new());
+        let mut is_changed = !members.is_empty();
+        for (key, old_value) in &old.slots {
+            let new_value = new.slots.get(key).copied().unwrap_or(u256::ZERO);
+            if new_value == *old_value || !view.with_storage {
+                continue;
+            }
+            is_changed = true;
+            if !old_value.is_zero() {
+                old_slots.insert(*key, *old_value);
+            }
+            if !new_value.is_zero() {
+                new_slots.insert(*key, new_value);
+            }
+        }
+        if !is_changed {
+            continue;
+        }
+        if !new_slots.is_empty() {
+            members.push(("storage", show_slots(&new_slots)));
+        }
+        after.push((address, object(members)));
+        if !is_empty(old) {
+            before.push((address, show_account(view, old, &old_slots)));
+        }
+    }
+    object(vec![
+        ("post", by_address(after)),
+        ("pre", by_address(before)),
+    ])
+}

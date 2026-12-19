@@ -14,10 +14,11 @@ use crate::gas::Meter;
 use crate::interpreter::Action;
 use crate::precompiles::{is_precompile, run_precompile};
 use crate::state::{EMPTY_CODE, Log, State};
+use crate::trace::{TracedCall, refused_call, refused_code};
 use crate::{Address, Halt, Hash, gas, max_code_size, max_init_code_size};
 
 /// How many calls may wait for another one.
-const DEPTH_LIMIT: usize = 1024;
+pub const DEPTH_LIMIT: usize = 1024;
 
 const CREATE2: u8 = 0xf5;
 const CALL: u8 = 0xf1;
@@ -169,6 +170,7 @@ impl<'a> Evm<'a> {
         mut gas: Meter,
     ) -> Result<Outcome, Halt> {
         if !self.state.is_free(self.fork, &address) {
+            self.trace_failure("contract address collision");
             return Err(Halt);
         }
         if self.is_amsterdam() && !self.state.is_alive(&address) {
@@ -185,6 +187,13 @@ impl<'a> Evm<'a> {
             },
         });
         Ok(self.run_to_end(started))
+    }
+
+    /// Says why a call fails, if somebody wants to know.
+    fn trace_failure(&mut self, reason: &str) {
+        if let Some(trace) = &mut self.state.trace {
+            trace.fail(reason);
+        }
     }
 
     fn run_to_end(&mut self, started: Started) -> Outcome {
@@ -269,6 +278,7 @@ impl<'a> Evm<'a> {
                 }
                 Err(Halt) => {
                     self.state.revert(&snapshot);
+                    self.trace_failure("the precompiled contract has failed");
                     Outcome {
                         success: false,
                         gas: call.gas.after_failure(false),
@@ -353,6 +363,7 @@ impl<'a> Evm<'a> {
                     };
                 }
                 Purpose::Create { .. } => {
+                    let reason = refused_code(self.fork, &returned);
                     if self.deposit(&mut frame, returned).is_ok() {
                         return Outcome {
                             success: true,
@@ -360,6 +371,7 @@ impl<'a> Evm<'a> {
                             output: Vec::new(),
                         };
                     }
+                    self.trace_failure(reason);
                 }
             },
             Action::Revert(returned) => {
@@ -569,7 +581,28 @@ impl<'a> Evm<'a> {
             sent += gas::CALL_STIPEND;
         }
         frame.returned = Vec::new();
+        if let Some(trace) = &mut self.state.trace {
+            let shown = if op == DELEGATECALL {
+                frame.value
+            } else {
+                value
+            };
+            let input = frame.read(input);
+            trace.touch(&to);
+            trace.touch(&code_address);
+            trace.enter(TracedCall::new(
+                op,
+                frame.address,
+                Some(to),
+                shown,
+                sent,
+                input,
+            ));
+        }
         if depth >= DEPTH_LIMIT || self.state.balance(&frame.address) < value {
+            if let Some(trace) = &mut self.state.trace {
+                trace.refuse(refused_call(depth), sent, sent);
+            }
             frame.gas.left += sent;
             if adds_account {
                 self.refund_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE);
@@ -651,6 +684,11 @@ impl<'a> Evm<'a> {
         let caller = frame.address;
         let nonce = self.state.nonce(&caller);
         if self.state.balance(&caller) < value || nonce == u64::MAX || depth >= DEPTH_LIMIT {
+            // Other clients show this only before Amsterdam too.
+            if self.state.trace.is_some() && !self.is_amsterdam() {
+                let sent = self.most_to_send(frame);
+                self.trace_refused_creation(op, caller, value, sent, &code, depth);
+            }
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
@@ -666,7 +704,22 @@ impl<'a> Evm<'a> {
         let sent = self.most_to_send(frame);
         frame.charge(sent)?;
         self.state.set_nonce(&caller, nonce + 1);
+        if let Some(trace) = &mut self.state.trace {
+            trace.touch(&address);
+            trace.enter(TracedCall::new(
+                op,
+                caller,
+                Some(address),
+                value,
+                sent,
+                &code,
+            ));
+        }
         if !self.state.is_free(self.fork, &address) {
+            if let Some(trace) = &mut self.state.trace {
+                // The gas is gone, but not for the instruction itself.
+                trace.refuse("contract address collision", 0, sent.wrapping_neg());
+            }
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
@@ -716,6 +769,9 @@ impl<'a> Evm<'a> {
             self.state.touch(&heir);
         }
         self.transfer(&own, &heir, &balance);
+        if let Some(trace) = &mut self.state.trace {
+            trace.destroy(own, heir, balance);
+        }
         // Since EIP-6780 only a contract that is as young as the transaction
         // goes away.
         if self.fork < Fork::Cancun || self.state.was_created(&own) {
@@ -730,6 +786,9 @@ impl<'a> Evm<'a> {
 
     /// Gives the result of a call to the frame that made it.
     fn resume(&mut self, frame: &mut Frame, outcome: Outcome, purpose: Purpose, address: &Address) {
+        if self.state.trace.is_some() {
+            self.trace_end(outcome.success, outcome.gas.left, &outcome.output, address);
+        }
         frame.gas.absorb(&outcome.gas, outcome.success);
         let (result, added_account) = match purpose {
             Purpose::Call {

@@ -2,7 +2,7 @@
 
 use evm::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, Fork, FrameTransaction, PROOF,
-    SENDER, State, VERIFY, claim_size, is_signature_verifier, run_frames,
+    SENDER, State, TracedGas, VERIFY, claim_size, is_signature_verifier, run_frames,
 };
 use u256::U256;
 
@@ -13,6 +13,7 @@ use crate::execute::{
     count_tokens, times,
 };
 use crate::receipt::Receipt;
+use crate::trace::{end_trace, start_trace};
 use crate::transaction::{Transaction, frame_size};
 
 const MAX_FRAMES: usize = 64;
@@ -234,6 +235,9 @@ pub fn execute_frames(
         return Err(TransactionError::NonceTooHigh);
     }
 
+    if state.trace.is_some() {
+        start_trace(state, block, rules, transaction, most);
+    }
     let common = evm::Transaction {
         origin: transaction.sender,
         gas_price,
@@ -276,6 +280,18 @@ pub fn execute_frames(
     used.paid_gas += gas_used;
     used.fees = used.fees.wrapping_add(&tip);
     used.blob_gas += blob_gas;
+    if state.trace.is_some() {
+        let gas = TracedGas {
+            paid: gas_used,
+            gas,
+            state_gas,
+            refund,
+        };
+        end_trace(state, transaction, true, &[], gas);
+    }
+    if let Some(trace) = &mut state.trace {
+        trace.touch(&payer);
+    }
     state.finish_transaction(rules.fork);
     Ok(Receipt {
         kind: transaction.kind,
