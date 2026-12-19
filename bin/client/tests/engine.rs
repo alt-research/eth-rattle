@@ -105,9 +105,7 @@ fn request(method: &str, parameters: &str) -> String {
 impl Client {
     /// Starts in a new folder.
     fn start(name: &str) -> Client {
-        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        Client::start_in(folder)
+        Client::start_in(new_folder(name))
     }
 
     fn start_in(folder: PathBuf) -> Client {
@@ -451,22 +449,48 @@ fn waits_for_missing_blocks() {
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
 }
 
+/// An empty folder that no other test has.
+fn new_folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
+fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
+    let start = Instant::now();
+    while !is_done() {
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// The name by which other nodes can call a client.
+fn enode(client: &Client) -> String {
+    let info = client.user("admin_nodeInfo", "[]");
+    String::from(at(&info, &["result", "enode"]).text().unwrap())
+}
+
+/// Each of three clients is only told of the one before it.
+#[test]
+fn finds_other_nodes() {
+    let first = Client::start_with(new_folder("first"), &["--listen", &next_address()]);
+    let start = |name: &str, peer: &Client| {
+        let options = ["--listen", &next_address(), "--peers", &enode(peer)];
+        Client::start_with(new_folder(name), &options)
+    };
+    let second = start("second", &first);
+    let third = start("third", &second);
+    wait_until("not all find each other", &|| {
+        [&first, &second, &third]
+            .iter()
+            .all(|client| client.text("net_peerCount", "[]") == "0x2")
+    });
+}
+
 /// One client has the blocks, and the other is only told of the last one.
 #[test]
 fn gets_blocks_and_transactions_from_others() {
-    let wait = |what: &str, is_done: &dyn Fn() -> bool| {
-        let start = Instant::now();
-        while !is_done() {
-            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let folder = |name: &str| {
-        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        folder
-    };
-    let maker = Client::start_with(folder("server"), &["--listen", &next_address()]);
+    let maker = Client::start_with(new_folder("server"), &["--listen", &next_address()]);
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let mut last = Json::Null;
@@ -480,11 +504,9 @@ fn gets_blocks_and_transactions_from_others() {
     }
     maker.choose(&parent, "null");
 
-    let info = maker.user("admin_nodeInfo", "[]");
-    let name = at(&info, &["result", "enode"]).text().unwrap();
-    let client = Client::start_with(folder("follower"), &["--peers", name]);
+    let client = Client::start_with(new_folder("follower"), &["--peers", &enode(&maker)]);
     assert_eq!(status(&client.insert(&last)), "SYNCING");
-    wait("it doesn't catch up", &|| {
+    wait_until("it doesn't catch up", &|| {
         let chosen = client.choose(&parent, "null");
         status(at(&chosen, &["result", "payloadStatus"])) == "VALID"
     });
@@ -498,7 +520,7 @@ fn gets_blocks_and_transactions_from_others() {
     assert_eq!(receipts(&maker), receipts(&client));
 
     let sent = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
-    wait("the transaction doesn't arrive", &|| {
+    wait_until("the transaction doesn't arrive", &|| {
         let answer = maker.user("eth_getTransactionByHash", &format!("[\"{sent}\"]"));
         at(&answer, &["result"]) != &Json::Null
     });

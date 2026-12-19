@@ -39,8 +39,10 @@ target/release/client --genesis genesis.json --data data \
 
 It then gets the blocks from them that the consensus client wants and it doesn't have, back
 to the first one, and runs all of them. Networks publish the names of their first nodes, and
-`--peers` takes any number of them, with commas between. It doesn't look for more nodes by
-itself. `--listen` lets others connect to it, and `admin_nodeInfo` gives its own name.
+`--peers` takes any number of them, with commas between. `--listen` lets others connect to
+it, and `admin_nodeInfo` gives its own name. With both options it also asks those first
+nodes for more, over UDP on the same port (discovery v4). The nodes of hegota-devnet-0
+don't answer that, so give it all of their names.
 
 ## Give it blocks
 
