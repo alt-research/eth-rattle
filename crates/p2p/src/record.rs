@@ -1,0 +1,251 @@
+// Node records, as of EIP-778, with the forks of a node's chain as of EIP-2124.
+
+use std::net::IpAddr;
+
+use curves::{expand, recover, shorten};
+use hashes::keccak256;
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
+
+use crate::discovery::{Place, put_ip, read_ip, read_port};
+use crate::eth::ForkId;
+use crate::random::Random;
+use crate::rlpx::{Key, PublicKey};
+
+pub const MOST_RECORD: usize = 300;
+
+/// What a node says about itself, and has signed.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Record {
+    /// All of it, as the node has made it.
+    pub bytes: Vec<u8>,
+    /// The newest has the highest.
+    pub number: u64,
+    pub key: PublicKey,
+    pub ip: Option<IpAddr>,
+    /// The ports, which are 0 if it doesn't give them.
+    pub udp: u16,
+    pub tcp: u16,
+    /// The fork of its chain. Nodes without one, such as consensus clients, have none.
+    pub fork: Option<ForkId>,
+}
+
+/// Makes this node's record. Without an address it has no ports either.
+pub fn make_record(
+    key: &Key,
+    place: &Place,
+    fork: &ForkId,
+    number: u64,
+    random: &mut Random,
+) -> Vec<u8> {
+    let mut content = Vec::new();
+    put_u64(&mut content, number);
+    put_bytes(&mut content, b"eth");
+    let mut id = Vec::new();
+    put_bytes(&mut id, &fork.sum);
+    put_u64(&mut id, fork.next);
+    let mut entry = Vec::new();
+    put_list(&mut entry, &id);
+    put_list(&mut content, &entry);
+    put_bytes(&mut content, b"id");
+    put_bytes(&mut content, b"v4");
+    // The names have to be in order.
+    let names: [&[u8]; 3] = match place.ip {
+        IpAddr::V4(_) => [b"ip", b"tcp", b"udp"],
+        IpAddr::V6(_) => [b"ip6", b"tcp6", b"udp6"],
+    };
+    let has_place = !place.ip.is_unspecified();
+    if has_place {
+        put_bytes(&mut content, names[0]);
+        put_ip(&mut content, &place.ip);
+    }
+    put_bytes(&mut content, b"secp256k1");
+    put_bytes(&mut content, &shorten(&key.public));
+    if has_place {
+        put_bytes(&mut content, names[1]);
+        put_u64(&mut content, place.tcp as u64);
+        put_bytes(&mut content, names[2]);
+        put_u64(&mut content, place.udp as u64);
+    }
+
+    let mut signed = Vec::new();
+    put_list(&mut signed, &content);
+    let made = key.sign(&keccak256(&signed), random);
+    let mut signature = made.r.to_vec();
+    signature.extend_from_slice(&made.s);
+    let mut fields = Vec::new();
+    put_bytes(&mut fields, &signature);
+    fields.extend_from_slice(&content);
+    let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    out
+}
+
+/// Whether the owner of `key` has signed this hash. The signature doesn't say which
+/// of the two keys that fit it is meant.
+pub(crate) fn is_signed(hash: &[u8; 32], signature: &[u8; 64], key: &PublicKey) -> bool {
+    let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
+    r.copy_from_slice(&signature[..32]);
+    s.copy_from_slice(&signature[32..]);
+    recover(hash, &r, &s, false) == Some(*key) || recover(hash, &r, &s, true) == Some(*key)
+}
+
+fn read_fork(reader: &mut Reader) -> Result<ForkId, RlpError> {
+    let mut id = reader.list()?.list()?;
+    match id.bytes()?.try_into() {
+        Ok(sum) => Ok(ForkId {
+            sum,
+            next: id.u64()?,
+        }),
+        Err(_) => Err(RlpError::WrongLength),
+    }
+}
+
+impl Record {
+    /// Reads a record and checks that its node has signed it.
+    pub fn read(bytes: &[u8]) -> Option<Record> {
+        if bytes.len() > MOST_RECORD {
+            return None;
+        }
+        let mut reader = Reader::of_list(bytes).ok()?;
+        let signature = reader.bytes().ok()?.try_into().ok()?;
+        let content = reader.rest();
+        let number = reader.u64().ok()?;
+        let (mut key, mut fork, mut four, mut six) = (None, None, None, None);
+        let (mut udp, mut tcp, mut udp6, mut tcp6) = (0, 0, 0, 0);
+        let mut last: &[u8] = &[];
+        while !reader.is_empty() {
+            let name = reader.bytes().ok()?;
+            if name <= last {
+                return None;
+            }
+            last = name;
+            if name == b"eth" {
+                fork = Some(read_fork(&mut reader).ok()?);
+            } else if name == b"secp256k1" {
+                let short: [u8; 33] = reader.bytes().ok()?.try_into().ok()?;
+                key = Some(expand(&short)?);
+            } else if name == b"ip" {
+                four = read_ip(&mut reader).ok()?;
+            } else if name == b"ip6" {
+                six = read_ip(&mut reader).ok()?;
+            } else if name == b"udp" {
+                udp = read_port(&mut reader).ok()?;
+            } else if name == b"tcp" {
+                tcp = read_port(&mut reader).ok()?;
+            } else if name == b"udp6" {
+                udp6 = read_port(&mut reader).ok()?;
+            } else if name == b"tcp6" {
+                tcp6 = read_port(&mut reader).ok()?;
+            } else {
+                reader.raw().ok()?;
+            }
+        }
+        // The ports without a 6 are for both if there are no others.
+        if four.is_none() {
+            udp = if udp6 != 0 { udp6 } else { udp };
+            tcp = if tcp6 != 0 { tcp6 } else { tcp };
+        }
+        let key = key?;
+        let mut signed = Vec::new();
+        put_list(&mut signed, content);
+        if !is_signed(&keccak256(&signed), &signature, &key) {
+            return None;
+        }
+        Some(Record {
+            bytes: bytes.to_vec(),
+            number,
+            key,
+            ip: four.or(six),
+            udp,
+            tcp,
+            fork,
+        })
+    }
+
+    /// Where the node can be asked, if it says so.
+    pub fn place(&self) -> Option<Place> {
+        let ip = self.ip?;
+        if self.udp == 0 {
+            return None;
+        }
+        Some(Place {
+            ip,
+            udp: self.udp,
+            tcp: self.tcp,
+        })
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    use super::*;
+
+    pub fn bytes(text: &str) -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn records_come_back() {
+        let mut random = Random::new([4; 32]);
+        let key = Key::fresh(&mut random);
+        let fork = ForkId {
+            sum: [0, 1, 2, 3],
+            next: 9,
+        };
+        for ip in [
+            IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
+            IpAddr::V6(Ipv6Addr::from([7; 16])),
+        ] {
+            let place = Place { ip, udp: 1, tcp: 2 };
+            let made = make_record(&key, &place, &fork, 5, &mut random);
+            let record = Record::read(&made).unwrap();
+            assert_eq!(record.place(), Some(place));
+            assert_eq!(
+                (record.number, record.key, record.fork),
+                (5, key.public, Some(fork))
+            );
+            for at in 0..made.len() {
+                let mut changed = made.clone();
+                changed[at] ^= 1;
+                assert_eq!(Record::read(&changed), None, "byte {at}");
+            }
+        }
+        let nowhere = Place {
+            ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+            udp: 1,
+            tcp: 2,
+        };
+        let made = make_record(&key, &nowhere, &fork, 5, &mut random);
+        let record = Record::read(&made).unwrap();
+        assert_eq!((record.place(), record.tcp), (None, 0));
+        assert_eq!(record.fork, Some(fork));
+    }
+
+    /// The example of EIP-778, which has no chain.
+    #[test]
+    fn example_of_the_specification() {
+        let record = Record::read(&bytes(
+            "f884b8407098ad865b00a582051940cb9cf36836572411a47278783077011599ed5cd16b76f2635f4e\
+             234738f30813a89eb9137e3e3df5266e3a1f11df72ecf1145ccb9c01826964827634826970847f0000\
+             0189736563703235366b31a103ca634cae0d49acb401d8a4c6b6fe8c55b70d115bf400769cc1400f32\
+             58cd31388375647082765f",
+        ))
+        .unwrap();
+        let place = Place {
+            ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            udp: 30303,
+            tcp: 0,
+        };
+        assert_eq!(record.place(), Some(place));
+        assert_eq!((record.number, record.fork), (1, None));
+        assert_eq!(
+            keccak256(&record.key).to_vec(),
+            bytes("a448f24c6d18e575453db13171562b71999873db5b286df957af199ec94617f7")
+        );
+    }
+}

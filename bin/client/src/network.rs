@@ -806,7 +806,7 @@ impl Network {
             for payload in payloads {
                 let (number, hash) = (payload.number, payload.hash);
                 let status = {
-                    let mut node = shared.node();
+                    let mut node = shared.node_after_others();
                     let status = node.insert(payload);
                     node.follow(&hash);
                     status

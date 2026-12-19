@@ -4,13 +4,17 @@
 
 mod aes;
 pub mod discovery;
+pub mod discovery5;
 pub mod eth;
+mod gcm;
 mod random;
+mod record;
 mod rlpx;
 mod snappy;
 
 pub use aes::{Aes, Stream};
 pub use random::Random;
+pub use record::{Record, make_record};
 pub use rlpx::{
     FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Receiver, Sender, Session,
     accept,

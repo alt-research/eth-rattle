@@ -302,8 +302,12 @@ pub struct Stream {
 
 impl Stream {
     pub fn new(key: &[u8], start: &[u8; BLOCK]) -> Stream {
+        Stream::with(Aes::new(key), start)
+    }
+
+    pub fn with(aes: Aes, start: &[u8; BLOCK]) -> Stream {
         Stream {
-            aes: Aes::new(key),
+            aes,
             counter: u128::from_be_bytes(*start),
             ready: [0; BATCH],
             used: BATCH,
