@@ -256,3 +256,33 @@ fn the_gas_limit_has_63_bits() {
     let error = execute_block(&config, &first, &block).unwrap_err();
     assert_eq!(error, Error::GasLimit);
 }
+
+/// Some test networks have all forks from the start, and a first block with a
+/// difficulty. geth, Reth and ethrex then go by the time alone.
+#[test]
+fn a_first_block_with_difficulty_has_the_forks_of_its_time() {
+    let mut config = config(200_000);
+    config.forks.push((0, Rules::SHANGHAI));
+    config.forks.push((60, Rules::CANCUN));
+    let difficulty = U256::from_u64(200_000);
+    let fork_at = |timestamp| config.rules_of(0, timestamp, &difficulty).unwrap().fork;
+    assert_eq!(fork_at(0), Rules::SHANGHAI.fork);
+    assert_eq!(fork_at(60), Rules::CANCUN.fork);
+
+    // Any later block with one is refused.
+    let parent = first().header;
+    let rules = config.rules_of(1, 12, &difficulty).unwrap();
+    let block = Header {
+        parent_hash: parent.hash,
+        number: 1,
+        timestamp: 12,
+        gas_limit: parent.gas_limit,
+        base_fee: next_base_fee(&parent).unwrap(),
+        difficulty,
+        ..empty_header()
+    };
+    assert_eq!(
+        block.validate(&parent, &config, &rules),
+        Err(Error::ProofOfWork)
+    );
+}
