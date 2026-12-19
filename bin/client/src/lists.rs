@@ -12,11 +12,11 @@ use p2p::lists::{Answer, Entry, ListName, MOST_ANSWER, Root, ask, read_answer};
 use crate::network::Network;
 use crate::tell;
 
-/// How long to wait for an answer, how long between two questions, and how often to go
-/// through the lists again.
-const WAIT: Duration = Duration::from_secs(3);
-const PAUSE: Duration = Duration::from_millis(20);
-const AGAIN: Duration = Duration::from_secs(1800);
+/// For how many seconds to wait for an answer, how many milliseconds are between two
+/// questions, and after how many seconds to go through the lists again.
+const WAIT: u64 = 3;
+const PAUSE: u64 = 20;
+const AGAIN: u64 = 1800;
 /// How often to ask the same.
 const TRIES: usize = 3;
 /// How many texts are read of one list, and how many other lists it can lead to.
@@ -50,11 +50,11 @@ fn ask_quickly(server: &SocketAddr, question: &[u8]) -> Result<Answer, Error> {
     };
     let socket = UdpSocket::bind(own)?;
     socket.connect(server)?;
-    socket.set_read_timeout(Some(WAIT))?;
+    socket.set_read_timeout(Some(Duration::from_secs(WAIT)))?;
     socket.send(question)?;
     let start = Instant::now();
     let mut buffer = [0; MOST_ANSWER];
-    while start.elapsed() < WAIT {
+    while start.elapsed().as_secs() < WAIT {
         let size = socket.recv(&mut buffer)?;
         if let Some(answer) = read_answer(question, &buffer[..size]) {
             return Ok(answer);
@@ -65,9 +65,10 @@ fn ask_quickly(server: &SocketAddr, question: &[u8]) -> Result<Answer, Error> {
 
 /// Asks over a connection, for a long answer.
 fn ask_slowly(server: &SocketAddr, question: &[u8]) -> Result<Answer, Error> {
-    let mut stream = TcpStream::connect_timeout(server, WAIT)?;
-    stream.set_read_timeout(Some(WAIT))?;
-    stream.set_write_timeout(Some(WAIT))?;
+    let wait = Duration::from_secs(WAIT);
+    let mut stream = TcpStream::connect_timeout(server, wait)?;
+    stream.set_read_timeout(Some(wait))?;
+    stream.set_write_timeout(Some(wait))?;
     let mut message = (question.len() as u16).to_be_bytes().to_vec();
     message.extend_from_slice(question);
     stream.write_all(&message)?;
@@ -134,7 +135,7 @@ impl Finder {
                 }
                 i += 1;
             }
-            thread::sleep(AGAIN);
+            thread::sleep(Duration::from_secs(AGAIN));
         }
     }
 
@@ -166,7 +167,7 @@ impl Finder {
                 }
                 None => (),
             }
-            thread::sleep(PAUSE);
+            thread::sleep(Duration::from_millis(PAUSE));
         }
         Some(count)
     }

@@ -57,7 +57,7 @@ const STORAGES_AT_ONCE: usize = 512;
 const CODES_AT_ONCE: usize = 64;
 const NODES_AT_ONCE: usize = 384;
 /// How many requests for nodes are under way at the end, when there are no ranges any more.
-const ASKERS: usize = 8;
+const ASKERS: usize = 16;
 /// How many bytes of nodes from the edges are kept.
 const MOST_SPARE: usize = 64 << 20;
 /// For how many seconds a node that doesn't have the state isn't asked again.
@@ -782,24 +782,49 @@ impl<'a> Task<'a> {
     }
 
     /// Gets all that isn't here below the root of a trie in the state with the root `root`,
-    /// with up to so many requests at once.
-    fn heal(&self, part: Part, top: &Hash, root: &Hash, askers: usize) -> Option<()> {
-        let mut healer = Healer::new(part, *top);
-        while !healer.is_done() {
-            if !self.wants(root) {
-                self.keep(healer.rest());
-                return None;
+    /// with so many threads.
+    fn heal(&self, part: Part, top: &Hash, root: &Hash, threads: usize) -> Option<()> {
+        let healer = Mutex::new(Healer::new(part, *top));
+        if threads == 1 {
+            self.heal_some(&healer, root);
+        } else {
+            thread::scope(|scope| {
+                for _ in 0..threads {
+                    scope.spawn(|| self.heal_some(&healer, root));
+                }
+            });
+        }
+        let mut healer = lock(&healer);
+        if healer.is_done() {
+            Some(())
+        } else {
+            self.keep(healer.rest());
+            None
+        }
+    }
+
+    /// Takes part in that until it is done, or nobody wants this state any more.
+    fn heal_some(&self, shared: &Mutex<Healer>, root: &Hash) {
+        while self.wants(root) {
+            let batch = {
+                let mut healer = lock(shared);
+                if healer.is_done() {
+                    return;
+                }
+                healer.take(NODES_AT_ONCE)
+            };
+            if batch.is_empty() {
+                // What the others get may lead to more.
+                pause(5);
+                continue;
             }
-            let batch = healer.take(NODES_AT_ONCE * askers);
             let found = self.shared.node_after_others().has_all(&batch);
             let found = match found {
                 Ok(found) => found,
-                Err(problem) => {
-                    self.fail(&problem);
-                    return None;
-                }
+                Err(problem) => return self.fail(&problem),
             };
             let mut wanted: BTreeMap<Hash, Missing> = BTreeMap::new();
+            let mut healer = lock(shared);
             for (one, is_here) in batch.into_iter().zip(found) {
                 if is_here {
                     healer.has(&one);
@@ -807,73 +832,49 @@ impl<'a> Task<'a> {
                 }
                 let spare = lock(&self.spare).nodes.get(&one.hash).cloned();
                 if let Some(raw) = spare {
-                    self.add(&mut healer, one, raw)?;
+                    self.add(&mut healer, one, raw);
                 } else if wanted.contains_key(&one.hash) {
                     healer.give_back(one);
                 } else {
                     wanted.insert(one.hash, one);
                 }
             }
+            drop(healer);
+            let mut answers = Vec::new();
             if !wanted.is_empty() {
-                self.get_missing(&mut healer, wanted, root)?;
+                answers = self.ask_for_nodes(&wanted, root);
             }
+            let mut healer = lock(shared);
+            for (peer, answer) in answers {
+                self.take(&mut healer, &mut wanted, root, &peer, &answer);
+            }
+            for (_, one) in wanted {
+                healer.give_back(one);
+            }
+            // They have to come to the disk in the order in which they are complete.
             let (nodes, codes) = healer.complete();
-            self.put(&nodes, &codes)?;
-        }
-        Some(())
-    }
-
-    fn add(&self, healer: &mut Healer, one: Missing, raw: Vec<u8>) -> Option<()> {
-        match healer.add(one, raw) {
-            Ok(()) => Some(()),
-            Err(error) => {
-                // The hash was right, so this is what the block stands for.
-                self.fail(&format!("it has a node that can't be: {error:?}"));
-                None
-            }
+            self.put(&nodes, &codes);
         }
     }
 
-    /// Gets some of these nodes and codes, and gives the others back.
-    fn get_missing(
-        &self,
-        healer: &mut Healer,
-        mut wanted: BTreeMap<Hash, Missing>,
-        root: &Hash,
-    ) -> Option<()> {
-        let mut all = Vec::with_capacity(wanted.len());
-        for one in wanted.values() {
-            all.push(one.clone());
+    fn add(&self, healer: &mut Healer, one: Missing, raw: Vec<u8>) {
+        if let Err(error) = healer.add(one, raw) {
+            // The hash was right, so this is what the block stands for.
+            self.fail(&format!("it has a node that can't be: {error:?}"));
         }
-        let mut answers = Vec::new();
-        thread::scope(|scope| {
-            let mut askers = Vec::new();
-            for some in all.chunks(NODES_AT_ONCE) {
-                askers.push(scope.spawn(move || self.ask_for_nodes(some, root)));
-            }
-            for asker in askers {
-                match asker.join() {
-                    Ok(some) => answers.extend(some),
-                    Err(_) => std::process::exit(1),
-                }
-            }
-        });
-        for (peer, answer) in answers {
-            self.take(healer, &mut wanted, root, &peer, &answer)?;
-        }
-        for (_, one) in wanted {
-            healer.give_back(one);
-        }
-        Some(())
     }
 
     /// Asks for nodes by the ways to them, and for codes.
-    fn ask_for_nodes(&self, wanted: &[Missing], root: &Hash) -> Vec<(Arc<Peer>, Vec<u8>)> {
+    fn ask_for_nodes(
+        &self,
+        wanted: &BTreeMap<Hash, Missing>,
+        root: &Hash,
+    ) -> Vec<(Arc<Peer>, Vec<u8>)> {
         let mut answers = Vec::new();
         let mut groups = Vec::new();
         let mut storages: BTreeMap<Hash, Vec<Vec<u8>>> = BTreeMap::new();
         let mut codes = Vec::new();
-        for one in wanted {
+        for one in wanted.values() {
             match one.part {
                 Part::Accounts => groups.push(vec![write_path(&one.path)]),
                 Part::Storage(account) => {
@@ -906,7 +907,7 @@ impl<'a> Task<'a> {
         answers
     }
 
-    /// Takes what is wanted out of an answer. Returns nothing if the sync is over.
+    /// Takes what is wanted out of an answer.
     fn take(
         &self,
         healer: &mut Healer,
@@ -914,7 +915,7 @@ impl<'a> Task<'a> {
         root: &Hash,
         peer: &Peer,
         answer: &[u8],
-    ) -> Option<()> {
+    ) {
         let pieces = snap::read_answer_strings(answer).unwrap_or(vec![vec![0]]);
         let (mut count, mut is_right) = (0, true);
         for raw in pieces {
@@ -924,7 +925,7 @@ impl<'a> Task<'a> {
             }
             match wanted.remove(&keccak256(&raw)) {
                 Some(one) => {
-                    self.add(healer, one, raw)?;
+                    self.add(healer, one, raw);
                     count += 1;
                 }
                 None => is_right = false,
@@ -938,7 +939,6 @@ impl<'a> Task<'a> {
         } else {
             self.praise(peer);
         }
-        Some(())
     }
 }
 
