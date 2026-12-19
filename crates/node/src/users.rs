@@ -11,6 +11,7 @@ use crate::answer::{
     Answer, Failure, broken, client_name, fail, parameter, to_address, to_bytes, to_hash,
     to_number, to_wide, wrong,
 };
+use crate::blobs::Sidecar;
 use crate::calls::{call, create_access_list, estimate};
 use crate::forks::{capabilities, show_config};
 use crate::node::{Known, Node};
@@ -744,13 +745,14 @@ fn fee_history(node: &mut Node, parameters: &[Json]) -> Answer {
 // Transactions that wait.
 
 /// The waiting transactions of one account or of all, in two groups: those that
-/// can go into a block, and those that miss one before them.
+/// can go into a block, and those that miss one before them. As in other clients,
+/// those of type 3 aren't shown, since they have a pool of their own there.
 fn pool_content(node: &mut Node, only: Option<Address>) -> Answer {
     let fork = rules(node, node.head_header())?.fork;
     // By the sender, with the transactions by their nonces.
     let mut groups = [Vec::new(), Vec::new()];
     for (sender, nonce, is_blocked, raw) in node.pool_content() {
-        if only.is_some_and(|only| only != sender) {
+        if only.is_some_and(|only| only != sender) || raw[0] == 3 {
             continue;
         }
         let shown = show::transaction(&raw, fork, None).unwrap_or(Json::Null);
@@ -791,7 +793,11 @@ fn pool_status(node: &mut Node) -> Answer {
 
 /// Makes a block as somebody says, from a list of transactions, or else from those
 /// that wait.
-fn build_for_tests(node: &mut Node, parent: &Hash, parameters: &[Json]) -> Result<Built, Failure> {
+fn build_for_tests(
+    node: &mut Node,
+    parent: &Hash,
+    parameters: &[Json],
+) -> Result<(Built, Sidecar), Failure> {
     let value = parameter(parameters, 0, "the attributes")?;
     let header = match node.block(parent) {
         Some(known) => &known.header,
@@ -835,12 +841,12 @@ fn for_tests(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
     match method {
         "testing_buildBlockV1" => {
             let parent = to_hash(parameter(parameters, 0, "the parent")?)?;
-            let built = build_for_tests(node, &parent, &parameters[1..])?;
-            Ok(show::payload(6, &built))
+            let (built, blobs) = build_for_tests(node, &parent, &parameters[1..])?;
+            Ok(show::payload(6, &built, &blobs))
         }
         _ => {
             let parent = node.head;
-            let built = build_for_tests(node, &parent, parameters)?;
+            let (built, _) = build_for_tests(node, &parent, parameters)?;
             Ok(data(&node.commit(&built).map_err(broken)?))
         }
     }

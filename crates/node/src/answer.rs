@@ -3,6 +3,7 @@
 use std::time::Instant;
 
 use chain::decode_block;
+use curves::CELLS;
 use engine::{PayloadError, gives, read_attributes, read_forkchoice, read_payload};
 use evm::{Address, Hash};
 use json::{Json, to_hex};
@@ -15,7 +16,7 @@ use crate::users::for_users;
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
-const ENGINE_METHODS: [&str; 23] = [
+const ENGINE_METHODS: [&str; 26] = [
     "engine_exchangeCapabilities",
     "engine_exchangeTransitionConfigurationV1",
     "engine_getClientVersionV1",
@@ -39,6 +40,9 @@ const ENGINE_METHODS: [&str; 23] = [
     "engine_getPayloadBodiesByRangeV1",
     "engine_getPayloadBodiesByRangeV2",
     "engine_getBlobsV1",
+    "engine_getBlobsV2",
+    "engine_getBlobsV3",
+    "engine_getBlobsV4",
 ];
 
 pub const NAME: &str = "eth-rattle";
@@ -50,6 +54,8 @@ pub fn client_name() -> String {
 }
 
 const MOST_BODIES: u64 = 1024;
+/// How many blobs the consensus layer can ask for at once.
+const MOST_BLOBS: usize = 128;
 /// How many requests can come at once.
 pub const MOST_IN_BATCH: usize = 100;
 
@@ -260,11 +266,7 @@ fn for_consensus(
             }
             Ok(Json::List(out))
         }
-        // There is no pool of blobs, so none is ever found.
-        "engine_getBlobs" => {
-            let count = parameter(parameters, 0, "the hashes")?.items().len();
-            Ok(Json::List(vec![Json::Null; count]))
-        }
+        "engine_getBlobs" => get_blobs(node, version, parameters),
         "engine_getClientVersion" => Ok(Json::List(vec![object(vec![
             ("code", text("RA")),
             ("name", text(NAME)),
@@ -395,19 +397,71 @@ fn get_payload(
     let id = parameter(parameters, 0, "the payload's id")?;
     let id = id.bytes().ok_or(wrong("the payload's id"))?;
     match node.build(&id) {
-        Ok(Some(built)) if gives(version, built.fork) => {
+        Ok(Some((built, blobs))) if gives(version, built.fork) => {
             news.push(format!(
                 "made block {} {} with {} transactions",
                 built.header.number,
                 short(&built.header.hash),
                 built.transactions.len()
             ));
-            Ok(show::payload(version, built))
+            Ok(show::payload(version, built, blobs))
         }
         Ok(Some(_)) => Err(PayloadError::UnsupportedFork.into()),
         Ok(None) => Err(fail(-38001, "unknown payload")),
         Err(problem) => Err(broken(problem)),
     }
+}
+
+/// Finds blobs of transactions by their hashes. Version 1 is for the proofs from
+/// before Osaka, and the others for those since then. If one is missing, version 2
+/// gives none.
+fn get_blobs(node: &Node, version: u64, parameters: &[Json]) -> Answer {
+    if version == 1 && node.has_cells() {
+        return Err(PayloadError::UnsupportedFork.into());
+    }
+    let items = parameter(parameters, 0, "the hashes")?.items();
+    if items.len() > MOST_BLOBS {
+        return Err(fail(-38004, "too many blobs"));
+    }
+    let mut hashes = Vec::with_capacity(items.len());
+    for item in items {
+        hashes.push(to_hash(item)?);
+    }
+    let columns = if version >= 4 {
+        to_columns(parameter(parameters, 1, "the columns")?)?
+    } else {
+        Vec::new()
+    };
+    if version >= 2 && (node.is_behind || !node.has_cells()) {
+        return Ok(Json::Null);
+    }
+    let mut out = Vec::with_capacity(hashes.len());
+    for hash in &hashes {
+        match node.blob(hash) {
+            Some((blobs, index)) => out.push(show::blob(version, blobs, index, &columns)),
+            None if version == 2 => return Ok(Json::Null),
+            None => out.push(Json::Null),
+        }
+    }
+    Ok(Json::List(out))
+}
+
+/// The columns whose bits are set, where the first one is the lowest bit of the
+/// first byte.
+fn to_columns(value: &Json) -> Result<Vec<usize>, Failure> {
+    let bits = value.bytes().ok_or(wrong("the columns"))?;
+    if 8 * bits.len() != CELLS {
+        return Err(wrong("the columns"));
+    }
+    let mut out = Vec::new();
+    let mut column = 0;
+    while column < CELLS {
+        if (bits[column / 8] >> (column % 8)) & 1 == 1 {
+            out.push(column);
+        }
+        column += 1;
+    }
+    Ok(out)
 }
 
 fn body(node: &mut Node, version: u64, hash: &Hash) -> Answer {

@@ -85,7 +85,8 @@ run.
 - Accounts and calls work for the newest 256 blocks or more, since older states aren't kept.
 - There are no filters (`eth_newFilter`), subscriptions, traces, or changes of the state in
   `eth_call`.
-- A transaction that is sent here only gets into blocks that this client makes itself.
+- A transaction that is sent here only gets into blocks that this client makes itself. One
+  with blobs has to bring them, since Osaka with proofs of their cells (EIP-7594).
 
 ## What to say
 

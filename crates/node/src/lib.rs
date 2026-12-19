@@ -3,6 +3,7 @@
 // the consensus layer and to users.
 
 mod answer;
+mod blobs;
 mod calls;
 mod forks;
 mod node;
@@ -14,5 +15,6 @@ mod store;
 mod users;
 
 pub use answer::{MOST_IN_BATCH, client_name, respond};
+pub use blobs::has_right_proofs;
 pub use forks::Forks;
 pub use node::{Choice, Node, Status};

@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::{hmac_sha256, keccak256};
-use json::{Json, hex, parse, write};
+use json::{Json, hex, parse, to_hex, write};
+use rlp::{put_bytes, put_list, put_u64};
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
 /// The same with the contracts of hegota-devnet-1, and so with its rules.
@@ -40,6 +41,13 @@ const KEY_REQUEST: &str = "0x06f90187820539c080947e5f4552091a69125d5dfcb7b8c2659
      b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2cd872386f26f\
      c10000843b9aca00c0";
 const KEY_REQUEST_HASH: &str = "0xd1aea47bc77f1332200fa44397c214b460306989544ec74cbd07cb69d5812634";
+// The fields of a transaction with one blob, which has only zeros. This one is of the
+// account of the private key 1, for the second first block.
+const BLOB_FIELDS: &str = "0xf89582053980843b9aca0085012a05f200830186a094aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+     0780c0843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c44401401a0\
+     79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798a070872a008a7e61a11915c0\
+     59d7dacbf9a4aa11534368e779091d304e918fec8a";
+const BLOB_HASH: &str = "0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014";
 const SENDER: &str = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f";
 const RECEIVER: &str = "0x00000000000000000000000000000000c0ffee00";
 
@@ -504,21 +512,17 @@ fn waits_for_missing_blocks() {
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
 }
 
+fn wait(what: &str, is_done: &dyn Fn() -> bool) {
+    let start = Instant::now();
+    while !is_done() {
+        assert!(start.elapsed() < Duration::from_secs(30), "{what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// One client has the blocks, and the other is only told of the last one.
 #[test]
 fn gets_blocks_and_transactions_from_others() {
-    let wait = |what: &str, is_done: &dyn Fn() -> bool| {
-        let start = Instant::now();
-        while !is_done() {
-            assert!(start.elapsed() < Duration::from_secs(30), "{what}");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-    };
-    let folder = |name: &str| {
-        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        folder
-    };
     let maker = Client::start_with(folder("server"), GENESIS, &["--listen", &next_address()]);
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
@@ -555,6 +559,48 @@ fn gets_blocks_and_transactions_from_others() {
         let answer = maker.user("eth_getTransactionByHash", &format!("[\"{sent}\"]"));
         at(&answer, &["result"]) != &Json::Null
     });
+}
+
+/// Blobs go from one client to the other, and from there to its consensus client.
+#[test]
+fn gets_blobs_from_others() {
+    let options = ["--listen", &next_address()];
+    let client = Client::start_with(folder("blobs"), GENESIS_1, &options);
+    let info = client.user("admin_nodeInfo", "[]");
+    let name = at(&info, &["result", "enode"]).text().unwrap();
+    let sender = Client::start_with(folder("sender"), GENESIS_1, &["--peers", name]);
+    wait("they don't connect", &|| {
+        sender.text("net_peerCount", "[]") == "0x1"
+    });
+
+    // The commitment to zeros is the point at infinity, and so are the proofs.
+    let mut infinity = vec![0; 48];
+    infinity[0] = 0xc0;
+    let mut parts = hex(BLOB_FIELDS).unwrap();
+    put_u64(&mut parts, 1);
+    for (item, count) in [(&vec![0; 131_072], 1), (&infinity, 1), (&infinity, 128)] {
+        let mut list = Vec::new();
+        for _ in 0..count {
+            put_bytes(&mut list, item);
+        }
+        put_list(&mut parts, &list);
+    }
+    let mut raw = vec![3];
+    put_list(&mut raw, &parts);
+    let sent = sender.text("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(&raw)));
+
+    let hashes = format!("[[\"{BLOB_HASH}\"]]");
+    wait("the blob doesn't arrive", &|| {
+        let answer = client.engine("engine_getBlobsV2", &hashes);
+        at(&answer, &["result"]) != &Json::Null
+    });
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    let made = client.make(first, 1);
+    let transactions = at(&made, &["executionPayload", "transactions"]).items();
+    let raw = hex(transactions[0].text().unwrap()).unwrap();
+    assert_eq!(to_hex(&keccak256(&raw)), sent);
+    assert_eq!(at(&made, &["blobsBundle", "proofs"]).items().len(), 128);
 }
 
 #[test]

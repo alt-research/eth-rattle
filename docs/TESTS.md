@@ -236,6 +236,7 @@ any one of its bytes, of the key's or of the message's, it has to be refused.
 | Opcodes | geth 07542c4, `core/vm/testdata` | `conformance opcodes` | 1,701 of 1,701 |
 | Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,866 of 1,866 |
 | Precompiled contracts, with gas | nimbus 6f3b33a, `tests/fixtures/PrecompileTests` | `conformance precompiles` | 2,115 of 2,115 |
+| Blobs and cells with their proofs, kept in `crates/curves/tests` | c-kzg-4844 a751e2d, `tests` | `cargo test --release -p curves` | 237 of 237 |
 | Blockchain tests | samples in execution-specs, revm, ethrex, erigon and nethermind | `conformance blockchain` | 9 of 12 |
 | State tests | samples in nimbus, execution-specs, ethrex, erigon and besu | `conformance state` | 17 of 21 |
 

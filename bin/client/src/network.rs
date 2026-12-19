@@ -14,7 +14,7 @@ use chain::{Config, Header, decode_block, encode_block};
 use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
-use node::{Forks, Node, Status as BlockStatus};
+use node::{Forks, Node, Status as BlockStatus, has_right_proofs};
 use p2p::eth::{self, Body, HeaderRequest, Hello, Start, Status};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
 
@@ -440,7 +440,9 @@ impl Network {
                 eth::TRANSACTIONS | eth::POOLED_TRANSACTIONS => {
                     let is_answer = kind == eth::POOLED_TRANSACTIONS;
                     let sent = eth::transactions(&payload, is_answer).map_err(wrong)?;
-                    take_transactions(shared, peer, sent);
+                    if !take_transactions(shared, peer, sent) {
+                        return Err(broken("it has sent blobs with wrong proofs"));
+                    }
                 }
                 _ => {}
             }
@@ -449,8 +451,8 @@ impl Network {
     }
 
     /// Asks for announced transactions that this node doesn't have.
-    fn want(&self, shared: &Shared, peer: &Peer, announced: &[(u8, Hash)]) {
-        for (_, hash) in announced {
+    fn want(&self, shared: &Shared, peer: &Peer, announced: &[(u8, usize, Hash)]) {
+        for (_, _, hash) in announced {
             peer.remember(hash);
         }
         let mut wanted = Vec::new();
@@ -459,19 +461,33 @@ impl Network {
             if node.is_behind {
                 return;
             }
-            for (kind, hash) in announced.iter().take(MOST_ITEMS) {
-                // The blobs of type 3 have no place here yet.
+            for (_, size, hash) in announced.iter().take(MOST_ITEMS) {
                 let is_here = node.waiting_transaction(hash).is_some()
                     || node.find_transaction(hash).is_some();
-                if *kind != 3 && !is_here {
-                    wanted.push(*hash);
+                if !is_here {
+                    wanted.push((*size, *hash));
                 }
             }
         }
-        for part in wanted.chunks(256) {
-            let id = self.next_request.fetch_add(1, Ordering::SeqCst) as u64;
-            peer.send(eth::GET_TRANSACTIONS, &eth::ask_for(id, part));
+        // Blobs are large, and other nodes leave out what doesn't fit in an answer.
+        let (mut part, mut part_size) = (Vec::new(), 0usize);
+        for (size, hash) in wanted {
+            part.push(hash);
+            part_size = part_size.saturating_add(size);
+            if part.len() == 256 || part_size >= MOST_ANSWER / 2 {
+                self.ask_for_transactions(peer, &part);
+                part.clear();
+                part_size = 0;
+            }
         }
+        if !part.is_empty() {
+            self.ask_for_transactions(peer, &part);
+        }
+    }
+
+    fn ask_for_transactions(&self, peer: &Peer, hashes: &[Hash]) {
+        let id = self.next_request.fetch_add(1, Ordering::SeqCst) as u64;
+        peer.send(eth::GET_TRANSACTIONS, &eth::ask_for(id, hashes));
     }
 
     // Other nodes to call.
@@ -1035,9 +1051,9 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
     let node = shared.node();
     let mut out = Vec::new();
     for hash in hashes {
-        if let Some(raw) = node.waiting_transaction(hash) {
+        if let Some(raw) = node.whole_transaction(hash) {
             peer.remember(hash);
-            eth::put_transaction(&mut out, raw);
+            eth::put_transaction(&mut out, &raw);
         }
         if out.len() > MOST_ANSWER {
             break;
@@ -1046,17 +1062,33 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
     out
 }
 
-fn take_transactions(shared: &Shared, peer: &Peer, transactions: Vec<Vec<u8>>) {
+/// Takes transactions into the pool. Returns whether the proofs of all blobs are
+/// right.
+fn take_transactions(shared: &Shared, peer: &Peer, transactions: Vec<Vec<u8>>) -> bool {
     for raw in transactions {
-        if raw.is_empty() {
-            continue;
-        }
-        let mut node = shared.node();
-        peer.remember(&chain::transaction_hash(&raw, node.fork()));
-        if node.is_behind {
-            return;
-        }
+        let offered = {
+            let mut node = shared.node();
+            if node.is_behind {
+                return true;
+            }
+            node.offer_transaction(&raw, false)
+        };
         // Many aren't valid here any more, or not yet.
-        let _ = node.add_transaction(raw);
+        match offered {
+            Ok(Some(hash)) => {
+                peer.remember(&hash);
+            }
+            Ok(None) => {
+                // The node can do something else during this.
+                if !has_right_proofs(&raw) {
+                    return false;
+                }
+                if let Ok(Some(hash)) = shared.node().offer_transaction(&raw, true) {
+                    peer.remember(&hash);
+                }
+            }
+            Err(_) => {}
+        }
     }
+    true
 }

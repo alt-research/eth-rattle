@@ -20,7 +20,7 @@ pub use changes::{AccountChange, BlockChange, Changes};
 pub use config::{BLOB_GAS, Config, MAINNET_DEPOSIT_CONTRACT, Rules};
 pub use error::{ChangeError, Error, TransactionError};
 pub use execute::{
-    GAS_CAP, Limits, Trial, Usage, check_alone, execute_transaction, try_transaction,
+    BLOB_CAP, GAS_CAP, Limits, Trial, Usage, check_alone, execute_transaction, try_transaction,
 };
 pub use frames::{frame_gas_price, most_frame_gas};
 pub use header::{FIRST_BASE_FEE, Header, NO_OMMERS, next_base_fee, next_difficulty};

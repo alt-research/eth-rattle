@@ -12,6 +12,7 @@ use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
 
+use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
 use crate::pool::Pool;
 use crate::store::{Place, Store, Stored, hashes_of};
 
@@ -85,7 +86,8 @@ struct Job {
     id: [u8; 8],
     parent: Hash,
     wanted: Attributes,
-    built: Option<Built>,
+    /// The block and the blobs of its transactions.
+    built: Option<(Built, Sidecar)>,
 }
 
 pub struct Node {
@@ -371,6 +373,11 @@ impl Node {
         self.pool.find(hash)
     }
 
+    /// The same as nodes send it to each other, which is with its blobs.
+    pub fn whole_transaction(&self, hash: &Hash) -> Option<Vec<u8>> {
+        self.pool.find_whole(hash)
+    }
+
     /// The nonce of the next transaction of an account after those that wait.
     pub fn next_nonce(&mut self, address: &Address) -> Option<u64> {
         let head = self.head;
@@ -435,22 +442,21 @@ impl Node {
     }
 
     /// Makes a block on top of any other, with just these transactions, or else
-    /// with the best of those that wait. Only tests want that.
+    /// with the best of those that wait. Also returns the blobs that it knows. Only
+    /// tests want that.
     pub fn build_on(
         &mut self,
         parent: &Hash,
         wanted: &Attributes,
         transactions: Option<&[Vec<u8>]>,
         extra_data: Vec<u8>,
-    ) -> Result<Built, String> {
+    ) -> Result<(Built, Sidecar), String> {
         if !self.go_to(parent) {
             return Err(String::from("the state after the parent isn't there"));
         }
         let mut best = Vec::new();
-        if transactions.is_none() && !self.pool.is_empty() {
-            if let Some(base_fee) = chain::next_base_fee(&self.runner.header) {
-                best = self.pool.best(&mut self.runner.state, &base_fee);
-            }
+        if transactions.is_none() {
+            best = self.best_transactions(wanted.timestamp);
         }
         let choice = Choosing {
             has_all: transactions.is_some(),
@@ -458,9 +464,12 @@ impl Node {
             extra_data,
         };
         let all = transactions.unwrap_or(&best);
-        self.runner
+        let built = self
+            .runner
             .build(&self.config, wanted, all, choice)
-            .map_err(|error| format!("no block can be made: {error:?}"))
+            .map_err(|error| format!("no block can be made: {error:?}"))?;
+        let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+        Ok((built, blobs))
     }
 
     /// Adds a block of this node's own to the chain, as its new head. Only tests
@@ -475,9 +484,7 @@ impl Node {
         );
         let hash = self.add_block(&block)?;
         self.set_head(hash);
-        if self.go_to(&hash) {
-            self.pool.clean(&mut self.runner.state);
-        }
+        self.clean_pool();
         Ok(hash)
     }
 
@@ -915,10 +922,32 @@ impl Node {
                 let _ = self.add_transaction(raw);
             }
         }
-        if !self.pool.is_empty() && self.go_to(&choice.head) {
-            self.pool.clean(&mut self.runner.state);
-        }
+        self.clean_pool();
         Choice::Taken
+    }
+
+    /// Drops what can't wait any more after the head.
+    fn clean_pool(&mut self) {
+        let (head, fork) = (self.head, self.fork());
+        if !self.pool.is_empty() && self.go_to(&head) {
+            let Head { header, state, .. } = &mut self.runner;
+            self.pool.clean(header, fork, state);
+        }
+    }
+
+    /// The transactions that wait, in the order for a block at this time after the
+    /// one that the runner is at.
+    fn best_transactions(&mut self, time: u64) -> Vec<Vec<u8>> {
+        match (
+            self.config.rules_at(time),
+            chain::next_base_fee(&self.runner.header),
+        ) {
+            (Some(rules), Some(base_fee)) => {
+                let state = &mut self.runner.state;
+                self.pool.best(state, &base_fee, rules.fork)
+            }
+            _ => Vec::new(),
+        }
     }
 
     /// The transactions of the blocks that leave the chain if this becomes its
@@ -1011,9 +1040,9 @@ impl Node {
         id
     }
 
-    /// The block with this name, which is made when somebody fetches it, so that
-    /// it has the newest transactions.
-    pub fn build(&mut self, id: &[u8]) -> Result<Option<&Built>, String> {
+    /// The block with this name and its blobs. It is made when somebody fetches it,
+    /// so that it has the newest transactions.
+    pub fn build(&mut self, id: &[u8]) -> Result<Option<&(Built, Sidecar)>, String> {
         let mut at = 0;
         while at < self.jobs.len() && self.jobs[at].id != id {
             at += 1;
@@ -1026,12 +1055,7 @@ impl Node {
             if !self.go_to(&parent) {
                 return Err(String::from("the state after the parent isn't there"));
             }
-            let mut transactions = Vec::new();
-            if !self.pool.is_empty() {
-                if let Some(base_fee) = chain::next_base_fee(&self.runner.header) {
-                    transactions = self.pool.best(&mut self.runner.state, &base_fee);
-                }
-            }
+            let transactions = self.best_transactions(self.jobs[at].wanted.timestamp);
             let wanted = &self.jobs[at].wanted;
             let built = self
                 .runner
@@ -1042,28 +1066,66 @@ impl Node {
                     Choosing::most(OWN_BLOCK_GAS),
                 )
                 .map_err(|error| format!("no block can be made: {error:?}"))?;
-            self.jobs[at].built = Some(built);
+            let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+            self.jobs[at].built = Some((built, blobs));
         }
         Ok(self.jobs[at].built.as_ref())
     }
 
+    /// Takes a transaction into the pool, or says why not.
     pub fn add_transaction(&mut self, raw: Vec<u8>) -> Result<Hash, String> {
+        if let Some(hash) = self.offer_transaction(&raw, false)? {
+            return Ok(hash);
+        }
+        let problem = String::from("the proofs of the blobs are wrong");
+        if !has_right_proofs(&raw) {
+            return Err(problem);
+        }
+        self.offer_transaction(&raw, true)?.ok_or(problem)
+    }
+
+    /// The same, but returns nothing if the proofs of the blobs have to be checked
+    /// first. That takes long, so whoever shares the node does it without holding it.
+    pub fn offer_transaction(
+        &mut self,
+        raw: &[u8],
+        are_checked: bool,
+    ) -> Result<Option<Hash>, String> {
         let head = self.head;
         if !self.go_to(&head) {
             return Err(String::from("the state after the head isn't there"));
         }
-        let (kind, size) = (if raw[0] < 0xc0 { raw[0] } else { 0 }, raw.len());
         let Head { header, state, .. } = &mut self.runner;
-        let hash = self.pool.add(&self.config, header, state, raw)?;
-        if self.peers > 0 {
-            self.fresh.push((kind, size, hash));
+        let added = self
+            .pool
+            .add(&self.config, header, state, raw, are_checked)?;
+        if let Some(hash) = added {
+            if self.peers > 0 {
+                if let Some(whole) = self.pool.find_whole(&hash) {
+                    let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
+                    self.fresh.push((kind, whole.len(), hash));
+                }
+            }
         }
-        Ok(hash)
+        Ok(added)
     }
 
     /// The type, size and hash of each transaction that has come since the last call.
     pub fn take_fresh(&mut self) -> Vec<(u8, usize, Hash)> {
         std::mem::take(&mut self.fresh)
+    }
+
+    /// Whether blobs have a proof for each cell in the fork of the head.
+    pub fn has_cells(&self) -> bool {
+        match self.blocks.get(&self.head) {
+            Some(known) => wants_cells(known.fork),
+            None => false,
+        }
+    }
+
+    /// A blob by its hash, as its place in the blobs of a transaction.
+    pub fn blob(&self, hash: &Hash) -> Option<(&Sidecar, usize)> {
+        self.pool.blob(hash, self.has_cells())
     }
 
     pub fn pooled(&self) -> usize {
