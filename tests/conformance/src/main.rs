@@ -2,8 +2,8 @@
 //
 //     conformance KIND PATH...
 //
-// KIND is `state`, `blockchain`, `engine` or `transaction`, for the tests that
-// Ethereum's clients share, or `opcodes` or `precompiles`, for the files in
+// KIND is `state`, `blockchain`, `engine`, `reorg` or `transaction`, for the tests
+// that Ethereum's clients share, or `opcodes` or `precompiles`, for the files in
 // geth's core/vm/testdata. A path can be a file or a folder.
 
 mod blockchain;
@@ -12,6 +12,7 @@ mod opcodes;
 mod payloads;
 mod precompiles;
 mod reasons;
+mod reorg;
 mod report;
 mod state;
 mod transaction;
@@ -54,7 +55,8 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() < 3 {
         eprintln!(
-            "usage: conformance state|blockchain|engine|transaction|opcodes|precompiles PATH..."
+            "usage: conformance KIND PATH...\n\
+             KIND: state, blockchain, engine, reorg, transaction, opcodes or precompiles"
         );
         std::process::exit(2);
     }
@@ -76,6 +78,7 @@ fn main() {
             "state" => state::run(&contents, &mut report),
             "blockchain" => blockchain::run(&contents, &mut report),
             "engine" => payloads::run(&contents, &mut report),
+            "reorg" => reorg::run(&contents, &mut report),
             "transaction" => transaction::run(&contents, &mut report),
             "opcodes" => opcodes::run(file, &contents, &mut report),
             "precompiles" => precompiles::run(file, &contents, &mut report),

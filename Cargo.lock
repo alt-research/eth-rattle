@@ -33,6 +33,7 @@ dependencies = [
  "evm",
  "hashes",
  "json",
+ "node",
  "rlp",
  "u256",
 ]

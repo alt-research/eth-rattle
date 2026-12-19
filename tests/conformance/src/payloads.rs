@@ -101,19 +101,24 @@ fn take(
     }
 }
 
-fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
-    config.chain_id = chain_id(test)?;
+/// The test's first block, with the state after it.
+pub fn first_head(test: &Json, config: &Config) -> Result<Head, String> {
     let mut state = state(test.get("pre").ok_or("no pre")?)?;
     let first = test.get("genesisBlockHeader").ok_or("no first header")?;
-    let header = header(first, &config)?;
+    let header = header(first, config)?;
     let root = state.commit().map_err(|error| format!("{error:?}"))?;
     if root != header.state_root {
         return Err(format!("the first state root is {}", to_hex(&root)));
     }
+    Ok(Head::new(header, state))
+}
 
-    let mut last = header.hash;
+fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
+    config.chain_id = chain_id(test)?;
+    let first = first_head(test, &config)?;
+    let mut last = first.header.hash;
     let mut heads = BTreeMap::new();
-    heads.insert(header.hash, Head::new(header, state));
+    heads.insert(last, first);
     let payloads = test.get("engineNewPayloads").ok_or("no payloads")?.items();
     for (i, entry) in payloads.iter().enumerate() {
         if let Some(head) =

@@ -11,6 +11,7 @@ rattle_binary(
         "//crates/evm",
         "//crates/hashes",
         "//crates/json",
+        "//crates/node",
         "//crates/rlp",
         "//crates/u256",
     ],
