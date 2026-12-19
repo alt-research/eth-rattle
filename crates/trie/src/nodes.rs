@@ -164,12 +164,15 @@ fn link_to(root: &Hash) -> Link {
 #[derive(Clone, Debug, Default)]
 pub struct Nodes {
     encoded: BTreeMap<Hash, Vec<u8>>,
+    /// Those that have come during the trial under way.
+    added: Option<Vec<Hash>>,
 }
 
 impl Nodes {
     pub fn new() -> Nodes {
         Nodes {
             encoded: BTreeMap::new(),
+            added: None,
         }
     }
 
@@ -177,8 +180,26 @@ impl Nodes {
     /// does no harm if it belongs nowhere.
     pub fn add(&mut self, raw: Vec<u8>) -> Hash {
         let hash = keccak256(&raw);
-        self.encoded.insert(hash, raw);
+        if self.encoded.insert(hash, raw).is_none() {
+            if let Some(added) = &mut self.added {
+                added.push(hash);
+            }
+        }
         hash
+    }
+
+    /// After this, `end_trial` can forget all nodes that come.
+    pub fn start_trial(&mut self) {
+        self.added = Some(Vec::new());
+    }
+
+    /// Forgets the nodes that have come since `start_trial`.
+    pub fn end_trial(&mut self) {
+        if let Some(added) = self.added.take() {
+            for hash in added {
+                self.encoded.remove(&hash);
+            }
+        }
     }
 
     pub fn len(&self) -> usize {

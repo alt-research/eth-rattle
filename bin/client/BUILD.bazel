@@ -6,9 +6,12 @@ rattle_binary(
     whole_program = True,
     deps = [
         "@rattle//library/std",
+        "//crates/chain",
+        "//crates/engine",
         "//crates/genesis",
         "//crates/hashes",
         "//crates/json",
         "//crates/node",
+        "//crates/p2p",
     ],
 )

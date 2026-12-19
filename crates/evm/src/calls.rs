@@ -32,6 +32,9 @@ const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xfe,
 ];
 /// The hash of `Transfer(address,address,uint256)`.
+/// What other clients name as the contract of ether, in the logs that they show
+/// for it.
+pub const ETHER: Address = [0xee; 20];
 const TRANSFER: Hash = [
     0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
     0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
@@ -74,6 +77,8 @@ pub struct Outcome {
     /// What is left of the gas.
     pub gas: Meter,
     pub output: Vec<u8>,
+    /// Whether it has failed without a revert, such as with too little gas.
+    pub halted: bool,
 }
 
 enum Started {
@@ -263,6 +268,7 @@ impl<'a> Evm<'a> {
                 success: false,
                 gas: call.gas,
                 output: Vec::new(),
+                halted: true,
             });
         }
         if !call.is_delegated && self.is_builtin(&call.code_address) {
@@ -274,6 +280,7 @@ impl<'a> Evm<'a> {
                         success: true,
                         gas,
                         output,
+                        halted: false,
                     }
                 }
                 Err(Halt) => {
@@ -283,6 +290,7 @@ impl<'a> Evm<'a> {
                         success: false,
                         gas: call.gas.after_failure(false),
                         output: Vec::new(),
+                        halted: true,
                     }
                 }
             });
@@ -293,6 +301,7 @@ impl<'a> Evm<'a> {
                 success: true,
                 gas: call.gas,
                 output: Vec::new(),
+                halted: false,
             });
         }
         Started::Running(Frame {
@@ -329,6 +338,7 @@ impl<'a> Evm<'a> {
                 success: false,
                 gas: create.gas,
                 output: Vec::new(),
+                halted: true,
             });
         }
         let code = self.state.add_code(create.code);
@@ -360,6 +370,7 @@ impl<'a> Evm<'a> {
                         success: true,
                         gas: frame.gas,
                         output: returned,
+                        halted: false,
                     };
                 }
                 Purpose::Create { .. } => {
@@ -369,6 +380,7 @@ impl<'a> Evm<'a> {
                             success: true,
                             gas: frame.gas,
                             output: Vec::new(),
+                            halted: false,
                         };
                     }
                     self.trace_failure(reason);
@@ -385,6 +397,7 @@ impl<'a> Evm<'a> {
             success: false,
             gas: frame.gas.after_failure(is_revert),
             output,
+            halted: !is_revert,
         }
     }
 
@@ -428,7 +441,8 @@ impl<'a> Evm<'a> {
 
     /// Whether the protocol itself has what runs at this address.
     fn is_builtin(&self, address: &Address) -> bool {
-        is_precompile(self.fork, address) || is_protocol_verifier(self.fork, address)
+        self.state.precompile_at(self.fork, address).is_some()
+            || is_protocol_verifier(self.fork, address)
     }
 
     /// Runs a precompiled contract.
@@ -438,8 +452,10 @@ impl<'a> Evm<'a> {
             return Err(Halt);
         }
         let gas = call.gas.left;
-        let (left, output) = run_precompile(self.fork, &call.code_address, &call.input, gas)?;
-        if self.fork >= Fork::Bogota && is_ecrecover(&call.code_address) && !output.is_empty() {
+        let moved = self.state.precompile_at(self.fork, &call.code_address);
+        let address = moved.ok_or(Halt)?;
+        let (left, output) = run_precompile(self.fork, &address, &call.input, gas)?;
+        if self.fork >= Fork::Bogota && is_ecrecover(&address) && !output.is_empty() {
             return self.check_recovered(&call.input, left, output);
         }
         Ok((left, output))
@@ -494,6 +510,7 @@ impl<'a> Evm<'a> {
         if self.fork < Fork::Berlin {
             return gas::before_berlin(self.fork, op);
         }
+        self.state.use_address(address);
         self.access_cost(address)
     }
 
@@ -745,6 +762,7 @@ impl<'a> Evm<'a> {
         } else {
             gas::SELF_DESTRUCT
         };
+        self.state.use_address(&heir);
         if self.fork >= Fork::Berlin && !self.state.warm_address(&heir) {
             cost += gas::cold_account(self.fork);
         }
@@ -826,9 +844,10 @@ pub fn transfer(state: &mut State, fork: Fork, from: &Address, to: &Address, val
     if !state.transfer(from, to, value) {
         return false;
     }
-    if fork >= Fork::Amsterdam && !value.is_zero() && from != to {
+    let is_shown = fork < Fork::Amsterdam && state.shows_ether();
+    if !value.is_zero() && (is_shown || fork >= Fork::Amsterdam && from != to) {
         state.add_log(Log {
-            address: SYSTEM_ADDRESS,
+            address: if is_shown { ETHER } else { SYSTEM_ADDRESS },
             topics: vec![TRANSFER, to_word(from), to_word(to)],
             data: value.to_be_bytes().to_vec(),
         });

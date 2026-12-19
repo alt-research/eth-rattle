@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Head, Header, MAINNET_DEPOSIT_CONTRACT, Rules, Transaction};
+use chain::{Changes, Config, Head, Header, Limits, MAINNET_DEPOSIT_CONTRACT, Rules, Transaction};
 use evm::{Address, REVERTED, State, Trace, TraceOptions};
 use u256::U256;
 
@@ -17,6 +17,7 @@ fn head() -> (Config, Head) {
         before_merge: Vec::new(),
         terminal_difficulty: u256::ZERO,
         dao_block: None,
+        other_blocks: Vec::new(),
         forks: vec![(0, Rules::CANCUN)],
         end: None,
     };
@@ -63,8 +64,13 @@ fn trace(options: &TraceOptions) -> Trace {
         frames: None,
     };
     let root = head.state.root();
-    let trial = head.attempt(&config, &call).unwrap();
-    let trace = head.trace_attempt(&config, &call, options).unwrap();
+    let changes = Changes::default();
+    let trial = head
+        .attempt(&config, &changes, &call, Limits::default())
+        .unwrap();
+    let trace = head
+        .trace_attempt(&config, &changes, &call, options)
+        .unwrap();
     assert!(trial.success && head.state.trace.is_none());
     assert_eq!(head.state.root(), root);
     assert_eq!(head.state.slot(&CALLER, &u256::ONE), U256::from_u64(6));

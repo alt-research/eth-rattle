@@ -186,7 +186,7 @@ impl Header {
             gas_limit: next_gas_limit(parent.gas_limit, wanted.gas_limit),
             gas_used: 0,
             timestamp: wanted.timestamp,
-            extra_data: b"eth-rattle".to_vec(),
+            extra_data: Vec::new(),
             prev_randao: wanted.prev_randao,
             nonce: vec![0; 8],
             base_fee: next_base_fee(parent).ok_or(Error::BaseFee)?,
@@ -336,13 +336,7 @@ fn next_gas_limit(parent: u64, wanted: u64) -> u64 {
     if limit < parent && parent - limit > most {
         limit = parent - most;
     }
-    if limit < MIN_GAS_LIMIT {
-        limit = MIN_GAS_LIMIT;
-    }
-    if limit > MAX_GAS_LIMIT {
-        limit = MAX_GAS_LIMIT;
-    }
-    limit
+    limit.clamp(MIN_GAS_LIMIT, MAX_GAS_LIMIT)
 }
 
 /// The base fee of the block after `parent`, by EIP-1559. There is none if

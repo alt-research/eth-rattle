@@ -48,6 +48,9 @@ pub struct Block {
     pub slot_number: u64,
     /// Hashes of earlier blocks, with their numbers.
     pub hashes: Vec<(u64, Hash)>,
+    /// Whether these are all that there are, so that any other hash is zero. If
+    /// not, the block can't run without them.
+    pub has_all_hashes: bool,
 }
 
 impl Block {
@@ -61,6 +64,9 @@ impl Block {
             if *known == number {
                 return Ok(U256::from_be_slice(hash));
             }
+        }
+        if self.has_all_hashes {
+            return Ok(u256::ZERO);
         }
         Err(Unknown::BlockHash(number))
     }

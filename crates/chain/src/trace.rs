@@ -6,8 +6,10 @@ use evm::{
 };
 
 use crate::block::{Head, Run, split};
+use crate::changes::Changes;
 use crate::config::{Config, Rules};
 use crate::error::{Error, TransactionError};
+use crate::execute::Limits;
 use crate::header::Header;
 use crate::transaction::Transaction;
 
@@ -96,11 +98,13 @@ impl Head {
         only: Option<usize>,
         options: &TraceOptions,
     ) -> Result<Vec<Trace>, Error> {
+        // Before Byzantium each transaction commits the state.
+        self.state.start_trial();
         let result = trace_transactions(config, self, bytes, only, options);
         let problem = self.state.problem();
         self.state.trace = None;
         self.state.take_accesses();
-        self.state.go_to(self.header.state_root);
+        self.state.end_trial(self.header.state_root);
         match problem {
             Some(problem) => Err(Error::Unknown(problem)),
             None => result,
@@ -111,11 +115,12 @@ impl Head {
     pub fn trace_attempt(
         &mut self,
         config: &Config,
+        changes: &Changes,
         transaction: &Transaction,
         options: &TraceOptions,
     ) -> Result<Trace, Error> {
         self.state.trace = Some(Box::new(Trace::new(options, TRACE_SIZE, 0)));
-        let result = self.attempt(config, transaction);
+        let result = self.attempt(config, changes, transaction, Limits::default());
         let trace = self.state.trace.take().unwrap_or_default();
         result?;
         Ok(*trace)

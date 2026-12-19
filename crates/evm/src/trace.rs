@@ -845,6 +845,7 @@ mod tests {
             blob_base_fee: u256::ZERO,
             slot_number: 0,
             hashes: Vec::new(),
+            has_all_hashes: false,
         }
     }
 

@@ -141,14 +141,14 @@ pub fn check_alone(
     rules: &Rules,
     transaction: &Transaction,
 ) -> Result<(u64, u64), TransactionError> {
-    check_fields(rules, transaction, false)
+    check_fields(rules, transaction, true)
 }
 
-/// The same, where a trial may have more gas than the limit for one transaction.
+/// The same, where EIP-7825's limit may not hold.
 fn check_fields(
     rules: &Rules,
     transaction: &Transaction,
-    is_trial: bool,
+    has_cap: bool,
 ) -> Result<(u64, u64), TransactionError> {
     if !has_type(rules.fork, transaction.kind) {
         return Err(TransactionError::Type);
@@ -174,10 +174,10 @@ fn check_fields(
         if transaction.gas > WHOLE_GAS_CAP {
             return Err(TransactionError::GasOverCap);
         }
-        if intrinsic > GAS_CAP || floor > GAS_CAP {
+        if has_cap && (intrinsic > GAS_CAP || floor > GAS_CAP) {
             return Err(TransactionError::IntrinsicGasOverCap);
         }
-    } else if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP && !is_trial {
+    } else if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP && has_cap {
         return Err(TransactionError::GasOverCap);
     }
     if transaction.nonce == u64::MAX {
@@ -448,7 +448,7 @@ pub fn execute_transaction(
         block,
         rules,
         transaction,
-        gas_price,
+        (gas_price, true),
         (intrinsic, floor),
         used,
     );
@@ -459,63 +459,91 @@ pub fn execute_transaction(
 #[derive(Clone, Debug)]
 pub struct Trial {
     pub success: bool,
+    /// Whether it has failed without a revert, such as with too little gas.
+    pub halted: bool,
     pub gas_used: u64,
+    /// The same before anything comes back for what it has cleared.
+    pub most_gas_used: u64,
     /// What the call returns, or why it has failed. For a new contract this is
     /// its code.
     pub output: Vec<u8>,
     pub logs: Vec<Log>,
 }
 
-/// Runs a transaction that nobody has signed, whatever its nonce is. If it names
-/// no price, gas costs nothing. After this the state has to go back to where it
-/// was.
+/// What a transaction that nobody has signed still has to keep to.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Limits {
+    /// Its nonce has to be right and its fees enough. Otherwise any nonce will do,
+    /// and if it names no price, gas costs nothing.
+    pub as_in_a_block: bool,
+    /// EIP-7825's limit for its gas.
+    pub gas_cap: bool,
+}
+
+/// Runs a transaction that nobody has signed, and adds what it uses to `used`. If
+/// it isn't valid, nothing changes.
 pub fn try_transaction(
     state: &mut State,
-    mut block: Block,
+    block: &Block,
     rules: &Rules,
     transaction: &Transaction,
-) -> Result<Trial, TransactionError> {
+    limits: Limits,
+    used: &mut Usage,
+) -> Result<(Receipt, Trial), TransactionError> {
     if transaction.frames.is_some() {
         return Err(TransactionError::Type);
     }
+    let nonce = state.nonce(&transaction.sender);
+    if limits.as_in_a_block && transaction.nonce < nonce {
+        return Err(TransactionError::NonceTooLow);
+    }
+    if limits.as_in_a_block && transaction.nonce > nonce {
+        return Err(TransactionError::NonceTooHigh);
+    }
+    if nonce == u64::MAX {
+        return Err(TransactionError::NonceIsMax);
+    }
     let mut transaction = transaction.clone();
-    transaction.nonce = state.nonce(&transaction.sender);
-    let (intrinsic, floor) = check_fields(rules, &transaction, true)?;
-    if transaction.max_fee.is_zero() {
-        block.base_fee = u256::ZERO;
+    transaction.nonce = nonce;
+    let (intrinsic, floor) = check_fields(rules, &transaction, limits.gas_cap)?;
+    if rules.fork >= Fork::Osaka && transaction.blob_hashes.len() > BLOB_CAP {
+        return Err(TransactionError::TooManyBlobs);
     }
-    // Without blobs, the call can ask what they would cost.
-    if transaction.max_blob_fee.is_zero() && !transaction.blob_hashes.is_empty() {
-        block.blob_base_fee = u256::ZERO;
-    }
-    let gas_price = price(&block, &transaction)?;
+    let is_free = !limits.as_in_a_block && transaction.max_fee.is_zero();
+    let gas_price = if is_free {
+        u256::ZERO
+    } else {
+        price(block, &transaction)?
+    };
     let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
+    let has_free_blobs = !limits.as_in_a_block && transaction.max_blob_fee.is_zero();
+    if blob_gas > 0 && !has_free_blobs && transaction.max_blob_fee < block.blob_base_fee {
+        return Err(TransactionError::MaxBlobFeeUnderBlobBaseFee);
+    }
     match most_cost(&transaction, blob_gas) {
         Some(cost) if cost <= state.balance(&transaction.sender) => {}
         _ => return Err(TransactionError::Funds),
     }
-    let mut used = Usage::default();
-    let (receipt, mut output) = pay_and_run(
+    let before = used.paid_gas;
+    let (receipt, trial) = pay_and_run(
         state,
-        &block,
+        block,
         rules,
         &transaction,
-        gas_price,
+        (gas_price, limits.gas_cap),
         (intrinsic, floor),
-        &mut used,
+        used,
     );
+    let mut trial = trial;
+    trial.logs = receipt.logs.clone();
+    trial.gas_used = used.paid_gas - before;
     if transaction.to.is_none() && receipt.success {
         // What a new contract gives is its code.
         let created = create_address(&transaction.sender, transaction.nonce);
         let place = state.code_of(&created);
-        output = state.code(place).bytes.clone();
+        trial.output = state.code(place).bytes.clone();
     }
-    Ok(Trial {
-        success: receipt.success,
-        gas_used: used.paid_gas,
-        output,
-        logs: receipt.logs,
-    })
+    Ok((receipt, trial))
 }
 
 /// What a transaction pays for each unit of gas.
@@ -532,17 +560,16 @@ fn price(block: &Block, transaction: &Transaction) -> Result<U256, TransactionEr
     Ok(block.base_fee.wrapping_add(&tip))
 }
 
-/// Runs a transaction that has been checked, with all that is paid for it. Also
-/// returns its output.
+/// Runs a transaction that has been checked, with all that is paid for it.
 fn pay_and_run(
     state: &mut State,
     block: &Block,
     rules: &Rules,
     transaction: &Transaction,
-    gas_price: U256,
+    (gas_price, has_cap): (U256, bool),
     (intrinsic, floor): (u64, u64),
     used: &mut Usage,
-) -> (Receipt, Vec<u8>) {
+) -> (Receipt, Trial) {
     let sender = transaction.sender;
     if state.trace.is_some() {
         start_trace(state, block, rules, transaction, transaction.gas);
@@ -558,7 +585,7 @@ fn pay_and_run(
 
     // What is over EIP-7825's limit can only be state gas.
     let mut left = transaction.gas - intrinsic;
-    if rules.fork >= Fork::Amsterdam && left > GAS_CAP - intrinsic {
+    if rules.fork >= Fork::Amsterdam && has_cap && left > GAS_CAP - intrinsic {
         left = GAS_CAP - intrinsic;
     }
     let reservoir = transaction.gas - intrinsic - left;
@@ -573,6 +600,7 @@ fn pay_and_run(
                 success: false,
                 gas: Meter::new(0, reservoir),
                 output: Vec::new(),
+                halted: true,
             };
             (outcome, 0, 0)
         }
@@ -587,6 +615,7 @@ fn pay_and_run(
     if gas < floor {
         gas = floor;
     }
+    let most_gas_used = if gas_used < floor { floor } else { gas_used };
     let mut refund = earned + state.refund() as u64;
     // EIP-3529 has made this less.
     let most_refund = gas_used / if rules.fork < Fork::London { 2 } else { 5 };
@@ -598,7 +627,9 @@ fn pay_and_run(
         gas_used = floor;
     }
     state.add_balance(&sender, &times(&gas_price, transaction.gas - gas_used));
-    let tip = gas_price.wrapping_sub(&block.base_fee);
+    // The price of a trial can be zero.
+    let tip = gas_price.checked_sub(&block.base_fee);
+    let tip = tip.unwrap_or(u256::ZERO);
     let tips = times(&tip, gas_used);
     if rules.fork < Fork::Paris {
         state.touch(&block.coinbase);
@@ -632,7 +663,15 @@ fn pay_and_run(
         logs: state.finish_transaction(rules.fork),
         frames: None,
     };
-    (receipt, outcome.output)
+    let trial = Trial {
+        success: outcome.success,
+        halted: outcome.halted,
+        gas_used,
+        most_gas_used,
+        output: outcome.output,
+        logs: Vec::new(),
+    };
+    (receipt, trial)
 }
 
 /// Does what a transaction is for, after its sender has paid. Also returns the
@@ -676,6 +715,7 @@ fn run(
         fork: rules.fork,
         frames: None,
     };
+    machine.state.restart_uses();
     let data = transaction.data.clone();
     let outcome = if transaction.to.is_some() {
         machine.call(sender, to, transaction.value, data, gas, false)?

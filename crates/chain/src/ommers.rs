@@ -99,12 +99,8 @@ impl Past {
     }
 
     fn find(&self, hash: &Hash) -> Option<&Header> {
-        for (header, _) in &self.recent {
-            if header.hash == *hash {
-                return Some(header);
-            }
-        }
-        None
+        let found = self.recent.iter().find(|(header, _)| header.hash == *hash);
+        found.map(|(header, _)| header)
     }
 
     /// Whether a block with this hash is in the chain, or is an ommer of one.

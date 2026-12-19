@@ -3,7 +3,6 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Error, Transaction};
 use evm::{
     Address, Fork, Hash, REVERTED, Step, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, instruction_name, is_known, unknown_name,
@@ -13,9 +12,11 @@ use json::{Json, write};
 use u256::U256;
 
 use crate::answer::{Answer, Failure, broken, fail, parameter, to_hash, wrong};
+use crate::calls::{read_with, refusal, required};
 use crate::node::Node;
+use crate::overrides::{read_accounts, read_block_of_call};
 use crate::show::{data, object, quantity, text, wide};
-use crate::users::{need_block, no_state, read_block, read_call, reason};
+use crate::users::{need_block, no_state, read_block};
 
 /// What to show of a transaction.
 #[derive(Clone, Copy)]
@@ -98,48 +99,20 @@ fn read_options(value: Option<&Json>) -> Result<(View, TraceOptions), Failure> {
 
 // The methods.
 
-fn failed(error: Error) -> Failure {
-    match error {
-        Error::Unknown(problem) => broken(format!("the state is damaged: {problem:?}")),
-        Error::Transaction(_, error) => fail(-32000, &format!("the call can't run: {error:?}")),
-        error => fail(-32000, &format!("{error:?}")),
-    }
-}
-
-/// `debug_traceCall`.
+/// `debug_traceCall`. What is to be different before the call is in its options.
 pub fn trace_call(node: &mut Node, parameters: &[Json]) -> Answer {
-    let mut call = read_call(node, parameter(parameters, 0, "the call")?)?;
+    let value = parameter(parameters, 0, "the call")?;
     let at = need_block(node, parameters.get(1))?;
     let (view, options) = read_options(parameters.get(2))?;
-    // TODO: overrides go here. They have to change the state after `at` and the
-    // values of its block before the call runs, in `Head::attempt`, and withdrawals
-    // in there are an error with this same code.
-    if let Some(value) = parameters.get(2) {
-        for name in ["stateOverrides", "blockOverrides"] {
-            if value.get(name).is_some_and(|it| !it.members().is_empty()) {
-                return Err(wrong("the state can't be changed before a call here"));
-            }
-        }
-    }
-    let fork = match node.block(&at) {
-        Some(known) => known.fork,
-        None => return Err(no_state()),
-    };
-    fit_kind(&mut call, fork);
-    match node.trace_attempt(&at, &call, &options) {
+    let empty = Json::Null;
+    let own = parameters.get(2).unwrap_or(&empty);
+    let accounts = read_accounts(own.get("stateOverrides").unwrap_or(&empty))?;
+    let block = read_block_of_call(own.get("blockOverrides").unwrap_or(&empty))?;
+    let (call, changes, fork) = read_with(node, value, &at, accounts, block)?;
+    match node.trace_attempt(&at, &changes, &call.transaction, &options) {
         Some(Ok(trace)) => show(&view, &options, fork, trace),
-        Some(Err(error)) => Err(failed(error)),
+        Some(Err(error)) => Err(refusal(error)),
         None => Err(no_state()),
-    }
-}
-
-/// Makes a call one that its fork has.
-fn fit_kind(call: &mut Transaction, fork: Fork) {
-    if fork < Fork::Berlin {
-        call.kind = 0;
-        call.access_list = Vec::new();
-    } else if fork < Fork::London {
-        call.kind = 1;
     }
 }
 
@@ -202,7 +175,7 @@ fn trace_block(
     };
     match node.trace_block(&parent, &stored.block, only, options) {
         Some(Ok(traces)) => Ok((fork, traces)),
-        Some(Err(error)) => Err(failed(error)),
+        Some(Err(error)) => Err(refusal(error)),
         None => Err(fail(-32000, "the state before this block isn't kept")),
     }
 }
@@ -407,8 +380,8 @@ fn show_call(fork: Fork, call: &TracedCall, with_logs: bool) -> Vec<(&'static st
 
 /// What Solidity says about a failure, with `require` or for its own checks.
 fn revert_reason(output: &[u8]) -> Option<String> {
-    if let Some(reason) = reason(output) {
-        return (!reason.is_empty()).then(|| String::from(reason));
+    if let Some(reason) = required(output) {
+        return (!reason.is_empty()).then_some(reason);
     }
     if output.len() < 36 || output[..4] != [0x4e, 0x48, 0x7b, 0x71] {
         return None;
