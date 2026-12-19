@@ -13,8 +13,8 @@
   <a href="#security"><img src="https://img.shields.io/badge/status-research%2C_unaudited-orange.svg" alt="Status: research, unaudited"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <br>
-  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Frontier_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Frontier to BPO2"></a>
-  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-357%2C951_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 357,951 passed"></a>
+  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Frontier_to_Amsterdam-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Frontier to Amsterdam"></a>
+  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-928%2C059_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 928,059 passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
   <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
@@ -35,10 +35,10 @@
 ---
 
 eth-rattle runs Ethereum blocks and checks them against their headers, under the
-rules of every fork from Frontier to Osaka with BPO1 and BPO2. For test networks of the
-Hegotá upgrade, it also has Amsterdam and Bogota, and a client with the Engine API. It
-is written in the Rust dialect of [Rattle][Rattle], a language whose compiler can prove the
-programs that it builds.
+rules of every fork from Frontier to Amsterdam, which Sepolia and Hoodi have and mainnet gets
+on 26 January 2027. For test networks of the Hegotá upgrade, it also has Bogota. It comes
+with a client that runs beside a consensus client. It is written in the Rust dialect of
+[Rattle][Rattle], a language whose compiler can prove the programs that it builds.
 
 > [!WARNING]
 > This is a research project that nobody has audited, and Rattle is a research preview
@@ -47,7 +47,7 @@ programs that it builds.
 | Claim | Basis |
 |---|---|
 | No run has undefined behavior, whatever its input | **Proved** by Rattle, for whole programs |
-| It follows Ethereum's rules | **Tested** with the official suite and 620 blocks of mainnet. Not proved. |
+| It follows Ethereum's rules | **Tested** with all official tests, 620 blocks of mainnet and whole test networks. Not proved. |
 | It never crashes on a bad block | **Tested** by fuzzing. Not proved. |
 
 ## Features
@@ -58,7 +58,9 @@ programs that it builds.
 - 🔍 **Single blocks of mainnet**, with only the part of the state that each one needs.
   Every piece is checked by its hash.
 - 🧪 **A client for test networks**: a consensus client can drive it through the Engine API.
-  It checks blocks, makes them, and follows the chain that it is told to.
+  It checks blocks, makes them, follows the chain that it is told to, finds other nodes, and
+  gets blocks or a whole state from them.
+- 💬 **JSON-RPC** over HTTP and WebSocket, with traces as from geth and from Parity's client.
 - 🔐 **Its own cryptography**: secp256k1, P-256, BN254, BLS12-381 with pairings, KZG
   proofs, leanSPHINCS, and all hashes.
 - 🛡️ **No dependencies, `unsafe`, axioms or foreign code**: the proofs rest on Rattle
@@ -140,11 +142,12 @@ consensus client and from other execution clients, and keeps the state on disk.
 | ✅ | EVM, gas, precompiled contracts | All of it |
 | ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
 | ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6, `engine_getBlobs` to 4 |
-| ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
+| ✅ | Amsterdam | [All of it](docs/EIPS.md#amsterdam-and-bogota) |
+| ✅ | Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
 | 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory. It hasn't been tried with one as large as mainnet's. |
 | 🟡 | Making blocks | Up to 60 million gas |
-| 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced. |
+| 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced in geth's way and in that of Parity's client. |
 | 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5), connects to them, gets all blocks from them and runs each one. With `--sync snap` it gets a recent state from them instead (`snap/1`) and runs only the blocks after it. It gives its own states to others (`snap/1`, and `snap/2` without nodes of tries). That has been tested between its own clients only. |
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 

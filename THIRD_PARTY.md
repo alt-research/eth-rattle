@@ -16,6 +16,8 @@ into them.
 | The code of two others, in `bin/client/tests/genesis-1.json` | [EIP-8483](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) | CC0 |
 | Transactions with their hashes, in `crates/chain/tests/frame-transactions.txt`, and a signature from one of them, in `crates/sphincs/tests/signature160.txt` | The files that belong to [EIP-8141](https://github.com/ethereum/EIPs/tree/master/assets/eip-8141), as in pull request 12974 | CC0 |
 
+| The accounts of The DAO, in `crates/chain/src/dao.rs` | [EIP-779](https://eips.ethereum.org/EIPS/eip-779) | CC0 |
+
 ## Not in this repository
 
 - **Test vectors.** [docs/TESTS.md](docs/TESTS.md) says where each set is from. You

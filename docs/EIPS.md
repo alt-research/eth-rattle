@@ -66,9 +66,13 @@ The archive also has tests of older EIPs, which run under the forks above:
 
 ## Amsterdam and Bogota
 
-These two forks aren't on mainnet, and their EIPs still change. There are two versions of
-Bogota here. Which one a network has shows in its first state, by the contracts for the
-keys of EIP-8483:
+Amsterdam is on Sepolia since 6 October and on Hoodi since 15 December 2026. Mainnet gets it
+on 26 January 2027, at 14:40:23 UTC, as the
+[consensus specs](https://github.com/ethereum/consensus-specs/blob/master/configs/mainnet.yaml)
+have it. [Blocks of Sepolia](TESTS.md#blocks-of-sepolia) are valid here.
+
+Bogota is only on test networks, and its EIPs still change. There are two versions of it here. Which one
+a network has shows in its first state, by the contracts for the keys of EIP-8483:
 
 - **hegota-devnet-0**, as the
   [execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have it at
