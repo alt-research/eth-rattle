@@ -16,15 +16,34 @@ use crate::answer::{Answer, Failure, broken, fail, parameter, to_hash, wrong};
 use crate::calls::{read_with, refusal, required};
 use crate::node::Node;
 use crate::overrides::{read_accounts, read_block_of_call};
+use crate::parity::{self, Place, Tree, show_error};
 use crate::show::{data, object, quantity, text, wide};
 use crate::users::{need_block, no_state, read_block};
 
 /// What to show of a transaction.
-#[derive(Clone, Copy)]
 enum View {
     Steps,
-    Calls,
+    Calls(CallsView),
+    FlatCalls(FlatView),
+    Selectors,
     Accounts(AccountsView),
+    Nothing,
+    /// Each with its name.
+    Several(Vec<(String, View)>),
+}
+
+#[derive(Clone, Copy)]
+struct CallsView {
+    /// Only the transaction's own call.
+    only_first: bool,
+    with_logs: bool,
+}
+
+#[derive(Clone, Copy)]
+struct FlatView {
+    /// With the errors' names of Parity's client.
+    with_its_errors: bool,
+    with_builtins: bool,
 }
 
 /// What to show of the accounts that a transaction looks at.
@@ -61,24 +80,61 @@ fn read_options(value: Option<&Json>) -> Result<(View, TraceOptions), Failure> {
     };
     let own = value.get("tracerConfig").unwrap_or(&empty);
     let mut options = TraceOptions::default();
-    let view = match tracer {
-        "" => {
-            options.steps = true;
-            options.stack = !is_on(value, "disableStack")?;
-            options.storage = !is_on(value, "disableStorage")?;
-            options.memory = is_on(value, "enableMemory")?;
-            options.returned = is_on(value, "enableReturnData")?;
-            options.limit = match value.get("limit") {
-                None | Some(Json::Null) => 0,
-                Some(Json::Number(number)) => number.parse().map_err(|_| wrong("the limit"))?,
-                Some(_) => return Err(wrong("the limit")),
-            };
-            View::Steps
-        }
+    if !tracer.is_empty() {
+        let view = read_tracer(tracer, own, &mut options)?;
+        return Ok((view, options));
+    }
+    options.steps = true;
+    options.stack = !is_on(value, "disableStack")?;
+    options.storage = !is_on(value, "disableStorage")?;
+    options.memory = is_on(value, "enableMemory")?;
+    options.returned = is_on(value, "enableReturnData")?;
+    options.limit = match value.get("limit") {
+        None | Some(Json::Null) => 0,
+        Some(Json::Number(number)) => number.parse().map_err(|_| wrong("the limit"))?,
+        Some(_) => return Err(wrong("the limit")),
+    };
+    Ok((View::Steps, options))
+}
+
+/// Finds a tracer by its name, and adds what it needs to the options.
+fn read_tracer(name: &str, own: &Json, options: &mut TraceOptions) -> Result<View, Failure> {
+    Ok(match name {
         "callTracer" => {
-            options.nested = !is_on(own, "onlyTopCall")?;
-            options.logs = is_on(own, "withLog")?;
-            View::Calls
+            let view = CallsView {
+                only_first: is_on(own, "onlyTopCall")?,
+                with_logs: is_on(own, "withLog")?,
+            };
+            options.nested |= !view.only_first;
+            options.logs |= view.with_logs;
+            View::Calls(view)
+        }
+        "flatCallTracer" => {
+            options.nested = true;
+            View::FlatCalls(FlatView {
+                with_its_errors: is_on(own, "convertParityErrors")?,
+                with_builtins: is_on(own, "includePrecompiles")?,
+            })
+        }
+        "4byteTracer" => {
+            options.nested = true;
+            View::Selectors
+        }
+        "noopTracer" => View::Nothing,
+        "muxTracer" => {
+            let members = match own {
+                Json::Object(members) => members,
+                _ => return Err(wrong("the tracers")),
+            };
+            let mut views: Vec<(String, View)> = Vec::new();
+            for (name, own) in members {
+                // So the answer can't grow much larger than the trace.
+                if name == "muxTracer" || views.iter().any(|(other, _)| other == name) {
+                    return Err(wrong("the tracers"));
+                }
+                views.push((name.clone(), read_tracer(name, own, options)?));
+            }
+            View::Several(views)
         }
         "prestateTracer" => {
             options.accounts = true;
@@ -94,8 +150,7 @@ fn read_options(value: Option<&Json>) -> Result<(View, TraceOptions), Failure> {
             View::Accounts(view)
         }
         _ => return Err(fail(-32000, "this tracer isn't known here")),
-    };
-    Ok((view, options))
+    })
 }
 
 // The methods.
@@ -111,7 +166,7 @@ pub fn trace_call(node: &mut Node, parameters: &[Json]) -> Answer {
     let block = read_block_of_call(own.get("blockOverrides").unwrap_or(&empty))?;
     let (call, changes, fork) = read_with(node, value, &at, accounts, block)?;
     match node.trace_attempt(&at, &changes, &call.transaction, &options) {
-        Some(Ok(trace)) => show(&view, &options, fork, trace),
+        Some(Ok(trace)) => show(&view, &options, fork, trace, None),
         Some(Err(error)) => Err(refusal(error)),
         None => Err(no_state()),
     }
@@ -126,8 +181,13 @@ pub fn trace_transaction(node: &mut Node, parameters: &[Json]) -> Answer {
         None => return Err(fail(-32000, "this transaction isn't in the chain")),
     };
     let (fork, traces) = trace_block(node, &block, Some(index), &options)?;
+    let place = Place {
+        block,
+        number: node.block(&block).map_or(0, |known| known.header.number),
+        transaction: Some((hash, index)),
+    };
     match traces.into_iter().next() {
-        Some(trace) => show(&view, &options, fork, trace),
+        Some(trace) => show(&view, &options, fork, trace, Some(&place)),
         None => Err(fail(-32000, "this transaction isn't in the chain")),
     }
 }
@@ -150,17 +210,24 @@ pub fn trace_whole_block(node: &mut Node, method: &str, parameters: &[Json]) -> 
         Some((body, _)) => body.transactions,
         None => Vec::new(),
     };
+    let mut place = Place {
+        block,
+        number: node.block(&block).map_or(0, |known| known.header.number),
+        transaction: None,
+    };
     let mut out = Vec::with_capacity(traces.len());
-    for (raw, trace) in transactions.iter().zip(traces) {
+    for (i, (raw, trace)) in transactions.iter().zip(traces).enumerate() {
+        let hash = chain::transaction_hash(raw, fork);
+        place.transaction = Some((hash, i));
         out.push(object(vec![
-            ("txHash", data(&chain::transaction_hash(raw, fork))),
-            ("result", show(&view, &options, fork, trace)?),
+            ("txHash", data(&hash)),
+            ("result", show(&view, &options, fork, trace, Some(&place))?),
         ]));
     }
     Ok(Json::List(out))
 }
 
-fn trace_block(
+pub fn trace_block(
     node: &mut Node,
     block: &Hash,
     only: Option<usize>,
@@ -183,21 +250,49 @@ fn trace_block(
 
 // Showing it.
 
-fn number(value: u64) -> Json {
+pub fn number(value: u64) -> Json {
     Json::Number(format!("{value}"))
 }
 
-fn show(view: &View, options: &TraceOptions, fork: Fork, mut trace: Trace) -> Answer {
+pub fn too_large() -> Failure {
+    fail(
+        -32000,
+        "the trace is too large: set a limit, or ask for less of it",
+    )
+}
+
+fn show(
+    view: &View,
+    options: &TraceOptions,
+    fork: Fork,
+    trace: Trace,
+    place: Option<&Place>,
+) -> Answer {
     if trace.is_full {
-        return Err(fail(
-            -32000,
-            "the trace is too large: set a limit, or leave out the stack, memory or storage",
-        ));
+        return Err(too_large());
     }
     match view {
         View::Steps => Ok(steps(options, fork, trace)),
-        View::Calls => Ok(calls(fork, trace)),
-        View::Accounts(view) => Ok(accounts(view, take(&mut trace.accounts))),
+        View::Several(views) => {
+            let mut members = Vec::with_capacity(views.len());
+            for (name, view) in views {
+                members.push((name.clone(), show_one(view, fork, &trace, place)));
+            }
+            Ok(Json::Object(members))
+        }
+        _ => Ok(show_one(view, fork, &trace, place)),
+    }
+}
+
+fn show_one(view: &View, fork: Fork, trace: &Trace, place: Option<&Place>) -> Json {
+    match view {
+        View::Calls(view) => calls(*view, fork, trace),
+        View::FlatCalls(view) => flat_calls(*view, trace, place),
+        View::Selectors => selectors(trace),
+        View::Accounts(view) => accounts(view, &trace.accounts),
+        View::Nothing => Json::Object(Vec::new()),
+        // These are never inside others.
+        View::Steps | View::Several(_) => Json::Null,
     }
 }
 
@@ -290,11 +385,15 @@ fn show_slots(slots: &BTreeMap<U256, U256>) -> Json {
 }
 
 /// What `callTracer` shows: the transaction's call, with those that it made in it.
-fn calls(fork: Fork, trace: Trace) -> Json {
+fn calls(view: CallsView, fork: Fork, trace: &Trace) -> Json {
     let gas = trace.gas;
+    let mut count = trace.calls.len();
+    if view.only_first && count > 1 {
+        count = 1;
+    }
     // A log counts only if no call around it has failed.
-    let mut lost = Vec::with_capacity(trace.calls.len());
-    for call in &trace.calls {
+    let mut lost = Vec::with_capacity(count);
+    for call in &trace.calls[..count] {
         let is_inside = match call.parent {
             Some(parent) => lost[parent],
             None => false,
@@ -304,12 +403,12 @@ fn calls(fork: Fork, trace: Trace) -> Json {
     // Each call comes after the one that made it, so from the end on all that it
     // has made is there already, the last one first.
     let mut inside: Vec<Vec<Json>> = Vec::new();
-    inside.resize(trace.calls.len(), Vec::new());
-    let mut place = trace.calls.len();
+    inside.resize(count, Vec::new());
+    let mut place = count;
     while place > 0 {
         place -= 1;
         let call = &trace.calls[place];
-        let mut members = show_call(fork, call, !lost[place]);
+        let mut members = show_call(fork, call, view.with_logs && !lost[place]);
         let mut made = std::mem::take(&mut inside[place]);
         if !made.is_empty() {
             made.reverse();
@@ -411,11 +510,80 @@ fn hex_of(value: &U256) -> String {
     }
 }
 
+/// What `flatCallTracer` shows: the calls in the form of Parity's client, but with the gas of
+/// the whole transaction in its own call.
+fn flat_calls(view: FlatView, trace: &Trace, place: Option<&Place>) -> Json {
+    let is_shown = |call: &TracedCall| {
+        view.with_builtins
+            || !call.is_builtin
+            || call.parent.is_none()
+            || !matches!(call.op, 0xf1 | 0xfa)
+    };
+    let tree = Tree::new(&trace.calls, is_shown);
+    let mut out = Vec::with_capacity(trace.calls.len());
+    for (i, call) in trace.calls.iter().enumerate() {
+        if !is_shown(call) {
+            continue;
+        }
+        let mut members = parity::show_call(call, call.gas, call.gas_used);
+        members.retain(|(name, value)| *name != "error" && *value != Json::Null);
+        if call.is_creation() && call.error.as_deref() == Some(REVERTED) {
+            members.retain(|(name, _)| *name != "result");
+            let result = vec![
+                ("gasUsed", quantity(call.gas_used)),
+                ("code", data(&call.output)),
+            ];
+            members.push(("result", object(result)));
+        }
+        if let Some(error) = &call.error {
+            let error = if view.with_its_errors {
+                show_error(call, error)
+            } else {
+                error
+            };
+            members.push(("error", text(error)));
+        }
+        members.push(("subtraces", number(tree.counts[i])));
+        members.push(("traceAddress", tree.way(&trace.calls, i)));
+        match place {
+            Some(place) => place.add_to(&mut members),
+            None => {
+                members.push(("blockHash", Json::Null));
+                members.push(("blockNumber", number(0)));
+                members.push(("transactionHash", Json::Null));
+                members.push(("transactionPosition", number(0)));
+            }
+        }
+        out.push(object(members));
+    }
+    Json::List(out)
+}
+
+/// What `4byteTracer` shows: the functions that calls name, each with the size of its
+/// arguments, and how often that has come up.
+fn selectors(trace: &Trace) -> Json {
+    let mut counts: BTreeMap<String, u64> = BTreeMap::new();
+    for call in &trace.calls {
+        let is_call = matches!(call.op, 0xf1 | 0xf2 | 0xf4 | 0xfa);
+        if !is_call || call.is_builtin || call.input.len() < 4 {
+            continue;
+        }
+        let selector = json::to_hex(&call.input[..4]);
+        let name = format!("{selector}-{}", call.input.len() - 4);
+        *counts.entry(name).or_insert(0) += 1;
+    }
+    let mut out = Vec::with_capacity(counts.len());
+    for (name, count) in counts {
+        out.push((name, number(count)));
+    }
+    Json::Object(out)
+}
+
 // What `prestateTracer` shows.
 
-fn accounts(view: &AccountsView, accounts: TracedAccounts) -> Json {
+fn accounts(view: &AccountsView, accounts: &TracedAccounts) -> Json {
     if view.only_changes {
-        return changes(view, &accounts);
+        return changes(view, accounts);
     }
     let mut out = Vec::new();
     for (address, account) in &accounts.before {

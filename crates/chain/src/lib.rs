@@ -26,7 +26,7 @@ pub use execute::{
 };
 pub use frames::{frame_gas_price, most_frame_gas};
 pub use header::{FIRST_BASE_FEE, Header, NO_OMMERS, next_base_fee, next_difficulty};
-pub use ommers::{MAX_AGE, Past};
+pub use ommers::{MAX_AGE, Past, Reward, rewards};
 pub use receipt::{Receipt, add_to_bloom, logs_bloom, logs_hash};
 pub use requests::requests_hash;
 pub use simulate::{

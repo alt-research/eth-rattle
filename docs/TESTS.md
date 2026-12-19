@@ -287,6 +287,20 @@ each request to the client's code, and compares the answers.
   strategy.
 - `txpool_content` has the same transactions, but writes the addresses in small letters.
 
+Besu has recorded answers about two more chains: 882 requests about 33 blocks for the methods
+that begin with `trace_`, and 377 answers of geth for its tracers about 39 blocks. Of the first
+chain, Besu has only a list of the transactions, so its blocks were built again for this, and
+have the recorded hashes. The answers are the same but for these differences, where the
+clients don't agree with each other:
+
+- After a revert, `trace_` methods also give the gas that the call has used and its output, as
+  Erigon and Reth do. Besu has a member `revertReason` instead. Some errors have other names.
+- `trace_callMany` runs each call as a transaction of its own. In Besu, a later one pays less
+  for a slot that an earlier one has changed.
+- In `vmTrace`, a CALL shows all the memory that its output may go to, as in Erigon.
+- With `diffMode`, geth's `prestateTracer` gives a hash of zero for the code of accounts that
+  have never been there. Here they aren't in the answer.
+
 ## Vectors from other clients' repositories
 
 | Vectors | From | Command | Passed |

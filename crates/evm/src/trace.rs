@@ -42,11 +42,27 @@ pub struct TraceOptions {
     pub memory: bool,
     pub returned: bool,
     pub storage: bool,
+    /// What each instruction leaves behind.
+    pub effects: bool,
     /// The calls that the transaction's own one makes.
     pub nested: bool,
+    /// The code that each call runs.
+    pub codes: bool,
     pub logs: bool,
     /// The accounts and slots that the transaction looks at, before and after it.
     pub accounts: bool,
+}
+
+/// What an instruction leaves behind. That of a call is there once the call has ended.
+#[derive(Clone, Debug)]
+pub struct Effects {
+    pub gas: u64,
+    /// What is new on the stack, with the top at the end.
+    pub pushed: Vec<U256>,
+    /// The part of the memory that it has written or read, and where that starts.
+    pub memory: Option<(usize, Vec<u8>)>,
+    /// The slot that it has written, and the new value.
+    pub stored: Option<(U256, U256)>,
 }
 
 /// One instruction, with what it found.
@@ -72,6 +88,7 @@ pub struct Step {
     /// For SLOAD and SSTORE, the slots of the contract that the transaction has
     /// used so far, with their values after the instruction.
     pub storage: Option<BTreeMap<U256, U256>>,
+    pub effects: Option<Effects>,
     /// Why it has halted.
     pub error: Option<String>,
 }
@@ -101,6 +118,12 @@ pub struct TracedCall {
     pub input: Vec<u8>,
     /// What it returned, or the code of a new contract.
     pub output: Vec<u8>,
+    /// What it runs, unless that is its input.
+    pub code: Vec<u8>,
+    /// The place of the instruction that made it, if that is recorded.
+    pub step: Option<usize>,
+    /// Whether it goes to a precompiled contract.
+    pub is_builtin: bool,
     /// Why it has failed.
     pub error: Option<String>,
     pub logs: Vec<TracedLog>,
@@ -120,6 +143,9 @@ impl TracedCall {
             gas_used: 0,
             input: Vec::new(),
             output: Vec::new(),
+            code: Vec::new(),
+            step: None,
+            is_builtin: false,
             error: None,
             logs: Vec::new(),
             children: 0,
@@ -161,6 +187,14 @@ pub struct TracedGas {
     pub refund: u64,
 }
 
+/// An instruction whose call still runs.
+#[derive(Clone, Copy, Debug)]
+struct Calling {
+    step: usize,
+    depth: usize,
+    memory: Option<(usize, usize)>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
     options: TraceOptions,
@@ -170,6 +204,9 @@ pub struct Trace {
     pub calls: Vec<TracedCall>,
     pub accounts: TracedAccounts,
     pub gas: TracedGas,
+    /// What the transaction's own call has got of its gas, and what it has used before
+    /// anything comes back. A frame transaction doesn't have this.
+    pub own_gas: Option<(u64, u64)>,
     /// How many more bytes there may be.
     pub room: usize,
     /// Whether there were too many. Then the trace isn't complete.
@@ -187,6 +224,9 @@ pub struct Trace {
     /// What the transaction's authorizations have earned.
     refund: u64,
     storage: BTreeMap<Address, BTreeMap<U256, U256>>,
+    /// The calls that run and were made by instructions that are recorded: the place of
+    /// each, and the part of the memory where the answer goes.
+    calling: Vec<Calling>,
     touched: BTreeMap<Address, BTreeSet<U256>>,
 }
 
@@ -227,8 +267,27 @@ impl Trace {
             self.calls[parent].children += 1;
         }
         call.input = input.to_vec();
+        call.step = self.steps.len().checked_sub(1);
         self.open.push(Some(self.calls.len()));
         self.calls.push(call);
+    }
+
+    /// Records what the last call is about to run.
+    pub fn show_code(&mut self, code: &[u8]) {
+        let place = match self.open.last() {
+            Some(Some(place)) if self.options.codes => *place,
+            _ => return,
+        };
+        if self.takes(code.len()) {
+            self.calls[place].code = code.to_vec();
+        }
+    }
+
+    /// Records that the last call is for a precompiled contract.
+    pub fn show_builtin(&mut self) {
+        if let Some(Some(place)) = self.open.last() {
+            self.calls[*place].is_builtin = true;
+        }
     }
 
     /// Says why the call fails that ends next.
@@ -351,6 +410,7 @@ impl Trace {
     /// Records an instruction before it runs. Returns whether it did.
     fn add_step(&mut self, frame: &Frame, op: u8, depth: usize, refund: u64) -> bool {
         self.correction = 0;
+        self.end_calling(frame, depth);
         if !self.has_next() {
             return false;
         }
@@ -388,9 +448,58 @@ impl Trace {
             memory: memory.to_vec(),
             returned: returned.to_vec(),
             storage: None,
+            effects: None,
             error: None,
         });
         true
+    }
+
+    /// Adds what a call has left behind, now that the frame which made it goes on.
+    fn end_calling(&mut self, frame: &Frame, depth: usize) {
+        while let Some(calling) = self.calling.last().copied() {
+            if calling.depth < depth {
+                return;
+            }
+            self.calling.pop();
+            if calling.depth == depth {
+                self.add_effects(calling.step, frame, 1, calling.memory);
+            }
+        }
+    }
+
+    /// Adds what the instruction at some place has left behind.
+    fn add_effects(
+        &mut self,
+        step: usize,
+        frame: &Frame,
+        pushed: usize,
+        part: Option<(usize, usize)>,
+    ) {
+        let first = frame.stack.len().saturating_sub(pushed);
+        let memory = match part {
+            Some((start, size)) if size <= self.room => {
+                let mut bytes = Vec::with_capacity(size);
+                for at in start..start + size {
+                    bytes.push(frame.memory.get(at).copied().unwrap_or(0));
+                }
+                Some((start, bytes))
+            }
+            Some(_) => {
+                self.is_full = true;
+                return;
+            }
+            None => None,
+        };
+        let size = memory.as_ref().map_or(0, |(_, bytes)| bytes.len());
+        if !self.takes(WORD_SIZE * (frame.stack.len() - first) + size) {
+            return;
+        }
+        self.steps[step].effects = Some(Effects {
+            gas: frame.gas.left,
+            pushed: frame.stack[first..].to_vec(),
+            memory,
+            stored: None,
+        });
     }
 
     /// Adds the slots of a contract to the last step, of which one has this value
@@ -415,6 +524,8 @@ struct Before {
     stack_size: usize,
     /// Its first arguments, with zeros for those that aren't there.
     arguments: [U256; 3],
+    /// The part of the memory that it can write, or that it reads for the stack.
+    memory: Option<(usize, usize)>,
     is_recorded: bool,
 }
 
@@ -434,7 +545,7 @@ impl<'a> Evm<'a> {
             };
             let before = self.start_step(frame, op, depth);
             let ended = self.run_code(frame, depth, true);
-            self.end_step(frame, &before, &ended);
+            self.end_step(frame, &before, &ended, depth);
             if let Some(action) = ended {
                 return action;
             }
@@ -454,27 +565,19 @@ impl<'a> Evm<'a> {
         let mut is_recorded = false;
         if let Some(trace) = &mut self.state.trace {
             is_recorded = trace.add_step(frame, op, depth, refund);
-            if trace.options.accounts && size > 0 {
-                match op {
-                    // SLOAD and SSTORE
-                    0x54 | 0x55 => trace.touch_slot(&frame.address, arguments[0]),
-                    // BALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH and SELFDESTRUCT
-                    0x31 | 0x3b | 0x3c | 0x3f | 0xff => trace.touch(&arguments[0].to_address()),
-                    _ => {}
-                }
-            }
         }
         Before {
             op,
             gas: frame.gas,
             stack_size: size,
             arguments,
+            memory: touched_memory(op, &frame.stack),
             is_recorded,
         }
     }
 
     /// `ended` is how the frame has ended, or what it waits for, if it does.
-    fn end_step(&mut self, frame: &Frame, before: &Before, ended: &Option<Action>) {
+    fn end_step(&mut self, frame: &Frame, before: &Before, ended: &Option<Action>, depth: usize) {
         let has_halted = matches!(ended, Some(Action::Halt));
         let is_storage = before.op == 0x54 || before.op == 0x55;
         let value = if is_storage && before.is_recorded && !has_halted {
@@ -494,6 +597,17 @@ impl<'a> Evm<'a> {
         if !reason.is_empty() {
             trace.fail(&reason);
         }
+        if trace.options.accounts && !has_halted {
+            match before.op {
+                // SLOAD and SSTORE
+                0x54 | 0x55 => trace.touch_slot(&frame.address, before.arguments[0]),
+                // BALANCE, EXTCODESIZE, EXTCODECOPY, EXTCODEHASH and SELFDESTRUCT
+                0x31 | 0x3b | 0x3c | 0x3f | 0xff => {
+                    trace.touch(&before.arguments[0].to_address());
+                }
+                _ => {}
+            }
+        }
         if !before.is_recorded {
             return;
         }
@@ -507,8 +621,37 @@ impl<'a> Evm<'a> {
         };
         if has_halted {
             step.error = Some(reason);
+            step.cost = before.gas.left.wrapping_sub(frame.gas.left) + frame.unpaid;
             return;
         }
+        if trace.options.effects {
+            let place = trace.steps.len() - 1;
+            if matches!(before.op, 0xf0..=0xf2 | 0xf4 | 0xf5 | 0xfa) {
+                trace.calling.push(Calling {
+                    step: place,
+                    depth,
+                    memory: before.memory,
+                });
+            } else {
+                let pushed = match ended {
+                    Some(_) => 0,
+                    None => {
+                        let all = frame.stack.len() + argument_count(before.op);
+                        all.saturating_sub(before.stack_size)
+                    }
+                };
+                trace.add_effects(place, frame, pushed, before.memory);
+                if before.op == 0x55 {
+                    if let Some(effects) = &mut trace.steps[place].effects {
+                        effects.stored = Some((before.arguments[0], before.arguments[1]));
+                    }
+                }
+            }
+        }
+        let step = match trace.steps.last_mut() {
+            Some(step) => step,
+            None => return,
+        };
         // What has gone to a call isn't here anymore.
         let mut reservoir = frame.gas.reservoir;
         let mut left = frame.gas.left.wrapping_sub(correction);
@@ -805,6 +948,30 @@ fn argument_count(op: u8) -> usize {
     }
 }
 
+/// Where in the memory an instruction puts something, or what MLOAD reads. If it doesn't
+/// halt, there is so much.
+fn touched_memory(op: u8, stack: &[U256]) -> Option<(usize, usize)> {
+    let (start, size) = match op {
+        0x51 | 0x52 => return Some((argument(stack, 0), 32)),
+        0x53 => return Some((argument(stack, 0), 1)),
+        0x37 | 0x39 | 0x3e | 0x5e => (argument(stack, 0), argument(stack, 2)),
+        0x3c => (argument(stack, 1), argument(stack, 3)),
+        0xf1 | 0xf2 => (argument(stack, 5), argument(stack, 6)),
+        0xf4 | 0xfa => (argument(stack, 4), argument(stack, 5)),
+        _ => return None,
+    };
+    if size == 0 { None } else { Some((start, size)) }
+}
+
+/// An argument of an instruction, or zero if it isn't there.
+fn argument(stack: &[U256], place: usize) -> usize {
+    if place < stack.len() {
+        stack[stack.len() - 1 - place].saturating_u64() as usize
+    } else {
+        0
+    }
+}
+
 /// Whether an instruction adds to the stack without taking anything from it.
 fn only_adds(op: u8) -> bool {
     matches!(op, 0x30 | 0x32..=0x34 | 0x36 | 0x38 | 0x3a | 0x3d | 0x41..=0x48 | 0x4a | 0x4b
@@ -843,6 +1010,7 @@ mod tests {
         let mut frame = Frame {
             code,
             pc: 1,
+            unpaid: 0,
             gas: Meter::new(1_000_000, 0),
             stack: vec![u256::ZERO; size],
             memory: Vec::new(),
@@ -965,7 +1133,7 @@ mod tests {
                 (4, 0x55, 99_994, 22_100, 2),
                 (5, 0x60, 77_894, 3, 0),
                 (7, 0x54, 77_891, 2100, 1),
-                (8, 0x01, 75_791, 0, 1),
+                (8, 0x01, 75_791, 3, 1),
             ]
         );
         let slots = trace.steps[4].storage.as_ref().unwrap();

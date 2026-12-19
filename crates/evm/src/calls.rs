@@ -282,6 +282,9 @@ impl<'a> Evm<'a> {
             });
         }
         if !call.is_delegated && self.is_builtin(&call.code_address) {
+            if let Some(trace) = &mut self.state.trace {
+                trace.show_builtin();
+            }
             return Started::Ended(match self.run_builtin(call) {
                 Ok((gas_left, output)) => {
                     let mut gas = call.gas;
@@ -314,9 +317,14 @@ impl<'a> Evm<'a> {
                 halted: false,
             });
         }
+        if let Some(mut trace) = self.state.trace.take() {
+            trace.show_code(&self.state.code(code).bytes);
+            self.state.trace = Some(trace);
+        }
         Started::Running(Frame {
             code,
             pc: 0,
+            unpaid: 0,
             gas: call.gas,
             stack: Vec::new(),
             memory: Vec::new(),
@@ -355,6 +363,7 @@ impl<'a> Evm<'a> {
         Started::Running(Frame {
             code,
             pc: 0,
+            unpaid: 0,
             gas: create.gas,
             stack: Vec::new(),
             memory: Vec::new(),

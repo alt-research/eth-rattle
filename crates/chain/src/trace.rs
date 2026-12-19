@@ -119,6 +119,47 @@ impl Head {
         result?;
         Ok(*trace)
     }
+
+    /// Tries calls one after the other, each on the state that the last one has left, and
+    /// traces them. Only the first has `changes` to the accounts.
+    pub fn trace_attempts(
+        &mut self,
+        config: &Config,
+        changes: &Changes,
+        calls: &[(Transaction, TraceOptions)],
+    ) -> Result<Vec<Trace>, Error> {
+        let mut out = Vec::with_capacity(calls.len());
+        let mut room = TRACE_SIZE;
+        let mut result = Ok(());
+        for (i, (transaction, options)) in calls.iter().enumerate() {
+            self.state.trace = Some(Box::new(Trace::new(options, room, 0)));
+            let tried = if i == 0 {
+                self.try_changed(config, changes, transaction, Limits::default())
+            } else {
+                let same_accounts = Changes {
+                    accounts: Vec::new(),
+                    block: changes.block.clone(),
+                };
+                self.try_changed(config, &same_accounts, transaction, Limits::default())
+            };
+            let trace = self.state.trace.take().unwrap_or_default();
+            if let Err(error) = tried {
+                result = Err(match error {
+                    Error::Transaction(_, error) => Error::Transaction(i, error),
+                    error => error,
+                });
+                break;
+            }
+            room = trace.room;
+            out.push(*trace);
+        }
+        let problem = self.state.problem();
+        self.state.go_to(self.header.state_root);
+        match problem {
+            Some(problem) => Err(Error::Unknown(problem)),
+            None => result.map(|_| out),
+        }
+    }
 }
 
 fn trace_transactions(

@@ -56,6 +56,8 @@ pub struct Frame {
     /// Where the next instruction is.
     pub pc: usize,
     pub gas: Meter,
+    /// What it couldn't pay for, if that has ended it.
+    pub unpaid: u64,
     pub stack: Vec<U256>,
     pub memory: Vec<u8>,
     pub input: Input,
@@ -80,7 +82,11 @@ pub struct Region {
 
 impl Frame {
     pub fn charge(&mut self, amount: u64) -> Result<(), Halt> {
-        self.gas.charge(amount)
+        let result = self.gas.charge(amount);
+        if result.is_err() {
+            self.unpaid = amount;
+        }
+        result
     }
 
     pub fn pop(&mut self) -> Result<U256, Halt> {

@@ -16,6 +16,7 @@ use crate::calls::{call, create_access_list, estimate, read_request};
 use crate::events::answer_filters;
 use crate::forks::{capabilities, show_config};
 use crate::node::{Known, Node};
+use crate::parity::answer_traces;
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text, wide};
 use crate::simulate::simulate;
@@ -1074,7 +1075,7 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "rpc_modules" => {
             let mut out = Vec::new();
             for name in [
-                "admin", "debug", "engine", "eth", "net", "rpc", "txpool", "web3",
+                "admin", "debug", "engine", "eth", "net", "rpc", "trace", "txpool", "web3",
             ] {
                 out.push((name, text("1.0")));
             }
@@ -1290,6 +1291,15 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
             trace_whole_block(node, method, parameters)
         }
+        "trace_block"
+        | "trace_transaction"
+        | "trace_get"
+        | "trace_filter"
+        | "trace_call"
+        | "trace_callMany"
+        | "trace_rawTransaction"
+        | "trace_replayTransaction"
+        | "trace_replayBlockTransactions" => answer_traces(node, method, parameters),
         "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
             let hash = need_block(node, parameters.first())?;
             match method {

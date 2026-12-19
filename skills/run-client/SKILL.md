@@ -92,7 +92,8 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect` |
 | Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_accounts` |
 | Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block, and with up to 50 million gas |
-| Traces | `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, step by step or with `callTracer` or `prestateTracer`, up to 256 MiB |
+| Traces | `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, step by step or with `callTracer`, `flatCallTracer`, `prestateTracer`, `4byteTracer`, `noopTracer` or `muxTracer`, up to 256 MiB |
+| Traces in the form of Parity's client | `trace_block`, `trace_transaction`, `trace_get`, `trace_filter` over up to 1,000 blocks, `trace_call`, `trace_callMany`, `trace_rawTransaction`, `trace_replayTransaction`, `trace_replayBlockTransactions`, with `trace`, `stateDiff` and `vmTrace` |
 | Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_baseFee`, `eth_blobBaseFee` |
 
 - Accounts, calls, traces and witnesses work for the newest 256 blocks or more, since older

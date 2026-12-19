@@ -10,6 +10,7 @@ mod forks;
 mod metrics;
 mod node;
 mod overrides;
+mod parity;
 mod pool;
 mod show;
 mod simulate;
