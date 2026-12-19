@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Receipt, transaction_hash};
+use chain::{Receipt, payload_hash, transaction_hash};
 use chain::{Rules, Transaction, TransactionError, Usage, check_alone, execute_transaction};
 use evm::{Address, Block, FrameError, FrameReceipt, State};
 use hashes::keccak256;
@@ -229,7 +229,8 @@ fn code(state: &mut State, address: &Address) -> Vec<u8> {
     state.code(place).bytes.clone()
 }
 
-/// The hashes are those that EIP-8141 has. The gas is worked out from its
+/// The hashes are those that EIP-8141 has: the one that is signed, which is also the
+/// transaction's, and the one that nodes announce. The gas is worked out from its
 /// formulas by a program that shares nothing with this one.
 #[test]
 fn hashes_and_prices() {
@@ -240,13 +241,22 @@ fn hashes_and_prices() {
         let rules = Rules::BOGOTA1;
         let transaction = Transaction::decode(&raw, rules.fork).unwrap();
         let (intrinsic, floor) = check_alone(&rules, &transaction).unwrap();
-        assert_eq!(intrinsic.to_string(), fields[2]);
-        assert_eq!(floor.to_string(), fields[3]);
+        assert_eq!(intrinsic.to_string(), fields[3]);
+        assert_eq!(floor.to_string(), fields[4]);
         let hash = transaction.frames.unwrap().signature_hash.to_vec();
         assert_eq!(hash, hex(fields[1]));
         assert_eq!(hash[..32], transaction_hash(&raw, rules.fork));
+        assert_eq!(hex(fields[2]), payload_hash(&raw, rules.fork));
     }
-    assert_eq!(text.lines().count(), 12);
+    assert_eq!(text.lines().count(), 11);
+
+    // No transaction may say that one of its proofs isn't there. 0x80 is no flag.
+    let raw = hex(text.lines().nth(2).unwrap().split(' ').next().unwrap());
+    let at = raw.windows(3).position(|part| part == [3, 0x80, 0x94]);
+    let mut other = raw.clone();
+    other[at.unwrap() + 1] = 0x40;
+    assert!(Transaction::decode(&raw, Rules::BOGOTA1.fork).is_ok());
+    assert!(Transaction::decode(&other, Rules::BOGOTA1.fork).is_err());
 }
 
 /// Code that puts some bytes into the memory, from its start on.
@@ -266,12 +276,11 @@ fn puts(bytes: &[u8]) -> Vec<u8> {
 }
 
 /// EIP-8141's example with a signature of each kind. Its sender is a contract,
-/// which agrees if it finds both claims, whose messages stand for the hash.
+/// which agrees if it finds both claims. They name the hash that was signed, as it is
+/// from before that hash got its newest form.
 #[test]
 fn takes_both_kinds_of_signatures() {
-    let text = include_str!("frame-transactions.txt");
-    let last = text.lines().last().unwrap();
-    let raw = hex(last.split(' ').next().unwrap());
+    let raw = hex(include_str!("both-signatures.txt").trim());
     let transaction = Transaction::decode(&raw, Rules::BOGOTA1.fork).unwrap();
     let frames = transaction.frames.unwrap().frames;
     assert_eq!(frames[0].to, Some(protocol_address(0xa1)));

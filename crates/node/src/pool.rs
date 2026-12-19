@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Transaction};
-use chain::{check_alone, transaction_hash};
+use chain::{check_alone, payload_hash, transaction_hash};
 use evm::{Address, Fork, Hash, State};
 use u256::U256;
 
@@ -15,6 +15,9 @@ const MOST_TRANSACTIONS: usize = 4096;
 const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
 const MOST_BYTES: usize = 128 * 1024;
+/// The gas of the signatures that are checked before a transaction with frames may
+/// wait here. EIP-8141 lets nodes pass on no transaction with more.
+const MOST_VERIFY_GAS: u64 = 100_000;
 /// How many transactions with blobs an account may have here.
 const MOST_WITH_BLOBS: usize = 16;
 /// For how many blocks the blobs of a transaction stay after it has been in one,
@@ -24,6 +27,8 @@ const KEPT_BLOCKS: u64 = 64;
 struct Waiting {
     raw: Vec<u8>,
     hash: Hash,
+    /// What other nodes call it.
+    payload_hash: Hash,
     tip: U256,
     max_fee: U256,
     /// The highest price of blob gas, or for frames the highest fee for everything.
@@ -93,6 +98,30 @@ fn check_blobs(rules: &Rules, transaction: &Transaction, blobs: &Sidecar) -> Res
     Ok(())
 }
 
+/// Whether none of the signatures in frames is wrong, as far as they are checked here.
+/// Otherwise a copy with a wrong one could take the place of the right one, as both can
+/// have the same hash.
+fn has_right_signatures(transaction: &mut Transaction, fork: Fork) -> bool {
+    let frames = match &mut transaction.frames {
+        Some(frames) => frames,
+        None => return true,
+    };
+    let mut left = MOST_VERIFY_GAS;
+    frames.check_proofs(fork, |gas| {
+        if gas > left {
+            return false;
+        }
+        left -= gas;
+        true
+    });
+    for frame in &frames.frames {
+        if frame.is_proved == Some(false) {
+            return false;
+        }
+    }
+    true
+}
+
 #[derive(Default)]
 pub struct Pool {
     /// By the sender and the nonce.
@@ -148,13 +177,34 @@ impl Pool {
         None
     }
 
-    /// The same as nodes send it to each other, which is with its blobs.
-    pub fn find_whole(&self, hash: &Hash) -> Option<Vec<u8>> {
-        let raw = self.find(hash)?;
-        Some(match self.blobs.of(hash) {
-            Some(blobs) => join(raw, blobs),
-            None => raw.to_vec(),
+    /// The one that other nodes call this, as they send it to each other, which is
+    /// with its blobs.
+    pub fn find_whole(&self, payload_hash: &Hash) -> Option<Vec<u8>> {
+        let waiting = self.find_payload(payload_hash)?;
+        Some(match self.blobs.of(&waiting.hash) {
+            Some(blobs) => join(&waiting.raw, blobs),
+            None => waiting.raw.to_vec(),
         })
+    }
+
+    fn find_payload(&self, payload_hash: &Hash) -> Option<&Waiting> {
+        let mut waiting = self.waiting.values();
+        waiting.find(|waiting| waiting.payload_hash == *payload_hash)
+    }
+
+    /// Whether the one that other nodes call this is here.
+    pub fn has_payload(&self, payload_hash: &Hash) -> bool {
+        self.find_payload(payload_hash).is_some()
+    }
+
+    /// What other nodes call the transaction with this hash.
+    pub fn payload_hash(&self, hash: &Hash) -> Option<Hash> {
+        for waiting in self.waiting.values() {
+            if waiting.hash == *hash {
+                return Some(waiting.payload_hash);
+            }
+        }
+        None
     }
 
     /// The first nonce from this one on that no transaction of the account has.
@@ -186,7 +236,7 @@ impl Pool {
             Some(rules) => rules,
             None => return Err(String::from("no fork is known for this time")),
         };
-        let transaction = Transaction::decode(&raw, rules.fork)
+        let mut transaction = Transaction::decode(&raw, rules.fork)
             .map_err(|error| format!("not a transaction: {error:?}"))?;
         if transaction.kind == 4 && rules.fork < Fork::Prague
             || transaction.kind == 6 && rules.fork < Fork::Bogota
@@ -237,6 +287,7 @@ impl Pool {
         };
         let new = Waiting {
             hash,
+            payload_hash: payload_hash(&raw, rules.fork),
             raw,
             tip,
             max_fee,
@@ -253,6 +304,11 @@ impl Pool {
                 return Err(String::from("too many transactions are waiting"));
             }
             None => (),
+        }
+        if !has_right_signatures(&mut transaction, rules.fork) {
+            return Err(String::from(
+                "not a valid transaction: a signature is wrong",
+            ));
         }
         if has_blobs && !self.add_blobs(&key, hash, sent, are_checked)? {
             return Ok(None);

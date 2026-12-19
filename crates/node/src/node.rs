@@ -477,9 +477,20 @@ impl Node {
         self.pool.find(hash)
     }
 
-    /// The same as nodes send it to each other, which is with its blobs.
-    pub fn whole_transaction(&self, hash: &Hash) -> Option<Vec<u8>> {
-        self.pool.find_whole(hash)
+    /// The one that other nodes call this, as they send it to each other, which is with
+    /// its blobs.
+    pub fn whole_transaction(&self, payload_hash: &Hash) -> Option<Vec<u8>> {
+        self.pool.find_whole(payload_hash)
+    }
+
+    /// Whether the transaction that other nodes call this is here.
+    pub fn has_payload(&self, payload_hash: &Hash) -> bool {
+        self.pool.has_payload(payload_hash) || self.find_transaction(payload_hash).is_some()
+    }
+
+    /// What other nodes call a transaction that waits.
+    pub fn payload_hash(&self, hash: &Hash) -> Option<Hash> {
+        self.pool.payload_hash(hash)
     }
 
     /// The nonce of the next transaction of an account after those that wait.
@@ -1403,16 +1414,19 @@ impl Node {
         if let (Some(hash), true) = (added, self.pool.taken > before) {
             self.events.add(Event::Waits(hash));
             if !self.peers.is_empty() {
-                if let Some(whole) = self.pool.find_whole(&hash) {
-                    let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
-                    self.fresh.push((kind, whole.len(), hash));
+                if let Some(name) = self.pool.payload_hash(&hash) {
+                    if let Some(whole) = self.pool.find_whole(&name) {
+                        let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
+                        self.fresh.push((kind, whole.len(), name));
+                    }
                 }
             }
         }
         Ok(added)
     }
 
-    /// The type, size and hash of each transaction that has come since the last call.
+    /// The type and size of each transaction that has come since the last call, and
+    /// what other nodes call it.
     pub fn take_fresh(&mut self) -> Vec<(u8, usize, Hash)> {
         std::mem::take(&mut self.fresh)
     }

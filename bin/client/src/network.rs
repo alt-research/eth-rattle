@@ -681,9 +681,7 @@ impl Network {
                 return;
             }
             for (_, size, hash) in announced.iter().take(MOST_ITEMS) {
-                let is_here = node.waiting_transaction(hash).is_some()
-                    || node.find_transaction(hash).is_some();
-                if !is_here {
+                if !node.has_payload(hash) {
                     wanted.push((*size, *hash));
                 }
             }
@@ -1492,21 +1490,24 @@ fn take_transactions(shared: &Shared, peer: &Peer, transactions: Vec<Vec<u8>>) -
             }
             node.offer_transaction(&raw, false)
         };
+        let mut node = shared.node();
         // Many aren't valid here any more, or not yet.
-        match offered {
-            Ok(Some(hash)) => {
-                peer.remember(&hash);
-            }
+        let taken = match offered {
             Ok(None) => {
                 // The node can do something else during this.
+                drop(node);
                 if !has_right_proofs(&raw) {
                     return false;
                 }
-                if let Ok(Some(hash)) = shared.node().offer_transaction(&raw, true) {
-                    peer.remember(&hash);
-                }
+                node = shared.node();
+                node.offer_transaction(&raw, true)
             }
-            Err(_) => {}
+            offered => offered,
+        };
+        if let Ok(Some(hash)) = taken {
+            if let Some(name) = node.payload_hash(&hash) {
+                peer.remember(&name);
+            }
         }
     }
     true

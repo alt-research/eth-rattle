@@ -121,6 +121,17 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     keccak256(&message)
 }
 
+/// The hash by which nodes announce a transaction and ask each other for it. Others
+/// can change the proofs of one with frames, and since hegota-devnet-1 the hash that
+/// names it stays the same then. This one is of all its bytes.
+pub fn payload_hash(raw: &[u8], fork: Fork) -> Hash {
+    if fork >= Fork::Bogota1 {
+        keccak256(raw)
+    } else {
+        transaction_hash(raw, fork)
+    }
+}
+
 /// Whether a fork has a type of transactions.
 pub fn has_type(fork: Fork, kind: u8) -> bool {
     match kind {
@@ -385,10 +396,14 @@ fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> 
     })
 }
 
+/// The flag of a frame whose proof isn't there, as in the message that the proofs
+/// are about. No transaction may have it.
+const ELIDED: u8 = 0x40;
+
 /// Adds a frame's fields up to its data.
-fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame) {
+fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame, flags: u8) {
     put_u64(out, frame.mode as u64);
-    put_u64(out, frame.flags as u64);
+    put_u64(out, flags as u64);
     match &frame.to {
         Some(to) => put_bytes(out, to),
         None => put_bytes(out, &[]),
@@ -403,7 +418,7 @@ fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame) {
 /// How many bytes a frame takes in its transaction.
 pub fn frame_size(frame: &TransactionFrame) -> usize {
     let mut fields = Vec::new();
-    put_frame_start(&mut fields, frame);
+    put_frame_start(&mut fields, frame, frame.flags);
     put_bytes(&mut fields, &frame.data);
     let mut out = Vec::new();
     put_list(&mut out, &fields);
@@ -420,15 +435,24 @@ fn signature_hash(
     let mut frames = Vec::new();
     for frame in &transaction.frames {
         let mut fields = Vec::new();
-        put_frame_start(&mut fields, frame);
         if frame.mode == PROOF {
             // Without a valid claim, the transaction isn't valid either.
             let start = claim_size(fork, &frame.data).unwrap_or(frame.data.len());
-            let mut parts = Vec::new();
-            put_bytes(&mut parts, &frame.data[..start]);
-            put_u64(&mut parts, (frame.data.len() - start) as u64);
-            put_list(&mut fields, &parts);
+            let size = frame.data.len() - start;
+            if fork >= Fork::Bogota1 {
+                put_frame_start(&mut fields, frame, frame.flags | ELIDED);
+                let mut data = frame.data[..start].to_vec();
+                data.extend_from_slice(&(size as u32).to_be_bytes());
+                put_bytes(&mut fields, &data);
+            } else {
+                put_frame_start(&mut fields, frame, frame.flags);
+                let mut parts = Vec::new();
+                put_bytes(&mut parts, &frame.data[..start]);
+                put_u64(&mut parts, size as u64);
+                put_list(&mut fields, &parts);
+            }
         } else {
+            put_frame_start(&mut fields, frame, frame.flags);
             put_bytes(&mut fields, &frame.data);
         }
         put_list(&mut frames, &fields);

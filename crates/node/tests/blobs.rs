@@ -1,7 +1,9 @@
 // The whole way of blob transactions: from users into the pool, from there into this
-// node's own blocks with their blobs, and back if a block leaves the chain.
+// node's own blocks with their blobs, and back if a block leaves the chain. Also what
+// the pool does with frames, whose signatures others can change.
 
-use chain::BLOB_GAS;
+use chain::{BLOB_GAS, Transaction};
+use evm::Fork;
 use hashes::{keccak256, sha256};
 use json::{Json, hex, parse, to_hex, write};
 use node::{Neighbor, Node, has_right_proofs, respond};
@@ -591,19 +593,114 @@ fn makes_blocks_with_older_proofs() {
     tester.insert(&block, &[&one]);
 }
 
-/// As `bin/client` does it for other nodes.
-#[test]
-fn passes_blobs_on() {
-    let (twos, one) = (simple(2), real());
-    let mut tester = Tester::start("peers", &[], [4, 6, 5]);
-    tester.node.peers = vec![Neighbor {
+/// Somebody who is told of new transactions.
+fn neighbor() -> Neighbor {
+    Neighbor {
         enode: String::new(),
         name: String::new(),
         address: String::new(),
         own_address: String::new(),
         has_called: false,
         version: 71,
-    }];
+    }
+}
+
+/// A transaction with two frames: this signature by the private key 1, and the
+/// sender's approval.
+fn framed(signature: &[u8]) -> Vec<u8> {
+    let sender = hex(SENDER).unwrap();
+    // The claim: 32 bytes each for the key, and for zeros that stand for the hash.
+    let mut data = vec![32, 32];
+    data.resize(14, 0);
+    data.extend_from_slice(&sender);
+    data.resize(66, 0);
+    data.extend_from_slice(signature);
+    let mut verifier = vec![0; 18];
+    verifier.extend_from_slice(&[0x81, 0xa1]);
+    let mut frames = Vec::new();
+    for (mode, flags, to, gas, data) in
+        [(3, 0, verifier, 3100, data), (1, 3, vec![], 50_000, vec![])]
+    {
+        let mut fields = Vec::new();
+        put_u64(&mut fields, mode);
+        put_u64(&mut fields, flags);
+        put_bytes(&mut fields, &to);
+        let mut limits = Vec::new();
+        put_u64(&mut limits, gas);
+        put_u64(&mut limits, 0);
+        put_list(&mut fields, &limits);
+        put_u64(&mut fields, 0);
+        put_bytes(&mut fields, &data);
+        put_list(&mut frames, &fields);
+    }
+    let mut fees = Vec::new();
+    put_u64(&mut fees, 10_000_000_000_000_000);
+    put_u64(&mut fees, 1_000_000_000);
+    let mut fields = Vec::new();
+    put_u64(&mut fields, 1337);
+    put_list(&mut fields, &[]);
+    put_u64(&mut fields, 0);
+    put_bytes(&mut fields, &sender);
+    put_list(&mut fields, &frames);
+    put_list(&mut fields, &fees);
+    put_list(&mut fields, &[]);
+    let mut raw = vec![6];
+    put_list(&mut raw, &fields);
+    raw
+}
+
+/// Two copies of a transaction with other signatures have the same hash. So a wrong
+/// one must not keep the right one out, and nodes name each by all its bytes.
+#[test]
+fn takes_only_right_signatures_of_frames() {
+    let mut tester = Tester::start("frames", &[], [4, 6, 5]);
+    tester.node.peers = vec![neighbor()];
+    let mut parent = tester.first();
+    for slot in 1..=3 {
+        let block = tester.make(&parent, slot);
+        tester.insert(&block, &[]);
+        parent = hash_of(&block);
+    }
+    // Now Bogota is in force.
+    tester.choose(&parent, None);
+    let wrong = framed(&[0; 65]);
+    let frames = Transaction::decode(&wrong, Fork::Bogota1).unwrap().frames;
+    let hash = &frames.unwrap().signature_hash[..32];
+    let (is_odd, r, s) = sign(hash);
+    let mut signature = vec![is_odd as u8];
+    signature.extend_from_slice(&r.to_be_bytes());
+    signature.extend_from_slice(&s.to_be_bytes());
+    let right = framed(&signature);
+
+    tester.refuses(
+        &to_hex(&wrong),
+        "not a valid transaction: a signature is wrong",
+    );
+    assert_eq!(tester.node.pooled(), 0);
+    assert_eq!(tester.send(&to_hex(&right)), Ok(to_hex(hash)));
+    assert_eq!(tester.node.pooled(), 1);
+    let name = keccak256(&right);
+    assert_eq!(tester.node.take_fresh(), vec![(6, right.len(), name)]);
+    assert_eq!(tester.node.whole_transaction(&name), Some(right.clone()));
+    assert!(tester.node.has_payload(&name));
+    let mut own = [0; 32];
+    own.copy_from_slice(hash);
+    assert_eq!(tester.node.waiting_transaction(&own), Some(&right[..]));
+    assert_eq!(tester.node.whole_transaction(&own), None);
+    assert!(!tester.node.has_payload(&own));
+
+    // And it works.
+    let block = tester.make(&parent, 4);
+    let transactions = at(&block, &["executionPayload", "transactions"]);
+    assert_eq!(write(transactions), format!("[\"{}\"]", to_hex(&right)));
+}
+
+/// As `bin/client` does it for other nodes.
+#[test]
+fn passes_blobs_on() {
+    let (twos, one) = (simple(2), real());
+    let mut tester = Tester::start("peers", &[], [4, 6, 5]);
+    tester.node.peers = vec![neighbor()];
     let sent = hex(&wrapped(0, 1, &[&one, &twos])).unwrap();
     let mut wrong = real();
     wrong.cell_proofs[5] = twos.cell_proofs[5].clone();
