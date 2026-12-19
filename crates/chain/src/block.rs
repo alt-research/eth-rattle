@@ -294,6 +294,15 @@ fn collect_requests(
     Ok(requests)
 }
 
+/// What a block leaves besides its state. Its header has only their hashes.
+#[derive(Clone, Debug)]
+pub struct Traces {
+    /// Encoded.
+    pub receipts: Vec<Vec<u8>>,
+    /// Empty before Amsterdam.
+    pub access_list: Vec<u8>,
+}
+
 /// Runs an encoded block on top of `parent`, and checks everything that its
 /// header says about it.
 pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Head, Error> {
@@ -304,13 +313,13 @@ pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Hea
 
 impl Head {
     /// The same without a copy of the parent, which this takes the place of. If
-    /// the block isn't valid, nothing changes. Returns its encoded receipts.
-    pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
+    /// the block isn't valid, nothing changes.
+    pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<Traces, Error> {
         let result = run_block(config, self, bytes);
         // If the state isn't known well enough, the block is neither valid nor
         // not.
         let problem = self.state.problem();
-        let (header, ommers, receipts) = match (problem, result) {
+        let (header, ommers, traces) = match (problem, result) {
             (None, Ok(done)) => done,
             (problem, result) => {
                 self.state.go_to(self.header.state_root);
@@ -325,7 +334,7 @@ impl Head {
         self.hashes.truncate(KNOWN_HASHES);
         self.past.add(&header, &ommers);
         self.header = header;
-        Ok(receipts)
+        Ok(traces)
     }
 
     /// Finds out what a transaction would do that nobody has signed, on the state
@@ -375,12 +384,12 @@ fn block_values(config: &Config, header: &Header, rules: &Rules, hashes: &[(u64,
 }
 
 /// Runs the block after `head`, whose state then is the one after the block.
-/// Returns its header, its uncles and its encoded receipts.
+/// Returns its header and its uncles too.
 fn run_block(
     config: &Config,
     head: &mut Head,
     bytes: &[u8],
-) -> Result<(Header, Vec<Ommer>, Vec<Vec<u8>>), Error> {
+) -> Result<(Header, Vec<Ommer>, Traces), Error> {
     let Head {
         header: parent,
         hashes,
@@ -448,8 +457,16 @@ fn run_block(
     if found.bloom != header.logs_bloom {
         return Err(Error::LogsBloom);
     }
+    let traces = Traces {
+        receipts: found.receipts,
+        access_list: if rules.fork >= Fork::Amsterdam {
+            found.access_list
+        } else {
+            Vec::new()
+        },
+    };
     match state.commit() {
-        Ok(root) if root == header.state_root => Ok((header, ommers, found.receipts)),
+        Ok(root) if root == header.state_root => Ok((header, ommers, traces)),
         Ok(_) => Err(Error::StateRoot),
         Err(problem) => Err(Error::Unknown(problem)),
     }
@@ -726,15 +743,23 @@ pub fn encode_block(
 pub struct Body {
     pub header: Vec<u8>,
     pub transactions: Vec<Vec<u8>>,
+    /// The headers of its uncles.
+    pub ommers: Vec<Vec<u8>>,
     pub withdrawals: Option<Vec<Vec<u8>>>,
 }
 
 /// Takes a block apart again.
 pub fn decode_block(bytes: &[u8]) -> Result<Body, Error> {
     let parts = split(bytes)?;
+    let mut ommers = Vec::new();
+    let mut items = Reader::of_list(parts.ommers)?;
+    while !items.is_empty() {
+        ommers.push(items.raw()?.to_vec());
+    }
     Ok(Body {
         header: parts.header.to_vec(),
         transactions: to_vectors(&parts.transactions),
+        ommers,
         withdrawals: parts.withdrawals.map(|items| to_vectors(&items)),
     })
 }

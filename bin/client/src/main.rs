@@ -1,7 +1,10 @@
 // An execution client. A consensus client beside it hands over the blocks:
 //
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
-//            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
+//            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT] [--import CHAIN.rlp]
+//
+// The last file has encoded blocks one after another, as geth's `export` writes
+// them. The client runs them first, and starts with the last one.
 //
 // It has no peers of its own, so it knows only what the consensus client tells
 // it and what users send to it.
@@ -33,6 +36,7 @@ struct Options {
     jwt: String,
     engine: String,
     rpc: String,
+    import: String,
 }
 
 /// What all connections use.
@@ -219,6 +223,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         jwt: String::new(),
         engine: String::from("127.0.0.1:8551"),
         rpc: String::from("127.0.0.1:8545"),
+        import: String::new(),
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -229,6 +234,7 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--jwt" => options.jwt = value,
             "--engine" => options.engine = value,
             "--rpc" => options.rpc = value,
+            "--import" => options.import = value,
             _ => return None,
         }
         i += 2;
@@ -293,6 +299,14 @@ fn run(options: &Options) -> Result<(), String> {
             }
         }
     }
+    if !options.import.is_empty() {
+        let path = &options.import;
+        let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        let count = node
+            .import(&bytes)
+            .map_err(|error| format!("{path}: {error}"))?;
+        tell(&[format!("{path} has {count} valid blocks")]);
+    }
     let head = node.head_header();
     tell(&[format!(
         "starts at block {} {}",
@@ -329,7 +343,8 @@ fn main() {
         None => {
             eprintln!(
                 "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
-                 \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]"
+                 \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
+                 \x20             [--import CHAIN.rlp]"
             );
             std::process::exit(2);
         }

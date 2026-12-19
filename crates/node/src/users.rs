@@ -276,7 +276,8 @@ fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Js
 }
 
 fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
-    match node.config.rules_at(header.timestamp) {
+    let config = &node.config;
+    match config.rules_of(header.number, header.timestamp, &header.difficulty) {
         Some(rules) => Ok(rules),
         None => Err(fail(-32000, "no fork is known for this block")),
     }

@@ -3,10 +3,12 @@
 use std::collections::BTreeMap;
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{decode_block, transaction_hash};
+use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, transaction_hash};
 use engine::{Forkchoice, Payload};
 use evm::{Address, Fork, Hash, State};
-use hashes::sha256;
+use hashes::{keccak256, sha256};
+use rlp::Reader;
+use u256::U256;
 
 use crate::pool::Pool;
 use crate::store::{Place, Saved, Store, Stored, hashes_of};
@@ -68,6 +70,8 @@ pub struct Known {
     pub fork: Fork,
     /// Nothing for the first block.
     pub place: Option<Place>,
+    /// The sum of all difficulties up to this block.
+    pub work: U256,
     has_state: bool,
 }
 
@@ -113,15 +117,19 @@ pub struct Node {
     saved: u64,
 }
 
+fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> {
+    match config.rules_of(header.number, header.timestamp, &header.difficulty) {
+        Some(rules) => Ok(rules.fork),
+        None => Err(format!("no fork is known for block {}", header.number)),
+    }
+}
+
 impl Node {
     /// Starts from the first block and what is in the folder. Then `restore`
     /// has to run the blocks that came after the saved state.
     pub fn open(config: Config, first: Head, folder: &str) -> Result<(Node, Vec<Hash>), String> {
         let (mut store, mut records) = Store::open(folder)?;
-        let fork = match config.rules_at(first.header.timestamp) {
-            Some(rules) => rules.fork,
-            None => return Err(String::from("no fork is known for the first block")),
-        };
+        let fork = fork_of(&config, &first.header)?;
         let first_bytes = first.header.encode(fork);
         if records.is_empty() {
             store.add(&first_bytes, fork, &[], &[], &[])?;
@@ -203,11 +211,38 @@ impl Node {
         }
         self.runner = Head {
             hashes: self.hashes(&header),
+            past: self.past(&header)?,
             header,
             state,
-            past: Past::default(),
         };
         Ok(())
+    }
+
+    /// What blocks from before the merge have to know, if one with this header is
+    /// the last of them.
+    fn past(&mut self, header: &Header) -> Result<Past, String> {
+        let mut recent = Vec::new();
+        let mut at = header.hash;
+        while recent.len() <= MAX_AGE as usize {
+            let header = match self.blocks.get(&at) {
+                Some(known) if !known.header.difficulty.is_zero() => known.header.clone(),
+                _ => break,
+            };
+            at = header.parent_hash;
+            let mut hashes = Vec::new();
+            if header.ommers_hash != NO_OMMERS {
+                if let Some(stored) = self.body(&header.hash)? {
+                    let body = decode_block(&stored.block)
+                        .map_err(|error| format!("a block on disk is damaged: {error:?}"))?;
+                    for ommer in &body.ommers {
+                        hashes.push(keccak256(ommer));
+                    }
+                }
+            }
+            recent.push((header, hashes));
+        }
+        let work = self.blocks.get(&header.hash).map(|known| known.work);
+        Ok(Past::of(work.unwrap_or(header.difficulty), recent))
     }
 
     /// Runs a block again that is on disk. Returns whether it could.
@@ -240,9 +275,14 @@ impl Node {
         if header.number > self.highest {
             self.highest = header.number;
         }
+        let mut work = header.difficulty;
+        if let Some(parent) = self.blocks.get(&header.parent_hash) {
+            work = work.wrapping_add(&parent.work);
+        }
         let known = Known {
             fork,
             place,
+            work,
             has_state,
             header,
         };
@@ -379,11 +419,15 @@ impl Node {
     /// Takes the runner to a block. Returns whether the state there is known.
     fn go_to(&mut self, hash: &Hash) -> bool {
         let header = match self.blocks.get(hash) {
-            Some(known) if known.has_state => &known.header,
+            Some(known) if known.has_state => known.header.clone(),
             _ => return false,
         };
         if self.runner.header.hash != *hash {
-            self.runner.hashes = self.hashes(header);
+            self.runner.past = match self.past(&header) {
+                Ok(past) => past,
+                Err(_) => return false,
+            };
+            self.runner.hashes = self.hashes(&header);
             self.runner.header = header.clone();
         }
         self.runner.state.go_to(header.state_root);
@@ -475,8 +519,8 @@ impl Node {
         if !self.go_to(&payload.parent_hash) {
             return Status::Waiting;
         }
-        let receipts = match self.runner.advance(&self.config, &payload.block) {
-            Ok(receipts) => receipts,
+        let traces = match self.runner.advance(&self.config, &payload.block) {
+            Ok(traces) => traces,
             Err(Error::Unknown(problem)) => {
                 return Status::Failed(format!("the state is damaged: {problem:?}"));
             }
@@ -488,30 +532,72 @@ impl Node {
                 };
             }
         };
-        match self.keep_block(payload, &receipts) {
+        match self.keep_block(&payload.block, &traces) {
             Ok(()) => Status::Valid,
             Err(problem) => Status::Failed(problem),
         }
     }
 
+    /// Takes a block from someone who vouches for it, such as from a file, and
+    /// runs it on top of its parent. Returns its hash. If it isn't valid, this
+    /// says why.
+    pub fn add_block(&mut self, block: &[u8]) -> Result<Hash, String> {
+        let body = decode_block(block).map_err(|error| format!("{error:?}"))?;
+        let hash = keccak256(&body.header);
+        if self.blocks.contains_key(&hash) {
+            return Ok(hash);
+        }
+        let (header, _) =
+            Header::decode(&body.header, &self.config).map_err(|error| format!("{error:?}"))?;
+        if !self.go_to(&header.parent_hash) {
+            return Err(String::from("the state before this block isn't known"));
+        }
+        let traces = self
+            .runner
+            .advance(&self.config, block)
+            .map_err(|error| format!("{error:?}"))?;
+        self.keep_block(block, &traces)?;
+        Ok(hash)
+    }
+
+    /// Runs encoded blocks one after another, and makes the last one the head.
+    /// Returns how many there are.
+    pub fn import(&mut self, bytes: &[u8]) -> Result<u64, String> {
+        let mut blocks = Reader::new(bytes);
+        let mut count = 0;
+        let mut last = None;
+        while !blocks.is_empty() {
+            let block = blocks
+                .raw()
+                .map_err(|error| format!("after block {count}: {error:?}"))?;
+            let hash = self
+                .add_block(block)
+                .map_err(|error| format!("the block after {count} others: {error}"))?;
+            last = Some(hash);
+            count += 1;
+        }
+        if let Some(hash) = last {
+            self.set_head(hash);
+        }
+        Ok(count)
+    }
+
     /// Keeps the block that has just been run.
-    fn keep_block(&mut self, payload: &Payload, receipts: &[Vec<u8>]) -> Result<(), String> {
+    fn keep_block(&mut self, block: &[u8], traces: &Traces) -> Result<(), String> {
         let header = self.runner.header.clone();
-        let fork = match self.config.rules_at(header.timestamp) {
-            Some(rules) => rules.fork,
-            None => return Err(String::from("no fork is known for this time")),
-        };
+        let hash = header.hash;
+        let fork = fork_of(&self.config, &header)?;
         let (place, hashes) = self.store.add(
             &header.encode(fork),
             fork,
-            &payload.block,
-            &payload.access_list,
-            receipts,
+            block,
+            &traces.access_list,
+            &traces.receipts,
         )?;
         self.add_places(&header.hash, &hashes);
         self.add_known(header, fork, Some(place), true);
-        if self.waiting.contains_key(&payload.hash) {
-            self.ready.push(payload.hash);
+        if self.waiting.contains_key(&hash) {
+            self.ready.push(hash);
         }
         self.clean()
     }

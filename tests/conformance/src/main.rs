@@ -7,6 +7,11 @@
 // the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
 // for Bogota are run with the rules of the test network hegota-devnet-1, or with
 // those of the one before it.
+//
+//     conformance rpc FOLDER
+//
+// Sends the recorded requests of https://github.com/ethereum/execution-apis. The
+// folder is its `tests`.
 
 mod blockchain;
 mod difficulty;
@@ -17,6 +22,7 @@ mod precompiles;
 mod reasons;
 mod reorg;
 mod report;
+mod requests;
 mod state;
 mod transaction;
 
@@ -61,7 +67,8 @@ fn main() {
         eprintln!(
             "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
              KIND: state, blockchain, engine, reorg, transaction, difficulty, opcodes\n\
-             or precompiles"
+             or precompiles\n\
+             or: conformance rpc FOLDER"
         );
         std::process::exit(2);
     }
@@ -71,11 +78,18 @@ fn main() {
         bogota = Rules::BOGOTA;
         paths = &paths[1..];
     }
+    let mut report = Report::new();
+    if arguments[1] == "rpc" {
+        requests::run(Path::new(&paths[0]), &mut report);
+        if !report.finish() {
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut files = Vec::new();
     for path in paths {
         find(Path::new(path), &mut files);
     }
-    let mut report = Report::new();
     for file in &files {
         report.enter(file);
         let contents = match load(file) {

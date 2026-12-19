@@ -14,7 +14,7 @@ use crate::header::Header;
 /// How many ommers a block can have.
 const MAX_OMMERS: usize = 2;
 /// How much older than the block an ommer can be.
-const MAX_AGE: u64 = 6;
+pub const MAX_AGE: u64 = 6;
 const GWEI: u64 = 1_000_000_000;
 
 /// A valid header of a block that isn't in the chain.
@@ -44,6 +44,15 @@ impl Past {
         };
         past.add(header, &[]);
         past
+    }
+
+    /// From the sum of all difficulties, and the last blocks, from the newest on,
+    /// with the hashes of their ommers.
+    pub fn of(work: U256, recent: Vec<(Header, Vec<Hash>)>) -> Past {
+        Past {
+            work: Some(work),
+            recent,
+        }
     }
 
     /// Adds the next block.

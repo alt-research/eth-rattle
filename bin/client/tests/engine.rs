@@ -660,7 +660,7 @@ fn answers_users() {
 
     // Receipts are there after a restart too.
     client.stop();
-    let again = Client::start_in(client.folder.clone());
+    let again = Client::start_in(client.folder.clone(), GENESIS);
     let restored = again.user("eth_getBlockReceipts", "[\"0x2\"]");
     assert_eq!(at(&restored, &["result"]).items(), all);
 }
