@@ -1,0 +1,725 @@
+// The frames of EIP-8141 as on hegota-devnet-1, with the EIPs that go with them.
+
+use std::collections::BTreeMap;
+
+use chain::{Receipt, transaction_hash};
+use chain::{Rules, Transaction, TransactionError, Usage, check_alone, execute_transaction};
+use evm::{Address, Block, FrameError, FrameReceipt, State};
+use hashes::keccak256;
+use rlp::{put_bytes, put_list, put_u64, put_u256};
+use u256::U256;
+
+const DEFAULT: u64 = 0;
+const VERIFY: u64 = 1;
+const SENDER: u64 = 2;
+const PROOF: u64 = 3;
+/// The flags to agree to everything, and to go on as a batch.
+const APPROVE: u64 = 3;
+const BATCH: u64 = 4;
+
+const FAILURE: u8 = 0;
+const SUCCESS: u8 = 1;
+const SKIPPED: u8 = 2;
+
+/// For one new slot, and for an account's first delegation.
+const SLOT_STATE: u64 = 64 * 1530;
+const DELEGATION_STATE: u64 = 23 * 1530;
+
+/// The contract that approves all its transactions.
+const WALLET: Address = [0x11; 20];
+/// Those that a test calls.
+const ONE: Address = [0x21; 20];
+const TWO: Address = [0x22; 20];
+const THREE: Address = [0x23; 20];
+/// A verifier that accepts everything.
+const TRUSTING: Address = [0x31; 20];
+
+fn hex(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i + 2 <= text.len() {
+        out.push(u8::from_str_radix(&text[i..i + 2], 16).unwrap());
+        i += 2;
+    }
+    out
+}
+
+fn protocol_address(end: u8) -> Address {
+    let mut out = [0; 20];
+    out[18] = 0x81;
+    out[19] = end;
+    out
+}
+
+/// The account of the private key 1.
+fn signer() -> Address {
+    let mut out = [0; 20];
+    out.copy_from_slice(&hex("7e5f4552091a69125d5dfcb7b8c2659029395bdf"));
+    out
+}
+
+fn word(address: &Address) -> Vec<u8> {
+    let mut out = vec![0; 12];
+    out.extend_from_slice(address);
+    out
+}
+
+/// A signature by the private key 1 with the nonce 1, which is for tests only.
+/// The nonce's point is the key's, the curve's generator.
+fn sign(hash: &[u8]) -> (u8, Vec<u8>) {
+    let order = U256::from_be_slice(&hex(
+        "fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141",
+    ));
+    let r = U256::from_be_slice(&hex(
+        "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798",
+    ));
+    let mut s = U256::from_be_slice(hash).add_mod(&r, &order);
+    let other = order.wrapping_sub(&s);
+    let mut is_odd = 0;
+    if other < s {
+        s = other;
+        is_odd = 1;
+    }
+    let mut out = r.to_be_bytes().to_vec();
+    out.extend_from_slice(&s.to_be_bytes());
+    (is_odd, out)
+}
+
+#[derive(Clone)]
+struct Frame {
+    mode: u64,
+    flags: u64,
+    to: Vec<u8>,
+    gas: u64,
+    state_gas: u64,
+    value: u64,
+    data: Vec<u8>,
+}
+
+fn frame(mode: u64, flags: u64, to: &[u8], data: &[u8]) -> Frame {
+    Frame {
+        mode,
+        flags,
+        to: to.to_vec(),
+        gas: if mode == PROOF { 30_000 } else { 300_000 },
+        state_gas: if mode == PROOF { 0 } else { 1_000_000 },
+        value: 0,
+        data: data.to_vec(),
+    }
+}
+
+fn call(to: &Address, data: &[u8]) -> Frame {
+    frame(SENDER, 0, to, data)
+}
+
+/// The sender agrees to everything.
+fn approve() -> Frame {
+    frame(VERIFY, APPROVE, &[], &[])
+}
+
+fn claim(key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut out = vec![key.len() as u8, message.len() as u8];
+    out.extend_from_slice(key);
+    out.extend_from_slice(message);
+    out
+}
+
+/// A proof that nobody checks.
+fn trusted(key: &[u8], message: &[u8]) -> Frame {
+    frame(PROOF, 0, &TRUSTING, &claim(key, message))
+}
+
+fn encode(sender: &Address, nonce: u64, frames: &[Frame]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for frame in frames {
+        let mut limits = Vec::new();
+        put_u64(&mut limits, frame.gas);
+        put_u64(&mut limits, frame.state_gas);
+        let mut fields = Vec::new();
+        put_u64(&mut fields, frame.mode);
+        put_u64(&mut fields, frame.flags);
+        put_bytes(&mut fields, &frame.to);
+        put_list(&mut fields, &limits);
+        put_u64(&mut fields, frame.value);
+        put_bytes(&mut fields, &frame.data);
+        put_list(&mut all, &fields);
+    }
+    let mut fees = Vec::new();
+    put_u256(&mut fees, &U256::from_u64(1_000_000_000_000_000));
+    put_u256(&mut fees, &U256::from_u64(1));
+    let mut fields = Vec::new();
+    put_u64(&mut fields, 1);
+    put_list(&mut fields, &[]);
+    put_u64(&mut fields, nonce);
+    put_bytes(&mut fields, sender);
+    put_list(&mut fields, &all);
+    put_list(&mut fields, &fees);
+    put_list(&mut fields, &[]);
+    let mut out = vec![6];
+    put_list(&mut out, &fields);
+    out
+}
+
+/// The same, where the first frame is the signature of the private key 1.
+fn encode_signed(nonce: u64, frames: &[Frame]) -> Vec<u8> {
+    let mut data = claim(&word(&signer()), &[0; 32]);
+    data.extend_from_slice(&[0; 65]);
+    let mut all = vec![frame(PROOF, 0, &protocol_address(0xa1), &data)];
+    all.extend_from_slice(frames);
+    let unsigned = encode(&signer(), nonce, &all);
+    let transaction = Transaction::decode(&unsigned, Rules::BOGOTA1.fork).unwrap();
+    let (is_odd, signature) = sign(&transaction.frames.unwrap().signature_hash[..32]);
+    all[0].data[66] = is_odd;
+    all[0].data[67..].copy_from_slice(&signature);
+    encode(&signer(), nonce, &all)
+}
+
+/// All accounts have enough to pay with.
+fn accounts(contracts: &[(Address, Vec<u8>)]) -> State {
+    let mut state = State::new();
+    let mut add = |address: Address, code: Vec<u8>| {
+        let balance = U256::from_u64(1_000_000_000_000_000_000);
+        state.insert_account(address, 0, balance, code, BTreeMap::new());
+    };
+    add(signer(), Vec::new());
+    add(WALLET, hex("60035f5faa"));
+    add(TRUSTING, hex("00"));
+    for (address, code) in contracts {
+        add(*address, code.clone());
+    }
+    state.commit().unwrap();
+    state
+}
+
+fn run_with(rules: &Rules, state: &mut State, raw: &[u8]) -> Result<Receipt, TransactionError> {
+    let block = Block {
+        chain_id: 1,
+        number: 1,
+        timestamp: 1000,
+        coinbase: [0xcc; 20],
+        gas_limit: 60_000_000,
+        base_fee: U256::from_u64(7),
+        prev_randao: [0; 32],
+        blob_base_fee: U256::from_u64(1),
+        slot_number: 1,
+        hashes: Vec::new(),
+    };
+    let transaction = Transaction::decode(raw, rules.fork)?;
+    execute_transaction(state, &block, rules, &transaction, &mut Usage::default())
+}
+
+/// What each frame has done.
+fn run(state: &mut State, raw: &[u8]) -> Vec<FrameReceipt> {
+    let receipt = run_with(&Rules::BOGOTA1, state, raw).unwrap();
+    receipt.frames.unwrap().1
+}
+
+fn is_invalid(state: &mut State, raw: &[u8]) -> bool {
+    run_with(&Rules::BOGOTA1, state, raw).is_err()
+}
+
+fn slot(state: &mut State, address: &Address, key: u64) -> u64 {
+    let value = state.slot(address, &U256::from_u64(key));
+    value.to_u64().unwrap()
+}
+
+fn code(state: &mut State, address: &Address) -> Vec<u8> {
+    let place = state.code_of(address);
+    state.code(place).bytes.clone()
+}
+
+/// The hashes are those that EIP-8141 has. The gas is worked out from its
+/// formulas by a program that shares nothing with this one.
+#[test]
+fn hashes_and_prices() {
+    let text = include_str!("frame-transactions.txt");
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split(' ').collect();
+        let raw = hex(fields[0]);
+        let rules = Rules::BOGOTA1;
+        let transaction = Transaction::decode(&raw, rules.fork).unwrap();
+        let (intrinsic, floor) = check_alone(&rules, &transaction).unwrap();
+        assert_eq!(intrinsic.to_string(), fields[2]);
+        assert_eq!(floor.to_string(), fields[3]);
+        let hash = transaction.frames.unwrap().signature_hash.to_vec();
+        assert_eq!(hash, hex(fields[1]));
+        assert_eq!(hash[..32], transaction_hash(&raw, rules.fork));
+    }
+    assert_eq!(text.lines().count(), 12);
+}
+
+/// Code that puts some bytes into the memory, from its start on.
+fn puts(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        let mut part = [0u8; 32];
+        let size = 32.min(bytes.len() - at);
+        part[..size].copy_from_slice(&bytes[at..at + size]);
+        out.push(0x7f);
+        out.extend_from_slice(&part);
+        out.extend_from_slice(&[0x60, at as u8, 0x52]);
+        at += 32;
+    }
+    out
+}
+
+/// EIP-8141's example with a signature of each kind. Its sender is a contract,
+/// which agrees if it finds both claims, whose messages stand for the hash.
+#[test]
+fn takes_both_kinds_of_signatures() {
+    let text = include_str!("frame-transactions.txt");
+    let last = text.lines().last().unwrap();
+    let raw = hex(last.split(' ').next().unwrap());
+    let transaction = Transaction::decode(&raw, Rules::BOGOTA1.fork).unwrap();
+    let frames = transaction.frames.unwrap().frames;
+    assert_eq!(frames[0].to, Some(protocol_address(0xa1)));
+    assert_eq!(frames[1].to, Some(protocol_address(0xa3)));
+    let mut claims = frames[0].data[..66].to_vec();
+    claims.extend_from_slice(&frames[1].data[..82]);
+    let mut wallet = puts(&claims);
+    wallet.extend(hex("60425f6181a1b4")); // HASCLAIM(0x81a1, 0, 66)
+    wallet.extend(hex("605260426181a3b4")); // HASCLAIM(0x81a3, 66, 82)
+    wallet.extend(hex("166003025f5faa")); // APPROVE(0, 0, 3 * (both))
+    let mut state = accounts(&[(WALLET, wallet)]);
+    state.set_nonce(&WALLET, 7);
+    state.finish_transaction(Rules::BOGOTA1.fork);
+    state.commit().unwrap();
+
+    // Any other byte makes one of the signatures wrong.
+    for at in [140, 400, 5000, 7000] {
+        let mut other = raw.clone();
+        other[at] ^= 1;
+        let result = run_with(&Rules::BOGOTA1, &mut state, &other);
+        let expected = TransactionError::Frame(FrameError::Proof);
+        assert_eq!(result.err(), Some(expected));
+    }
+    let done = run(&mut state, &raw);
+    assert_eq!(done.len(), 4);
+    for receipt in &done {
+        assert_eq!(receipt.status, SUCCESS);
+    }
+    // A proof uses all the gas of its frame.
+    assert_eq!(done[0].gas, frames[0].gas);
+    assert_eq!(done[1].gas, frames[1].gas);
+}
+
+#[test]
+fn an_account_without_code_signs() {
+    let mut state = accounts(&[]);
+    let mut send = call(&ONE, &[]);
+    send.value = 5;
+    let raw = encode_signed(0, &[approve(), send]);
+    let mut other = raw.clone();
+    let end = other.len();
+    other[end - 1] = 0xc1;
+    assert!(is_invalid(&mut state, &other));
+    let done = run(&mut state, &raw);
+    assert_eq!(done[1].gas, 100);
+    assert_eq!(done[2].status, SUCCESS);
+    assert_eq!(state.nonce(&signer()), 1);
+    assert_eq!(state.balance(&ONE).to_u64(), Some(5));
+    // Not again, and not without a signature.
+    assert!(is_invalid(&mut state, &raw));
+    assert!(is_invalid(&mut state, &encode(&signer(), 1, &[approve()])));
+}
+
+#[test]
+fn refuses_wrong_claims() {
+    let mut state = accounts(&[]);
+    let mut try_with = |data: Vec<u8>| {
+        let proof = frame(PROOF, 0, &TRUSTING, &data);
+        is_invalid(&mut state, &encode(&WALLET, 0, &[proof, approve()]))
+    };
+    for (key, message) in [(31, 32), (65, 32), (32, 31), (32, 65)] {
+        assert!(try_with(claim(&vec![1; key], &vec![1; message])));
+    }
+    assert!(try_with(Vec::new()));
+    assert!(try_with(vec![32]));
+    assert!(try_with(claim(&[0; 32], &[1; 32])));
+    let mut short = claim(&[1; 40], &[1; 40]);
+    short.pop();
+    assert!(try_with(short));
+    assert!(!try_with(claim(&[1; 64], &[1; 64])));
+}
+
+/// Asks for the claim in the data, after its verifier, and keeps the answer plus
+/// one.
+fn asks() -> Vec<u8> {
+    hex("602036038060205f375f5f35b46001015f5500")
+}
+
+#[test]
+fn finds_claims() {
+    let mut state = accounts(&[(ONE, asks())]);
+    let key = [7; 33];
+    let literal = [9; 41];
+    let zeros = [0; 41];
+    let proofs = [
+        trusted(&key, &literal),
+        trusted(&key, &[0; 32]),
+        trusted(&key, &[0; 40]),
+        trusted(&key, &zeros),
+    ];
+    let mut nonce = 0;
+    let mut ask = |verifier: Vec<u8>, claim: Vec<u8>| {
+        let mut data = verifier;
+        data.extend_from_slice(&claim);
+        let mut frames = proofs.to_vec();
+        frames.push(approve());
+        frames.push(call(&ONE, &data));
+        let raw = encode(&WALLET, nonce, &frames);
+        nonce += 1;
+        let done = run(&mut state, &raw);
+        assert_eq!(done[5].status, SUCCESS);
+        slot(&mut state, &ONE, 0) - 1
+    };
+    let right = word(&TRUSTING);
+    assert_eq!(ask(right.clone(), claim(&key, &literal)), 1);
+    assert_eq!(ask(right.clone(), claim(&key, &[0; 32])), 1);
+    assert_eq!(ask(right.clone(), claim(&key, &[0; 40])), 1);
+    assert_eq!(ask(right.clone(), claim(&key, &zeros)), 1);
+    assert_eq!(ask(right.clone(), claim(&key, &[0; 33])), 0);
+    assert_eq!(ask(right.clone(), claim(&key, &[9; 40])), 0);
+    assert_eq!(ask(right.clone(), claim(&[7; 32], &literal)), 0);
+    // The same bytes, split at another place.
+    let mut other = claim(&key, &literal);
+    other[0] += 1;
+    other[1] -= 1;
+    assert_eq!(ask(right.clone(), other), 0);
+    // A byte too many, which no length in the claim speaks of.
+    let mut longer = claim(&key, &literal);
+    longer.push(0);
+    assert_eq!(ask(right.clone(), longer), 0);
+    // All of the word has to be the verifier's address.
+    let mut wide = right.clone();
+    wide[0] = 1;
+    assert_eq!(ask(wide, claim(&key, &literal)), 0);
+    assert_eq!(ask(word(&TWO), claim(&key, &literal)), 0);
+}
+
+/// The gas of a frame that calls some code at a new address.
+fn gas_of(text: &str) -> u64 {
+    let mut state = accounts(&[(ONE, hex(text))]);
+    let frames = [approve(), call(&ONE, &[])];
+    let done = run(&mut state, &encode(&WALLET, 0, &frames));
+    assert_eq!(done[1].status, SUCCESS);
+    done[1].gas - 3000
+}
+
+#[test]
+fn prices_claims() {
+    // Three pushes, then 3 gas, 3 for each word and 3 for each new word of the
+    // memory.
+    assert_eq!(gas_of("60425f6001b400"), 8 + 3 + 3 * 3 + 3 * 3);
+    assert_eq!(gas_of("60825f6001b400"), 8 + 3 + 3 * 5 + 3 * 5);
+    // No claim has these sizes, so nothing is read, wherever it is.
+    assert_eq!(gas_of("60415f6001b400"), 8 + 3);
+    assert_eq!(gas_of("60835f6001b400"), 8 + 3);
+    let far = "ff".repeat(32);
+    assert_eq!(gas_of(&format!("60417f{far}6001b45900")), 9 + 3 + 2);
+}
+
+/// The signature hash isn't a parameter any more.
+#[test]
+fn gives_no_signature_hash() {
+    let mut state = accounts(&[(ONE, hex("6008b000")), (TWO, hex("6009b000"))]);
+    let frames = [approve(), call(&ONE, &[]), call(&TWO, &[])];
+    let done = run(&mut state, &encode(&WALLET, 0, &frames));
+    assert_eq!(done[1].status, FAILURE);
+    assert_eq!(done[2].status, SUCCESS);
+}
+
+/// SELFDESTRUCT reverts before anything else, so that all gas comes back.
+#[test]
+fn keeps_contracts_in_frames() {
+    // Calls the contract, and keeps the result plus one and the size of what it
+    // has returned.
+    let mut caller = hex("5f5f5f5f5f73");
+    caller.extend_from_slice(&ONE);
+    caller.extend(hex("61fffff16001015f553d60015500"));
+    let mut state = accounts(&[(ONE, hex("ff")), (TWO, caller)]);
+    let frames = [approve(), call(&ONE, &[]), call(&TWO, &[])];
+    let done = run(&mut state, &encode(&WALLET, 0, &frames));
+    assert_eq!(done[1].status, FAILURE);
+    assert_eq!(done[1].gas, 3000);
+    assert_eq!(done[2].status, SUCCESS);
+    assert_eq!(slot(&mut state, &TWO, 0), 1);
+    assert_eq!(slot(&mut state, &TWO, 1), 0);
+}
+
+/// A signature for the precompiled contract, by the private key 1.
+fn recoverable() -> Vec<u8> {
+    let hash = keccak256(b"a message");
+    let (is_odd, signature) = sign(&hash);
+    let mut out = hash.to_vec();
+    out.extend_from_slice(&[0; 31]);
+    out.push(27 + is_odd);
+    out.extend_from_slice(&signature);
+    out
+}
+
+/// Keeps what ecRecover says about the data, and what it costs.
+fn recovers() -> Vec<u8> {
+    // CALLDATACOPY(0, 0, 128), then GAS around STATICCALL(50000, 1, 0, 128, 128, 32).
+    let mut out = hex("60805f5f375a602060806080");
+    out.extend(hex("5f600161c350fa505a90036001556080515f5500"));
+    out
+}
+
+#[test]
+fn vouches_for_signatures() {
+    // Stores 1 for the key that is in the data.
+    let vouch = hex("60015f35a500");
+    let old_way = hex("60015f355d00");
+    let signature = recoverable();
+    let key = keccak256(&signature).to_vec();
+    let mut other = key.clone();
+    other[31] ^= 1;
+    let find = |code: &[u8], key: &[u8], after: &[Frame]| {
+        let mut state = accounts(&[
+            (signer(), code.to_vec()),
+            (ONE, recovers()),
+            (TWO, code.to_vec()),
+            (THREE, hex("5f5ffd")),
+        ]);
+        let mut frames = vec![approve(), call(&TWO, key), call(&signer(), key)];
+        if !after.is_empty() {
+            frames[2].flags = BATCH;
+        }
+        frames.extend_from_slice(after);
+        frames.push(call(&ONE, &signature));
+        let done = run(&mut state, &encode(&WALLET, 0, &frames));
+        assert_eq!(done.last().unwrap().status, SUCCESS);
+        let found = state.slot(&ONE, &U256::from_u64(0)).to_be_bytes();
+        (found[12..] == signer(), slot(&mut state, &ONE, 1))
+    };
+    // It lasts for all frames, but costs no more than without it.
+    let (found, gas) = find(&vouch, &key, &[]);
+    assert!(found);
+    let (found, gas_without) = find(&vouch, &other, &[]);
+    assert!(!found);
+    assert_eq!(gas, gas_without);
+    // It goes with a batch that fails.
+    assert!(!find(&vouch, &key, &[call(&THREE, &[])]).0);
+    assert!(find(&vouch, &key, &[call(&TWO, &key)]).0);
+    // Transient storage has nothing to do with it.
+    assert!(!find(&old_way, &key, &[]).0);
+
+    // An account without code needs none.
+    let mut state = accounts(&[(ONE, recovers())]);
+    let frames = [approve(), call(&ONE, &signature)];
+    run(&mut state, &encode(&WALLET, 0, &frames));
+    assert_eq!(state.slot(&ONE, &U256::from_u64(0)).to_address(), signer());
+    // 2800, with an access and seven small instructions.
+    let cheap = slot(&mut state, &ONE, 1);
+    let mut state = accounts(&[(ONE, recovers())]);
+    let raw = encode(&WALLET, 0, &frames);
+    run_with(&Rules::BOGOTA, &mut state, &raw).unwrap();
+    assert_eq!(slot(&mut state, &ONE, 1), cheap + 200);
+}
+
+/// Code that delegates from within, and the same for a contract's creation.
+fn delegates_to(target: &Address) -> Vec<u8> {
+    let mut out = vec![0x73];
+    out.extend_from_slice(target);
+    out.push(0xa7);
+    out
+}
+
+fn keyless_delegation(target: &Address) -> Vec<u8> {
+    let mut out = hex("ef0101");
+    out.extend_from_slice(target);
+    out
+}
+
+/// Creates a contract from up to 32 bytes of code, and keeps its address.
+fn creates(code: &[u8]) -> Vec<u8> {
+    let mut out = puts(code);
+    out.extend_from_slice(&[0x60, code.len() as u8]);
+    out.extend(hex("5f5ff05f5500"));
+    out
+}
+
+#[test]
+fn creates_delegated_accounts() {
+    // It can be a library that delegates.
+    let library = delegates_to(&THREE);
+    let mut through = hex("5f5f5f5f73");
+    through.extend_from_slice(&TWO);
+    through.extend(hex("5af4"));
+    let mut with_code = through.clone();
+    with_code.extend(hex("60015ff3"));
+    let creator = |start: &[u8], rules: &Rules| {
+        let mut state = accounts(&[(ONE, creates(start)), (TWO, library.clone())]);
+        let frames = [approve(), call(&ONE, &[])];
+        let raw = encode(&WALLET, 0, &frames);
+        let receipt = run_with(rules, &mut state, &raw).unwrap();
+        let done = receipt.frames.unwrap().1;
+        assert_eq!(done[1].status, SUCCESS);
+        let found = state.slot(&ONE, &U256::from_u64(0));
+        if found.is_zero() {
+            return None;
+        }
+        let state_gas = done[1].state_gas;
+        Some((code(&mut state, &found.to_address()), state_gas))
+    };
+    // A new account with 23 bytes of code, and the slot.
+    let expected = Some((
+        keyless_delegation(&THREE),
+        120 * 1530 + DELEGATION_STATE + SLOT_STATE,
+    ));
+    assert_eq!(creator(&library, &Rules::BOGOTA1), expected);
+    assert_eq!(creator(&through, &Rules::BOGOTA1), expected);
+    // Not if there is other code to store.
+    assert_eq!(creator(&with_code, &Rules::BOGOTA1), None);
+    assert_eq!(creator(&library, &Rules::BOGOTA), None);
+}
+
+fn key_slot(index: u64) -> U256 {
+    let first = U256::from_be_slice(&hex(
+        "4cf110af0614b7abfdf5bfd60516d2af6541bc1d8bea938b4179b8d8c495c500",
+    ));
+    first.wrapping_add(&U256::from_u64(index))
+}
+
+/// What an account has in its slots for a key.
+fn record(state: &mut State, address: &Address) -> Vec<u8> {
+    let mut out = Vec::new();
+    for i in 0..3 {
+        out.extend_from_slice(&state.slot(address, &key_slot(i)).to_be_bytes());
+    }
+    out
+}
+
+fn expected_record(key: &[u8]) -> Vec<u8> {
+    let mut out = TRUSTING.to_vec();
+    out.push(key.len() as u8);
+    out.extend_from_slice(key);
+    out.resize(96, 0);
+    out
+}
+
+/// The sender takes another key.
+fn set_key(key: &[u8]) -> Frame {
+    let mut data = hex("327ef592");
+    data.extend_from_slice(&TRUSTING);
+    data.extend_from_slice(key);
+    frame(SENDER, 0, &[], &data)
+}
+
+fn set_delegate(target: &Address) -> Frame {
+    let mut data = hex("ca5eb5e1");
+    data.extend_from_slice(target);
+    frame(SENDER, 0, &[], &data)
+}
+
+#[test]
+fn changes_keys() {
+    let me = signer();
+    let default = protocol_address(0x41);
+    let mut state = accounts(&[(ONE, hex("00"))]);
+
+    // A key has to have signed too, by one of the two hashes.
+    let unsigned = trusted(&[5; 43], &[1; 32]);
+    let raw = encode_signed(0, &[unsigned, approve(), set_key(&[5; 43])]);
+    let done = run(&mut state, &raw);
+    assert_eq!((done[3].status, done[3].gas), (FAILURE, 100));
+    assert_eq!(code(&mut state, &me), Vec::<u8>::new());
+
+    // The access, the delegation, and two slots as SSTORE has them.
+    let signed = trusted(&[5; 43], &[0; 40]);
+    let raw = encode_signed(1, &[signed, approve(), set_key(&[5; 43])]);
+    let done = run(&mut state, &raw);
+    assert_eq!(done[3].status, SUCCESS);
+    assert_eq!(done[3].gas, 100 + 9000 + 2 * (2100 + 10000));
+    assert_eq!(done[3].state_gas, DELEGATION_STATE + 2 * SLOT_STATE);
+    assert_eq!(code(&mut state, &me), keyless_delegation(&default));
+    assert_eq!(record(&mut state, &me), expected_record(&[5; 43]));
+
+    // The old key is off.
+    assert!(is_invalid(&mut state, &encode_signed(2, &[approve()])));
+    let by = |nonce: u64, proofs: &[Frame], frames: &[Frame]| {
+        let mut all = proofs.to_vec();
+        all.push(approve());
+        all.extend_from_slice(frames);
+        encode(&signer(), nonce, &all)
+    };
+    // Reading the new one costs two slots, and later less.
+    let old = trusted(&[5; 43], &[0; 32]);
+    let long = trusted(&[6; 64], &[0; 32]);
+    let frames = [call(&ONE, &[]), set_key(&[6; 64])];
+    assert!(is_invalid(
+        &mut state,
+        &by(2, std::slice::from_ref(&long), &[])
+    ));
+    let done = run(&mut state, &by(2, &[old.clone(), long.clone()], &frames));
+    assert_eq!(done[2].gas, 100 + 2 * 2100);
+    assert_eq!(done[3].status, SUCCESS);
+    assert_eq!(done[4].status, SUCCESS);
+    // Two slots that are there change, and one is new.
+    assert_eq!(
+        done[4].gas,
+        100 + 2 * 100 + 2 * (100 + 10000) + 2100 + 10000
+    );
+    assert_eq!(done[4].state_gas, SLOT_STATE);
+    assert_eq!(record(&mut state, &me), expected_record(&[6; 64]));
+    assert!(is_invalid(
+        &mut state,
+        &by(3, std::slice::from_ref(&old), &[])
+    ));
+
+    // A shorter key leaves the third slot as it is. If the batch fails, all
+    // is as before, and within the batch the new key counts.
+    let third = trusted(&[8; 32], &[0; 40]);
+    let proofs = [long.clone(), third.clone()];
+    let mut change = set_key(&[8; 32]);
+    change.flags = BATCH;
+    let mut back = set_key(&[6; 64]);
+    back.flags = BATCH;
+    let frames = [
+        change.clone(),
+        back,
+        set_delegate(&default),
+        call(&ONE, &[]),
+    ];
+    let done = run(&mut state, &by(3, &proofs, &frames));
+    assert_eq!(done[2].gas, 100 + 3 * 2100);
+    let last: Vec<u8> = done[3..].iter().map(|receipt| receipt.status).collect();
+    assert_eq!(last, [SUCCESS, SUCCESS, FAILURE, SUCCESS]);
+    assert_eq!(record(&mut state, &me), expected_record(&[6; 64]));
+
+    let done = run(&mut state, &by(4, &proofs, &[set_key(&[8; 32])]));
+    assert_eq!(done[3].status, SUCCESS);
+    let mut expected = expected_record(&[8; 32]);
+    expected[64..].copy_from_slice(&expected_record(&[6; 64])[64..]);
+    assert_eq!(record(&mut state, &me), expected);
+
+    // It can go on to a wallet.
+    let proofs = [third];
+    let done = run(&mut state, &by(5, &proofs, &[set_delegate(&[0; 20])]));
+    assert_eq!(done[2].status, FAILURE);
+    let frames = [set_delegate(&WALLET)];
+    let done = run(&mut state, &by(6, &proofs, &frames));
+    assert_eq!(
+        (done[2].status, done[2].gas),
+        (SUCCESS, 100 + 2 * 100 + 9000)
+    );
+    assert_eq!(done[2].state_gas, 0);
+    assert_eq!(code(&mut state, &me), keyless_delegation(&WALLET));
+}
+
+/// A batch whose second frame fails skips the rest.
+#[test]
+fn skips_the_rest_of_a_batch() {
+    let mut state = accounts(&[(ONE, hex("60015f5500")), (TWO, hex("5f5ffd"))]);
+    let mut first = call(&ONE, &[]);
+    first.flags = BATCH;
+    let mut second = frame(DEFAULT, 0, &TWO, &[]);
+    second.flags = BATCH;
+    let frames = [approve(), first, second, call(&ONE, &[]), call(&ONE, &[])];
+    let done = run(&mut state, &encode(&WALLET, 0, &frames));
+    let statuses: Vec<u8> = done.iter().map(|receipt| receipt.status).collect();
+    assert_eq!(statuses, [SUCCESS, SUCCESS, FAILURE, SKIPPED, SUCCESS]);
+    assert_eq!(slot(&mut state, &ONE, 0), 1);
+}
