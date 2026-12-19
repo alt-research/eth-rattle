@@ -11,7 +11,7 @@ pub type Element = [u64; 4];
 /// What the modulus lacks to 2^256.
 const EXCESS: u64 = 0x1_0000_03d1;
 
-pub const MODULUS: Element = [EXCESS.wrapping_neg(), u64::MAX, u64::MAX, u64::MAX];
+pub const MODULUS: Element = [u64::MAX - EXCESS + 1, u64::MAX, u64::MAX, u64::MAX];
 /// Minus the inverse of the modulus, modulo 2^64.
 const MINUS_INVERSE: u64 = 0xd838091dd2253531;
 
