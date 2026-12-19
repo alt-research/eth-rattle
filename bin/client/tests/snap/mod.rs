@@ -31,9 +31,7 @@ fn genesis(name: &str) -> String {
     let start = text.find(CALLED).unwrap();
     let code = start + text[start..].find("\"code\": \"").unwrap() + 9;
     let end = code + text[code..].find('"').unwrap();
-    let folder = folder(&format!("{name}-genesis"));
-    std::fs::create_dir_all(&folder).unwrap();
-    let path = folder.join("genesis.json");
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-genesis.json"));
     let text = format!("{}{CALLED_CODE}{}", &text[..code], &text[end..]);
     std::fs::write(&path, text).unwrap();
     String::from(path.to_str().unwrap())

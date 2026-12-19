@@ -256,6 +256,27 @@ get blocks and transactions from each other. To test the program with proofs:
 CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
 ```
 
+### A recent state from other nodes
+
+`bin/client/tests/snap` asks a client for parts of its states as geth's own tests do, and
+lets new clients start with `--sync snap`: from another one of this client, from one that
+answers wrongly in eight ways, from one that forgets the state in the middle, and from the
+same folder after being killed 14 times. The ranges with their proofs have tests in
+`crates/trie/src/range.rs`, with 20,000 random changes to right answers. None of them made
+a wrong statement count as right.
+
+On 19 December 2026 (UTC), a client built with cargo, not with proofs, got the state of
+hegota-devnet-0 after block 38,105, with 13,035 accounts and about 74,300 slots: once only
+from four nodes of Geth, in 4 seconds, and once only from three of ethrex, in 6 seconds. It
+then got the 38,105 blocks before that without running them, and the next 65 were valid. It
+was also killed in the middle and started again, with the same end. Nethermind's nodes took
+only its first connection, so nothing is known about them alone.
+
+What is missing: no other client has got a state from this one, and no larger state than this
+was tried. The nodes of Geth end the connection some seconds after the client has come to the
+newest block, for a reason that this client has no name for. They do the same without
+`--sync snap`, and did so before that was added.
+
 `crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
 any one of its bytes, of the key's or of the message's, it has to be refused.
 

@@ -42,8 +42,8 @@ impl Place {
 pub struct Record {
     pub header: Vec<u8>,
     pub place: Place,
-    /// Of its transactions, one hash after another. Nothing if there are no
-    /// receipts.
+    /// Of its transactions, one hash after another. Nothing if the client that
+    /// wrote this didn't keep them.
     pub hashes: Option<Vec<u8>>,
 }
 
@@ -94,8 +94,13 @@ fn record(reader: &mut Reader) -> Result<Record, RlpError> {
     };
     let mut hashes = None;
     if !fields.is_empty() {
-        place.receipts_size = Some(fields.u64()? as usize);
-        hashes = Some(fields.bytes()?.to_vec());
+        // The size of the receipts, if there are any, and the hashes after it.
+        let mut next = fields.raw()?;
+        if !fields.is_empty() {
+            place.receipts_size = Some(Reader::new(next).u64()? as usize);
+            next = fields.raw()?;
+        }
+        hashes = Some(Reader::new(next).bytes()?.to_vec());
     }
     fields.finish()?;
     Ok(Record {
@@ -195,8 +200,8 @@ impl Store {
         put_u64(&mut fields, access_list.len() as u64);
         if receipts.is_some() {
             put_u64(&mut fields, encoded.len() as u64);
-            put_bytes(&mut fields, &hashes);
         }
+        put_bytes(&mut fields, &hashes);
         let mut line = Vec::new();
         put_list(&mut line, &fields);
         let mut bytes = block.to_vec();
@@ -250,5 +255,63 @@ impl Store {
         self.blocks.seek(SeekFrom::Start(start))?;
         self.blocks.read_exact(&mut stored.block)?;
         self.blocks.read_exact(&mut stored.access_list)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocks with and without receipts, and one as an older version has written it, are
+    /// the same after the files are opened again.
+    #[test]
+    fn blocks_with_and_without_receipts() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let transactions = [vec![0x02, 0xc1, 0x01], vec![0x02, 0xc1, 0x02]];
+        let header = [0xc1, 0x05];
+        let block = chain::encode_block(&header, &transactions, None);
+        let receipts = [vec![1, 2, 3], vec![4]];
+        let (mut store, records) = Store::open(folder).unwrap();
+        assert!(records.is_empty());
+        let mut places = Vec::new();
+        for receipts in [Some(&receipts[..]), None, Some(&receipts[..])] {
+            let added = store.add(&header, Fork::Osaka, &block, &[7; 5], receipts);
+            places.push(added.unwrap());
+        }
+        // The old form has neither the receipts nor the hashes.
+        let mut fields = header.to_vec();
+        for size in [store.end, block.len() as u64, 0] {
+            put_u64(&mut fields, size);
+        }
+        let mut line = Vec::new();
+        put_list(&mut line, &fields);
+        store.append(&block, &line).unwrap();
+        drop(store);
+
+        let (mut store, records) = Store::open(folder).unwrap();
+        assert_eq!(records.len(), 4);
+        for (record, (place, hashes)) in records.iter().zip(&places) {
+            assert_eq!(hashes.len(), 64);
+            assert_eq!(record.hashes.as_ref(), Some(hashes));
+            assert_eq!(record.place.has_receipts(), place.has_receipts());
+            let stored = store.read(&record.place).unwrap();
+            assert_eq!(
+                (stored.block, stored.access_list),
+                (block.clone(), vec![7; 5])
+            );
+            let found = store.receipts(&record.place).unwrap();
+            assert_eq!(found.is_some(), place.has_receipts());
+        }
+        assert!(!records[1].place.has_receipts() && !records[3].place.has_receipts());
+        assert_eq!(records[3].hashes, None);
+        assert_eq!(store.read(&records[3].place).unwrap().block, block);
+
+        store.clear().unwrap();
+        store.sync().unwrap();
+        drop(store);
+        assert!(Store::open(folder).unwrap().1.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }
