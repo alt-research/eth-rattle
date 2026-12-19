@@ -50,8 +50,8 @@ const MOST_MERGED: usize = 1 << 24;
 /// How much higher the numbers of a copy's tables are, since there can be new tables of
 /// the old files meanwhile.
 const COPY_GAP: u64 = 1 << 20;
-/// No piece takes less than this in the file.
-const LEAST_ROOM: u64 = (PREFIX as u64).div_ceil(STEP) * STEP;
+/// No piece takes less than this in the file, since it starts with its prefix.
+const LEAST_ROOM: u64 = 3 * STEP;
 const VERSION: u64 = 2;
 const HEAD_SIZE: usize = 56;
 /// Files from before version 2 have no place of their own for how much the table has.
@@ -1236,6 +1236,7 @@ mod tests {
         disk.commit(b"").unwrap();
         disk.settle().unwrap();
 
+        assert_eq!((PREFIX as u64).div_ceil(STEP) * STEP, LEAST_ROOM);
         let mut numbers = std::collections::BTreeSet::new();
         for number in 0..1500 {
             let place = view.find(&hash(number)).unwrap().unwrap();
