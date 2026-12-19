@@ -1,4 +1,5 @@
-// Keccak-256 with the original padding, which is not that of SHA3-256.
+// Keccak-256 with the original padding, which is not that of SHA3-256, and
+// SHAKE256, which is the same but for its padding and gives as much as one wants.
 
 const ROUND_CONSTANTS: [u64; 24] = [
     0x0000000000000001,
@@ -81,7 +82,8 @@ fn permute(s: &mut [u64; 25]) {
     }
 }
 
-pub fn keccak256(data: &[u8]) -> [u8; 32] {
+/// Takes in all of `data`, which `padding` comes after.
+fn absorb(data: &[u8], padding: u64) -> [u64; 25] {
     let mut state = [0u64; 25];
     let mut at = 0;
     while data.len() - at >= RATE {
@@ -98,14 +100,34 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
         state[i / 8] ^= (data[at + i] as u64) << (8 * (i % 8));
         i += 1;
     }
-    state[i / 8] ^= 1 << (8 * (i % 8));
+    state[i / 8] ^= padding << (8 * (i % 8));
     state[RATE / 8 - 1] ^= 1 << 63;
     permute(&mut state);
+    state
+}
 
+pub fn keccak256(data: &[u8]) -> [u8; 32] {
+    let state = absorb(data, 0x01);
     let mut out = [0u8; 32];
-    i = 0;
+    let mut i = 0;
     while i < 32 {
         out[i] = (state[i / 8] >> (8 * (i % 8))) as u8;
+        i += 1;
+    }
+    out
+}
+
+/// The first `size` bytes that SHAKE256 gives.
+pub fn shake256(data: &[u8], size: usize) -> Vec<u8> {
+    let mut state = absorb(data, 0x1f);
+    let mut out = Vec::with_capacity(size);
+    let mut i = 0;
+    while out.len() < size {
+        if i == RATE {
+            permute(&mut state);
+            i = 0;
+        }
+        out.push((state[i / 8] >> (8 * (i % 8))) as u8);
         i += 1;
     }
     out
