@@ -23,6 +23,8 @@ or stop another client, please tell the Ethereum Foundation's
   checked".
 - A block, witness or other input that makes a program panic, run out of stack, or
   take far more time or memory than its gas suggests.
+- A call to the client's Engine API that works without its secret, or a user's call that
+  stops the client or changes its chain.
 - Undefined behavior in a program that was built with proofs, or a proof that passes
   and shouldn't. If the cause is in Rattle or AnTT, please report it
   [there](https://github.com/anthropics/rattle) too.
