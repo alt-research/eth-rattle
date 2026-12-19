@@ -19,6 +19,12 @@ pub enum Error {
     ExtraData,
     /// A difficulty, a nonce or uncles, which have no use since the merge.
     ProofOfWork,
+    /// Before the merge, another difficulty than the time asks for.
+    Difficulty,
+    /// Before the merge, uncles that the block can't have.
+    Ommers,
+    /// The merge comes too early or too late for the work in the chain.
+    Merge,
     ExcessBlobGas,
     /// The transaction with this index.
     Transaction(usize, TransactionError),

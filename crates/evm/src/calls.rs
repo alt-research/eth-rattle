@@ -191,6 +191,8 @@ impl<'a> Evm<'a> {
         let outcome = self.run(started);
         if outcome.success {
             self.state.commit_delegations();
+        } else {
+            self.state.forget_touch();
         }
         outcome
     }
@@ -244,6 +246,9 @@ impl<'a> Evm<'a> {
 
     fn start_call(&mut self, call: Call) -> Started {
         let snapshot = self.state.snapshot();
+        if self.fork < Fork::Paris {
+            self.state.touch(&call.address);
+        }
         if call.transfers && !self.transfer(&call.caller, &call.address, &call.value) {
             return Started::Ended(Outcome {
                 success: false,
@@ -303,7 +308,11 @@ impl<'a> Evm<'a> {
             self.state.clear_storage(&create.address);
         }
         self.state.mark_created(&create.address);
-        self.state.set_nonce(&create.address, 1);
+        if self.fork < Fork::Spurious {
+            self.state.touch(&create.address);
+        } else {
+            self.state.set_nonce(&create.address, 1);
+        }
         if !self.transfer(&create.caller, &create.address, &create.value) {
             self.state.revert(&snapshot);
             return Started::Ended(Outcome {
@@ -370,7 +379,7 @@ impl<'a> Evm<'a> {
     /// Stores the code of a new contract.
     fn deposit(&mut self, frame: &mut Frame, returned: Vec<u8>) -> Result<(), Halt> {
         // EIP-3541 reserves this first byte.
-        if !returned.is_empty() && returned[0] == 0xef {
+        if self.fork >= Fork::London && !returned.is_empty() && returned[0] == 0xef {
             return Err(Halt);
         }
         let mut code = returned;
@@ -391,8 +400,13 @@ impl<'a> Evm<'a> {
             frame.charge(gas::KECCAK_WORD * gas::words(size))?;
             self.charge_state(&mut frame.gas, gas::STATE_BYTE * size)?;
         } else {
-            frame.charge(gas::CODE_BYTE * size)?;
-            if code.len() > max_code_size(self.fork) {
+            let paid = frame.charge(gas::CODE_BYTE * size);
+            if paid.is_err() && self.fork == Fork::Frontier {
+                // The contract is there, but without its code.
+                return Ok(());
+            }
+            paid?;
+            if self.fork >= Fork::Spurious && code.len() > max_code_size(self.fork) {
                 return Err(Halt);
             }
         }
@@ -463,6 +477,14 @@ impl<'a> Evm<'a> {
         delegated_to(self.fork, &self.state.code(code).bytes)
     }
 
+    /// What an instruction pays to use an account.
+    pub fn account_cost(&mut self, op: u8, address: &Address) -> u64 {
+        if self.fork < Fork::Berlin {
+            return gas::before_berlin(self.fork, op);
+        }
+        self.access_cost(address)
+    }
+
     pub fn access_cost(&mut self, address: &Address) -> u64 {
         if self.state.warm_address(address) {
             gas::WARM_ACCESS
@@ -499,7 +521,7 @@ impl<'a> Evm<'a> {
         }
         // What doesn't depend on the account is charged before it is read, so
         // that a call that can't pay for it needs less of the state.
-        let mut cost = self.access_cost(&to);
+        let mut cost = self.account_cost(op, &to);
         if !value.is_zero() {
             cost += if self.is_amsterdam() {
                 gas::CALL_VALUE_SINCE_AMSTERDAM
@@ -509,7 +531,11 @@ impl<'a> Evm<'a> {
         }
         frame.charge(cost)?;
         let may_add = op == CALL && !value.is_zero();
-        if may_add && !self.is_amsterdam() && !self.state.is_alive(&to) {
+        if self.fork < Fork::Spurious {
+            if op == CALL && !self.state.exists(&to) {
+                frame.charge(gas::NEW_ACCOUNT)?;
+            }
+        } else if may_add && !self.is_amsterdam() && !self.state.is_alive(&to) {
             frame.charge(gas::NEW_ACCOUNT)?;
         }
         let mut code_address = to;
@@ -531,10 +557,9 @@ impl<'a> Evm<'a> {
             }
         }
 
-        // At least a 64th of the gas stays here.
-        let available = frame.gas.left - frame.gas.left / 64;
+        let available = self.most_to_send(frame);
         let wanted = wanted.saturating_u64();
-        let mut sent = if wanted < available {
+        let mut sent = if wanted < available || self.fork < Fork::Tangerine {
             wanted
         } else {
             available
@@ -576,6 +601,17 @@ impl<'a> Evm<'a> {
                 adds_account,
             },
         }))
+    }
+
+    /// How much gas a call from here can get. Since EIP-150 at least a 64th
+    /// stays.
+    fn most_to_send(&self, frame: &Frame) -> u64 {
+        let left = frame.gas.left;
+        if self.fork < Fork::Tangerine {
+            left
+        } else {
+            left - left / 64
+        }
     }
 
     /// CREATE and CREATE2. Returns nothing if the creation fails before it
@@ -627,7 +663,7 @@ impl<'a> Evm<'a> {
         if adds_account {
             self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
         }
-        let sent = frame.gas.left - frame.gas.left / 64;
+        let sent = self.most_to_send(frame);
         frame.charge(sent)?;
         self.state.set_nonce(&caller, nonce + 1);
         if !self.state.is_free(self.fork, &address) {
@@ -651,19 +687,33 @@ impl<'a> Evm<'a> {
         if frame.is_static {
             return Err(Halt);
         }
-        let mut cost = gas::SELF_DESTRUCT;
-        if !self.state.warm_address(&heir) {
+        let mut cost = if self.fork < Fork::Tangerine {
+            0
+        } else {
+            gas::SELF_DESTRUCT
+        };
+        if self.fork >= Fork::Berlin && !self.state.warm_address(&heir) {
             cost += gas::cold_account(self.fork);
         }
         frame.charge(cost)?;
+        if self.fork < Fork::London && !self.state.is_destroyed(&own) {
+            self.state.add_refund(gas::SELF_DESTRUCT_REFUND);
+        }
         let balance = self.state.balance(&own);
-        if !self.state.is_alive(&heir) && !balance.is_zero() {
+        if self.fork < Fork::Spurious {
+            if self.fork == Fork::Tangerine && !self.state.exists(&heir) {
+                frame.charge(gas::NEW_ACCOUNT)?;
+            }
+        } else if !self.state.is_alive(&heir) && !balance.is_zero() {
             if self.is_amsterdam() {
                 frame.charge(gas::ACCOUNT_WRITE)?;
                 self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
             } else {
                 frame.charge(gas::NEW_ACCOUNT)?;
             }
+        }
+        if self.fork < Fork::Paris {
+            self.state.touch(&heir);
         }
         self.transfer(&own, &heir, &balance);
         // Since EIP-6780 only a contract that is as young as the transaction

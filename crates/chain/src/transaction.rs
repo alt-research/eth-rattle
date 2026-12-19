@@ -69,12 +69,18 @@ pub struct Transaction {
     pub frames: Option<FrameTransaction>,
 }
 
-/// The address of the key whose signature this is.
+/// The address of the key whose signature this is. The larger one of the two that
+/// a signature could have for `s` isn't valid.
 fn signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
-    let s = s.to_be_bytes();
-    if !is_low_s(&s) {
+    if !is_low_s(&s.to_be_bytes()) {
         return None;
     }
+    any_signer(hash, is_odd, r, s)
+}
+
+/// The same with any `s`, as in Frontier.
+fn any_signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
+    let s = s.to_be_bytes();
     let key = recover(hash, &r.to_be_bytes(), &s, is_odd)?;
     let mut address = [0u8; 20];
     address.copy_from_slice(&keccak256(&key)[12..]);
@@ -115,6 +121,19 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     keccak256(&message)
 }
 
+/// Whether a fork has a type of transactions.
+pub fn has_type(fork: Fork, kind: u8) -> bool {
+    match kind {
+        0 => true,
+        1 => fork >= Fork::Berlin,
+        2 => fork >= Fork::London,
+        3 => fork >= Fork::Cancun,
+        4 => fork >= Fork::Prague,
+        6 => fork >= Fork::Bogota,
+        _ => false,
+    }
+}
+
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
     pub fn decode(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
@@ -122,15 +141,15 @@ impl Transaction {
             return Err(TransactionError::Type);
         }
         match bytes[0] {
-            0xc0..=0xff => decode_legacy(bytes),
-            1..=4 => decode_typed(bytes[0], &bytes[1..]),
+            0xc0..=0xff => decode_legacy(bytes, fork),
+            kind if !has_type(fork, kind) => Err(TransactionError::Type),
             6 => decode_frames(&bytes[1..], fork),
-            _ => Err(TransactionError::Type),
+            kind => decode_typed(kind, &bytes[1..]),
         }
     }
 }
 
-fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();
     let nonce = reader.u64()?;
@@ -148,7 +167,7 @@ fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
     let v = v.to_u64().ok_or(TransactionError::ChainId)?;
     let (chain_id, is_odd) = if v == 27 || v == 28 {
         (None, v == 28)
-    } else if v >= 35 {
+    } else if v >= 35 && fork >= Fork::Spurious {
         // EIP-155 puts the chain in the signature.
         let chain_id = (v - 35) / 2;
         put_u64(&mut signed, chain_id);
@@ -160,7 +179,13 @@ fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
     };
     let mut message = Vec::new();
     put_list(&mut message, &signed);
-    let sender = signer(&keccak256(&message), is_odd, &r, &s).ok_or(TransactionError::Signature)?;
+    let hash = keccak256(&message);
+    let sender = if fork < Fork::Homestead {
+        any_signer(&hash, is_odd, &r, &s)
+    } else {
+        signer(&hash, is_odd, &r, &s)
+    };
+    let sender = sender.ok_or(TransactionError::Signature)?;
     Ok(Transaction {
         kind: 0,
         chain_id,

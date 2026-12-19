@@ -31,6 +31,7 @@ impl<'a> Evm<'a> {
     /// frames that wait for this one.
     pub fn run_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
         let is_pure = self.is_pure();
+        let is_old = self.fork < Fork::London;
         loop {
             let code = &self.state.code(frame.code).bytes;
             if frame.pc >= code.len() {
@@ -38,7 +39,7 @@ impl<'a> Evm<'a> {
             }
             let op = code[frame.pc];
             frame.pc += 1;
-            if is_pure && !is_pure_instruction(op) {
+            if (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op)) {
                 return Action::Halt;
             }
             match self.step(frame, op, depth) {
@@ -138,7 +139,7 @@ impl<'a> Evm<'a> {
             0x07 => a.signed_rem(&b),
             0x0a => {
                 let bytes = (b.bits() as u64).div_ceil(8);
-                frame.charge(gas::EXP_BYTE * bytes)?;
+                frame.charge(gas::exp_byte(self.fork) * bytes)?;
                 a.wrapping_pow(&b)
             }
             0x0b => b.sign_extend(&a),
@@ -163,7 +164,7 @@ impl<'a> Evm<'a> {
         match op {
             0x31 | 0x3b | 0x3f => {
                 let address = frame.pop()?.to_address();
-                let mut cost = self.access_cost(&address);
+                let mut cost = self.account_cost(op, &address);
                 if op == 0x3b {
                     cost += self.code_cost();
                 }
@@ -222,7 +223,7 @@ impl<'a> Evm<'a> {
         let mut other = None;
         if op == 0x3c {
             let address = frame.pop()?.to_address();
-            cost = self.access_cost(&address) + self.code_cost();
+            cost = self.account_cost(op, &address) + self.code_cost();
             other = Some(address);
         }
         let to = frame.pop()?;
@@ -390,12 +391,14 @@ impl<'a> Evm<'a> {
         let address = frame.address;
         let key = frame.pop()?;
         if op == 0x54 {
-            let is_warm = self.state.warm_slot(&address, &key);
-            frame.charge(if is_warm {
+            let cost = if self.fork < Fork::Berlin {
+                gas::before_berlin(self.fork, op)
+            } else if self.state.warm_slot(&address, &key) {
                 gas::WARM_ACCESS
             } else {
                 gas::COLD_SLOT
-            })?;
+            };
+            frame.charge(cost)?;
             return frame.push(self.state.slot(&address, &key));
         }
         if op == 0x55 {
@@ -430,7 +433,7 @@ impl<'a> Evm<'a> {
         Ok(())
     }
 
-    /// SSTORE, with the prices and refunds of EIP-2200, 2929 and 3529.
+    /// SSTORE, except since Amsterdam.
     fn store(&mut self, frame: &mut Frame, key: U256, value: U256) -> Result<(), Halt> {
         if frame.is_static {
             return Err(Halt);
@@ -438,12 +441,26 @@ impl<'a> Evm<'a> {
         if self.fork >= Fork::Amsterdam {
             return self.store_since_amsterdam(&frame.address, &mut frame.gas, key, value);
         }
-        if frame.gas.left <= gas::CALL_STIPEND {
+        let address = frame.address;
+        let costs = gas::store_costs(self.fork);
+        if self.fork < Fork::Constantinople || self.fork == Fork::Petersburg {
+            let current = self.state.slot(&address, &key);
+            if current.is_zero() && !value.is_zero() {
+                frame.charge(gas::SLOT_SET)?;
+            } else {
+                frame.charge(costs.reset)?;
+            }
+            if !current.is_zero() && value.is_zero() {
+                self.state.add_refund(costs.clear_refund);
+            }
+            self.state.set_slot(&address, key, value);
+            return Ok(());
+        }
+        if self.fork >= Fork::Istanbul && frame.gas.left <= gas::CALL_STIPEND {
             return Err(Halt);
         }
-        let address = frame.address;
         let mut cost = 0;
-        if !self.state.warm_slot(&address, &key) {
+        if self.fork >= Fork::Berlin && !self.state.warm_slot(&address, &key) {
             cost = gas::COLD_SLOT;
         }
         let original = self.state.original_slot(&address, &key);
@@ -451,24 +468,24 @@ impl<'a> Evm<'a> {
         let undo = if original.is_zero() {
             gas::SLOT_SET
         } else {
-            gas::SLOT_RESET
+            costs.reset
         };
         if original == current && current != value {
             cost += undo;
         } else {
-            cost += gas::WARM_ACCESS;
+            cost += costs.again;
         }
         frame.charge(cost)?;
         if current != value {
             if !original.is_zero() {
                 if current.is_zero() {
-                    self.state.add_refund(-gas::SLOT_CLEAR_REFUND);
+                    self.state.add_refund(-costs.clear_refund);
                 } else if value.is_zero() {
-                    self.state.add_refund(gas::SLOT_CLEAR_REFUND);
+                    self.state.add_refund(costs.clear_refund);
                 }
             }
             if original == value {
-                self.state.add_refund((undo - gas::WARM_ACCESS) as i64);
+                self.state.add_refund((undo - costs.again) as i64);
             }
         }
         self.state.set_slot(&address, key, value);
@@ -674,6 +691,24 @@ impl<'a> Evm<'a> {
 fn is_pure_instruction(op: u8) -> bool {
     matches!(op, 0x00..=0x0b | 0x10..=0x1e | 0x20 | 0x34..=0x39 | 0x3d | 0x3e | 0x50..=0x53
         | 0x56..=0x5b | 0x5e..=0x9f | 0xe6..=0xe8 | 0xf3 | 0xfa | 0xfd)
+}
+
+/// The fork that an instruction came with, as far as London. Later ones are
+/// checked where they run.
+fn added_in(op: u8) -> Fork {
+    match op {
+        // DELEGATECALL
+        0xf4 => Fork::Homestead,
+        // RETURNDATASIZE, RETURNDATACOPY, STATICCALL and REVERT
+        0x3d | 0x3e | 0xfa | 0xfd => Fork::Byzantium,
+        // SHL, SHR, SAR, EXTCODEHASH and CREATE2
+        0x1b..=0x1d | 0x3f | 0xf5 => Fork::Constantinople,
+        // CHAINID and SELFBALANCE
+        0x46 | 0x47 => Fork::Istanbul,
+        // BASEFEE
+        0x48 => Fork::London,
+        _ => Fork::Frontier,
+    }
 }
 
 /// A number of bits to shift by, where any from 256 on are the same.

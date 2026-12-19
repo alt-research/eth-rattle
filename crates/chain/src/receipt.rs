@@ -10,6 +10,9 @@ pub struct Receipt {
     /// The transaction's type.
     pub kind: u8,
     pub success: bool,
+    /// The state after the transaction, which receipts had before Byzantium
+    /// instead of whether it succeeded.
+    pub state_root: Option<Hash>,
     /// The gas used by the block up to the end of the transaction.
     pub cumulative_gas: u64,
     pub logs: Vec<Log>,
@@ -96,7 +99,10 @@ impl Receipt {
         if kind == 6 {
             return Receipt::decode_frames(fields);
         }
-        let success = fields.u64()? == 1;
+        // Until Byzantium, the root of the state came first.
+        let first = fields.bytes()?;
+        let state_root = <Hash>::try_from(first).ok();
+        let success = state_root.is_some() || first == [1];
         let cumulative_gas = fields.u64()?;
         fields.bytes()?;
         let logs = read_logs(&mut fields)?;
@@ -104,6 +110,7 @@ impl Receipt {
         Ok(Receipt {
             kind,
             success,
+            state_root,
             cumulative_gas,
             logs,
             frames: None,
@@ -135,6 +142,7 @@ impl Receipt {
         Ok(Receipt {
             kind: 6,
             success: true,
+            state_root: None,
             cumulative_gas,
             logs,
             frames: Some((payer, frames)),
@@ -148,7 +156,10 @@ impl Receipt {
         let mut bloom = vec![0u8; 256];
         logs_bloom(&mut bloom, &self.logs);
         let mut fields = Vec::new();
-        put_u64(&mut fields, self.success as u64);
+        match &self.state_root {
+            Some(root) => put_bytes(&mut fields, root),
+            None => put_u64(&mut fields, self.success as u64),
+        }
         put_u64(&mut fields, self.cumulative_gas);
         put_bytes(&mut fields, &bloom);
         put_logs(&mut fields, &self.logs);

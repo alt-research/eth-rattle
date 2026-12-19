@@ -7,6 +7,19 @@ use crate::{Address, Hash, Unknown};
 /// The rules in force, from the oldest to the newest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Fork {
+    Frontier,
+    Homestead,
+    /// EIP-150, also called Tangerine Whistle.
+    Tangerine,
+    /// EIP-155, 160, 161 and 170, also called Spurious Dragon.
+    Spurious,
+    Byzantium,
+    Constantinople,
+    Petersburg,
+    Istanbul,
+    Berlin,
+    London,
+    /// The merge.
     Paris,
     Shanghai,
     Cancun,
@@ -28,6 +41,7 @@ pub struct Block {
     pub coinbase: Address,
     pub gas_limit: u64,
     pub base_fee: U256,
+    /// Before the merge, the difficulty.
     pub prev_randao: Hash,
     pub blob_base_fee: U256,
     /// The number of the consensus layer's slot, since Amsterdam.

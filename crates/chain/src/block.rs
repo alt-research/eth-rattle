@@ -8,9 +8,11 @@ use u256::U256;
 use hashes::keccak256;
 
 use crate::config::{Config, Rules};
+use crate::dao::take_from_dao;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Trial, Usage, execute_transaction, try_transaction};
 use crate::header::Header;
+use crate::ommers::{Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::logs_bloom;
 use crate::requests::{add_deposits, requests_hash};
 use crate::transaction::Transaction;
@@ -92,16 +94,20 @@ pub struct Head {
     /// the newest on.
     pub hashes: Vec<(u64, Hash)>,
     pub state: State,
+    /// What blocks before the merge have to know about the chain.
+    pub past: Past,
 }
 
 impl Head {
     /// Starts a chain from a header and the state that it stands for.
     pub fn new(header: Header, state: State) -> Head {
         let hashes = vec![(header.number, header.hash)];
+        let past = Past::starting_with(&header);
         Head {
             header,
             hashes,
             state,
+            past,
         }
     }
 
@@ -115,12 +121,15 @@ impl Head {
     ) -> Option<Head> {
         let header = headers.pop()?;
         let mut hashes = vec![(header.number, header.hash)];
+        let mut past = Past::default();
+        past.add_older(&header);
         let mut parent = header.parent_hash;
         while let Some(older) = headers.pop() {
             if older.hash != parent {
                 return None;
             }
             hashes.push((older.number, older.hash));
+            past.add_older(&older);
             parent = older.parent_hash;
         }
         let mut nodes = Nodes::new();
@@ -132,6 +141,7 @@ impl Head {
             header,
             hashes,
             state,
+            past,
         })
     }
 }
@@ -141,7 +151,8 @@ struct Parts<'a> {
     header: &'a [u8],
     /// Each as the trie of transactions has it.
     transactions: Vec<&'a [u8]>,
-    has_ommers: bool,
+    /// The whole list, encoded.
+    ommers: &'a [u8],
     withdrawals: Option<Vec<&'a [u8]>>,
 }
 
@@ -164,7 +175,7 @@ fn split(block: &[u8]) -> Result<Parts<'_>, Error> {
         }
         transactions.push(wrapped);
     }
-    let has_ommers = !reader.list()?.is_empty();
+    let ommers = reader.raw()?;
     let mut withdrawals = None;
     if !reader.is_empty() {
         let mut items = reader.list()?;
@@ -178,7 +189,7 @@ fn split(block: &[u8]) -> Result<Parts<'_>, Error> {
     Ok(Parts {
         header,
         transactions,
-        has_ommers,
+        ommers,
         withdrawals,
     })
 }
@@ -295,11 +306,11 @@ impl Head {
     /// The same without a copy of the parent, which this takes the place of. If
     /// the block isn't valid, nothing changes. Returns its encoded receipts.
     pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
-        let result = run_block(config, &self.header, &self.hashes, &mut self.state, bytes);
+        let result = run_block(config, self, bytes);
         // If the state isn't known well enough, the block is neither valid nor
         // not.
         let problem = self.state.problem();
-        let (header, receipts) = match (problem, result) {
+        let (header, ommers, receipts) = match (problem, result) {
             (None, Ok(done)) => done,
             (problem, result) => {
                 self.state.go_to(self.header.state_root);
@@ -312,6 +323,7 @@ impl Head {
         };
         self.hashes.insert(0, (header.number, header.hash));
         self.hashes.truncate(KNOWN_HASHES);
+        self.past.add(&header, &ommers);
         self.header = header;
         Ok(receipts)
     }
@@ -320,8 +332,9 @@ impl Head {
     /// after this block and with this block's number and time. The state stays
     /// where it is.
     pub fn attempt(&mut self, config: &Config, transaction: &Transaction) -> Result<Trial, Error> {
+        let header = &self.header;
         let rules = config
-            .rules_at(self.header.timestamp)
+            .rules_of(header.number, header.timestamp, &header.difficulty)
             .ok_or(Error::UnknownFork)?;
         // A block doesn't know its own hash.
         let older = if self.hashes.is_empty() {
@@ -350,29 +363,42 @@ fn block_values(config: &Config, header: &Header, rules: &Rules, hashes: &[(u64,
         coinbase: header.coinbase,
         gas_limit: header.gas_limit,
         base_fee: header.base_fee,
-        prev_randao: header.prev_randao,
+        prev_randao: if rules.fork < Fork::Paris {
+            header.difficulty.to_be_bytes()
+        } else {
+            header.prev_randao
+        },
         blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
         slot_number: header.slot_number,
         hashes: hashes.to_vec(),
     }
 }
 
+/// Runs the block after `head`, whose state then is the one after the block.
+/// Returns its header, its uncles and its encoded receipts.
 fn run_block(
     config: &Config,
-    parent: &Header,
-    hashes: &[(u64, Hash)],
-    state: &mut State,
+    head: &mut Head,
     bytes: &[u8],
-) -> Result<(Header, Vec<Vec<u8>>), Error> {
+) -> Result<(Header, Vec<Ommer>, Vec<Vec<u8>>), Error> {
+    let Head {
+        header: parent,
+        hashes,
+        state,
+        past,
+    } = head;
     let parts = split(bytes)?;
     let (header, rules) = Header::decode(parts.header, config)?;
     if rules.fork >= Fork::Osaka && bytes.len() > MAX_BLOCK_SIZE {
         return Err(Error::BlockTooLarge);
     }
-    header.validate(parent, &rules)?;
-    if parts.has_ommers {
-        return Err(Error::ProofOfWork);
+    header.validate(parent, config, &rules)?;
+    past.check_merge(config, parent, &rules)?;
+    if keccak256(parts.ommers) != header.ommers_hash {
+        return Err(Error::Ommers);
     }
+    // Since the merge, the hash is always that of an empty list.
+    let ommers = check_ommers(config, &header, past, parts.ommers)?;
     if parts.withdrawals.is_some() != (rules.fork >= Fork::Shanghai) {
         return Err(Error::WithdrawalsRoot);
     }
@@ -382,6 +408,9 @@ fn run_block(
         let fail = |error: TransactionError| Error::Transaction(index, error);
         let transaction = Transaction::decode(raw, rules.fork).map_err(fail)?;
         run.add(state, &transaction).map_err(fail)?;
+    }
+    if rules.fork < Fork::Paris {
+        pay_miners(state, rules.fork, &header, &ommers);
     }
     let withdrawals = parts.withdrawals.unwrap_or_default();
     let found = run.finish(config, state, &withdrawals)?;
@@ -420,7 +449,7 @@ fn run_block(
         return Err(Error::LogsBloom);
     }
     match state.commit() {
-        Ok(root) if root == header.state_root => Ok((header, found.receipts)),
+        Ok(root) if root == header.state_root => Ok((header, ommers, found.receipts)),
         Ok(_) => Err(Error::StateRoot),
         Err(problem) => Err(Error::Unknown(problem)),
     }
@@ -461,6 +490,10 @@ impl Run {
         if rules.fork >= Fork::Amsterdam {
             state.start_accesses();
         }
+        if config.dao_block == Some(header.number) {
+            take_from_dao(state);
+            state.finish_transaction(rules.fork);
+        }
         // These two may be missing or fail.
         if rules.fork >= Fork::Cancun {
             let root = header.parent_beacon_root;
@@ -487,8 +520,12 @@ impl Run {
         state: &mut State,
         transaction: &Transaction,
     ) -> Result<(), TransactionError> {
-        let receipt =
+        let mut receipt =
             execute_transaction(state, &self.block, &self.rules, transaction, &mut self.used)?;
+        if self.rules.fork < Fork::Byzantium {
+            // If this fails, the state remembers the problem.
+            receipt.state_root = state.commit().ok();
+        }
         logs_bloom(&mut self.bloom, &receipt.logs);
         self.receipts.push(receipt.encode());
         self.logs.extend(receipt.logs);

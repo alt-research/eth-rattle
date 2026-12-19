@@ -177,6 +177,8 @@ fn is_for(version: u64, fork: Fork) -> bool {
         Fork::Cancun => version == 3,
         Fork::Prague | Fork::Osaka => version == 4,
         Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 5,
+        // Blocks from before the merge come from no consensus layer.
+        _ => false,
     }
 }
 
@@ -315,6 +317,7 @@ fn can_ask_for(version: u64, fork: Fork) -> bool {
         Fork::Shanghai => version == 2,
         Fork::Cancun | Fork::Prague | Fork::Osaka => version == 3,
         Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 4,
+        _ => false,
     }
 }
 
@@ -390,5 +393,6 @@ pub fn gives(version: u64, fork: Fork) -> bool {
         Fork::Prague => version == 4,
         Fork::Osaka => version == 5,
         Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 6,
+        _ => false,
     }
 }

@@ -280,6 +280,7 @@ pub fn execute_frames(
     Ok(Receipt {
         kind: transaction.kind,
         success: true,
+        state_root: None,
         cumulative_gas: used.paid_gas,
         logs,
         frames: Some((payer, receipts)),

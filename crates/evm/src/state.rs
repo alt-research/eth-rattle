@@ -40,7 +40,7 @@ impl Account {
         }
     }
 
-    /// Whether EIP-161 calls for its removal.
+    /// Whether EIP-161 calls for its removal, if something touches it.
     fn is_empty(&self) -> bool {
         self.nonce == 0 && self.balance.is_zero() && self.code == EMPTY_CODE
     }
@@ -96,6 +96,10 @@ pub const EMPTY_CODE_HASH: Hash = [
     0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
     0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
 ];
+
+/// The contract for RIPEMD-160. On mainnet, block 2675119 removed its empty
+/// account after the only call to it had failed, so that this is a rule now.
+const RIPEMD160: Address = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
 
 #[derive(Clone, Debug)]
 pub struct Log {
@@ -182,6 +186,9 @@ pub struct State {
     warm_slots: BTreeSet<(Address, U256)>,
     created: BTreeSet<Address>,
     destroyed: BTreeSet<Address>,
+    /// Whether something has touched the account of RIPEMD-160's contract, even
+    /// in a call that failed.
+    touched_ripemd: bool,
     /// What accounts will delegate to when the call ends, from EIP-7851.
     delegations: BTreeMap<Address, Address>,
     /// The signatures that accounts vouch for, from EIP-8565. Unlike transient
@@ -227,6 +234,7 @@ impl State {
             warm_slots: BTreeSet::new(),
             created: BTreeSet::new(),
             destroyed: BTreeSet::new(),
+            touched_ripemd: false,
             delegations: BTreeMap::new(),
             vouches: BTreeMap::new(),
             approval: Approval::default(),
@@ -584,6 +592,21 @@ impl State {
         self.existing(address)
     }
 
+    /// Adds the account if there is none. Since EIP-161 the transaction's end
+    /// removes it if it is empty, also if it was there before.
+    pub fn touch(&mut self, address: &Address) {
+        let balance = self.balance(address);
+        self.set_balance(address, balance);
+        if *address == RIPEMD160 {
+            self.touched_ripemd = true;
+        }
+    }
+
+    /// Once the whole transaction has failed, it has touched nothing.
+    pub fn forget_touch(&mut self) {
+        self.touched_ripemd = false;
+    }
+
     pub fn set_balance(&mut self, address: &Address, balance: U256) {
         let account = self.account_mut(address);
         let old = account.balance;
@@ -725,6 +748,10 @@ impl State {
             self.destroyed.insert(*address);
             self.journal.push(Change::Destroyed(*address));
         }
+    }
+
+    pub fn is_destroyed(&self, address: &Address) -> bool {
+        self.destroyed.contains(address)
     }
 
     // EIP-7851: the delegations that wait for the end of the call.
@@ -920,9 +947,9 @@ impl State {
         self.accounts.get_mut(address).unwrap().as_mut().unwrap()
     }
 
-    /// Ends the transaction: removes the accounts that it destroyed and those
-    /// that it left empty, and returns its logs. Since Amsterdam a destroyed
-    /// account keeps its balance.
+    /// Ends the transaction: removes the accounts that it destroyed and, since
+    /// EIP-161, those that it left empty, and returns its logs. Since Amsterdam a
+    /// destroyed account keeps its balance.
     pub fn finish_transaction(&mut self, fork: Fork) -> Vec<Log> {
         for address in std::mem::take(&mut self.destroyed) {
             if fork < Fork::Amsterdam {
@@ -934,6 +961,13 @@ impl State {
             }
         }
         self.note_changes();
+        if fork < Fork::Spurious {
+            self.clear_transaction();
+            return std::mem::take(&mut self.logs);
+        }
+        if self.touched_ripemd && self.exists(&RIPEMD160) && !self.is_alive(&RIPEMD160) {
+            self.accounts.insert(RIPEMD160, None);
+        }
         for change in &self.journal {
             let address = match change {
                 Change::Account(address) => address,
@@ -977,6 +1011,7 @@ impl State {
         self.warm_slots.clear();
         self.created.clear();
         self.destroyed.clear();
+        self.touched_ripemd = false;
         self.delegations.clear();
         self.vouches.clear();
         self.approval = Approval::default();

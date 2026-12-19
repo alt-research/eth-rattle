@@ -14,12 +14,14 @@ use crate::config::{BLOB_GAS, Rules};
 use crate::error::TransactionError;
 use crate::frames::{check_frames, execute_frames};
 use crate::receipt::Receipt;
-use crate::transaction::{Authorization, Transaction};
+use crate::transaction::{Authorization, Transaction, has_type};
 
 const BASE_GAS: u64 = 21_000;
 const CREATE_GAS: u64 = 32_000;
 /// A byte that isn't zero counts as four tokens, and a zero as one.
 pub const TOKEN_GAS: u64 = 4;
+/// What a byte of data that isn't zero costs more than that before Istanbul.
+const OLD_BYTE_GAS: u64 = 68 - 4 * TOKEN_GAS;
 const TOKEN_FLOOR_GAS: u64 = 10;
 const ACCESS_ADDRESS_GAS: u64 = 2400;
 const ACCESS_SLOT_GAS: u64 = 1900;
@@ -82,7 +84,11 @@ fn intrinsic_gas(fork: Fork, transaction: &Transaction) -> (u64, u64) {
     }
     let tokens = count_tokens(&transaction.data);
     let mut gas = BASE_GAS + tokens * TOKEN_GAS;
-    if transaction.to.is_none() {
+    if fork < Fork::Istanbul {
+        // Each such byte has three tokens more than a zero has.
+        gas += (tokens - transaction.data.len() as u64) / 3 * OLD_BYTE_GAS;
+    }
+    if transaction.to.is_none() && fork >= Fork::Homestead {
         gas += CREATE_GAS;
         if fork >= Fork::Shanghai {
             gas += init_code_cost(transaction.data.len());
@@ -143,10 +149,7 @@ fn check_fields(
     transaction: &Transaction,
     is_trial: bool,
 ) -> Result<(u64, u64), TransactionError> {
-    if (transaction.kind == 3 && rules.fork < Fork::Cancun)
-        || (transaction.kind == 4 && rules.fork < Fork::Prague)
-        || (transaction.kind == 6 && rules.fork < Fork::Bogota)
-    {
+    if !has_type(rules.fork, transaction.kind) {
         return Err(TransactionError::Type);
     }
     if transaction.kind == 6 {
@@ -197,6 +200,10 @@ fn check_fields(
     }
     if transaction.kind == 4 && transaction.authorizations.is_empty() {
         return Err(TransactionError::NoAuthorizations);
+    }
+    let blob_gas = BLOB_GAS.saturating_mul(transaction.blob_hashes.len() as u64);
+    if most_fees(transaction, blob_gas).is_none() {
+        return Err(TransactionError::Funds);
     }
     Ok((intrinsic, floor))
 }
@@ -273,16 +280,21 @@ fn has_key(fork: Fork, code: &[u8]) -> bool {
     delegated_to(fork, code).is_some() && code[2] == 0
 }
 
-/// The most that a transaction can cost its sender, unless that is more than
+/// The most that a transaction can pay for its gas, unless that is more than
 /// anyone can have.
-fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
+fn most_fees(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
     let gas = transaction
         .max_fee
         .checked_mul(&U256::from_u64(transaction.gas))?;
     let blobs = transaction
         .max_blob_fee
         .checked_mul(&U256::from_u64(blob_gas))?;
-    gas.checked_add(&blobs)?.checked_add(&transaction.value)
+    gas.checked_add(&blobs)
+}
+
+/// The same together with what it sends.
+fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
+    most_fees(transaction, blob_gas)?.checked_add(&transaction.value)
 }
 
 pub fn times(price: &U256, gas: u64) -> U256 {
@@ -571,8 +583,10 @@ fn pay_and_run(
         gas = floor;
     }
     let mut refund = earned + state.refund() as u64;
-    if refund > gas_used / 5 {
-        refund = gas_used / 5;
+    // EIP-3529 has made this less.
+    let most_refund = gas_used / if rules.fork < Fork::London { 2 } else { 5 };
+    if refund > most_refund {
+        refund = most_refund;
     }
     gas_used -= refund;
     if gas_used < floor {
@@ -581,6 +595,9 @@ fn pay_and_run(
     state.add_balance(&sender, &times(&gas_price, transaction.gas - gas_used));
     let tip = gas_price.wrapping_sub(&block.base_fee);
     let tips = times(&tip, gas_used);
+    if rules.fork < Fork::Paris {
+        state.touch(&block.coinbase);
+    }
     state.add_balance(&block.coinbase, &tips);
 
     // A block has less room since Amsterdam, where refunds don't count for it.
@@ -596,6 +613,7 @@ fn pay_and_run(
     let receipt = Receipt {
         kind: transaction.kind,
         success: outcome.success,
+        state_root: None,
         cumulative_gas: used.paid_gas,
         logs: state.finish_transaction(rules.fork),
         frames: None,

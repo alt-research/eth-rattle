@@ -19,10 +19,28 @@ fn iterations(length: u64, head: &U256, per_byte: u128) -> u128 {
     if count == 0 { 1 } else { count }
 }
 
+/// How much work a product of numbers of this many bytes is, in EIP-198.
+fn old_complexity(size: u128) -> u128 {
+    if size <= 64 {
+        size * size
+    } else if size <= 1024 {
+        size * size / 4 + 96 * size - 3072
+    } else {
+        // A size may have 64 bits.
+        (size * size / 16)
+            .saturating_add(480 * size)
+            .saturating_sub(199_680)
+    }
+}
+
 fn price(fork: Fork, base: u64, exponent: u64, modulus: u64, head: &U256) -> u64 {
     let longest = if base > modulus { base } else { modulus };
     let words = (longest as u128).div_ceil(8);
-    let cost = if fork < Fork::Osaka {
+    let cost = if fork < Fork::Berlin {
+        // EIP-198.
+        let steps = iterations(exponent, head, 8);
+        old_complexity(longest as u128).saturating_mul(steps) / 20
+    } else if fork < Fork::Osaka {
         // EIP-2565.
         let steps = iterations(exponent, head, 8);
         let cost = words.saturating_mul(words).saturating_mul(steps) / 3;

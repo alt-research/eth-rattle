@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Attributes, Built, Config, Error, Head, Header, Receipt, Transaction, Trial};
+use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{decode_block, transaction_hash};
 use engine::{Forkchoice, Payload};
 use evm::{Address, Fork, Hash, State};
@@ -205,6 +205,7 @@ impl Node {
             hashes: self.hashes(&header),
             header,
             state,
+            past: Past::default(),
         };
         Ok(())
     }
@@ -617,11 +618,17 @@ impl Node {
         }
         let returned = self.leaving(&choice.head);
         self.set_head(choice.head);
-        let fork = self.blocks.get(&choice.head).map_or(Fork::Paris, |known| known.fork);
+        let fork = self
+            .blocks
+            .get(&choice.head)
+            .map_or(Fork::Paris, |known| known.fork);
         self.safe = choice.safe;
         self.finalized = choice.finalized;
         for raw in returned {
-            if self.find_transaction(&transaction_hash(&raw, fork)).is_none() {
+            if self
+                .find_transaction(&transaction_hash(&raw, fork))
+                .is_none()
+            {
                 // One that isn't valid any more is gone.
                 let _ = self.add_transaction(raw);
             }

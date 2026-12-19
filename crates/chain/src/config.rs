@@ -10,8 +10,8 @@ pub const BLOB_GAS: u64 = 1 << 17;
 /// What EIP-7918 takes as the execution cost of a blob.
 const BLOB_BASE_COST: u64 = 1 << 13;
 
-/// The rules of a fork. Those that only change the numbers for blobs count as
-/// forks here too.
+/// The rules of a fork. Those that only change the numbers for blobs, or how the
+/// difficulty grows, count as forks here too.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Rules {
     pub fork: Fork,
@@ -21,14 +21,72 @@ pub struct Rules {
     pub blob_max: u64,
     /// How slowly the price of blobs moves.
     pub blob_fraction: u64,
+    /// By how many blocks the growth of the difficulty has been put off.
+    pub bomb_delay: u64,
 }
 
 impl Rules {
-    pub const PARIS: Rules = Rules {
-        fork: Fork::Paris,
+    pub const FRONTIER: Rules = Rules {
+        fork: Fork::Frontier,
         blob_target: 0,
         blob_max: 0,
         blob_fraction: 1,
+        bomb_delay: 0,
+    };
+    pub const HOMESTEAD: Rules = Rules {
+        fork: Fork::Homestead,
+        ..Rules::FRONTIER
+    };
+    pub const TANGERINE: Rules = Rules {
+        fork: Fork::Tangerine,
+        ..Rules::FRONTIER
+    };
+    pub const SPURIOUS: Rules = Rules {
+        fork: Fork::Spurious,
+        ..Rules::FRONTIER
+    };
+    pub const BYZANTIUM: Rules = Rules {
+        fork: Fork::Byzantium,
+        bomb_delay: 3_000_000,
+        ..Rules::FRONTIER
+    };
+    pub const CONSTANTINOPLE: Rules = Rules {
+        fork: Fork::Constantinople,
+        bomb_delay: 5_000_000,
+        ..Rules::FRONTIER
+    };
+    pub const PETERSBURG: Rules = Rules {
+        fork: Fork::Petersburg,
+        ..Rules::CONSTANTINOPLE
+    };
+    pub const ISTANBUL: Rules = Rules {
+        fork: Fork::Istanbul,
+        ..Rules::CONSTANTINOPLE
+    };
+    pub const MUIR_GLACIER: Rules = Rules {
+        bomb_delay: 9_000_000,
+        ..Rules::ISTANBUL
+    };
+    pub const BERLIN: Rules = Rules {
+        fork: Fork::Berlin,
+        ..Rules::MUIR_GLACIER
+    };
+    pub const LONDON: Rules = Rules {
+        fork: Fork::London,
+        bomb_delay: 9_700_000,
+        ..Rules::FRONTIER
+    };
+    pub const ARROW_GLACIER: Rules = Rules {
+        bomb_delay: 10_700_000,
+        ..Rules::LONDON
+    };
+    pub const GRAY_GLACIER: Rules = Rules {
+        bomb_delay: 11_400_000,
+        ..Rules::LONDON
+    };
+    pub const PARIS: Rules = Rules {
+        fork: Fork::Paris,
+        ..Rules::FRONTIER
     };
     pub const SHANGHAI: Rules = Rules {
         fork: Fork::Shanghai,
@@ -39,12 +97,14 @@ impl Rules {
         blob_target: 3,
         blob_max: 6,
         blob_fraction: 3_338_477,
+        ..Rules::PARIS
     };
     pub const PRAGUE: Rules = Rules {
         fork: Fork::Prague,
         blob_target: 6,
         blob_max: 9,
         blob_fraction: 5_007_716,
+        ..Rules::PARIS
     };
     pub const OSAKA: Rules = Rules {
         fork: Fork::Osaka,
@@ -55,12 +115,14 @@ impl Rules {
         blob_target: 10,
         blob_max: 15,
         blob_fraction: 8_346_193,
+        ..Rules::PARIS
     };
     pub const BPO2: Rules = Rules {
         fork: Fork::Osaka,
         blob_target: 14,
         blob_max: 21,
         blob_fraction: 11_684_671,
+        ..Rules::PARIS
     };
     pub const AMSTERDAM: Rules = Rules {
         fork: Fork::Amsterdam,
@@ -154,8 +216,16 @@ pub const MAINNET_DEPOSIT_CONTRACT: Address = [
 pub struct Config {
     pub chain_id: u64,
     pub deposit_contract: Address,
-    /// The rules, each with the time of the first block that they apply to,
-    /// from the oldest to the newest.
+    /// The rules from before the merge, each with the number of the first block
+    /// that they apply to, from the oldest to the newest. There are none if the
+    /// network has started with the merge.
+    pub before_merge: Vec<(u64, Rules)>,
+    /// How much work has to be in the chain for the merge.
+    pub terminal_difficulty: U256,
+    /// The block that takes the ether from the DAO, as on mainnet.
+    pub dao_block: Option<u64>,
+    /// The rules since the merge, each with the time of the first block that they
+    /// apply to, from the oldest to the newest.
     pub forks: Vec<(u64, Rules)>,
     /// When a fork starts that isn't supported, if that is known.
     pub end: Option<u64>,
@@ -166,8 +236,23 @@ impl Config {
         Config {
             chain_id: 1,
             deposit_contract: MAINNET_DEPOSIT_CONTRACT,
-            // The merge came with a block and not at a time, but nothing here
-            // is about an earlier block.
+            before_merge: vec![
+                (0, Rules::FRONTIER),
+                (1_150_000, Rules::HOMESTEAD),
+                (2_463_000, Rules::TANGERINE),
+                (2_675_000, Rules::SPURIOUS),
+                (4_370_000, Rules::BYZANTIUM),
+                // Constantinople never ran there without Petersburg.
+                (7_280_000, Rules::PETERSBURG),
+                (9_069_000, Rules::ISTANBUL),
+                (9_200_000, Rules::MUIR_GLACIER),
+                (12_244_000, Rules::BERLIN),
+                (12_965_000, Rules::LONDON),
+                (13_773_000, Rules::ARROW_GLACIER),
+                (15_050_000, Rules::GRAY_GLACIER),
+            ],
+            terminal_difficulty: U256::from_u128(58_750_000_000_000_000_000_000),
+            dao_block: Some(1_920_000),
             forks: vec![
                 (1_663_224_179, Rules::PARIS),
                 (1_681_338_455, Rules::SHANGHAI),
@@ -179,6 +264,31 @@ impl Config {
             ],
             end: None,
         }
+    }
+
+    /// The rules for a header. One with a difficulty is from before the merge, in
+    /// a network that has had one.
+    pub fn rules_of(&self, number: u64, timestamp: u64, difficulty: &U256) -> Option<Rules> {
+        if self.before_merge.is_empty() || difficulty.is_zero() {
+            return self.rules_at(timestamp);
+        }
+        let mut found = None;
+        for (start, rules) in &self.before_merge {
+            if *start <= number {
+                found = Some(*rules);
+            }
+        }
+        found
+    }
+
+    /// Whether this is the first block of London, whose parent has no base fee.
+    pub fn starts_london(&self, number: u64) -> bool {
+        for (start, rules) in &self.before_merge {
+            if rules.fork >= Fork::London {
+                return *start == number;
+            }
+        }
+        false
     }
 
     /// The rules at a time, unless it is before the merge or in a fork that

@@ -1,5 +1,4 @@
-// The Ethereum Virtual Machine, and the state that it works on, for the forks
-// since the merge.
+// The Ethereum Virtual Machine, and the state that it works on, for all forks.
 
 mod accesses;
 mod calls;
