@@ -5,25 +5,25 @@ are tests and not proofs: see [the README](../README.md#formal-verification) for
 is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
-The programs are from the sources with these SHA-256 hashes. They ran all three archives,
-all blocks of mainnet, and the first six sets of vectors from other clients. The altered
-blocks and the last two sets ran with an earlier build, from before Amsterdam was added.
-All of them are from before the rules of [hegota-devnet-1](#hegota-devnet-1) were added.
+The programs are from the sources with these SHA-256 hashes. They ran all three archives, the
+600 blocks of mainnet in a row, the altered copies of the v5.4.0 tests, the first six sets of
+vectors from other clients, and the live network beside Lighthouse. The rest ran with earlier
+builds.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# d5b345ec1093ea678a32685320e7e24c1738293334ada0f4cf239263c83f895f
+# a7601ece407e9132cff59659c8a688d1a290537d390c3ac2dda0d2d9412b476a
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# a805f36908549c4e9606c0d91ea665e5b8bd35450b7880915de020fd56d7b2a7
-# 8d84ad32748b5dab4c08fa07d07dd988fb4d09dec8091ea21665ee1164d3b8aa
-# 00275503fdff16322e3b8b8d365e59387f0175c1f1ba3385110eb39572855b74
+# c43ce502fcce7f4ed0c20a55f5f164afe8313e8360c12f8c3a45b13d154cf585
+# 40c56c5d766ad8538d3c831b5a869d3c8e2ac08cc6ac04cdd5afd9219a7bf977
+# cf8b22e564c6431c18538aa0a85d1a9eb8ab41eccb9e7015804cb57781a96654
 sha256sum bazel-bin/bin/client/client
-# 6051634b544250c8fbd4523c666013b704466cd5f3cde77d55e07c5bab2858b3
+# f9a1a6c99da950f9b4f776d859cbe284595e9902c22f1d20b066e013d86a6022
 ```
 
-The same sources were also built with stable rustc 1.98 on x86-64 Linux, in release
+An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
 mode with overflow checks. For every file of the Hegotá archive below, that program
-prints the same as the proved one.
+printed the same as the proved one.
 
 ## The official suite
 
@@ -53,8 +53,8 @@ of tests that it skipped for each fork. It exits with 0 if all that ran passed,
 and with 1 also if none did. It runs one test after another, so on several cores
 it is quicker to start it for parts of a folder.
 
-- In each archive, 5,014 state tests and 5,374 blockchain tests are skipped,
-  since they are for forks before the merge.
+- The table leaves out 5,014 state tests and 5,374 blockchain tests of each archive, for
+  [forks before the merge](#the-forks-before-the-merge). They pass too.
 - 4,680 of the develop archive's blockchain tests have a block that has to be
   refused, for the reason that the test names. In the tests for the Engine API,
   46 calls have to end in an error.
@@ -93,8 +93,9 @@ Without `--hegota-devnet-0` after the kind of tests, those for Bogota run with t
 hegota-devnet-1, and many of them fail. The other commands are the same as above, but with it. The archive takes 25 GB once it is unpacked, and
 20 GB without `blockchain_tests_engine_x`, which has the same tests once more.
 
-- Skipped are 31,478 state tests, 34,254 blockchain tests and 351 transaction tests for
-  forks before the merge, and 12 tests that need a network of clients.
+- The table leaves out 31,478 state tests, 34,254 blockchain tests and 351 transaction tests
+  for [forks before the merge](#the-forks-before-the-merge). They pass too, which makes
+  424,034 in all. Skipped are 12 tests that need a network of clients.
 - The tests of changes of the chain go to the code of `bin/client` that answers the
   consensus client, without HTTP. Since the client has receipts, the 270 questions of
   these tests about receipts, logs and the status of transactions are asked too. Where a
@@ -110,9 +111,9 @@ hegota-devnet-1, and many of them fail. The other commands are the same as above
 ## The forks before the merge
 
 The official tests for Frontier to London, and for all later forks in the same files. Both the
-program that has proofs and one that rustc built ran them, in a later version than the one
-above: that of commit 34e9128. With the Engine API's tests and those of changes of the chain
-from both archives, this comes to 928,059 tests, and all pass.
+program that has proofs and one that rustc built ran them, in the version of commit 34e9128.
+The one above ran the first three rows again. With the Engine API's tests and those of changes
+of the chain from both archives, this comes to 928,059 tests, and all pass.
 
 | Tests | From | Passed |
 |---|---|---|
@@ -189,7 +190,7 @@ starts with Amsterdam and goes on to Bogota at slot 645.
 | All blocks of slots 1 to 37,200, with 253.9 billion gas, with the client built with proofs | 37,047 of 37,047 valid |
 | The same blocks from 16 other nodes, of geth, Reth, Erigon, Nimbus and ethrex, after the client was told of block 37,046 only, again with the client built with proofs | 37,046 of 37,046 valid, with the same head |
 | Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
-| Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
+| Answers to users about 40 blocks and about 120 accounts, next to a public node's | The same in all fields that both have, except for `to` in the receipts of frame transactions. It is null here and in geth, and the sender in Nimbus. |
 
 A block is valid only if its hash, state root, receipts root, gas, requests and access list
 are all as the network has them. These blocks have 1,342,241 transactions. Of those,
@@ -209,7 +210,27 @@ python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 37200 \
 To get them from other nodes instead, give the client the names of some in `--peers`, and
 hand it only the last block, with `--first 37200 --last 37200`.
 
-What is missing: the client hasn't run beside a real consensus client.
+### Beside a consensus client
+
+On 19 December 2026, [Lighthouse](https://github.com/sigp/lighthouse) (v8.4.0-rc.2 at
+facb45b2, from the image `ethpandaops/lighthouse:hegota-devnet-0`) drove the client built with
+proofs on the live network. Both started from nothing, Lighthouse from a checkpoint.
+
+| What | Result |
+|---|---|
+| Blocks from other nodes, up to the newest one | 38,084 in 342 s, on 32 cores and with the data in memory |
+| After that | Lighthouse reports the head as verified, with no request that timed out. The first new block took 382 ms, since older ones still ran. The next 91 took 4 to 16 ms each. |
+| Other nodes that it was connected to | 16: geth, Reth, Erigon, Nimbus and ethrex |
+| Time for a question of a user during all that, asked again and again | 1 ms in the middle, 0.15 s for 99%, 0.38 s at most, of 4,771 |
+
+Earlier runs found two faults that the tests above didn't:
+
+- The thread that runs old blocks left the consensus client waiting for over 2 seconds, and
+  Lighthouse gave up after one. It now lets others go first.
+- geth's nodes for this network hang up when they get a frame transaction with blobs, which
+  EIP-8141 allows. A node that leaves for that reason isn't sent any more of them.
+
+This says nothing about a validator: nobody has made blocks with it on a live network.
 
 ## hegota-devnet-1
 
