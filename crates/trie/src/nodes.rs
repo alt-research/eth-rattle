@@ -114,6 +114,11 @@ fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
     Ok(Node::Extension(path, link))
 }
 
+/// Whether some bytes are the encoding of a node.
+pub fn is_node(raw: &[u8]) -> bool {
+    decode_node(raw).is_ok()
+}
+
 fn put_link(out: &mut Vec<u8>, link: &Link) {
     match link {
         Link::Empty => put_bytes(out, &[]),

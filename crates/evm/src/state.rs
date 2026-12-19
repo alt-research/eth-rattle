@@ -105,11 +105,27 @@ fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
     Ok((reader.hash()?, reader.hash()?))
 }
 
-fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
-    if disk.has(hash)? {
+/// The name on disk for code that could also be a node of a trie. Anyone can make such
+/// code. Under its hash it would count as that node, with all that is below it.
+fn other_name(hash: &Hash) -> Hash {
+    let mut name = *hash;
+    for byte in &mut name {
+        *byte = !*byte;
+    }
+    name
+}
+
+/// Puts some code on a disk, if it isn't there yet.
+pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
+    let name = if trie::is_node(bytes) {
+        other_name(hash)
+    } else {
+        *hash
+    };
+    if disk.has(&name)? {
         Ok(())
     } else {
-        disk.add(hash, bytes)
+        disk.add(&name, bytes)
     }
 }
 
@@ -695,7 +711,7 @@ impl State {
             };
             self.nodes.write(&mut copy, &storage_root)?;
             if code_hash != EMPTY_CODE_HASH {
-                match self.nodes.read(&code_hash) {
+                match self.read_code(&code_hash) {
                     Ok(bytes) => write_code(&mut copy, &code_hash, &bytes)?,
                     Err(error) => return Err(format!("some code is damaged: {error:?}")),
                 }
@@ -712,6 +728,17 @@ impl State {
     }
 
     // Code.
+
+    /// Code from the disk. If a node with its hash is there, that has the same bytes.
+    fn read_code(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        match self.nodes.read(hash) {
+            Err(TrieError::Missing(_)) => match self.nodes.read(&other_name(hash)) {
+                Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
+                found => found,
+            },
+            found => found,
+        }
+    }
 
     pub fn code(&self, place: usize) -> &Code {
         &self.codes[place]
@@ -785,7 +812,7 @@ impl State {
         };
         if self.codes[place].is_missing {
             let hash = self.codes[place].hash;
-            match self.nodes.read(&hash) {
+            match self.read_code(&hash) {
                 Ok(bytes) => {
                     self.codes[place] = Code::new(bytes, hash);
                     self.codes[place].is_saved = true;

@@ -8,7 +8,7 @@ mod nodes;
 use hashes::keccak256;
 use rlp::{put_bytes, put_list};
 
-pub use nodes::{EMPTY_ROOT, Nodes, TrieError};
+pub use nodes::{EMPTY_ROOT, Nodes, TrieError, is_node};
 
 /// One entry: the key's nibbles, and the value.
 #[derive(Clone)]
