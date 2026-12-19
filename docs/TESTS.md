@@ -5,24 +5,23 @@ are tests and not proofs: see [the README](../README.md#formal-verification) for
 is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
-The programs are from the sources with these SHA-256 hashes. They ran the develop archive,
-all blocks of mainnet, and the first six sets of vectors from other clients. The stable
-archive, the altered blocks and the last two sets ran with an earlier build, from before
-Amsterdam was added.
+The programs are from the sources with these SHA-256 hashes. They ran all three archives,
+all blocks of mainnet, and the first six sets of vectors from other clients. The altered
+blocks and the last two sets ran with an earlier build, from before Amsterdam was added.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# f43419b458d5542a542df0ab32f7f5e841b09b5282bb7f7e47b69e16233254c0
+# ff2cc1583744bb4994f54b5a52a69f0fc4126da1f43866a288ca8d7f9724d7c9
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 73c8080fbc7bb8c282d6376c6b0a3753d7ed54a4288cf6077270a52d06ca5195
-# a06ea1cdd14e91f2085c7782999a4165b30a15dae923b47d9f307ca3b5be4305
-# 5700248dc041e2ea43c42757e746a13ace5dff1db1c0111725368b442961e257
+# 1d288b31886744e081f47be9ab69a204a05652a9ee13a8448051d6e2f3b7bbed
+# 67101d464efede6b31a454e2bc858d57158ccfeb297c7a87ab31dd2bbff368ae
+# 97787e46da63cf1a9b7bc7543902130c9afc96c3195cad919a45b04ac0d5452f
 sha256sum bazel-bin/bin/client/client
-# d32a396043cbeff6871d4c1964dde46ca8961e98762fe6e1436d2d239381710b
+# d1d9508cd07b078bb8396dd06ad56103bf8333add9bddc1192096d993a424f4a
 ```
 
 The same sources were also built with stable rustc 1.98 on x86-64 Linux, in release
-mode with overflow checks. For every file of the develop archive below, that program
+mode with overflow checks. For every file of the Hegotá archive below, that program
 prints the same as the proved one.
 
 ## The official suite
@@ -64,6 +63,47 @@ it is quicker to start it for parts of a folder.
   `blockchain_tests_engine_x` wasn't run, since it has the same tests once more.
 - BPO1 and BPO2 have few tests. Only 11 are about the step to one of them, and 12
   more are about BPO3 and BPO4, whose numbers come from the test.
+
+## The official suite for Hegotá
+
+The archive `fixtures_hegota-devnet.tar.gz` of release
+[tests-hegota-devnet@v0.1.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0)
+of the execution specs. It is for the rules of hegota-devnet-0, and has tests for all
+forks up to Bogota.
+
+| Tests | All forks since the merge | Of these, for Amsterdam | For Bogota |
+|---|---|---|---|
+| State | 99,686 of 99,686 | 17,736 | 28,498 |
+| Blockchain | 128,516 of 128,516 | 27,276 | 38,172 |
+| Engine API | 128,648 of 128,648 | 27,319 | 38,221 |
+| Syncing, as calls of the Engine API | 27 of 27 | 9 | 9 |
+| Changes of the chain (`blockchain_tests_engine_reorg`) | 502 of 502 | 83 | 83 |
+| Transaction | 572 of 572 | 94 | 173 |
+
+The last two columns are without the tests for the step from one fork to another and
+for forks that only change blobs.
+
+```sh
+sha256sum fixtures_hegota-devnet.tar.gz  # 481361a8c4e6accde005a3bf47bd14576a31c9dc331aa5d7bc9533c41a6e1f39
+bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
+```
+
+The other commands are the same as above. The archive takes 25 GB once it is unpacked, and
+20 GB without `blockchain_tests_engine_x`, which has the same tests once more.
+
+- Skipped are 31,478 state tests, 34,254 blockchain tests and 351 transaction tests for
+  forks before the merge, and 12 tests that need a network of clients.
+- The tests of changes of the chain go to the code of `bin/client` that answers the
+  consensus client, without HTTP. They also ask for receipts, logs and the status of
+  transactions, which the client has no methods for. These 270 questions are left out.
+  Where a test allows several answers, any of them counts.
+- As a control, one expected answer was changed in copies of those tests: a head, a block,
+  an account, a status, a latest valid block or an error. All 1,380 copies failed.
+- When these tests first ran, 1,411 failed and 1,718 were skipped, almost all because of the
+  runner. It didn't know the new names of the reasons or of some forks, took a wrong hash
+  for transactions made of frames, and didn't look at the chain id of single transactions.
+  No state root was wrong. In `crates/chain`, two checks moved or got a name of their own,
+  so that a transaction with two faults is refused for the one that the specs name.
 
 ## Blocks of mainnet
 
@@ -135,11 +175,7 @@ python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 2800 \
     --beacon https://beacon.hegota-devnet-0.ethpandaops.io
 ```
 
-What is missing:
-
-- The official tests for these forks, release `tests-hegota-devnet@v0.1.0` of the
-  execution specs, haven't been run.
-- The client hasn't run beside a real consensus client.
+What is missing: the client hasn't run beside a real consensus client.
 
 ## The client
 

@@ -20,6 +20,11 @@ sha256sum fixtures_develop.tar.gz    # on a Mac: shasum -a 256
 # 3e2b02d49fe903eda4fd8caca5cbf0d139c470e97e1de9a85299b1b034f97099
 ```
 
+For Amsterdam and Bogota, take `fixtures_hegota-devnet.tar.gz` of release
+[tests-hegota-devnet@v0.1.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0)
+of the execution specs instead. It has 1.86 GB, and takes 25 GB once it is unpacked. Its
+hash and counts are in [docs/TESTS.md](../../docs/TESTS.md#the-official-suite-for-hegotá).
+
 ## Run them
 
 ```sh
@@ -28,6 +33,7 @@ C=target/release/conformance    # or bazel-bin/tests/conformance/conformance
 $C state FIXTURES/state_tests                       # 58542 passed, 0 failed
 $C blockchain FIXTURES/blockchain_tests             # 63882 passed, 0 failed
 $C engine FIXTURES/blockchain_tests_engine          # 63920 passed, 0 failed
+$C reorg FIXTURES/blockchain_tests_engine_reorg     # only in the archive for Hegotá
 $C blockchain FIXTURES/blockchain_tests/osaka/eip7939_count_leading_zeros   # one EIP
 tools/test_eips.sh $C FIXTURES                      # a count for each EIP
 ```

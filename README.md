@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <br>
   <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Paris_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Paris to BPO2"></a>
-  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-186%2C450_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 186,450 passed"></a>
+  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-357%2C951_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 357,951 passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
   <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
@@ -140,7 +140,7 @@ blocks from a consensus client.
 | ✅ | EVM, gas, precompiled contracts | All of it |
 | ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
 | ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6 |
-| 🟡 | Amsterdam and Bogota | As on hegota-devnet-0. Their [official tests haven't been run](docs/EIPS.md#amsterdam-and-bogota). |
+| ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota), and later test networks may differ |
 | 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
 | 🟡 | Making blocks | Without blobs, and up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here, and the [basic `eth_` methods](skills/run-client/SKILL.md#what-users-can-ask). No receipts, logs or `eth_call`. |
@@ -255,22 +255,25 @@ All of these were run with the programs built with proofs:
 
 | | Tests | Forks | Passed |
 |---|---|---|---|
-| ✅ | Official state tests[^EEST] | Paris to Osaka | 58,542 of 58,542 |
-| ✅ | Official blockchain tests | Paris to Osaka, few for BPO1 and BPO2 | 63,882 of 63,882 |
-| ✅ | Official tests of the Engine API, mostly the blockchain tests again | The same | 63,920 of 63,920 |
+| ✅ | Official state tests[^EEST] | Paris to Bogota | 99,686 of 99,686 |
+| ✅ | Official blockchain tests | Paris to Bogota | 128,516 of 128,516 |
+| ✅ | Official tests of the Engine API, mostly the blockchain tests again | Paris to Bogota | 128,675 of 128,675 |
+| ✅ | Official tests of how the client follows a chain that changes | Paris to Bogota | 502 of 502 |
 | ✅ | [600 blocks of mainnet](docs/mainnet-blocks.csv) in a row, from December 2026 | BPO2 | 600 of 600 |
 | ✅ | 20 older blocks of mainnet. One more [couldn't be checked](docs/TESTS.md#blocks-of-mainnet). | Paris to BPO2 | 20 of 20 |
 | ✅ | [A chain of geth's](docs/TESTS.md#vectors-from-other-clients-repositories), with 600 blocks | Shanghai to Amsterdam | 600 of 600 |
 | ✅ | [The first 2,790 blocks of hegota-devnet-0](docs/TESTS.md#blocks-of-a-test-network), through the Engine API | Amsterdam and Bogota | 2,790 of 2,790 |
 | ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,682 of 5,682 |
 
-The official tests are `fixtures_develop.tar.gz` of release v5.4.0, without those for
-forks before the merge:
+The official tests are `fixtures_hegota-devnet.tar.gz` of release tests-hegota-devnet
+v0.1.0, without those for forks before the merge. All 186,450 tests of the last release for
+mainnet, v5.4.0, pass too.
 
 ```sh
 bazel-bin/tests/conformance/conformance state fixtures/state_tests
 bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
 bazel-bin/tests/conformance/conformance engine fixtures/blockchain_tests_engine
+bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
 ```
 
 - [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few

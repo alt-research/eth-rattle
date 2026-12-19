@@ -70,31 +70,31 @@ those of the test network hegota-devnet-0, as the
 [execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have them at
 f3ca78c. Later test networks may differ.
 
-**Their official tests haven't been run yet.** What was checked is that the blocks of that
-network, and 565 blocks of Amsterdam that geth made, give the same state roots, receipts
-and access lists here. [TESTS.md](TESTS.md#blocks-of-a-test-network) says how many, and
-what that leaves out. The next network, hegota-devnet-1, changes some of these rules, and
-isn't supported yet.
+The tests are those in the EIP's folder in `fixtures_hegota-devnet.tar.gz` of
+[tests-hegota-devnet v0.1.0](TESTS.md#the-official-suite-for-hegotá), run with the program
+built with proofs. None of them fails. The blocks of that network, and 565 blocks of
+Amsterdam that geth made, are [valid here too](TESTS.md#blocks-of-a-test-network). The next
+network, hegota-devnet-1, changes some of these rules, and isn't supported yet.
 
-| Fork | EIP | What it adds | Code |
-|---|---|---|---|
-| Amsterdam | [2780](https://eips.ethereum.org/EIPS/eip-2780) | Price of a transaction by what it does | `intrinsic_gas_since_amsterdam` in [chain/execute.rs](../crates/chain/src/execute.rs) |
-| Amsterdam | [7708](https://eips.ethereum.org/EIPS/eip-7708) | Logs of transfers of ether | `transfer` in [evm/calls.rs](../crates/evm/src/calls.rs) |
-| Amsterdam | [7778](https://eips.ethereum.org/EIPS/eip-7778) | Refunds don't count for a block's gas | `execute_transaction` in [chain/execute.rs](../crates/chain/src/execute.rs) |
-| Amsterdam | [7843](https://eips.ethereum.org/EIPS/eip-7843) | SLOTNUM | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
-| Amsterdam | [7928](https://eips.ethereum.org/EIPS/eip-7928) | Block access lists | [evm/accesses.rs](../crates/evm/src/accesses.rs) |
-| Amsterdam | [7954](https://eips.ethereum.org/EIPS/eip-7954) | Larger contracts | `max_code_size` in [evm/lib.rs](../crates/evm/src/lib.rs) |
-| Amsterdam | [7976](https://eips.ethereum.org/EIPS/eip-7976), [7981](https://eips.ethereum.org/EIPS/eip-7981) | Higher floor price, also for access lists | `intrinsic_gas_since_amsterdam` in [chain/execute.rs](../crates/chain/src/execute.rs) |
-| Amsterdam | [7997](https://eips.ethereum.org/EIPS/eip-7997) | A contract that creates others | Nothing to do: it is in the first state |
-| Amsterdam | [8024](https://eips.ethereum.org/EIPS/eip-8024) | DUPN, SWAPN and EXCHANGE | `reach` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
-| Amsterdam | [8037](https://eips.ethereum.org/EIPS/eip-8037) | Gas of its own for what adds to the state | `Meter` in [evm/gas.rs](../crates/evm/src/gas.rs) |
-| Amsterdam | [8038](https://eips.ethereum.org/EIPS/eip-8038) | New prices for using the state | `store_since_amsterdam` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs), and [evm/gas.rs](../crates/evm/src/gas.rs) |
-| Amsterdam | [8246](https://eips.ethereum.org/EIPS/eip-8246) | SELFDESTRUCT burns nothing | `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs) |
-| Amsterdam | [8282](https://eips.ethereum.org/EIPS/eip-8282) | Requests of builders | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) |
-| Bogota | [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE, and accounts whose own key no longer counts | `set_self_delegate` in [evm/frames.rs](../crates/evm/src/frames.rs) |
-| Bogota | [8141](https://eips.ethereum.org/EIPS/eip-8141) | Transactions made of frames, with proofs by secp256k1 or leanSPHINCS | `check_frames` in [chain/frames.rs](../crates/chain/src/frames.rs), `run_frames` in [evm/frames.rs](../crates/evm/src/frames.rs), and [sphincs](../crates/sphincs/src/lib.rs) |
-| Bogota | [8151](https://eips.ethereum.org/EIPS/eip-8151) | ECRECOVER only for accounts that their key controls | `check_recovered` in [evm/calls.rs](../crates/evm/src/calls.rs) |
-| Bogota | [8483](https://eips.ethereum.org/EIPS/eip-8483) | Requests for keys that withstand quantum computers | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) |
+| Fork | EIP | What it adds | Code | State tests | Blockchain tests |
+|---|---|---|---|---|---|
+| Amsterdam | [2780](https://eips.ethereum.org/EIPS/eip-2780) | Price of a transaction by what it does | `intrinsic_gas_since_amsterdam` in [chain/execute.rs](../crates/chain/src/execute.rs) | 608 | 653 |
+| Amsterdam | [7708](https://eips.ethereum.org/EIPS/eip-7708) | Logs of transfers of ether | `transfer` in [evm/calls.rs](../crates/evm/src/calls.rs) | 203 | 213 |
+| Amsterdam | [7778](https://eips.ethereum.org/EIPS/eip-7778) | Refunds don't count for a block's gas | `execute_transaction` in [chain/execute.rs](../crates/chain/src/execute.rs) | 1 | 239 |
+| Amsterdam | [7843](https://eips.ethereum.org/EIPS/eip-7843) | SLOTNUM | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 50 | 57 |
+| Amsterdam | [7928](https://eips.ethereum.org/EIPS/eip-7928) | Block access lists | [evm/accesses.rs](../crates/evm/src/accesses.rs) | 182 | 2,607 |
+| Amsterdam | [7954](https://eips.ethereum.org/EIPS/eip-7954) | Larger contracts | `max_code_size` in [evm/lib.rs](../crates/evm/src/lib.rs) | 136 | 163 |
+| Amsterdam | [7976](https://eips.ethereum.org/EIPS/eip-7976), [7981](https://eips.ethereum.org/EIPS/eip-7981) | Higher floor price, also for access lists | `intrinsic_gas_since_amsterdam` in [chain/execute.rs](../crates/chain/src/execute.rs) | 1,268 | 1,283 |
+| Amsterdam | [7997](https://eips.ethereum.org/EIPS/eip-7997) | A contract that creates others | Nothing to do: it is in the first state | 114 | 121 |
+| Amsterdam | [8024](https://eips.ethereum.org/EIPS/eip-8024) | DUPN, SWAPN and EXCHANGE | `reach` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 860 | 866 |
+| Amsterdam | [8037](https://eips.ethereum.org/EIPS/eip-8037) | Gas of its own for what adds to the state | `Meter` in [evm/gas.rs](../crates/evm/src/gas.rs) | 993 | 1,695 |
+| Amsterdam | [8038](https://eips.ethereum.org/EIPS/eip-8038) | New prices for using the state | `store_since_amsterdam` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs), and [evm/gas.rs](../crates/evm/src/gas.rs) | 602 | 613 |
+| Amsterdam | [8246](https://eips.ethereum.org/EIPS/eip-8246) | SELFDESTRUCT burns nothing | `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs) | 24 | 1,327 |
+| Amsterdam | [8282](https://eips.ethereum.org/EIPS/eip-8282) | Requests of builders | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 361 |
+| Bogota | [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE, and accounts whose own key no longer counts | `set_self_delegate` in [evm/frames.rs](../crates/evm/src/frames.rs) | 871 | 1,063 |
+| Bogota | [8141](https://eips.ethereum.org/EIPS/eip-8141) | Transactions made of frames, with proofs by secp256k1 or leanSPHINCS | `check_frames` in [chain/frames.rs](../crates/chain/src/frames.rs), `run_frames` in [evm/frames.rs](../crates/evm/src/frames.rs), and [sphincs](../crates/sphincs/src/lib.rs) | 1,794 | 1,856 |
+| Bogota | [8151](https://eips.ethereum.org/EIPS/eip-8151) | ECRECOVER only for accounts that their key controls | `check_recovered` in [evm/calls.rs](../crates/evm/src/calls.rs) | 845 | 850 |
+| Bogota | [8483](https://eips.ethereum.org/EIPS/eip-8483) | Requests for keys that withstand quantum computers | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 138 |
 
 ## Not here
 
