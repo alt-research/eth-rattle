@@ -15,6 +15,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "client"
+version = "0.1.0"
+dependencies = [
+ "genesis",
+ "hashes",
+ "json",
+ "node",
+]
+
+[[package]]
 name = "conformance"
 version = "0.1.0"
 dependencies = [
@@ -86,6 +96,20 @@ dependencies = [
 [[package]]
 name = "json"
 version = "0.1.0"
+
+[[package]]
+name = "node"
+version = "0.1.0"
+dependencies = [
+ "chain",
+ "engine",
+ "evm",
+ "hashes",
+ "json",
+ "rlp",
+ "trie",
+ "u256",
+]
 
 [[package]]
 name = "rlp"

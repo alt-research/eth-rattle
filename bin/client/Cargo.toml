@@ -1,0 +1,15 @@
+[package]
+name = "client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+genesis = { path = "../../crates/genesis" }
+hashes = { path = "../../crates/hashes" }
+json = { path = "../../crates/json" }
+node = { path = "../../crates/node" }

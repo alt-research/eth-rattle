@@ -378,6 +378,45 @@ impl State {
         self.root = root;
     }
 
+    /// How many nodes the tries have, over all roots.
+    pub fn size(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The nodes of the tries of the states with these roots.
+    fn nodes_of(&self, roots: &[Hash]) -> Result<Nodes, TrieError> {
+        let mut kept = Nodes::new();
+        for root in roots {
+            for account in self.nodes.copy_to(&mut kept, root)? {
+                let mut reader = Reader::of_list(&account)?;
+                reader.u64()?;
+                reader.u256()?;
+                let storage_root = reader.hash()?;
+                self.nodes.copy_to(&mut kept, &storage_root)?;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Forgets all states but those with these roots.
+    pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
+        self.nodes = self.nodes_of(roots).map_err(Unknown::Trie)?;
+        Ok(())
+    }
+
+    /// All of the state with this root, as `at_root` takes it, and maybe more
+    /// code.
+    pub fn export(&self, root: &Hash) -> Result<(Nodes, Vec<Vec<u8>>), Unknown> {
+        let nodes = self.nodes_of(&[*root]).map_err(Unknown::Trie)?;
+        let mut codes = Vec::new();
+        for code in &self.codes {
+            if !code.is_missing {
+                codes.push(code.bytes.clone());
+            }
+        }
+        Ok((nodes, codes))
+    }
+
     // Code.
 
     pub fn code(&self, place: usize) -> &Code {

@@ -1,21 +1,23 @@
-// What `engine_newPayload` checks, the call by which the consensus layer hands
-// over a block. The server around it is missing.
+// The parameters of the Engine API, by which the consensus layer hands over
+// blocks, says which of them is the head, and asks for new ones.
 
-use chain::{Config, Header, NO_OMMERS, Transaction, encode_block, requests_hash};
-use evm::{Fork, Hash};
+use chain::{Attributes, Config, Header, NO_OMMERS, Transaction, encode_block, requests_hash};
+use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
 use rlp::{put_bytes, put_list, put_u64};
 use trie::ordered_root;
 use u256::U256;
 
-/// Why a payload isn't taken, before its block is run.
+/// Why some parameters aren't taken, before a block is run.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PayloadError {
     /// The parameters aren't those of this version of the method.
     Parameters(&'static str),
     /// This version of the method isn't for the fork at the payload's time.
     UnsupportedFork,
+    /// What is wanted in a new block is incomplete or can't be.
+    Attributes(&'static str),
     /// The header that the payload stands for has another hash.
     BlockHash,
     /// The blobs aren't those that the consensus layer expects.
@@ -29,6 +31,7 @@ impl PayloadError {
         match self {
             PayloadError::Parameters(_) => Some(-32602),
             PayloadError::UnsupportedFork => Some(-38005),
+            PayloadError::Attributes(_) => Some(-38003),
             PayloadError::BlockHash | PayloadError::VersionedHashes => None,
         }
     }
@@ -39,8 +42,11 @@ impl PayloadError {
 pub struct Payload {
     pub hash: Hash,
     pub parent_hash: Hash,
+    pub number: u64,
     /// The encoded block, for `chain::execute_block`.
     pub block: Vec<u8>,
+    /// What the block reads and changes, from Amsterdam on.
+    pub access_list: Vec<u8>,
 }
 
 /// A member, where null is the same as missing.
@@ -246,8 +252,10 @@ pub fn read_payload(
         check_requests(&requests)?;
         header.requests_hash = requests_hash(&requests);
     }
+    let mut access_list = Vec::new();
     if version >= 5 {
-        header.access_list_hash = keccak256(&bytes(payload, "blockAccessList")?);
+        access_list = bytes(payload, "blockAccessList")?;
+        header.access_list_hash = keccak256(&access_list);
         header.slot_number = small(payload, "slotNumber")?;
     }
 
@@ -273,6 +281,110 @@ pub fn read_payload(
     Ok(Payload {
         hash: header.hash,
         parent_hash: header.parent_hash,
+        number: header.number,
         block: encode_block(&encoded, &transactions, withdrawals),
+        access_list,
     })
+}
+
+/// Which blocks the consensus layer has settled on. A hash of zeros stands for
+/// no block yet.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Forkchoice {
+    pub head: Hash,
+    pub safe: Hash,
+    pub finalized: Hash,
+}
+
+pub fn read_forkchoice(value: &Json) -> Result<Forkchoice, PayloadError> {
+    Ok(Forkchoice {
+        head: hash(value, "headBlockHash")?,
+        safe: hash(value, "safeBlockHash")?,
+        finalized: hash(value, "finalizedBlockHash")?,
+    })
+}
+
+/// Whether a version of `engine_forkchoiceUpdated` can ask for blocks of a fork.
+fn can_ask_for(version: u64, fork: Fork) -> bool {
+    match fork {
+        Fork::Paris => version == 1 || version == 2,
+        Fork::Shanghai => version == 2,
+        Fork::Cancun | Fork::Prague | Fork::Osaka => version == 3,
+        Fork::Amsterdam | Fork::Bogota => version == 4,
+    }
+}
+
+/// Reads what is wanted in the block after `parent`, as a version of
+/// `engine_forkchoiceUpdated` from 1 to 4 says it.
+pub fn read_attributes(
+    config: &Config,
+    version: u64,
+    value: &Json,
+    parent: &Header,
+) -> Result<Attributes, PayloadError> {
+    let timestamp = small(value, "timestamp")?;
+    let prev_randao = hash(value, "prevRandao")?;
+    let mut coinbase: Address = [0; 20];
+    coinbase.copy_from_slice(&sized(value, "suggestedFeeRecipient", 20)?);
+    let fork = match config.rules_at(timestamp) {
+        Some(rules) => rules.fork,
+        None => return Err(PayloadError::UnsupportedFork),
+    };
+
+    // Each field that this version has must be there, and no other.
+    let has = |name: &str| member(value, name).is_some();
+    if version >= 3 && !has("withdrawals") {
+        return Err(PayloadError::Attributes("withdrawals"));
+    }
+    if has("parentBeaconBlockRoot") != (version >= 3) {
+        return Err(PayloadError::Attributes("parentBeaconBlockRoot"));
+    }
+    if has("slotNumber") != (version >= 4) {
+        return Err(PayloadError::Attributes("slotNumber"));
+    }
+    if has("targetGasLimit") != (version >= 4) {
+        return Err(PayloadError::Attributes("targetGasLimit"));
+    }
+    if !can_ask_for(version, fork) {
+        return Err(PayloadError::UnsupportedFork);
+    }
+    if has("withdrawals") != (fork >= Fork::Shanghai) {
+        return Err(PayloadError::Attributes("withdrawals"));
+    }
+    if timestamp <= parent.timestamp {
+        return Err(PayloadError::Attributes("timestamp"));
+    }
+
+    let mut wanted = Attributes {
+        timestamp,
+        prev_randao,
+        coinbase,
+        withdrawals: Vec::new(),
+        parent_beacon_root: [0; 32],
+        slot_number: 0,
+        gas_limit: parent.gas_limit,
+    };
+    if has("withdrawals") {
+        wanted.withdrawals = withdrawals(member(value, "withdrawals"))?;
+    }
+    if version >= 3 {
+        wanted.parent_beacon_root = hash(value, "parentBeaconBlockRoot")?;
+    }
+    if version >= 4 {
+        wanted.slot_number = small(value, "slotNumber")?;
+        wanted.gas_limit = small(value, "targetGasLimit")?;
+    }
+    Ok(wanted)
+}
+
+/// The version of `engine_getPayload` that gives blocks of a fork.
+pub fn gives(version: u64, fork: Fork) -> bool {
+    match fork {
+        Fork::Paris => version == 1 || version == 2,
+        Fork::Shanghai => version == 2,
+        Fork::Cancun => version == 3,
+        Fork::Prague => version == 4,
+        Fork::Osaka => version == 5,
+        Fork::Amsterdam | Fork::Bogota => version == 6,
+    }
 }

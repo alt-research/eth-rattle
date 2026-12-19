@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "client",
+    o3 = True,
+    whole_program = True,
+    deps = [
+        "@rattle//library/std",
+        "//crates/genesis",
+        "//crates/hashes",
+        "//crates/json",
+        "//crates/node",
+    ],
+)

@@ -1,0 +1,442 @@
+// Starts the client and talks to it over HTTP, as a consensus client and users
+// do. All blocks are the client's own. With the variable `CLIENT`, this tests
+// another build of it, such as the one by Rattle.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use hashes::hmac_sha256;
+use json::{Json, hex, parse, write};
+
+const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
+const GENESIS_TIME: u64 = 1_800_000_000;
+const NO_BLOCK: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
+
+// Two transfers of 12,345 wei with nonces 0 and 1.
+const TRANSFERS: [&str; 2] = [
+    "0x02f86f82053980843b9aca0084b2d05e00830493e09400000000000000000000000000000000c0ffee00\
+     82303980c080a0bbcd1d2aebafa2bdf572dcb1fddd0e9f0ec0159ef29ccbfad520e541ae607180a0739711c7\
+     3942035b6f0d72ff8a977fdbb101a38c5e7f9c1c450e4e69627f41c6",
+    "0x02f86f82053901843b9aca0084b2d05e00830493e09400000000000000000000000000000000c0ffee00\
+     82303980c080a052ccd6344eeac6a14b6422de558e90050fe388ae66f2c64311ccc04f2afe2097a036211f7f\
+     c53aee79402c13ccc1e34db1315381a764393f6b096ba396ed77d7bf",
+];
+const SENDER: &str = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f";
+const RECEIVER: &str = "0x00000000000000000000000000000000c0ffee00";
+
+struct Client {
+    process: Child,
+    folder: PathBuf,
+    engine: String,
+    rpc: String,
+    secret: Vec<u8>,
+}
+
+fn free_address() -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().to_string()
+}
+
+fn now() -> u64 {
+    let time = SystemTime::now().duration_since(UNIX_EPOCH);
+    time.unwrap().as_secs()
+}
+
+/// Sends a request on its own connection, and returns the status and the body.
+fn post(address: &str, token: Option<&str>, body: &str) -> (u32, String) {
+    let mut stream = TcpStream::connect(address).unwrap();
+    let mut head = format!(
+        "POST / HTTP/1.1\r\nHost: {address}\r\nContent-Type: application/json\r\n\
+         Connection: close\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    if let Some(token) = token {
+        head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+    }
+    stream
+        .write_all(format!("{head}\r\n{body}").as_bytes())
+        .unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    let status = head.split(' ').nth(1).unwrap().parse().unwrap();
+    (status, String::from(body))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    let letters = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for part in bytes.chunks(3) {
+        let mut bits = 0u32;
+        for i in 0..3 {
+            bits = bits << 8 | *part.get(i).unwrap_or(&0) as u32;
+        }
+        for i in 0..=part.len() {
+            out.push(letters[(bits >> (18 - 6 * i)) as usize & 63] as char);
+        }
+    }
+    out
+}
+
+fn token(secret: &[u8], issued: u64) -> String {
+    let claims = format!("{{\"iat\":{issued}}}");
+    let text = format!(
+        "{}.{}",
+        base64(b"{\"alg\":\"HS256\",\"typ\":\"JWT\"}"),
+        base64(claims.as_bytes())
+    );
+    let code = base64(&hmac_sha256(secret, text.as_bytes()));
+    format!("{text}.{code}")
+}
+
+fn request(method: &str, parameters: &str) -> String {
+    format!("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"{method}\",\"params\":{parameters}}}")
+}
+
+impl Client {
+    /// Starts in a new folder.
+    fn start(name: &str) -> Client {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        Client::start_in(folder)
+    }
+
+    fn start_in(folder: PathBuf) -> Client {
+        let (engine, rpc) = (free_address(), free_address());
+        let built = String::from(env!("CARGO_BIN_EXE_client"));
+        let process = Command::new(std::env::var("CLIENT").unwrap_or(built))
+            .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
+            .args(["--engine", &engine, "--rpc", &rpc])
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = Instant::now();
+        while TcpStream::connect(&rpc).is_err() {
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "it doesn't start"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
+        Client {
+            process,
+            folder,
+            engine,
+            rpc,
+            secret: hex(&secret).unwrap(),
+        }
+    }
+
+    fn stop(&mut self) {
+        self.process.kill().unwrap();
+        self.process.wait().unwrap();
+    }
+
+    /// The whole answer to a call by the consensus layer.
+    fn engine(&self, method: &str, parameters: &str) -> Json {
+        let token = token(&self.secret, now());
+        let (status, body) = post(&self.engine, Some(&token), &request(method, parameters));
+        assert_eq!(status, 200);
+        parse(body.as_bytes()).unwrap()
+    }
+
+    /// The whole answer to a user's call.
+    fn user(&self, method: &str, parameters: &str) -> Json {
+        let (status, body) = post(&self.rpc, None, &request(method, parameters));
+        assert_eq!(status, 200);
+        parse(body.as_bytes()).unwrap()
+    }
+
+    /// The text that a user's call returns.
+    fn text(&self, method: &str, parameters: &str) -> String {
+        let answer = self.user(method, parameters);
+        String::from(at(&answer, &["result"]).text().unwrap())
+    }
+
+    fn choose(&self, head: &str, attributes: &str) -> Json {
+        let choice = format!(
+            "[{{\"headBlockHash\":\"{head}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},{attributes}]"
+        );
+        self.engine("engine_forkchoiceUpdatedV4", &choice)
+    }
+
+    /// Has the client make the block of a slot after `parent`, which becomes the
+    /// head, and returns what `engine_getPayload` gives.
+    fn make(&self, parent: &str, slot: u64) -> Json {
+        let chosen = self.choose(parent, &attributes(slot));
+        assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
+        let id = at(&chosen, &["result", "payloadId"]).text().unwrap();
+        let made = self.engine("engine_getPayloadV6", &format!("[\"{id}\"]"));
+        at(&made, &["result"]).clone()
+    }
+
+    /// Hands over a block that a client has made.
+    fn insert(&self, made: &Json) -> Json {
+        let payload = write(at(made, &["executionPayload"]));
+        let requests = write(at(made, &["executionRequests"]));
+        let root = beacon_root();
+        let answer = self.engine(
+            "engine_newPayloadV5",
+            &format!("[{payload},[],\"{root}\",{requests}]"),
+        );
+        at(&answer, &["result"]).clone()
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.folder);
+        }
+    }
+}
+
+fn beacon_root() -> String {
+    format!("0x{}", "ab".repeat(32))
+}
+
+fn attributes(slot: u64) -> String {
+    format!(
+        "{{\"timestamp\":\"{:#x}\",\"prevRandao\":\"0x{}\",\
+         \"suggestedFeeRecipient\":\"0x{}\",\"parentBeaconBlockRoot\":\"{}\",\
+         \"slotNumber\":\"{slot:#x}\",\"targetGasLimit\":\"0x3938700\",\"withdrawals\":[\
+         {{\"index\":\"{slot:#x}\",\"validatorIndex\":\"0x7\",\"address\":\"0x{}\",\
+         \"amount\":\"0x5\"}}]}}",
+        GENESIS_TIME + 12 * slot,
+        "12".repeat(32),
+        "fe".repeat(20),
+        beacon_root(),
+        "c0".repeat(20),
+    )
+}
+
+fn at<'a>(value: &'a Json, path: &[&str]) -> &'a Json {
+    let mut value = value;
+    for name in path {
+        value = match value.get(name) {
+            Some(next) => next,
+            None => panic!("no {name} in {}", write(value)),
+        };
+    }
+    value
+}
+
+fn status(value: &Json) -> &str {
+    at(value, &["status"]).text().unwrap()
+}
+
+fn hash_of(made: &Json) -> String {
+    let hash = at(made, &["executionPayload", "blockHash"]);
+    String::from(hash.text().unwrap())
+}
+
+#[test]
+fn only_with_the_secret() {
+    let client = Client::start("secret");
+    let call = request("eth_chainId", "[]");
+    let good = token(&client.secret, now());
+    assert_eq!(post(&client.engine, Some(&good), &call).0, 200);
+    assert_eq!(post(&client.engine, None, &call).0, 401);
+    let old = token(&client.secret, now() - 100);
+    assert_eq!(post(&client.engine, Some(&old), &call).0, 401);
+    let other = token(&[1; 32], now());
+    assert_eq!(post(&client.engine, Some(&other), &call).0, 401);
+
+    let known = client.engine("engine_exchangeCapabilities", "[[]]");
+    let known = write(at(&known, &["result"]));
+    for method in ["newPayloadV5", "forkchoiceUpdatedV4", "getPayloadV6"] {
+        assert!(known.contains(&format!("\"engine_{method}\"")));
+    }
+    // Users can't do what the consensus layer can.
+    let refused = client.user("engine_exchangeCapabilities", "[[]]");
+    assert_eq!(write(at(&refused, &["error", "code"])), "-32601");
+    assert_eq!(client.text("eth_chainId", "[]"), "0x539");
+}
+
+#[test]
+fn makes_blocks_and_takes_them() {
+    let mut client = Client::start("makes");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+
+    // The second one can't be in a block before the first.
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
+    let one = client.make(&first, 1);
+    assert_eq!(write(at(&one, &["executionPayload", "transactions"])), "[]");
+    let name = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let inserted = client.insert(&one);
+    assert_eq!(status(&inserted), "VALID");
+    let two = client.make(&hash_of(&one), 2);
+    let transactions = at(&two, &["executionPayload", "transactions"]);
+    assert_eq!(transactions.items().len(), 2);
+    assert_ne!(at(&two, &["blockValue"]).text(), Some("0x0"));
+    assert_eq!(status(&client.insert(&two)), "VALID");
+    // Again, which changes nothing.
+    assert_eq!(status(&client.insert(&two)), "VALID");
+    client.choose(&hash_of(&two), "null");
+
+    let latest = client.user("eth_getBlockByNumber", "[\"latest\",true]");
+    let latest = at(&latest, &["result"]);
+    assert_eq!(at(latest, &["hash"]).text().unwrap(), hash_of(&two));
+    let shown = &at(latest, &["transactions"]).items()[0];
+    assert_eq!(at(shown, &["hash"]).text().unwrap(), name);
+    assert_eq!(at(shown, &["from"]).text().unwrap(), SENDER);
+    let of_receiver = format!("[\"{RECEIVER}\",\"latest\"]");
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x6072");
+    let of_sender = format!("[\"{SENDER}\",\"latest\"]");
+    assert_eq!(client.text("eth_getTransactionCount", &of_sender), "0x2");
+    let before = format!("[\"{RECEIVER}\",\"0x1\"]");
+    assert_eq!(client.text("eth_getBalance", &before), "0x0");
+    // The withdrawals of both blocks, in wei.
+    let withdrawn = format!("[\"0x{}\",\"latest\"]", "c0".repeat(20));
+    assert_eq!(client.text("eth_getBalance", &withdrawn), "0x2540be400");
+
+    // The bodies are there for other consensus clients.
+    let bodies = client.engine("engine_getPayloadBodiesByRangeV2", "[\"0x1\",\"0x9\"]");
+    let bodies = at(&bodies, &["result"]).items();
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(at(&bodies[1], &["transactions"]), transactions);
+    assert_eq!(
+        at(&bodies[1], &["blockAccessList"]),
+        at(&two, &["executionPayload", "blockAccessList"])
+    );
+
+    // On into Bogota, whose first slot is the third.
+    let three = client.make(&hash_of(&two), 3);
+    assert_eq!(status(&client.insert(&three)), "VALID");
+    client.choose(&hash_of(&three), "null");
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x3");
+
+    // All of it is still there after a crash.
+    client.stop();
+    let folder = client.folder.clone();
+    let again = Client::start_in(folder);
+    assert_eq!(again.text("eth_blockNumber", "[]"), "0x3");
+    assert_eq!(again.text("eth_getBalance", &of_receiver), "0x6072");
+    let four = again.make(&hash_of(&three), 4);
+    assert_eq!(status(&again.insert(&four)), "VALID");
+}
+
+#[test]
+fn switches_between_forks() {
+    let client = Client::start("forks");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    // 1 - 2 - 3, and 4 after 1.
+    let one = client.make(&first, 1);
+    client.insert(&one);
+    let two = client.make(&hash_of(&one), 2);
+    client.insert(&two);
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let three = client.make(&hash_of(&two), 3);
+    assert_eq!(status(&client.insert(&three)), "VALID");
+    client.choose(&hash_of(&three), "null");
+    let of_receiver = format!("[\"{RECEIVER}\",\"latest\"]");
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x3039");
+
+    let four = client.make(&hash_of(&one), 4);
+    assert_eq!(status(&client.insert(&four)), "VALID");
+    client.choose(&hash_of(&four), "null");
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x2");
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x0");
+    let three_again = client.user("eth_getBlockByNumber", "[\"0x3\",false]");
+    assert_eq!(at(&three_again, &["result"]), &Json::Null);
+    client.choose(&hash_of(&three), "null");
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x3039");
+
+    // A finalized block has to be before the head.
+    let choice = format!(
+        "[{{\"headBlockHash\":\"{}\",\"safeBlockHash\":\"{}\",\"finalizedBlockHash\":\"{}\"}}]",
+        hash_of(&three),
+        hash_of(&two),
+        hash_of(&four)
+    );
+    let refused = client.engine("engine_forkchoiceUpdatedV4", &choice);
+    assert_eq!(write(at(&refused, &["error", "code"])), "-38002");
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x3");
+}
+
+#[test]
+fn waits_for_missing_blocks() {
+    let maker = Client::start("maker");
+    let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let mut blocks = Vec::new();
+    let mut parent = first;
+    for slot in 1..=6 {
+        let made = maker.make(&parent, slot);
+        maker.insert(&made);
+        parent = hash_of(&made);
+        blocks.push(made);
+    }
+
+    let client = Client::start("waits");
+    for block in &blocks[1..] {
+        assert_eq!(status(&client.insert(block)), "SYNCING");
+    }
+    let chosen = client.choose(&parent, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "SYNCING");
+    assert!(client.user("eth_syncing", "[]").get("result") != Some(&Json::Bool(false)));
+    assert_eq!(status(&client.insert(&blocks[0])), "VALID");
+    let start = Instant::now();
+    loop {
+        let chosen = client.choose(&parent, "null");
+        if status(at(&chosen, &["result", "payloadStatus"])) == "VALID" {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(30));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x6");
+    assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
+}
+
+#[test]
+fn refuses_what_is_wrong() {
+    let client = Client::start("wrong");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let made = client.make(&first, 1);
+
+    // A payload whose hash is of another one.
+    let text = write(&made).replace("\"gasUsed\":\"0x0\"", "\"gasUsed\":\"0x1\"");
+    let changed = parse(text.as_bytes()).unwrap();
+    assert_ne!(changed, made);
+    let answer = client.insert(&changed);
+    assert_eq!(status(&answer), "INVALID");
+    assert_eq!(at(&answer, &["latestValidHash"]), &Json::Null);
+
+    let code = |answer: Json| write(at(&answer, &["error", "code"]));
+    // This version isn't for this fork, and that payload was never asked for.
+    let payload = write(at(&made, &["executionPayload"]));
+    let root = beacon_root();
+    let old = client.engine(
+        "engine_newPayloadV4",
+        &format!("[{payload},[],\"{root}\",[]]"),
+    );
+    assert_eq!(code(old), "-32602");
+    let unknown = client.engine("engine_getPayloadV6", "[\"0x0102030405060708\"]");
+    assert_eq!(code(unknown), "-38001");
+    // The time isn't after the parent's.
+    assert_eq!(code(client.choose(&first, &attributes(0))), "-38003");
+    let wrong = attributes(1).replace("\"slotNumber\":\"0x1\",", "");
+    assert_eq!(code(client.choose(&first, &wrong)), "-38003");
+
+    let (status, body) = post(&client.rpc, None, "{");
+    assert_eq!(status, 200);
+    assert!(body.contains("-32700"));
+    let many = format!(
+        "[{},{}]",
+        request("eth_chainId", "[]"),
+        request("eth_nope", "[]")
+    );
+    let (_, body) = post(&client.rpc, None, &many);
+    assert_eq!(parse(body.as_bytes()).unwrap().items().len(), 2);
+}

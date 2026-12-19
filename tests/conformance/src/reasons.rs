@@ -166,7 +166,9 @@ pub fn check_payload(expected: &str, error: &PayloadError) -> Result<(), String>
     let names: &[&str] = match error {
         PayloadError::BlockHash => &["BlockException.INVALID_BLOCK_HASH"],
         PayloadError::VersionedHashes => &["BlockException.INVALID_VERSIONED_HASHES"],
-        PayloadError::Parameters(_) | PayloadError::UnsupportedFork => &[],
+        PayloadError::Parameters(_)
+        | PayloadError::Attributes(_)
+        | PayloadError::UnsupportedFork => &[],
     };
     if is_among(expected, names) {
         return Ok(());

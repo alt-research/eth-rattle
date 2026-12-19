@@ -3,11 +3,13 @@
 // BLAKE2b, which are precompiled contracts.
 
 mod blake2;
+mod hmac;
 mod keccak;
 mod ripemd160;
 mod sha256;
 
 pub use blake2::blake2b_compress;
+pub use hmac::hmac_sha256;
 pub use keccak::keccak256;
 pub use ripemd160::ripemd160;
 pub use sha256::sha256;

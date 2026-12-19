@@ -261,7 +261,7 @@ fn next_gas_limit(parent: u64, wanted: u64) -> u64 {
 
 /// The base fee of the block after `parent`, by EIP-1559. There is none if
 /// the numbers are too large to be real.
-fn next_base_fee(parent: &Header) -> Option<U256> {
+pub fn next_base_fee(parent: &Header) -> Option<U256> {
     let target = parent.gas_limit / 2;
     if parent.gas_used == target {
         return Some(parent.base_fee);
