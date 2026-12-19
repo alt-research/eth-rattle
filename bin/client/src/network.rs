@@ -318,7 +318,7 @@ impl Network {
             stream: stream.try_clone()?,
             sender,
         };
-        let versions: &[u64] = &snap::VERSIONS_TO_SYNC;
+        let versions: &[u64] = &snap::VERSIONS;
         let hello = Hello::encode(&node::client_name(), versions, self.port, &self.key.public);
         line.stream
             .write_all(&line.sender.seal(eth::HELLO, &hello))?;
@@ -480,7 +480,7 @@ impl Network {
                 }
                 eth::GET_ACCESS_LISTS => {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
-                    let items = access_lists_for(shared, &hashes);
+                    let items = access_lists_for(shared, &hashes, MOST_ANSWER);
                     peer.send(eth::ACCESS_LISTS, &eth::answer(id, &items));
                 }
                 snap::GET_ACCOUNTS => {
@@ -512,6 +512,13 @@ impl Network {
                     let nodes = serve::nodes(shared, &request);
                     drop(turn);
                     peer.send(snap::NODES, &snap::answer_strings(id, &nodes));
+                }
+                snap::GET_LISTS => {
+                    let (id, hashes, most) =
+                        snap::read_by_hash(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let most = std::cmp::min(most, MOST_ANSWER as u64) as usize;
+                    let items = access_lists_for(shared, &hashes, most);
+                    peer.send(snap::LISTS, &eth::answer(id, &items));
                 }
                 eth::NEW_TRANSACTIONS => {
                     let announced = eth::read_announcement(&payload).map_err(wrong)?;
@@ -1100,12 +1107,10 @@ fn bodies_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
 }
 
 /// Blocks without a list get an empty string.
-fn access_lists_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
-    items_for(shared, hashes, MOST_ANSWER, |node, hash| {
-        match node.body(hash) {
-            Ok(Some(stored)) if !stored.access_list.is_empty() => Some(stored.access_list),
-            _ => Some(vec![0x80]),
-        }
+fn access_lists_for(shared: &Shared, hashes: &[Hash], most: usize) -> Vec<u8> {
+    items_for(shared, hashes, most, |node, hash| match node.body(hash) {
+        Ok(Some(stored)) if !stored.access_list.is_empty() => Some(stored.access_list),
+        _ => Some(vec![0x80]),
     })
 }
 

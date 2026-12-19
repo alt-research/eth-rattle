@@ -137,7 +137,7 @@ impl Other {
         let (kind, payload) = other.receive().unwrap();
         assert_eq!(kind, 0);
         let hello = Hello::decode(&payload).unwrap();
-        for protocol in [("eth", 71), ("snap", 1)] {
+        for protocol in [("eth", 71), ("snap", 1), ("snap", 2)] {
             let is_there = |(name, version): &(String, u64)| (&name[..], *version) == protocol;
             assert!(hello.protocols.iter().any(is_there), "{protocol:?}");
         }
@@ -457,4 +457,59 @@ fn gives_parts_of_its_states() {
     assert_eq!(refused, None);
     let mut again = Other::call(&client, &[("eth", 70), ("snap", 1)], 34);
     assert_eq!(again.accounts(&whole).0, all);
+}
+
+/// Version 2 has the access lists of blocks in the place of the tries' nodes.
+#[test]
+fn gives_access_lists() {
+    let genesis = genesis("lists");
+    let options = ["--listen", &next_address()];
+    let client = Client::start_with(folder("lists"), &genesis, &options);
+    grow(&client, 1..=5, 10);
+    let mut other = Other::call(&client, &[("snap", 2), ("snap", 1), ("eth", 70)], 34);
+    let mut newer = Other::call(&client, &[("eth", 71), ("snap", 2), ("snap", 3)], 36);
+
+    let mut blocks = Vec::new();
+    let mut expected = Vec::new();
+    for number in 1..=5 {
+        let found = client.user("eth_getBlockByNumber", &format!("[\"{number:#x}\",false]"));
+        let block = at(&found, &["result"]);
+        blocks.push(hash(at(block, &["hash"]).text().unwrap()));
+        expected.push(hash(at(block, &["blockAccessListHash"]).text().unwrap()));
+    }
+    let lists = |other: &mut Other, hashes: &[Hash], most: u64| {
+        let answer = other.ask(snap::GET_LISTS, |id| snap::ask_by_hash(id, hashes, most));
+        p2p::eth::read_answer(&answer).unwrap()
+    };
+    // Each is in its place. One that isn't known is an empty string.
+    let mixed = [blocks[4], [1; 32], blocks[0]];
+    for other in [&mut other, &mut newer] {
+        let found = lists(other, &blocks, 1 << 20);
+        let hashes: Vec<Hash> = found.iter().map(|list| keccak256(list)).collect();
+        assert_eq!(hashes, expected);
+        let some = lists(other, &mixed, 1 << 20);
+        assert_eq!(some, [found[4].clone(), vec![0x80], found[0].clone()]);
+        assert_eq!(lists(other, &mixed, 0).len(), 1);
+        assert!(lists(other, &[], 1 << 20).is_empty());
+    }
+
+    // The rest is the same as in version 1, but without the nodes.
+    let root = state_root(&client, "latest");
+    let request = AccountRequest {
+        root,
+        start: ZERO,
+        end: LAST,
+        most: 1 << 20,
+    };
+    let (accounts, proof) = newer.accounts(&request);
+    assert!(check_range(&root, &ZERO, &in_trie(&accounts, true), &proof).is_ok());
+    let request = NodeRequest {
+        root,
+        groups: vec![vec![write_path(&[])]],
+        most: 1 << 20,
+    };
+    for mut other in [other, newer] {
+        let refused = other.try_to_ask(snap::GET_NODES, |id| request.encode(id));
+        assert_eq!(refused, None);
+    }
 }
