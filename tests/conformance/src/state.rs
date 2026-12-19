@@ -200,6 +200,13 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
         (Ok(receipt), None) => logs = receipt.logs,
         (Err(error), Some(reason)) => reasons::check(reason, &Error::Transaction(0, error))?,
     }
+    // The old tests, which have no configuration, come from blocks that pay their
+    // miner nothing. That makes an empty account before EIP-161, even if the
+    // transaction isn't valid.
+    if test.get("config").is_none() {
+        state.touch(&block.coinbase);
+        state.finish_transaction(rules.fork);
+    }
     let root = state.commit().map_err(|error| format!("{error:?}"))?;
     if root != hash(entry, "hash")? {
         return Err(format!("the state root is {}", to_hex(&root)));
