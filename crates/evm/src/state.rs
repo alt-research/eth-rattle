@@ -517,6 +517,21 @@ impl State {
         value
     }
 
+    /// The root of the account's storage as of the last commit, and the nodes
+    /// that prove what the state says about the account.
+    pub fn prove_account(&mut self, address: &Address) -> Result<(Hash, Vec<Vec<u8>>), TrieError> {
+        let root = match self.read_account(address)? {
+            Some(account) => account.storage_root,
+            None => EMPTY_ROOT,
+        };
+        Ok((root, self.nodes.proof(&self.root, &keccak256(address))?))
+    }
+
+    /// The nodes that prove what a slot holds in the storage with this root.
+    pub fn prove_slot(&self, root: &Hash, key: &U256) -> Result<Vec<Vec<u8>>, TrieError> {
+        self.nodes.proof(root, &keccak256(&key.to_be_bytes()))
+    }
+
     /// What the slot held when the transaction began.
     pub fn original_slot(&mut self, address: &Address, key: &U256) -> U256 {
         match self.originals.get(&(*address, *key)) {

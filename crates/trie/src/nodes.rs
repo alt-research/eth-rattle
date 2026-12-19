@@ -278,6 +278,40 @@ impl Nodes {
         }
     }
 
+    /// The encoded nodes on the way to a key, from the root on. They prove what
+    /// is there, or that nothing is.
+    pub fn proof(&self, root: &Hash, key: &[u8]) -> Result<Vec<Vec<u8>>, TrieError> {
+        let path = nibbles(key);
+        let mut at = 0;
+        let mut link = link_to(root);
+        let mut out = Vec::new();
+        loop {
+            if let Link::Hash(hash) = &link {
+                match self.encoded.get(hash) {
+                    Some(raw) => out.push(raw.clone()),
+                    None => return Err(TrieError::Missing(*hash)),
+                }
+            }
+            match self.node(&link)? {
+                None | Some(Node::Leaf(_, _)) => return Ok(out),
+                Some(Node::Extension(part, next)) => {
+                    if at > path.len() || shared(&part, &path[at..]) < part.len() {
+                        return Ok(out);
+                    }
+                    at += part.len();
+                    link = next;
+                }
+                Some(Node::Branch(links)) => {
+                    if at >= path.len() {
+                        return Err(TrieError::Node);
+                    }
+                    link = links[path[at] as usize].clone();
+                    at += 1;
+                }
+            }
+        }
+    }
+
     /// Puts each value at its key, or removes what is there if the value is
     /// empty. Returns the new root.
     pub fn update(

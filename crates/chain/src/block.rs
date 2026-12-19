@@ -9,7 +9,7 @@ use hashes::keccak256;
 
 use crate::config::{Config, Rules};
 use crate::error::{Error, TransactionError};
-use crate::execute::{Usage, execute_transaction};
+use crate::execute::{Trial, Usage, execute_transaction, try_transaction};
 use crate::header::Header;
 use crate::receipt::logs_bloom;
 use crate::requests::{add_deposits, requests_hash};
@@ -275,14 +275,14 @@ pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Hea
 
 impl Head {
     /// The same without a copy of the parent, which this takes the place of. If
-    /// the block isn't valid, nothing changes.
-    pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<(), Error> {
+    /// the block isn't valid, nothing changes. Returns its encoded receipts.
+    pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<Vec<Vec<u8>>, Error> {
         let result = run_block(config, &self.header, &self.hashes, &mut self.state, bytes);
         // If the state isn't known well enough, the block is neither valid nor
         // not.
         let problem = self.state.problem();
-        let header = match (problem, result) {
-            (None, Ok(header)) => header,
+        let (header, receipts) = match (problem, result) {
+            (None, Ok(done)) => done,
             (problem, result) => {
                 self.state.go_to(self.header.state_root);
                 return match (problem, result) {
@@ -295,7 +295,47 @@ impl Head {
         self.hashes.insert(0, (header.number, header.hash));
         self.hashes.truncate(KNOWN_HASHES);
         self.header = header;
-        Ok(())
+        Ok(receipts)
+    }
+
+    /// Finds out what a transaction would do that nobody has signed, on the state
+    /// after this block and with this block's number and time. The state stays
+    /// where it is.
+    pub fn attempt(&mut self, config: &Config, transaction: &Transaction) -> Result<Trial, Error> {
+        let rules = config
+            .rules_at(self.header.timestamp)
+            .ok_or(Error::UnknownFork)?;
+        // A block doesn't know its own hash.
+        let older = if self.hashes.is_empty() {
+            &[]
+        } else {
+            &self.hashes[1..]
+        };
+        let block = block_values(config, &self.header, &rules, older);
+        let result = try_transaction(&mut self.state, block, &rules, transaction);
+        let problem = self.state.problem();
+        self.state.go_to(self.header.state_root);
+        match (problem, result) {
+            (Some(problem), _) => Err(Error::Unknown(problem)),
+            (None, Ok(trial)) => Ok(trial),
+            (None, Err(error)) => Err(Error::Transaction(0, error)),
+        }
+    }
+}
+
+/// What contracts can ask about a block.
+fn block_values(config: &Config, header: &Header, rules: &Rules, hashes: &[(u64, Hash)]) -> Block {
+    Block {
+        chain_id: config.chain_id,
+        number: header.number,
+        timestamp: header.timestamp,
+        coinbase: header.coinbase,
+        gas_limit: header.gas_limit,
+        base_fee: header.base_fee,
+        prev_randao: header.prev_randao,
+        blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
+        slot_number: header.slot_number,
+        hashes: hashes.to_vec(),
     }
 }
 
@@ -305,7 +345,7 @@ fn run_block(
     hashes: &[(u64, Hash)],
     state: &mut State,
     bytes: &[u8],
-) -> Result<Header, Error> {
+) -> Result<(Header, Vec<Vec<u8>>), Error> {
     let parts = split(bytes)?;
     let (header, rules) = Header::decode(parts.header, config)?;
     if rules.fork >= Fork::Osaka && bytes.len() > MAX_BLOCK_SIZE {
@@ -351,14 +391,14 @@ fn run_block(
     if ordered_root(to_vectors(&parts.transactions)) != header.transactions_root {
         return Err(Error::TransactionsRoot);
     }
-    if ordered_root(found.receipts) != header.receipts_root {
+    if ordered_root(found.receipts.clone()) != header.receipts_root {
         return Err(Error::ReceiptsRoot);
     }
     if found.bloom != header.logs_bloom {
         return Err(Error::LogsBloom);
     }
     match state.commit() {
-        Ok(root) if root == header.state_root => Ok(header),
+        Ok(root) if root == header.state_root => Ok((header, found.receipts)),
         Ok(_) => Err(Error::StateRoot),
         Err(problem) => Err(Error::Unknown(problem)),
     }
@@ -395,18 +435,7 @@ impl Run {
         hashes: &[(u64, Hash)],
         state: &mut State,
     ) -> Run {
-        let block = Block {
-            chain_id: config.chain_id,
-            number: header.number,
-            timestamp: header.timestamp,
-            coinbase: header.coinbase,
-            gas_limit: header.gas_limit,
-            base_fee: header.base_fee,
-            prev_randao: header.prev_randao,
-            blob_base_fee: rules.blob_base_fee(header.excess_blob_gas),
-            slot_number: header.slot_number,
-            hashes: hashes.to_vec(),
-        };
+        let block = block_values(config, header, &rules, hashes);
         if rules.fork >= Fork::Amsterdam {
             state.start_accesses();
         }

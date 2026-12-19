@@ -1,16 +1,17 @@
-// The methods of JSON-RPC.
+// Answering requests of JSON-RPC, and the methods for the consensus layer.
 
 use std::time::Instant;
 
 use chain::decode_block;
 use engine::{PayloadError, gives, read_attributes, read_forkchoice, read_payload};
-use evm::{Fork, Hash};
+use evm::Hash;
 use json::{Json, to_hex};
 use u256::U256;
 
 use crate::node::{Choice, Node, Status};
 use crate::show;
-use crate::show::{data, object, quantity, text, wide};
+use crate::show::{data, object, text};
+use crate::users::for_users;
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
@@ -40,29 +41,33 @@ const ENGINE_METHODS: [&str; 23] = [
     "engine_getBlobsV1",
 ];
 
-const NAME: &str = "eth-rattle";
-const VERSION: &str = "0.1.0";
+pub const NAME: &str = "eth-rattle";
+pub const VERSION: &str = "0.1.0";
 
 const MOST_BODIES: u64 = 1024;
-const MOST_IN_BATCH: usize = 100;
+/// How many requests can come at once.
+pub const MOST_IN_BATCH: usize = 100;
 
 /// An error of JSON-RPC.
 #[derive(Debug)]
-struct Failure {
-    code: i64,
-    message: String,
+pub struct Failure {
+    pub code: i64,
+    pub message: String,
+    /// What a call has returned that has failed.
+    pub data: Option<Vec<u8>>,
 }
 
-type Answer = Result<Json, Failure>;
+pub type Answer = Result<Json, Failure>;
 
-fn fail(code: i64, message: &str) -> Failure {
+pub fn fail(code: i64, message: &str) -> Failure {
     Failure {
         code,
         message: String::from(message),
+        data: None,
     }
 }
 
-fn wrong(name: &str) -> Failure {
+pub fn wrong(name: &str) -> Failure {
     fail(-32602, &format!("invalid parameters: {name}"))
 }
 
@@ -74,35 +79,17 @@ impl From<PayloadError> for Failure {
 }
 
 /// The node itself has a problem.
-fn broken(message: String) -> Failure {
+pub fn broken(message: String) -> Failure {
     Failure {
         code: -32000,
         message,
+        data: None,
     }
 }
 
-/// Answers a parsed request, or a list of them. Only who is trusted can use the
-/// methods for the consensus layer. What is worth a line in the log goes to
-/// `news`.
+/// Answers a parsed request. Only who is trusted can use the methods for the
+/// consensus layer. What is worth a line in the log goes to `news`.
 pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec<String>) -> Json {
-    match request {
-        Json::List(requests) if !requests.is_empty() && requests.len() <= MOST_IN_BATCH => {
-            let mut out = Vec::with_capacity(requests.len());
-            for request in requests {
-                out.push(respond_to_one(node, request, is_trusted, news));
-            }
-            Json::List(out)
-        }
-        _ => respond_to_one(node, request, is_trusted, news),
-    }
-}
-
-fn respond_to_one(
-    node: &mut Node,
-    request: &Json,
-    is_trusted: bool,
-    news: &mut Vec<String>,
-) -> Json {
     let id = match request.get("id") {
         Some(id) => id.clone(),
         None => Json::Null,
@@ -132,17 +119,24 @@ fn respond_to_one(
             if method.starts_with("engine_") {
                 news.push(format!("{method}: {}", failure.message));
             }
-            let error = object(vec![
+            let mut error = vec![
                 ("code", Json::Number(format!("{}", failure.code))),
                 ("message", Json::Text(failure.message)),
-            ]);
-            ("error", error)
+            ];
+            if let Some(bytes) = &failure.data {
+                error.push(("data", data(bytes)));
+            }
+            ("error", object(error))
         }
     };
     object(vec![("jsonrpc", text("2.0")), ("id", id), last])
 }
 
-fn parameter<'a>(parameters: &'a [Json], index: usize, name: &str) -> Result<&'a Json, Failure> {
+pub fn parameter<'a>(
+    parameters: &'a [Json],
+    index: usize,
+    name: &str,
+) -> Result<&'a Json, Failure> {
     if index < parameters.len() {
         Ok(&parameters[index])
     } else {
@@ -150,7 +144,7 @@ fn parameter<'a>(parameters: &'a [Json], index: usize, name: &str) -> Result<&'a
     }
 }
 
-fn to_hash(value: &Json) -> Result<Hash, Failure> {
+pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
     match value.bytes() {
         Some(bytes) if bytes.len() == 32 => {
             let mut hash = [0u8; 32];
@@ -161,7 +155,7 @@ fn to_hash(value: &Json) -> Result<Hash, Failure> {
     }
 }
 
-fn to_number(value: &Json) -> Result<u64, Failure> {
+pub fn to_number(value: &Json) -> Result<u64, Failure> {
     match value.bytes() {
         Some(bytes) if !bytes.is_empty() && bytes.len() <= 8 => {
             let number = U256::from_be_slice(&bytes);
@@ -387,144 +381,5 @@ fn body(node: &mut Node, version: u64, hash: &Hash) -> Answer {
             Err(_) => Err(broken(String::from("a block on disk is damaged"))),
         },
         None => Ok(Json::Null),
-    }
-}
-
-// For users.
-
-/// The block that a parameter names, if there is such a block.
-fn find_block(node: &Node, value: Option<&Json>) -> Result<Option<Hash>, Failure> {
-    let name = match value {
-        None | Some(Json::Null) => return Ok(Some(node.head)),
-        Some(Json::Text(name)) => name.as_str(),
-        Some(value) => {
-            if let Some(hash) = value.get("blockHash") {
-                let hash = to_hash(hash)?;
-                return Ok(node.block(&hash).map(|_| hash));
-            }
-            return match value.get("blockNumber") {
-                Some(number) => Ok(node.at_number(to_number(number)?)),
-                None => Err(wrong("the block")),
-            };
-        }
-    };
-    let chosen = match name {
-        "latest" | "pending" => node.head,
-        "earliest" => node.first,
-        "safe" => node.safe,
-        "finalized" => node.finalized,
-        _ => {
-            let number = to_number(&text(name))?;
-            return Ok(node.at_number(number));
-        }
-    };
-    // The consensus layer may not have named the last two yet.
-    Ok(node.block(&chosen).map(|_| chosen))
-}
-
-fn show_block(node: &mut Node, hash: Option<Hash>, parameters: &[Json]) -> Answer {
-    let hash = match hash {
-        Some(hash) => hash,
-        None => return Ok(Json::Null),
-    };
-    let stored = node.body(&hash).map_err(broken)?;
-    let known = match node.block(&hash) {
-        Some(known) => known,
-        None => return Ok(Json::Null),
-    };
-    let block = match stored {
-        Some(stored) => stored.block,
-        // The first block has nothing but its header.
-        None => {
-            let withdrawals: &[Vec<u8>] = &[];
-            let header = known.header.encode(known.fork);
-            let has_withdrawals = known.fork >= Fork::Shanghai;
-            chain::encode_block(&header, &[], has_withdrawals.then_some(withdrawals))
-        }
-    };
-    let with_transactions = matches!(parameters.get(1), Some(Json::Bool(true)));
-    match decode_block(&block) {
-        Ok(body) => Ok(show::block(known, &body, block.len(), with_transactions)),
-        Err(_) => Err(broken(String::from("a block on disk is damaged"))),
-    }
-}
-
-/// Reads something of an account after a block.
-fn account(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
-    let address = match parameter(parameters, 0, "the address")?.bytes() {
-        Some(bytes) if bytes.len() == 20 => {
-            let mut address = [0u8; 20];
-            address.copy_from_slice(&bytes);
-            address
-        }
-        _ => return Err(wrong("the address")),
-    };
-    let is_slot = method == "eth_getStorageAt";
-    let mut key = u256::ZERO;
-    if is_slot {
-        match parameter(parameters, 1, "the slot")?.bytes() {
-            Some(bytes) if bytes.len() <= 32 => key = U256::from_be_slice(&bytes),
-            _ => return Err(wrong("the slot")),
-        }
-    }
-    let place = if is_slot { 2 } else { 1 };
-    let hash = match find_block(node, parameters.get(place))? {
-        Some(hash) => hash,
-        None => return Err(fail(-32000, "this block isn't known")),
-    };
-    let state = match node.state(&hash) {
-        Some(state) => state,
-        None => return Err(fail(-32000, "the state after this block isn't kept")),
-    };
-    Ok(match method {
-        "eth_getBalance" => wide(&state.balance(&address)),
-        "eth_getTransactionCount" => quantity(state.nonce(&address)),
-        "eth_getCode" => {
-            let place = state.code_of(&address);
-            data(&state.code(place).bytes)
-        }
-        _ => data(&state.slot(&address, &key).to_be_bytes()),
-    })
-}
-
-fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
-    match method {
-        "web3_clientVersion" => Ok(Json::Text(format!("{NAME}/v{VERSION}"))),
-        "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
-        // It finds no others, and none can find it.
-        "net_listening" => Ok(Json::Bool(false)),
-        "net_peerCount" => Ok(quantity(0)),
-        "eth_chainId" => Ok(quantity(node.config.chain_id)),
-        "eth_blockNumber" => Ok(quantity(node.head_header().number)),
-        "eth_syncing" => {
-            if !node.is_behind {
-                return Ok(Json::Bool(false));
-            }
-            Ok(object(vec![
-                ("startingBlock", quantity(0)),
-                ("currentBlock", quantity(node.head_header().number)),
-                ("highestBlock", quantity(node.highest)),
-            ]))
-        }
-        "eth_getBlockByNumber" => {
-            let hash = find_block(node, parameters.first())?;
-            show_block(node, hash, parameters)
-        }
-        "eth_getBlockByHash" => {
-            let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
-            show_block(node, Some(hash), parameters)
-        }
-        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
-            account(node, method, parameters)
-        }
-        "eth_sendRawTransaction" => {
-            let raw = parameter(parameters, 0, "the transaction")?.bytes();
-            let raw = raw.ok_or(wrong("the transaction"))?;
-            match node.add_transaction(raw) {
-                Ok(hash) => Ok(data(&hash)),
-                Err(problem) => Err(broken(problem)),
-            }
-        }
-        _ => Err(fail(-32601, "this method doesn't exist")),
     }
 }

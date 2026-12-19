@@ -9,7 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use hashes::hmac_sha256;
+use hashes::{hmac_sha256, keccak256};
 use json::{Json, hex, parse, write};
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
@@ -172,6 +172,15 @@ impl Client {
     fn text(&self, method: &str, parameters: &str) -> String {
         let answer = self.user(method, parameters);
         String::from(at(&answer, &["result"]).text().unwrap())
+    }
+
+    /// The block whose transaction this is, as its receipt says.
+    fn block_of(&self, transaction: &str) -> Option<String> {
+        let answer = self.user("eth_getTransactionReceipt", &format!("[\"{transaction}\"]"));
+        match at(&answer, &["result"]) {
+            Json::Null => None,
+            receipt => Some(String::from(at(receipt, &["blockHash"]).text().unwrap())),
+        }
     }
 
     fn choose(&self, head: &str, attributes: &str) -> Json {
@@ -341,6 +350,20 @@ fn makes_blocks_and_takes_them() {
     assert_eq!(status(&again.insert(&four)), "VALID");
 }
 
+fn number(value: &Json) -> u64 {
+    let digits = value.text().unwrap().strip_prefix("0x").unwrap();
+    u64::from_str_radix(digits, 16).unwrap()
+}
+
+/// The hash of the first transaction in a block.
+fn hash_of_transaction(client: &Client, block: &str) -> String {
+    let shown = client.user(
+        "eth_getTransactionByBlockHashAndIndex",
+        &format!("[\"{block}\",\"0x0\"]"),
+    );
+    String::from(at(&shown, &["result", "hash"]).text().unwrap())
+}
+
 #[test]
 fn switches_between_forks() {
     let client = Client::start("forks");
@@ -358,15 +381,23 @@ fn switches_between_forks() {
     let of_receiver = format!("[\"{RECEIVER}\",\"latest\"]");
     assert_eq!(client.text("eth_getBalance", &of_receiver), "0x3039");
 
+    let sent = hash_of_transaction(&client, &hash_of(&three));
+    assert_eq!(client.block_of(&sent), Some(hash_of(&three)));
+    // This has the first block as the head.
     let four = client.make(&hash_of(&one), 4);
     assert_eq!(status(&client.insert(&four)), "VALID");
+    assert_eq!(client.block_of(&sent), None);
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x0");
+    // When it left the chain, the transfer went back to those that wait, and so
+    // it is in the new block too.
     client.choose(&hash_of(&four), "null");
     assert_eq!(client.text("eth_blockNumber", "[]"), "0x2");
-    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x0");
+    assert_eq!(client.block_of(&sent), Some(hash_of(&four)));
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x3039");
     let three_again = client.user("eth_getBlockByNumber", "[\"0x3\",false]");
     assert_eq!(at(&three_again, &["result"]), &Json::Null);
     client.choose(&hash_of(&three), "null");
-    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x3039");
+    assert_eq!(client.block_of(&sent), Some(hash_of(&three)));
 
     // A finalized block has to be before the head.
     let choice = format!(
@@ -456,6 +487,130 @@ fn refuses_what_is_wrong() {
     );
     let (_, body) = post(&client.rpc, None, &many);
     assert_eq!(parse(body.as_bytes()).unwrap().items().len(), 2);
+}
+
+/// What users ask about transactions, with the two transfers in the second block.
+#[test]
+fn answers_users() {
+    let mut client = Client::start("users");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let one = client.make(&first, 1);
+    client.insert(&one);
+    let sent: Vec<String> = TRANSFERS
+        .iter()
+        .map(|raw| client.text("eth_sendRawTransaction", &format!("[\"{raw}\"]")))
+        .collect();
+    let waiting = client.user("eth_getTransactionByHash", &format!("[\"{}\"]", sent[1]));
+    assert_eq!(at(&waiting, &["result", "blockHash"]), &Json::Null);
+    assert_eq!(client.block_of(&sent[1]), None);
+    let pending = format!("[\"{SENDER}\",\"pending\"]");
+    assert_eq!(client.text("eth_getTransactionCount", &pending), "0x2");
+    let two = client.make(&hash_of(&one), 2);
+    client.insert(&two);
+    client.choose(&hash_of(&two), "null");
+
+    // Both receipts, one by one and together.
+    let all = client.user("eth_getBlockReceipts", "[\"0x2\"]");
+    let all = at(&all, &["result"]).items();
+    assert_eq!(all.len(), 2);
+    let mut gas = 0;
+    for (i, receipt) in all.iter().enumerate() {
+        let alone = client.user("eth_getTransactionReceipt", &format!("[\"{}\"]", sent[i]));
+        assert_eq!(at(&alone, &["result"]), receipt);
+        assert_eq!(at(receipt, &["status"]).text(), Some("0x1"));
+        assert_eq!(at(receipt, &["to"]).text(), Some(RECEIVER));
+        assert_eq!(at(receipt, &["blockNumber"]).text(), Some("0x2"));
+        let number = |name| number(at(receipt, &[name]));
+        gas += number("gasUsed");
+        assert_eq!(number("cumulativeGasUsed"), gas);
+        assert_eq!(number("transactionIndex"), i as u64);
+    }
+
+    // Since Amsterdam a transfer leaves a log.
+    let wanted = format!(
+        "{{\"fromBlock\":\"0x0\",\"toBlock\":\"latest\",\"topics\":[null,\"0x{}{}\"]}}",
+        "0".repeat(24),
+        &SENDER[2..]
+    );
+    let logs = client.user("eth_getLogs", &format!("[{wanted}]"));
+    let logs = at(&logs, &["result"]).items();
+    assert_eq!(logs.len(), 2);
+    assert_eq!(at(&logs[1], &["logIndex"]).text(), Some("0x1"));
+    assert_eq!(at(&logs[1], &["transactionHash"]).text(), Some(&*sent[1]));
+    assert_eq!(&logs[1], &at(&all[1], &["logs"]).items()[0]);
+    let others = wanted.replace(&SENDER[2..], &RECEIVER[2..]);
+    let others = client.user("eth_getLogs", &format!("[{others}]"));
+    assert_eq!(at(&others, &["result"]).items().len(), 0);
+
+    // The same transfer again takes as much gas as the second one did.
+    let transfer = format!("{{\"from\":\"{SENDER}\",\"to\":\"{RECEIVER}\",\"value\":\"0x3039\"}}");
+    let estimate = client.user("eth_estimateGas", &format!("[{transfer}]"));
+    let estimate = number(at(&estimate, &["result"]));
+    let used = number(at(&all[1], &["gasUsed"]));
+    assert!(
+        estimate >= used && estimate <= used + used / 60,
+        "{estimate} for {used}"
+    );
+    let poor = transfer
+        .replace(SENDER, RECEIVER)
+        .replace("0x3039", "0xffffffff");
+    let poor = client.user("eth_estimateGas", &format!("[{poor}]"));
+    assert_eq!(
+        at(&poor, &["error", "code"]),
+        &Json::Number(String::from("-32000"))
+    );
+
+    // Calls: one that returns 42, and one that gives a reason why it fails.
+    let returned = client.text("eth_call", "[{\"data\":\"0x602a5f5260205ff3\"},\"latest\"]");
+    assert_eq!(returned, format!("0x{}2a", "0".repeat(62)));
+    let reason = format!("08c379a0{:064x}{:064x}{:0<64}", 32, 2, "6e6f");
+    let failing = format!("0x6064600a5f3960645ffd{reason}");
+    let failed = client.user(
+        "eth_call",
+        &format!("[{{\"input\":\"{failing}\"}},\"latest\"]"),
+    );
+    let error = at(&failed, &["error"]);
+    assert_eq!(at(error, &["code"]), &Json::Number(String::from("3")));
+    assert_eq!(
+        at(error, &["message"]).text(),
+        Some("execution reverted: no")
+    );
+    assert_eq!(at(error, &["data"]).text(), Some(&*format!("0x{reason}")));
+    let endless = client.user(
+        "eth_call",
+        "[{\"data\":\"0x5b5f56\",\"gas\":\"0xfffff\"},\"latest\"]",
+    );
+    assert_eq!(
+        at(&endless, &["error", "code"]),
+        &Json::Number(String::from("-32000"))
+    );
+    // Nothing of that has changed the state.
+    let of_receiver = format!("[\"{RECEIVER}\",\"latest\"]");
+    assert_eq!(client.text("eth_getBalance", &of_receiver), "0x6072");
+
+    // The proof of an account starts at the state's root.
+    let proof = client.user("eth_getProof", &format!("[\"{SENDER}\",[],\"latest\"]"));
+    let root = &at(&proof, &["result", "accountProof"]).items()[0];
+    let root = keccak256(&root.bytes().unwrap());
+    let head = client.user("eth_getBlockByNumber", "[\"latest\",false]");
+    let wanted = at(&head, &["result", "stateRoot"]).bytes().unwrap();
+    assert_eq!(root.as_slice(), wanted);
+
+    // The fees of three blocks, with the prices for a fourth.
+    let fees = client.user("eth_feeHistory", "[\"0x5\",\"latest\",[0,50,99.5]]");
+    let fees = at(&fees, &["result"]);
+    assert_eq!(at(fees, &["oldestBlock"]).text(), Some("0x0"));
+    assert_eq!(at(fees, &["baseFeePerGas"]).items().len(), 4);
+    let rewards = at(fees, &["reward"]).items();
+    assert_eq!(write(&rewards[1]), "[\"0x0\",\"0x0\",\"0x0\"]");
+    assert_eq!(rewards[2].items()[1].text(), Some("0x3b9aca00"));
+
+    // Receipts are there after a restart too.
+    client.stop();
+    let again = Client::start_in(client.folder.clone());
+    let restored = again.user("eth_getBlockReceipts", "[\"0x2\"]");
+    assert_eq!(at(&restored, &["result"]).items(), all);
 }
 
 #[test]
