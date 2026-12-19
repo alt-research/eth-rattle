@@ -5,6 +5,7 @@ use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
+use crate::block::Attributes;
 use crate::config::{Config, Rules};
 use crate::error::Error;
 
@@ -148,6 +149,49 @@ impl Header {
         out
     }
 
+    /// The start of a header for the block after `parent`, with what is known
+    /// before the block is run.
+    pub fn after(parent: &Header, rules: &Rules, wanted: &Attributes) -> Result<Header, Error> {
+        if wanted.timestamp <= parent.timestamp {
+            return Err(Error::Timestamp);
+        }
+        let is_since = |fork: Fork| rules.fork >= fork;
+        Ok(Header {
+            hash: [0; 32],
+            parent_hash: parent.hash,
+            ommers_hash: NO_OMMERS,
+            coinbase: wanted.coinbase,
+            state_root: [0; 32],
+            transactions_root: [0; 32],
+            receipts_root: [0; 32],
+            logs_bloom: Vec::new(),
+            difficulty: u256::ZERO,
+            number: parent.number.checked_add(1).ok_or(Error::Number)?,
+            gas_limit: next_gas_limit(parent.gas_limit, wanted.gas_limit),
+            gas_used: 0,
+            timestamp: wanted.timestamp,
+            extra_data: b"eth-rattle".to_vec(),
+            prev_randao: wanted.prev_randao,
+            nonce: vec![0; 8],
+            base_fee: next_base_fee(parent).ok_or(Error::BaseFee)?,
+            withdrawals_root: [0; 32],
+            blob_gas_used: 0,
+            excess_blob_gas: if is_since(Fork::Cancun) {
+                rules.excess_blob_gas(
+                    parent.excess_blob_gas,
+                    parent.blob_gas_used,
+                    &parent.base_fee,
+                )
+            } else {
+                0
+            },
+            parent_beacon_root: wanted.parent_beacon_root,
+            requests_hash: [0; 32],
+            access_list_hash: [0; 32],
+            slot_number: wanted.slot_number,
+        })
+    }
+
     /// Checks what doesn't take running the block.
     pub fn validate(&self, parent: &Header, rules: &Rules) -> Result<(), Error> {
         if self.parent_hash != parent.hash {
@@ -196,6 +240,23 @@ fn is_near(limit: u64, parent: u64) -> bool {
         parent - limit
     };
     difference < parent / 1024 && limit >= MIN_GAS_LIMIT
+}
+
+/// The gas limit that is nearest to the wanted one, as far as a single block can
+/// go.
+fn next_gas_limit(parent: u64, wanted: u64) -> u64 {
+    let most = (parent / 1024).saturating_sub(1);
+    let mut limit = wanted;
+    if limit > parent && limit - parent > most {
+        limit = parent + most;
+    }
+    if limit < parent && parent - limit > most {
+        limit = parent - most;
+    }
+    if limit < MIN_GAS_LIMIT {
+        limit = MIN_GAS_LIMIT;
+    }
+    limit
 }
 
 /// The base fee of the block after `parent`, by EIP-1559. There is none if

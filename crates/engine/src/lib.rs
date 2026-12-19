@@ -1,7 +1,7 @@
 // What `engine_newPayload` checks, the call by which the consensus layer hands
 // over a block. The server around it is missing.
 
-use chain::{Config, Header, NO_OMMERS, Transaction, requests_hash};
+use chain::{Config, Header, NO_OMMERS, Transaction, encode_block, requests_hash};
 use evm::{Fork, Hash};
 use hashes::keccak256;
 use json::Json;
@@ -37,6 +37,7 @@ impl PayloadError {
 /// A block from the consensus layer.
 #[derive(Clone, Debug)]
 pub struct Payload {
+    pub hash: Hash,
     pub parent_hash: Hash,
     /// The encoded block, for `chain::execute_block`.
     pub block: Vec<u8>,
@@ -257,34 +258,21 @@ pub fn read_payload(
     if has_withdrawals != (fork >= Fork::Shanghai) {
         return Err(PayloadError::Parameters("withdrawals"));
     }
-    let mut fields = header.encode(fork);
-    if keccak256(&fields) != header.hash {
+    let encoded = header.encode(fork);
+    if keccak256(&encoded) != header.hash {
         return Err(PayloadError::BlockHash);
     }
     if version >= 3 {
         let expected = list(Some(&parameters[1]), "expectedBlobVersionedHashes")?;
         check_blobs(&transactions, expected)?;
     }
-
-    // A list goes in as it is, even if it isn't one whole transaction. Then the
-    // block has others than the header's root stands for, and gets refused.
-    let mut items = Vec::new();
-    for transaction in &transactions {
-        if !transaction.is_empty() && transaction[0] >= 0xc0 {
-            items.extend_from_slice(transaction);
-        } else {
-            put_bytes(&mut items, transaction);
-        }
-    }
-    put_list(&mut fields, &items);
-    put_list(&mut fields, &[]);
+    let mut withdrawals = None;
     if has_withdrawals {
-        put_list(&mut fields, &paid.concat());
+        withdrawals = Some(paid.as_slice());
     }
-    let mut block = Vec::new();
-    put_list(&mut block, &fields);
     Ok(Payload {
+        hash: header.hash,
         parent_hash: header.parent_hash,
-        block,
+        block: encode_block(&encoded, &transactions, withdrawals),
     })
 }

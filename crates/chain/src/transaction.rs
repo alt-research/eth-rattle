@@ -81,6 +81,33 @@ fn signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
     Some(address)
 }
 
+/// The hash that names a transaction, from its encoding. For type 6 it has a hash
+/// in the place of each proof.
+pub fn transaction_hash(raw: &[u8]) -> Hash {
+    if raw.is_empty() || raw[0] != 6 {
+        return keccak256(raw);
+    }
+    let frames = match Transaction::decode(raw) {
+        Ok(Transaction {
+            frames: Some(frames),
+            ..
+        }) => frames,
+        _ => return keccak256(raw),
+    };
+    let mut proofs = Vec::new();
+    for frame in &frames.frames {
+        if frame.mode == PROOF && frame.data.len() >= CLAIM_SIZE {
+            proofs.extend_from_slice(&keccak256(&frame.data[CLAIM_SIZE..]));
+        }
+    }
+    let mut fields = Vec::new();
+    put_bytes(&mut fields, &frames.signature_hash);
+    put_bytes(&mut fields, &keccak256(&proofs));
+    let mut message = vec![6];
+    put_list(&mut message, &fields);
+    keccak256(&message)
+}
+
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
     pub fn decode(bytes: &[u8]) -> Result<Transaction, TransactionError> {

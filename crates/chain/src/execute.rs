@@ -50,6 +50,8 @@ pub struct Usage {
     /// What was paid for, after refunds.
     pub paid_gas: u64,
     pub blob_gas: u64,
+    /// What the coinbase has got.
+    pub fees: U256,
 }
 
 impl Usage {
@@ -479,7 +481,8 @@ pub fn execute_transaction(
     }
     state.add_balance(&sender, &times(&gas_price, transaction.gas - gas_used));
     let tip = gas_price.wrapping_sub(&block.base_fee);
-    state.add_balance(&block.coinbase, &times(&tip, gas_used));
+    let tips = times(&tip, gas_used);
+    state.add_balance(&block.coinbase, &tips);
 
     // A block has less room since Amsterdam, where refunds don't count for it.
     used.gas += if rules.fork < Fork::Amsterdam {
@@ -489,6 +492,7 @@ pub fn execute_transaction(
     };
     used.state_gas += state_gas;
     used.paid_gas += gas_used;
+    used.fees = used.fees.wrapping_add(&tips);
     used.blob_gas += blob_gas;
     Ok(Receipt {
         kind: transaction.kind,

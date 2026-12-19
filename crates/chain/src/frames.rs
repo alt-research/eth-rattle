@@ -256,6 +256,7 @@ pub fn execute_frames(
     used.gas += gas;
     used.state_gas += state_gas;
     used.paid_gas += gas_used;
+    used.fees = used.fees.wrapping_add(&tip);
     used.blob_gas += blob_gas;
     state.finish_transaction(rules.fork);
     Ok(Receipt {

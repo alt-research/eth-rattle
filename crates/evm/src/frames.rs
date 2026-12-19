@@ -209,14 +209,19 @@ pub fn run_frames(
     if runner.state.approval().payer.is_none() {
         return Err(FrameError::NoPayer);
     }
-    let mut receipts = runner.receipts;
+    let receipts = runner.receipts;
+    Ok(with_state_gas(state, receipts))
+}
+
+/// Fills in the state gas, which can change after a frame has ended, if a later
+/// one undoes what it has paid for.
+fn with_state_gas(state: &State, mut receipts: Vec<FrameReceipt>) -> Vec<FrameReceipt> {
     let mut i = 0;
     while i < receipts.len() {
-        // A later frame may have undone what an earlier one has paid for.
         receipts[i].state_gas = state.state_gas(i);
         i += 1;
     }
-    Ok(receipts)
+    receipts
 }
 
 impl<'a> Runner<'a> {
