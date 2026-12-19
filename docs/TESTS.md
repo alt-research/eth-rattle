@@ -11,13 +11,13 @@ blocks and the last two sets ran with an earlier build, from before Amsterdam wa
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# ff2cc1583744bb4994f54b5a52a69f0fc4126da1f43866a288ca8d7f9724d7c9
+# d5b345ec1093ea678a32685320e7e24c1738293334ada0f4cf239263c83f895f
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 1d288b31886744e081f47be9ab69a204a05652a9ee13a8448051d6e2f3b7bbed
-# 67101d464efede6b31a454e2bc858d57158ccfeb297c7a87ab31dd2bbff368ae
-# 97787e46da63cf1a9b7bc7543902130c9afc96c3195cad919a45b04ac0d5452f
+# a805f36908549c4e9606c0d91ea665e5b8bd35450b7880915de020fd56d7b2a7
+# 8d84ad32748b5dab4c08fa07d07dd988fb4d09dec8091ea21665ee1164d3b8aa
+# 00275503fdff16322e3b8b8d365e59387f0175c1f1ba3385110eb39572855b74
 sha256sum bazel-bin/bin/client/client
-# d1d9508cd07b078bb8396dd06ad56103bf8333add9bddc1192096d993a424f4a
+# 6051634b544250c8fbd4523c666013b704466cd5f3cde77d55e07c5bab2858b3
 ```
 
 The same sources were also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -158,6 +158,7 @@ starts with Amsterdam and goes on to Bogota at slot 645.
 | What | Result |
 |---|---|
 | All blocks of slots 1 to 37,200, with 253.9 billion gas, with the client built with proofs | 37,047 of 37,047 valid |
+| The same blocks from 19 other nodes, of six other clients, after the client was told of block 37,046 only | 37,046 of 37,046 valid, with the same head |
 | Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
 | Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
 
@@ -176,13 +177,17 @@ python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 37200 \
     --beacon https://beacon.hegota-devnet-0.ethpandaops.io
 ```
 
+To get them from other nodes instead, give the client the names of some in `--peers`, and
+hand it only the last block, with `--first 37200 --last 37200`.
+
 What is missing: the client hasn't run beside a real consensus client.
 
 ## The client
 
 `bin/client/tests/engine.rs` starts the program and talks to it over HTTP. It goes through
 tokens, making blocks, two forks of a chain, blocks that come before their parents, a
-crash, wrong calls, and more connections than it takes. To test the program with proofs:
+crash, wrong calls, more connections than it takes, and clients that find each other and
+get blocks and transactions from each other. To test the program with proofs:
 
 ```sh
 CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
