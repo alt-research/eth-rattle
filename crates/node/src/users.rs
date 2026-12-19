@@ -719,11 +719,15 @@ fn ratio(part: u64, whole: u64) -> Json {
     if part >= whole {
         return Json::Number(String::from("1"));
     }
-    let digits = part as u128 * 1_000_000_000_000_000_000 / whole as u128;
-    let text = format!("0.{digits:018}");
-    Json::Number(String::from(
-        text.trim_end_matches('0').trim_end_matches('.'),
-    ))
+    // Enough of them for the nearest floating-point number to be the right one.
+    let mut text = String::from("0.");
+    let mut left = part as u128;
+    for _ in 0..30 {
+        left *= 10;
+        text.push_str(&format!("{}", left / whole as u128));
+        left %= whole as u128;
+    }
+    Json::Number(String::from(text.trim_end_matches('0')))
 }
 
 /// A number from 0 to 100, in millionths of a percent.
