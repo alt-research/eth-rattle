@@ -25,6 +25,7 @@ dependencies = [
  "json",
  "node",
  "p2p",
+ "rlp",
 ]
 
 [[package]]

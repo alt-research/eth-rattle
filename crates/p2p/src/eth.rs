@@ -417,15 +417,16 @@ pub fn announce(transactions: &[(u8, usize, Hash)]) -> Vec<u8> {
     list(&fields)
 }
 
-pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, Hash)>, RlpError> {
+pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, usize, Hash)>, RlpError> {
     let mut fields = Reader::new(payload).list()?;
     let kinds = fields.bytes()?;
-    fields.list()?;
+    let mut sizes = fields.list()?;
     let mut hashes = fields.list()?;
     let mut out = Vec::with_capacity(kinds.len());
     for kind in kinds {
-        out.push((*kind, hashes.hash()?));
+        out.push((*kind, sizes.u64()? as usize, hashes.hash()?));
     }
+    sizes.finish()?;
     hashes.finish()?;
     Ok(out)
 }
@@ -535,8 +536,9 @@ mod tests {
         assert_eq!((id, found.as_slice()), (5, &hashes[..2]));
         let hello = Hello::decode(&Hello::encode("eth-rattle", 30303, &[4; 64])).unwrap();
         assert_eq!((hello.version(), hello.port), (Some(71), 30303));
-        let announced = read_announcement(&announce(&[(2, 100, [9; 32]), (0, 5, [8; 32])]));
-        assert_eq!(announced, Ok(vec![(2, [9; 32]), (0, [8; 32])]));
+        let announced = [(2, 100, [9; 32]), (0, 5, [8; 32])];
+        let read = read_announcement(&announce(&announced));
+        assert_eq!(read, Ok(announced.to_vec()));
         assert_eq!((read_reason(&reason(4)), read_reason(&[4])), (4, 4));
 
         let body = Body {
