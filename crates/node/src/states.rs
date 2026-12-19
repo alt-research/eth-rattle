@@ -12,9 +12,6 @@ use trie::{EMPTY_ROOT, Nodes};
 use crate::heal::{Missing, Part};
 use crate::node::{KEPT_STATES, Node, fork_of};
 
-/// After so many bytes the parts of a state on disk get safe from a crash.
-const COMMIT_SIZE: u64 = 32 << 20;
-
 /// What some accounts need that isn't on the disk.
 #[derive(Default)]
 pub struct Lacking {
@@ -197,10 +194,8 @@ impl Node {
         if !self.is_new() {
             return Err(String::from("blocks have been run meanwhile"));
         }
-        // It is still the first state that a restart can go on from.
-        let first = self.first;
         let disk = self.disk()?;
-        let result = add_parts(disk, nodes, codes, &first);
+        let result = add_parts(disk, nodes, codes);
         if result.is_err() {
             disk.forget();
         }
@@ -220,6 +215,14 @@ impl Node {
         self.add_places(&payload.hash, &hashes);
         self.add_known(header.clone(), fork, Some(place), false);
         Ok(())
+    }
+
+    /// Prepares `start_from`, and returns files whose content should reach the disk before.
+    /// That can take long, and others can use the node meanwhile.
+    pub fn end_parts(&mut self) -> Result<[String; 2], String> {
+        let disk = self.disk()?;
+        disk.spill()?;
+        Ok(disk.files())
     }
 
     /// Goes on from a block whose state has come from other nodes.
@@ -262,7 +265,6 @@ fn add_parts(
     disk: &mut Disk,
     nodes: &[(Hash, Vec<u8>)],
     codes: &[(Hash, Vec<u8>)],
-    label: &Hash,
 ) -> Result<(), String> {
     for (hash, bytes) in codes {
         write_code(disk, hash, bytes)?;
@@ -271,10 +273,6 @@ fn add_parts(
         if !disk.has(hash)? {
             disk.add(hash, raw)?;
         }
-    }
-    if disk.waiting() >= COMMIT_SIZE {
-        disk.need_all();
-        disk.commit(label)?;
     }
     Ok(())
 }

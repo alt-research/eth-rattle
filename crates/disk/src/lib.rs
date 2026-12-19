@@ -10,6 +10,9 @@
 //   crate that belongs to it. It is replaced last and as a whole. After a crash, what
 //   comes after that part of `pieces-N` is written over. The table may still point
 //   there, so each piece has its hash, which is checked when it is read.
+//
+// The places of new pieces stay in memory until the next `commit`. If there are very many,
+// they go into a table beside the one that `head` names, which then takes its place.
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
@@ -32,6 +35,13 @@ const MAX_SIZE: usize = (1 << 24) - 1;
 const BUFFER_SIZE: usize = 1 << 20;
 /// How many entries of a table to move at once.
 const MOVED_AT_ONCE: usize = 1 << 20;
+/// How many buckets are read and written at once when entries go into most of them.
+const MANY_BUCKETS: u64 = 256;
+/// How many new pieces are kept in memory, with their places. A table is written much
+/// faster if many go into it at once.
+const MOST_FRESH: usize = 1 << 22;
+/// How many tables there can be after the one that `head` names. Each is larger.
+const MOST_TABLES: u64 = 40;
 const VERSION: u64 = 1;
 const HEAD_SIZE: usize = 48;
 
@@ -123,6 +133,7 @@ impl Table {
         (bucket + 1) % self.buckets()
     }
 
+    /// Reads one or more buckets.
     fn read(&self, bucket: u64, bytes: &mut [u8]) -> Result<(), Error> {
         read_at(&self.file, bucket * BUCKET_SIZE as u64, bytes)
     }
@@ -133,24 +144,35 @@ impl Table {
 
     /// Adds entries, which have to be sorted.
     fn add(&self, entries: &[Slot]) -> Result<(), Error> {
-        let mut bytes = vec![0; BUCKET_SIZE];
+        let count = if entries.len() as u64 > self.buckets() / 4 {
+            std::cmp::min(MANY_BUCKETS, self.buckets())
+        } else {
+            1
+        };
+        let mut all = vec![0; BUCKET_SIZE * count as usize];
         let mut left = Vec::new();
         let mut i = 0;
         while i < entries.len() {
-            let bucket = self.bucket_of(entries[i].key);
-            self.read(bucket, &mut bytes)?;
-            let mut used = used_slots(&bytes);
-            while i < entries.len() && self.bucket_of(entries[i].key) == bucket {
-                if used < SLOTS {
-                    put_slot(&mut bytes, used, &entries[i]);
-                    used += 1;
-                } else {
-                    left.push(entries[i]);
+            let first = self.bucket_of(entries[i].key) / count * count;
+            self.read(first, &mut all)?;
+            while i < entries.len() && self.bucket_of(entries[i].key) < first + count {
+                let bucket = self.bucket_of(entries[i].key);
+                let start = (bucket - first) as usize * BUCKET_SIZE;
+                let bytes = &mut all[start..start + BUCKET_SIZE];
+                let mut used = used_slots(bytes);
+                while i < entries.len() && self.bucket_of(entries[i].key) == bucket {
+                    if used < SLOTS {
+                        put_slot(bytes, used, &entries[i]);
+                        used += 1;
+                    } else {
+                        left.push(entries[i]);
+                    }
+                    i += 1;
                 }
-                i += 1;
             }
-            self.write(bucket, &bytes)?;
+            self.write(first, &all)?;
         }
+        let mut bytes = vec![0; BUCKET_SIZE];
         // Those whose buckets are full.
         for entry in &left {
             let mut bucket = self.bucket_of(entry.key);
@@ -221,13 +243,16 @@ pub struct Disk {
     folder: String,
     pieces: File,
     table: Table,
-    /// As `head` has it.
+    /// What is in the table.
     summary: Summary,
-    /// What isn't in `head` yet: where the next piece goes, where each new one is,
+    /// The table that `head` names and what `head` says, if that is older.
+    last: Option<(Table, Summary)>,
+    /// What isn't in the table yet: where the next piece goes, where each new one is,
     /// and the last ones, which aren't in the file either.
     end: u64,
     fresh: BTreeMap<Hash, u64>,
     buffer: Vec<u8>,
+    most_fresh: usize,
 }
 
 fn head_bytes(summary: &Summary, label: &[u8]) -> Vec<u8> {
@@ -279,10 +304,20 @@ impl Disk {
         };
         let pieces = open(&format!("{folder}/pieces-{}", summary.pieces)).map_err(fail)?;
         let table = open(&format!("{folder}/table-{}", summary.table)).map_err(fail)?;
-        if size_of(&pieces).map_err(fail)? < summary.end
+        let size = size_of(&pieces).map_err(fail)?;
+        if size < summary.end
             || size_of(&table).map_err(fail)? != (BUCKET_SIZE as u64) << summary.bits
         {
             return Err(format!("{folder}: a file is too short"));
+        }
+        // What a crash has left.
+        if size > summary.end {
+            pieces.set_len(summary.end).map_err(fail)?;
+        }
+        let mut number = summary.table + 1;
+        while number <= summary.table + MOST_TABLES {
+            let _ = std::fs::remove_file(format!("{folder}/table-{number}"));
+            number += 1;
         }
         let disk = Disk {
             folder: String::from(folder),
@@ -293,8 +328,10 @@ impl Disk {
             },
             end: summary.end,
             summary,
+            last: None,
             fresh: BTreeMap::new(),
             buffer: Vec::new(),
+            most_fresh: MOST_FRESH,
         };
         Ok((disk, Some(label)))
     }
@@ -317,8 +354,10 @@ impl Disk {
             table: Table::new(&format!("{folder}/table-{table}"), FIRST_BITS)?,
             end: summary.end,
             summary,
+            last: None,
             fresh: BTreeMap::new(),
             buffer: Vec::new(),
+            most_fresh: MOST_FRESH,
         })
     }
 
@@ -331,9 +370,13 @@ impl Disk {
         self.summary.count == 0
     }
 
-    /// How many bytes have come since the last `commit`.
-    pub fn waiting(&self) -> u64 {
-        self.end - self.summary.end
+    /// The files that the next `commit` has to sync. It takes less time if somebody else
+    /// has done that shortly before.
+    pub fn files(&self) -> [String; 2] {
+        [
+            format!("{}/pieces-{}", self.folder, self.summary.pieces),
+            format!("{}/table-{}", self.folder, self.summary.table),
+        ]
     }
 
     /// Takes all that is here for something that is still needed, so that the files count
@@ -354,7 +397,7 @@ impl Disk {
 
     // Reading.
 
-    /// Finds a piece from before the last `commit`.
+    /// Finds a piece from before the last `commit`. It may find newer ones too.
     pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
         self.find(hash).map_err(|error| self.fail(error))
     }
@@ -390,7 +433,7 @@ impl Disk {
         let start = (slot.place >> 24) * STEP;
         let size = slot.place as usize & MAX_SIZE;
         if start + (PREFIX + size) as u64 > self.summary.end {
-            // This entry is from before a crash.
+            // This entry is from before a crash, or of a piece that was forgotten.
             return Ok(None);
         }
         let mut bytes = vec![0; PREFIX + size];
@@ -427,6 +470,9 @@ impl Disk {
             self.buffer.push(0);
             self.end += 1;
         }
+        if self.fresh.len() >= self.most_fresh {
+            return self.spill();
+        }
         if self.buffer.len() >= BUFFER_SIZE {
             self.flush().map_err(|error| self.fail(error))?;
         }
@@ -442,6 +488,11 @@ impl Disk {
 
     /// Forgets what has come since the last `commit`.
     pub fn forget(&mut self) {
+        if let Some((table, summary)) = self.last.take() {
+            self.remove_table(self.summary.table);
+            self.table = table;
+            self.summary = summary;
+        }
         self.end = self.summary.end;
         self.fresh.clear();
         self.buffer.clear();
@@ -455,23 +506,46 @@ impl Disk {
         result.map_err(|error| self.fail(error))
     }
 
-    fn try_commit(&mut self, label: &[u8]) -> Result<(), Error> {
-        self.flush()?;
-        self.pieces.sync_all()?;
-        let mut next = self.summary.clone();
-        next.end = self.end;
-        next.count += self.fresh.len() as u64;
+    /// If this fails, the file is only in the way.
+    fn remove_table(&self, number: u64) {
+        let _ = std::fs::remove_file(format!("{}/table-{number}", self.folder));
+    }
 
-        // Up to 6 of 10 slots are used.
-        let mut larger = None;
-        while next.count / 6 >= ((SLOTS as u64) << next.bits) / 10 {
-            next.bits += 1;
+    /// Puts the places of the new pieces into a table, which makes nothing last yet. If
+    /// this fails, nothing has come since the last `commit`.
+    pub fn spill(&mut self) -> Result<(), String> {
+        let result = self.try_spill();
+        if result.is_err() {
+            self.forget();
         }
-        if next.bits != self.table.bits {
-            next.table += 1;
-            larger = Some(self.grow(next.table, next.bits)?);
+        result.map_err(|error| self.fail(error))
+    }
+
+    fn try_spill(&mut self) -> Result<(), Error> {
+        self.flush()?;
+        let next = self.next_summary();
+        // After a crash, the table that `head` names has to be as it was.
+        if self.last.is_none() || next.bits != self.table.bits {
+            let larger = self.grow(self.summary.table + 1, next.bits)?;
+            let old = std::mem::replace(&mut self.table, larger);
+            let summary = self.summary.clone();
+            self.summary.table += 1;
+            self.summary.bits = next.bits;
+            if self.last.is_none() {
+                self.last = Some((old, summary));
+            } else {
+                self.remove_table(summary.table);
+            }
         }
-        let table = larger.as_ref().unwrap_or(&self.table);
+        self.table.add(&self.entries())?;
+        self.summary.end = next.end;
+        self.summary.count = next.count;
+        self.fresh.clear();
+        Ok(())
+    }
+
+    /// The places of the new pieces, sorted.
+    fn entries(&self) -> Vec<Slot> {
         let mut entries = Vec::with_capacity(self.fresh.len());
         for (hash, place) in &self.fresh {
             entries.push(Slot {
@@ -479,7 +553,32 @@ impl Disk {
                 place: *place,
             });
         }
-        table.add(&entries)?;
+        entries
+    }
+
+    /// What the table has with the new pieces. Its number is still the old one.
+    fn next_summary(&self) -> Summary {
+        let mut next = self.summary.clone();
+        next.end = self.end;
+        next.count += self.fresh.len() as u64;
+        // Up to 6 of 10 slots are used.
+        while next.count / 6 >= ((SLOTS as u64) << next.bits) / 10 {
+            next.bits += 1;
+        }
+        next
+    }
+
+    fn try_commit(&mut self, label: &[u8]) -> Result<(), Error> {
+        self.flush()?;
+        self.pieces.sync_all()?;
+        let mut next = self.next_summary();
+        let mut larger = None;
+        if next.bits != self.table.bits {
+            next.table += 1;
+            larger = Some(self.grow(next.table, next.bits)?);
+        }
+        let table = larger.as_ref().unwrap_or(&self.table);
+        table.add(&self.entries())?;
         table.file.sync_all()?;
 
         let path = format!("{}/head", self.folder);
@@ -495,8 +594,10 @@ impl Disk {
         self.summary = next;
         if let Some(table) = larger {
             self.table = table;
-            // If this fails, the file is only in the way.
-            let _ = std::fs::remove_file(format!("{}/table-{old}", self.folder));
+            self.remove_table(old);
+        }
+        if let Some((_, summary)) = self.last.take() {
+            self.remove_table(summary.table);
         }
         Ok(())
     }
@@ -538,6 +639,9 @@ impl Disk {
     pub fn replace(&mut self, mut copy: Disk, label: &[u8]) -> Result<(), String> {
         copy.summary.base = copy.end;
         copy.commit(label)?;
+        if let Some((_, summary)) = self.last.take() {
+            self.remove_table(summary.table);
+        }
         let old = std::mem::replace(self, copy).summary;
         let _ = std::fs::remove_file(format!("{}/pieces-{}", self.folder, old.pieces));
         let _ = std::fs::remove_file(format!("{}/table-{}", self.folder, old.table));
@@ -622,6 +726,77 @@ mod tests {
         check(&disk, 100, 200);
         assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 3);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// More pieces than may wait in memory go to a table of their own.
+    #[test]
+    fn many_at_once() {
+        let folder = folder("disk-many");
+        let count = || std::fs::read_dir(&folder).unwrap().count();
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        for number in 0..100 {
+            disk.add(&hash(number), &piece(number)).unwrap();
+        }
+        disk.commit(b"few").unwrap();
+        let head = std::fs::read(format!("{folder}/head")).unwrap();
+        let table = std::fs::read(format!("{folder}/table-0")).unwrap();
+        let add = |disk: &mut Disk, from: u64, to: u64| {
+            disk.most_fresh = 1000;
+            for number in from..to {
+                assert!(!disk.has(&hash(number)).unwrap());
+                disk.add(&hash(number), &piece(number)).unwrap();
+                assert!(disk.fresh.len() < 1000);
+                assert!(disk.has(&hash(number)).unwrap() && disk.has(&hash(99)).unwrap());
+            }
+        };
+        let is_as_before = |disk: &Disk| {
+            check(disk, 0, 100);
+            for number in 100..60_000 {
+                assert!(!disk.has(&hash(number)).unwrap());
+            }
+            assert_eq!(disk.len(), 100);
+            assert_eq!(std::fs::read(format!("{folder}/head")).unwrap(), head);
+            assert_eq!(std::fs::read(format!("{folder}/table-0")).unwrap(), table);
+            assert_eq!(count(), 3);
+        };
+
+        // They can be forgotten, also by a crash.
+        add(&mut disk, 100, 40_500);
+        assert!(disk.summary.table > 1 && disk.summary.bits > FIRST_BITS);
+        assert_eq!(count(), 4);
+        disk.forget();
+        is_as_before(&disk);
+        add(&mut disk, 100, 30_500);
+        drop(disk);
+        let (mut disk, label) = Disk::open(&folder).unwrap();
+        assert_eq!(label.unwrap(), b"few");
+        is_as_before(&disk);
+
+        add(&mut disk, 100, 50_500);
+        disk.commit(b"many").unwrap();
+        check(&disk, 0, 50_500);
+        assert_eq!((disk.len(), count()), (50_500, 3));
+        add(&mut disk, 50_500, 50_510);
+        disk.commit(b"more").unwrap();
+        drop(disk);
+        let (mut disk, label) = Disk::open(&folder).unwrap();
+        assert_eq!(label.unwrap(), b"more");
+        check(&disk, 0, 50_510);
+
+        // A copy can have many too.
+        let mut copy = disk.start_copy().unwrap();
+        add_all(&mut copy, 2000, 9500);
+        disk.replace(copy, b"fewer").unwrap();
+        check(&disk, 2000, 9500);
+        assert_eq!((disk.len(), count()), (7500, 3));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    fn add_all(disk: &mut Disk, from: u64, to: u64) {
+        disk.most_fresh = 1000;
+        for number in from..to {
+            disk.add(&hash(number), &piece(number)).unwrap();
+        }
     }
 
     #[test]
