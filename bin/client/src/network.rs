@@ -80,6 +80,8 @@ pub struct Peer {
     own_address: SocketAddr,
     /// Transactions that it has.
     has: Mutex<BTreeSet<Hash>>,
+    /// When it last got a frame transaction with blobs.
+    given: Mutex<Option<Instant>>,
 }
 
 /// Another node that this one can call.
@@ -104,6 +106,9 @@ pub struct Network {
     peers: Mutex<Vec<Arc<Peer>>>,
     contacts: Mutex<Vec<Contact>>,
     next_request: AtomicUsize,
+    /// Nodes that left when they got a frame transaction with blobs. EIP-8141 has them,
+    /// but not every client can read them yet.
+    picky: Mutex<BTreeSet<PublicKey>>,
 }
 
 /// Another thread that has died holding this ends the program.
@@ -259,6 +264,7 @@ impl Network {
             peers: Mutex::new(Vec::new()),
             contacts: Mutex::new(Vec::new()),
             next_request: AtomicUsize::new(1),
+            picky: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -421,6 +427,7 @@ impl Network {
             address: stream.peer_addr()?,
             own_address: stream.local_addr()?,
             has: Mutex::new(BTreeSet::new()),
+            given: Mutex::new(None),
         });
         {
             let mut peers = lock(&self.peers);
@@ -438,6 +445,14 @@ impl Network {
         )]);
         let result = self.listen_to(shared, &peer, &mut stream, &mut receiver);
         peer.leave();
+        let given = *lock(&peer.given);
+        if given.is_some_and(|time| time.elapsed().as_secs() < 3) {
+            let mut picky = lock(&self.picky);
+            if picky.len() >= MOST_CONTACTS {
+                picky.clear();
+            }
+            picky.insert(*key);
+        }
         let mut peers = lock(&self.peers);
         peers.retain(|other| other.key != *key);
         shared.node().peers = neighbors(&peers);
@@ -594,7 +609,11 @@ impl Network {
             }
             for peer in &peers {
                 let mut new = Vec::new();
+                let is_picky = lock(&self.picky).contains(&peer.key);
                 for transaction in &fresh {
+                    if is_picky && has_frames_and_blobs(transaction.0, transaction.1) {
+                        continue;
+                    }
                     if peer.remember(&transaction.2) {
                         new.push(*transaction);
                     }
@@ -866,7 +885,7 @@ impl Network {
             for payload in payloads {
                 let (number, hash) = (payload.number, payload.hash);
                 let status = {
-                    let mut node = shared.node();
+                    let mut node = shared.node_after_others();
                     let status = node.insert(payload);
                     node.follow(&hash);
                     status
@@ -1139,12 +1158,20 @@ fn receipts_for(shared: &Shared, hashes: &[Hash], first: u64, can_split: bool) -
     (false, out)
 }
 
+/// Without blobs, transactions are hardly ever as long as this.
+fn has_frames_and_blobs(kind: u8, size: usize) -> bool {
+    kind == 6 && size > 131_072
+}
+
 fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
     let node = shared.node();
     let mut out = Vec::new();
     for hash in hashes {
         if let Some(raw) = node.whole_transaction(hash) {
             peer.remember(hash);
+            if has_frames_and_blobs(raw[0], raw.len()) {
+                *lock(&peer.given) = Some(Instant::now());
+            }
             eth::put_transaction(&mut out, &raw);
         }
         if out.len() > MOST_ANSWER {

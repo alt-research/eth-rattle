@@ -43,8 +43,17 @@ impl Key {
         }
     }
 
+    /// The secret that both can compute, as a point.
+    pub(crate) fn share_point(&self, other: &PublicKey, random: &mut Random) -> Option<PublicKey> {
+        curves::shared_point(&self.secret, other, &random.take())
+    }
+
+    /// Its x, which is what RLPx uses.
     fn share(&self, other: &PublicKey, random: &mut Random) -> Option<[u8; 32]> {
-        curves::shared_secret(&self.secret, other, &random.take())
+        let point = self.share_point(other, random)?;
+        let mut x = [0u8; 32];
+        x.copy_from_slice(&point[..32]);
+        Some(x)
     }
 
     pub fn sign(&self, hash: &[u8; 32], random: &mut Random) -> Signature {
@@ -67,7 +76,7 @@ fn xor(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
 }
 
 /// Whether two codes are the same, in a time that doesn't say where they differ.
-fn is_same(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn is_same(a: &[u8], b: &[u8]) -> bool {
     let mut difference = 0;
     for (a, b) in a.iter().zip(b) {
         difference |= a ^ b;

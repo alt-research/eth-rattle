@@ -12,6 +12,7 @@
 // With both, it starts from those peers to find more.
 
 mod discovery;
+mod discovery5;
 mod http;
 mod network;
 mod socket;
@@ -47,6 +48,8 @@ const PATIENCE: u64 = 120;
 const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
 /// How long the answers to a list of requests can get before there are no more.
 const MOST_ANSWERED: usize = 256_000_000;
+/// How long blocks wait for requests, in milliseconds.
+const MOST_WAIT: u64 = 50;
 
 struct Options {
     genesis: String,
@@ -66,6 +69,8 @@ struct Options {
 /// What all connections use.
 struct Shared {
     node: Mutex<Node>,
+    /// How many threads wait for the node, without those that run many blocks.
+    waiting: AtomicUsize,
     /// How many requests of the consensus layer wait for the node. What users ask stops for
     /// them.
     urgent: Arc<AtomicUsize>,
@@ -102,6 +107,27 @@ impl Shared {
     }
 
     fn node(&self) -> MutexGuard<'_, Node> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let node = self.take();
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        node
+    }
+
+    /// The node for a thread that takes it again and again. Such a thread would mostly
+    /// get it back before those that wait for it wake up, so it lets them go first.
+    fn node_after_others(&self) -> MutexGuard<'_, Node> {
+        let start = Instant::now();
+        while self.waiting.load(Ordering::SeqCst) > 0 {
+            // There may be new ones all the time.
+            if start.elapsed().as_millis() as u64 >= MOST_WAIT {
+                break;
+            }
+            thread::sleep(Duration::from_micros(50));
+        }
+        self.take()
+    }
+
+    fn take(&self) -> MutexGuard<'_, Node> {
         match self.node.lock() {
             Ok(node) => node,
             // Another thread has died with the node half changed.
@@ -373,7 +399,7 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
 /// then.
 fn work(shared: &Shared) {
     loop {
-        let done = shared.node().step();
+        let done = shared.node_after_others().step();
         match done {
             Some((number, hash, status)) => {
                 let line = match status {
@@ -383,11 +409,9 @@ fn work(shared: &Shared) {
                     Status::Failed(problem) => problem,
                 };
                 tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
-                // The others get their turn.
-                thread::sleep(Duration::from_millis(1));
             }
             None => {
-                let saved = shared.node().save();
+                let saved = shared.node_after_others().save();
                 match saved {
                     Ok(true) => tell(&[String::from("saved the state")]),
                     Ok(false) => (),
@@ -591,6 +615,7 @@ fn run(options: &Options) -> Result<(), String> {
         }
     }
     let shared = Arc::new(Shared {
+        waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
         node: Mutex::new(node),
         users: Mutex::new(()),

@@ -3,7 +3,7 @@
 // another build of it, such as the one by Rattle.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
@@ -11,6 +11,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::{hmac_sha256, keccak256};
 use json::{Json, hex, parse, to_hex, write};
+use p2p::discovery5::{Kind, Message, Packet, log_in, opening, ordinary};
+use p2p::{Key, Random, Record};
 use rlp::{put_bytes, put_list, put_u64};
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
@@ -562,6 +564,89 @@ fn finds_other_nodes() {
     wait_until("it doesn't call the node", &|| {
         fourth.text("net_peerCount", "[]") != "0x0"
     });
+}
+
+/// Takes the part of a node that the client doesn't know yet, and asks for its record.
+#[test]
+fn speaks_the_newer_discovery() {
+    let client = Client::start_with(folder("newer"), GENESIS, &["--listen", &next_address()]);
+    let name = enode(&client);
+    let (key, address) = name["enode://".len()..].split_once('@').unwrap();
+    let key: [u8; 64] = hex(&format!("0x{key}")).unwrap().try_into().unwrap();
+    let address: SocketAddr = address.parse().unwrap();
+
+    let mut random = Random::new([7; 32]);
+    let own = Key::fresh(&mut random);
+    let (id, to) = (keccak256(&own.public), keccak256(&key));
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let take = || {
+        let mut buffer = [0; 2000];
+        let (size, from) = socket.recv_from(&mut buffer).unwrap();
+        assert_eq!(from, address);
+        Packet::open(&buffer[..size], &id).unwrap()
+    };
+
+    let first = opening(&id, &to, &[1; 12], &mut random);
+    socket.send_to(&first, address).unwrap();
+    let challenge = take();
+    assert_eq!(challenge.nonce, [1; 12]);
+    assert!(matches!(challenge.kind, Kind::Challenge { number: 0 }));
+    // It doesn't make another one as long as this can be answered.
+    socket.send_to(&first, address).unwrap();
+    assert_eq!(take().head, challenge.head);
+
+    let place = p2p::discovery::Place {
+        ip: "0.0.0.0".parse().unwrap(),
+        udp: 0,
+        tcp: 0,
+    };
+    let fork = p2p::eth::ForkId {
+        sum: [0; 4],
+        next: 0,
+    };
+    let record = p2p::make_record(&own, &place, &fork, 1, &mut random);
+    let ping = Message::Ping(1).encode(b"ping");
+    let head = &challenge.head;
+    let (login, session) = log_in(&own, &key, head, &record, &[2; 12], &ping, &mut random).unwrap();
+    socket.send_to(&login, address).unwrap();
+    let answer = Message::decode(&take().read(&session).unwrap()).unwrap();
+    let seen = socket.local_addr().unwrap();
+    let number = match answer {
+        (Message::Pong { number, seen: at }, name) => {
+            assert_eq!((at, &name[..]), ((seen.ip(), seen.port()), &b"ping"[..]));
+            number
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // It has one node at the distance 0, which is itself, and none at 1.
+    for (distance, count) in [(0, 1), (1, 0)] {
+        let find = Message::Find(vec![distance]).encode(b"find");
+        let packet = ordinary(&id, &to, &session, &[3; 12], &find, &mut random);
+        socket.send_to(&packet, address).unwrap();
+        match Message::decode(&take().read(&session).unwrap()).unwrap() {
+            (Message::Nodes { total, records }, name) => {
+                assert_eq!((total, records.len(), &name[..]), (1, count, &b"find"[..]));
+                for bytes in &records {
+                    let record = Record::read(bytes).unwrap();
+                    assert_eq!((record.key, record.number), (key, number));
+                    assert_eq!((record.tcp, record.udp), (address.port(), address.port()));
+                    assert!(record.fork.is_some());
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // What it can't read gets another challenge.
+    let unknown = opening(&id, &to, &[5; 12], &mut random);
+    socket.send_to(&unknown, address).unwrap();
+    let challenge = take();
+    assert_eq!(challenge.nonce, [5; 12]);
+    assert!(matches!(challenge.kind, Kind::Challenge { number: 0 }));
 }
 
 /// One client has the blocks, and the other is only told of the last one.

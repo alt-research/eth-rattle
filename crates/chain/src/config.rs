@@ -271,10 +271,16 @@ impl Config {
     }
 
     /// The rules for a header. One with a difficulty is from before the merge, in
-    /// a network that has had one.
+    /// a network that has had one. Forks from Shanghai on only go by the time, also
+    /// for a first block with a difficulty.
     pub fn rules_of(&self, number: u64, timestamp: u64, difficulty: &U256) -> Option<Rules> {
-        if self.before_merge.is_empty() || difficulty.is_zero() {
-            return self.rules_at(timestamp);
+        let by_time = self.rules_at(timestamp);
+        let is_later = match &by_time {
+            Some(rules) => rules.fork >= Fork::Shanghai,
+            None => false,
+        };
+        if self.before_merge.is_empty() || difficulty.is_zero() || is_later {
+            return by_time;
         }
         let mut found = None;
         for (start, rules) in &self.before_merge {

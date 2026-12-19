@@ -285,9 +285,9 @@ pub fn public_key(secret: &[u8; 32], random: &[u8; 32]) -> Option<[u8; 64]> {
     write_point(&multiply(&scalars, &G, &secret, random))
 }
 
-/// What both can compute who have one of the two secret keys: the x coordinate
-/// of their product with the generator.
-pub fn shared_secret(secret: &[u8; 32], public: &[u8; 64], random: &[u8; 32]) -> Option<[u8; 32]> {
+/// What both can compute who have one of the two secret keys: their product with
+/// the generator, as x and y.
+pub fn shared_point(secret: &[u8; 32], public: &[u8; 64], random: &[u8; 32]) -> Option<[u8; 64]> {
     let scalars = Field::new(4, N);
     let secret = read_secret(&scalars, secret)?;
     let mut half = [0u8; 32];
@@ -298,9 +298,7 @@ pub fn shared_secret(secret: &[u8; 32], public: &[u8; 64], random: &[u8; 32]) ->
     if !CURVE.contains(&x, &y) {
         return None;
     }
-    let shared = write_point(&multiply(&scalars, &(x, y), &secret, random))?;
-    half.copy_from_slice(&shared[..32]);
-    Some(half)
+    write_point(&multiply(&scalars, &(x, y), &secret, random))
 }
 
 /// A signature from which `recover` can find the key.
@@ -341,6 +339,14 @@ pub fn sign(
     let mut s = [0u8; 32];
     scalars.write(&s_scalar, &mut s);
     Some(Signature { r, s, odd })
+}
+
+/// The opposite of `expand`.
+pub fn shorten(key: &[u8; 64]) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    out[0] = 2 + (key[63] & 1);
+    out[1..].copy_from_slice(&key[..32]);
+    out
 }
 
 /// A public key as x and y, from its x after a byte that says whether y is odd.
@@ -424,11 +430,11 @@ mod tests {
     #[test]
     fn both_sides_share_a_secret() {
         let other = [0x22; 32];
-        let a = shared_secret(&SECRET, &public_key(&other, &[1; 32]).unwrap(), &[2; 32]);
-        let b = shared_secret(&other, &public_key(&SECRET, &[3; 32]).unwrap(), &[4; 32]);
+        let a = shared_point(&SECRET, &public_key(&other, &[1; 32]).unwrap(), &[2; 32]);
+        let b = shared_point(&other, &public_key(&SECRET, &[3; 32]).unwrap(), &[4; 32]);
         assert!(a.is_some() && a == b);
         // Not on the curve.
-        assert_eq!(shared_secret(&SECRET, &[1; 64], &[2; 32]), None);
+        assert_eq!(shared_point(&SECRET, &[1; 64], &[2; 32]), None);
         assert_eq!(public_key(&[0; 32], &[1; 32]), None);
         assert_eq!(public_key(&[0xff; 32], &[1; 32]), None);
     }
