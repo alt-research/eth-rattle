@@ -541,6 +541,27 @@ fn finds_other_nodes() {
             .iter()
             .all(|client| client.text("net_peerCount", "[]") == "0x2")
     });
+    let others = second.user("admin_peers", "[]");
+    let others = at(&others, &["result"]).items();
+    assert_eq!(others.len(), 2);
+    for other in others {
+        assert!(
+            at(other, &["name"])
+                .text()
+                .unwrap()
+                .starts_with("eth-rattle/")
+        );
+    }
+
+    // A fourth has nobody to call until a user names one.
+    let fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
+    assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
+    let wrong = fourth.user("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
+    assert!(wrong.get("error").is_some());
+    fourth.user("admin_addPeer", &format!("[\"{}\"]", enode(&first)));
+    wait_until("it doesn't call the node", &|| {
+        fourth.text("net_peerCount", "[]") != "0x0"
+    });
 }
 
 /// One client has the blocks, and the other is only told of the last one.
@@ -551,12 +572,27 @@ fn gets_blocks_and_transactions_from_others() {
     let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let mut last = Json::Null;
     for slot in 1..=200 {
-        if slot == 150 {
-            maker.user("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
-        }
-        last = maker.make(&parent, slot);
-        maker.insert(&last);
-        parent = hash_of(&last);
+        std::thread::scope(|scope| {
+            let sent = format!("[\"{}\",9000]", TRANSFERS[0]);
+            let maker = &maker;
+            let waiting = (slot == 150)
+                .then(|| scope.spawn(move || maker.user("eth_sendRawTransactionSync", &sent)));
+            if waiting.is_some() {
+                wait_until("the transaction isn't there", &|| {
+                    let pool = maker.user("txpool_status", "[]");
+                    at(&pool, &["result", "pending"]).text() == Some("0x1")
+                });
+            }
+            last = maker.make(&parent, slot);
+            maker.insert(&last);
+            parent = hash_of(&last);
+            if let Some(waiting) = waiting {
+                maker.choose(&parent, "null");
+                let receipt = waiting.join().unwrap();
+                let number = at(&receipt, &["result", "blockNumber"]).text();
+                assert_eq!(number, Some("0x96"));
+            }
+        });
     }
     maker.choose(&parent, "null");
 
@@ -575,7 +611,10 @@ fn gets_blocks_and_transactions_from_others() {
     let receipts = |client: &Client| write(&client.user("eth_getBlockReceipts", "[\"0x96\"]"));
     assert_eq!(receipts(&maker), receipts(&client));
 
-    let sent = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
+    // No block comes that could have it.
+    let sent = format!("[\"{}\",300]", TRANSFERS[1]);
+    let sent = client.user("eth_sendRawTransactionSync", &sent);
+    let sent = at(&sent, &["error", "data"]).text().unwrap();
     wait_until("the transaction doesn't arrive", &|| {
         let answer = maker.user("eth_getTransactionByHash", &format!("[\"{sent}\"]"));
         at(&answer, &["result"]) != &Json::Null

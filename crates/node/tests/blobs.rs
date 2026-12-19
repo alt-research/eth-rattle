@@ -4,7 +4,7 @@
 use chain::BLOB_GAS;
 use hashes::{keccak256, sha256};
 use json::{Json, hex, parse, to_hex, write};
-use node::{Node, has_right_proofs, respond};
+use node::{Neighbor, Node, has_right_proofs, respond};
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
@@ -596,7 +596,14 @@ fn makes_blocks_with_older_proofs() {
 fn passes_blobs_on() {
     let (twos, one) = (simple(2), real());
     let mut tester = Tester::start("peers", &[], [4, 6, 5]);
-    tester.node.peers = 1;
+    tester.node.peers = vec![Neighbor {
+        enode: String::new(),
+        name: String::new(),
+        address: String::new(),
+        own_address: String::new(),
+        has_called: false,
+        version: 71,
+    }];
     let sent = hex(&wrapped(0, 1, &[&one, &twos])).unwrap();
     let mut wrong = real();
     wrong.cell_proofs[5] = twos.cell_proofs[5].clone();

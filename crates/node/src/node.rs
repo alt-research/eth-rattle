@@ -89,6 +89,19 @@ pub struct Known {
     has_state: bool,
 }
 
+/// Another node that this one is connected to.
+pub struct Neighbor {
+    /// The name by which it could be called, if its port is the one of this connection.
+    pub enode: String,
+    /// What it calls itself.
+    pub name: String,
+    pub address: String,
+    pub own_address: String,
+    pub has_called: bool,
+    /// The version of the `eth` messages.
+    pub version: u64,
+}
+
 /// A block that the consensus layer has asked for.
 struct Job {
     id: [u8; 8],
@@ -129,8 +142,10 @@ pub struct Node {
     target: Hash,
     /// The name by which other nodes can call this one, if they can.
     pub enode: Option<String>,
-    /// How many other nodes this one is connected to.
-    pub peers: usize,
+    /// The other nodes that this one is connected to.
+    pub peers: Vec<Neighbor>,
+    /// The names of nodes that a user wants it to call, if it can call any.
+    pub to_call: Option<Vec<String>>,
     /// Transactions that other nodes haven't been told of.
     fresh: Vec<(u8, usize, Hash)>,
     pub events: Events,
@@ -194,7 +209,8 @@ impl Node {
             is_behind: false,
             target: NO_BLOCK,
             enode: None,
-            peers: 0,
+            peers: Vec::new(),
+            to_call: None,
             fresh: Vec::new(),
             events: Events::default(),
             filters: Filters::default(),
@@ -1221,7 +1237,7 @@ impl Node {
             .add(&self.config, header, state, raw, are_checked)?;
         if let (Some(hash), true) = (added, self.pool.taken > before) {
             self.events.add(Event::Waits(hash));
-            if self.peers > 0 {
+            if !self.peers.is_empty() {
                 if let Some(whole) = self.pool.find_whole(&hash) {
                     let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
                     self.fresh.push((kind, whole.len(), hash));

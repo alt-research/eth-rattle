@@ -12,6 +12,7 @@ use rlp::{Reader, RlpError};
 use u256::U256;
 
 use crate::blobs::Sidecar;
+use crate::node::Neighbor;
 
 /// The block that something is in.
 #[derive(Clone, Copy)]
@@ -666,4 +667,39 @@ pub fn block_access_list(bytes: &[u8]) -> Result<Json, RlpError> {
         ]));
     }
     Ok(Json::List(out))
+}
+
+/// Another node, as geth shows it.
+pub fn neighbor(other: &Neighbor) -> Json {
+    let id = other.enode.strip_prefix("enode://").unwrap_or("");
+    let id = id.split('@').next().unwrap_or("");
+    object(vec![
+        ("enode", text(&other.enode)),
+        ("id", text(id)),
+        ("name", text(&other.name)),
+        (
+            "caps",
+            Json::List(vec![Json::Text(format!("eth/{}", other.version))]),
+        ),
+        (
+            "network",
+            object(vec![
+                ("localAddress", text(&other.own_address)),
+                ("remoteAddress", text(&other.address)),
+                ("inbound", Json::Bool(other.has_called)),
+                ("trusted", Json::Bool(false)),
+                ("static", Json::Bool(false)),
+            ]),
+        ),
+        (
+            "protocols",
+            object(vec![(
+                "eth",
+                object(vec![(
+                    "version",
+                    Json::Number(format!("{}", other.version)),
+                )]),
+            )]),
+        ),
+    ])
 }

@@ -18,11 +18,11 @@ mod socket;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discovery::Discovery;
 use http::Connection;
@@ -35,6 +35,10 @@ use socket::{Look, Socket};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
+/// For how many milliseconds `eth_sendRawTransactionSync` waits if nothing else is wanted,
+/// and at most.
+const SENDING_TIME: u64 = 20_000;
+const MOST_SENDING_TIME: u64 = 60_000;
 /// How often to ask the node the same, if it has to stop for the consensus layer.
 const MOST_TRIES: usize = 10;
 /// For how many seconds a connection may stay silent.
@@ -220,6 +224,9 @@ fn respond(
         if is_engine {
             return node::respond(&mut shared.urgent_node(), request, true, news);
         }
+        if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
+            return send_and_wait(shared, request);
+        }
         let _turn = shared.turn();
         let mut tries = 1;
         loop {
@@ -252,6 +259,55 @@ fn respond(
         }
         _ => one(request),
     }
+}
+
+/// Sends a transaction, and waits until it is in a block or the time is over. From EIP-7966.
+fn send_and_wait(shared: &Shared, request: &Json) -> Json {
+    let id = request.get("id").unwrap_or(&Json::Null);
+    let ask = |method: &str, parameters: Vec<Json>| {
+        let request = Json::Object(vec![
+            (String::from("id"), id.clone()),
+            (String::from("method"), Json::Text(String::from(method))),
+            (String::from("params"), Json::List(parameters)),
+        ]);
+        respond(shared, &request, false, None, &mut Vec::new())
+    };
+    let given = request.get("params").map_or(&[][..], Json::items);
+    let wanted = match given.get(1) {
+        Some(Json::Number(text)) => text.parse().unwrap_or(0),
+        _ => 0,
+    };
+    let patience = Duration::from_millis(match wanted {
+        0 => SENDING_TIME,
+        _ => std::cmp::min(wanted, MOST_SENDING_TIME),
+    });
+    let start = Instant::now();
+    let sent = ask(
+        "eth_sendRawTransaction",
+        given.iter().take(1).cloned().collect(),
+    );
+    let hash = match sent.get("result") {
+        Some(hash) => hash.clone(),
+        None => return sent,
+    };
+    while start.elapsed() < patience {
+        let answer = ask("eth_getTransactionReceipt", vec![hash.clone()]);
+        if answer.get("result") != Some(&Json::Null) {
+            return answer;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut answer = problem("4", "the transaction waits, but isn't in a block yet");
+    if let Json::Object(members) = &mut answer {
+        for (name, value) in members.iter_mut() {
+            match value {
+                Json::Object(error) => error.push((String::from("data"), hash.clone())),
+                _ if name == "id" => *value = id.clone(),
+                _ => {}
+            }
+        }
+    }
+    answer
 }
 
 fn problem(code: &str, message: &str) -> Json {
@@ -404,16 +460,14 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     }
     let port = own.map_or(0, |own| own.port() as u64);
     let network = Arc::new(Network::new(key, port, &shared.node(), seeds[1]));
+    shared.node().to_call = Some(Vec::new());
     let mut first = Vec::new();
     for name in options.peers.split(',') {
         if name.trim().is_empty() {
             continue;
         }
         let (key, address) =
-            p2p::eth::read_enode(name).ok_or(format!("{name}: not the name of a node"))?;
-        let address: SocketAddr = address
-            .parse()
-            .map_err(|_| format!("{address}: not an address with a port"))?;
+            network::read_name(name).ok_or(format!("{name}: not the name of a node"))?;
         network.add_contact(Contact::new(key, address, true));
         let place = Place {
             ip: address.ip(),

@@ -14,7 +14,7 @@ use chain::{Config, Header, decode_block, encode_block};
 use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
-use node::{Forks, Node, Status as BlockStatus, has_right_proofs};
+use node::{Forks, Neighbor, Node, Status as BlockStatus, has_right_proofs};
 use p2p::eth::{self, Body, ForkId, HeaderRequest, Hello, Start, Status};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
 
@@ -76,6 +76,8 @@ pub struct Peer {
     trouble: AtomicUsize,
     is_gone: AtomicBool,
     was_called: bool,
+    address: SocketAddr,
+    own_address: SocketAddr,
     /// Transactions that it has.
     has: Mutex<BTreeSet<Hash>>,
 }
@@ -128,6 +130,32 @@ fn pause(milliseconds: u64) {
 
 fn broken(what: &str) -> std::io::Error {
     std::io::Error::other(String::from(what))
+}
+
+/// The key and the address in the name of a node.
+pub fn read_name(name: &str) -> Option<(PublicKey, SocketAddr)> {
+    let (key, address) = eth::read_enode(name)?;
+    Some((key, address.parse().ok()?))
+}
+
+fn enode(key: &PublicKey, address: &SocketAddr) -> String {
+    format!("enode://{}@{address}", &to_hex(key)[2..])
+}
+
+/// What users can see of the other nodes.
+fn neighbors(peers: &[Arc<Peer>]) -> Vec<Neighbor> {
+    let mut out = Vec::new();
+    for peer in peers {
+        out.push(Neighbor {
+            enode: enode(&peer.key, &peer.address),
+            name: peer.name.clone(),
+            address: format!("{}", peer.address),
+            own_address: format!("{}", peer.own_address),
+            has_called: !peer.was_called,
+            version: peer.version,
+        });
+    }
+    out
 }
 
 fn short(key: &PublicKey) -> String {
@@ -240,7 +268,7 @@ impl Network {
 
     /// The name by which others can call this node at an address.
     pub fn enode(&self, address: &SocketAddr) -> String {
-        format!("enode://{}@{address}", &to_hex(&self.key.public)[2..])
+        enode(&self.key.public, address)
     }
 
     pub fn add_contact(&self, new: Contact) {
@@ -390,6 +418,8 @@ impl Network {
             trouble: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
             was_called,
+            address: stream.peer_addr()?,
+            own_address: stream.local_addr()?,
             has: Mutex::new(BTreeSet::new()),
         });
         {
@@ -398,7 +428,7 @@ impl Network {
                 return Err(broken("it is connected already"));
             }
             peers.push(Arc::clone(&peer));
-            shared.node().peers = peers.len();
+            shared.node().peers = neighbors(&peers);
         }
         tell(&[format!(
             "peer {} {} with eth/{version} is at block {}",
@@ -410,7 +440,7 @@ impl Network {
         peer.leave();
         let mut peers = lock(&self.peers);
         peers.retain(|other| other.key != *key);
-        shared.node().peers = peers.len();
+        shared.node().peers = neighbors(&peers);
         drop(peers);
         if let Err(error) = result {
             tell(&[format!(
@@ -550,12 +580,18 @@ impl Network {
                     peer.send(eth::PING, &[0xc0]);
                 }
             }
-            let (fresh, head, hash) = {
+            let (fresh, head, hash, to_call) = {
                 let mut node = shared.node();
                 let fresh = node.take_fresh();
+                let to_call = node.to_call.replace(Vec::new());
                 let head = node.head_header();
-                (fresh, head.number, head.hash)
+                (fresh, head.number, head.hash, to_call)
             };
+            for name in &to_call.unwrap_or_default() {
+                if let Some((key, address)) = read_name(name) {
+                    self.add_contact(Contact::new(key, address, true));
+                }
+            }
             for peer in &peers {
                 let mut new = Vec::new();
                 for transaction in &fresh {

@@ -24,6 +24,8 @@ use crate::trace::{trace_call, trace_transaction, trace_whole_block};
 /// How many logs one answer can have, and how many blocks can be read for it.
 const MOST_LOGS: usize = 10_000;
 const MOST_SEARCHED: usize = 20_000;
+/// How many names of nodes wait at most until they are called.
+const MOST_TO_CALL: usize = 100;
 const MOST_FEE_BLOCKS: u64 = 1024;
 const MOST_PERCENTILES: usize = 100;
 const MOST_PROOFS: usize = 1024;
@@ -1086,7 +1088,24 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             ),
             ("name", Json::Text(client_name())),
         ])),
-        "net_peerCount" => Ok(quantity(node.peers as u64)),
+        "admin_peers" => Ok(Json::List(node.peers.iter().map(show::neighbor).collect())),
+        "admin_addPeer" => {
+            let name = match parameter(parameters, 0, "the name of the node")? {
+                Json::Text(name) if p2p::eth::read_enode(name).is_some() => name.clone(),
+                _ => return Err(wrong("the name of the node")),
+            };
+            match &mut node.to_call {
+                None => Err(fail(-32000, "started without --listen or --peers")),
+                Some(names) if names.len() >= MOST_TO_CALL => {
+                    Err(fail(-32000, "too many nodes to call"))
+                }
+                Some(names) => {
+                    names.push(name);
+                    Ok(Json::Bool(true))
+                }
+            }
+        }
+        "net_peerCount" => Ok(quantity(node.peers.len() as u64)),
         // It has no keys.
         "eth_accounts" => Ok(Json::List(Vec::new())),
         "eth_chainId" => Ok(quantity(node.config.chain_id)),

@@ -77,10 +77,10 @@ says. `--keep FOLDER` keeps the blocks for another run.
 
 | About | Methods |
 |---|---|
-| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `admin_peers`, `admin_addPeer`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
 | Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, the uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts`, `debug_getBadBlocks`. Since Amsterdam also `eth_getBlockAccessList` and `debug_getRawBlockAccessList` |
 | Witnesses | `debug_executionWitness` and `debug_executionWitnessByBlockHash`, in geth's form, for `stateless` |
-| Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, also by block and index, `debug_getRawTransaction`, `eth_fillTransaction`, `eth_sendRawTransaction` |
+| Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, also by block and index, `debug_getRawTransaction`, `eth_fillTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync` |
 | Logs | `eth_getLogs`, over up to 20,000 blocks and with up to 10,000 logs |
 | News | `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`; over a WebSocket also `eth_subscribe` to `newHeads`, `logs` and `newPendingTransactions`, and `eth_unsubscribe` |
 | The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect` |
@@ -91,6 +91,8 @@ says. `--keep FOLDER` keeps the blocks for another run.
 
 - Accounts, calls, traces and witnesses work for the newest 256 blocks or more, since older
   states aren't kept.
+- One answer may take 5 seconds. A user's question stops when the consensus client needs the
+  node, and starts again after that.
 - A WebSocket is at the same address as HTTP (`ws://127.0.0.1:8545`). Pages in a browser
   can't open one.
 - A filter sees what happens after it was made. If nobody asks for a long time, it can go.
