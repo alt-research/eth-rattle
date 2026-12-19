@@ -355,6 +355,12 @@ pub fn answer_id(payload: &[u8]) -> Result<u64, RlpError> {
     Reader::new(payload).list()?.u64()
 }
 
+/// Others send at most this many transactions, headers or blocks in a list. Each takes
+/// more memory here than in the message, where an empty one is a single byte.
+const MOST_LISTED: usize = 1 << 16;
+/// How many transactions a node can tell of at once. Any more are left out, as in geth.
+const MOST_ANNOUNCED: usize = 4096;
+
 /// The encoded items of an answer.
 pub fn read_answer(payload: &[u8]) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut fields = Reader::new(payload).list()?;
@@ -365,6 +371,9 @@ pub fn read_answer(payload: &[u8]) -> Result<Vec<Vec<u8>>, RlpError> {
 fn read_items(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut out = Vec::new();
     while !items.is_empty() {
+        if out.len() >= MOST_LISTED {
+            return Err(RlpError::WrongLength);
+        }
         out.push(items.raw()?.to_vec());
     }
     Ok(out)
@@ -383,6 +392,9 @@ pub fn put_transaction(out: &mut Vec<u8>, raw: &[u8]) {
 fn read_transactions(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut out = Vec::new();
     while !items.is_empty() {
+        if out.len() >= MOST_LISTED {
+            return Err(RlpError::WrongLength);
+        }
         out.push(if items.next_is_list() {
             items.raw()?.to_vec()
         } else {
@@ -422,12 +434,14 @@ pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, usize, Hash)>, RlpEr
     let kinds = fields.bytes()?;
     let mut sizes = fields.list()?;
     let mut hashes = fields.list()?;
-    let mut out = Vec::with_capacity(kinds.len());
-    for kind in kinds {
+    let mut out = Vec::new();
+    for kind in kinds.iter().take(MOST_ANNOUNCED) {
         out.push((*kind, sizes.u64()? as usize, hashes.hash()?));
     }
-    sizes.finish()?;
-    hashes.finish()?;
+    if out.len() == kinds.len() {
+        sizes.finish()?;
+        hashes.finish()?;
+    }
     Ok(out)
 }
 
@@ -548,6 +562,27 @@ mod tests {
         let again = Body::decode(&body.encode()).unwrap();
         assert_eq!(again.transactions, body.transactions);
         assert_eq!(again.withdrawals, body.withdrawals);
+    }
+
+    /// A short message can't take much memory.
+    #[test]
+    fn long_lists_are_refused() {
+        let many = vec![0u8; 16_000_000];
+        let mut fields = Vec::new();
+        put_bytes(&mut fields, &many);
+        put_list(&mut fields, &[]);
+        put_list(&mut fields, &[]);
+        assert!(read_announcement(&list(&fields)).is_err());
+        let announced = vec![(2, 100, [9; 32]); MOST_ANNOUNCED + 1];
+        let read = read_announcement(&announce(&announced)).unwrap();
+        assert_eq!(read[..], announced[..MOST_ANNOUNCED]);
+
+        // Each of these is an empty transaction.
+        let many = list(&vec![0x80; MOST_LISTED]);
+        assert_eq!(transactions(&many, false).unwrap().len(), MOST_LISTED);
+        let many = list(&vec![0x80; MOST_LISTED + 1]);
+        assert!(transactions(&many, false).is_err());
+        assert!(read_answer(&answer(1, &vec![0xc0; MOST_LISTED + 1])).is_err());
     }
 
     /// From EIP-2124: mainnet before and after its first two forks, whose numbers

@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -32,6 +32,10 @@ const PATIENCE: u64 = 60;
 const PING_SECONDS: u64 = 15;
 /// How long an answer may take, in milliseconds.
 const ANSWER_TIME: u64 = 15_000;
+/// How many seconds have to be between two calls from one address, as in geth.
+const CALL_AGAIN: u64 = 30;
+/// How many calls are taken in that time.
+const MOST_RECENT: usize = 1000;
 /// After so many bad or missing answers a node has to go.
 const MOST_TROUBLE: usize = 3;
 
@@ -105,6 +109,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     match mutex.lock() {
         Ok(guard) => guard,
         Err(_) => std::process::exit(1),
+    }
+}
+
+/// Whether an address is in the same computer or network.
+fn is_near(address: &IpAddr) -> bool {
+    match address {
+        IpAddr::V4(address) => {
+            address.is_loopback() || address.is_private() || address.is_link_local()
+        }
+        IpAddr::V6(address) => address.is_loopback(),
     }
 }
 
@@ -618,14 +632,24 @@ impl Network {
     /// Takes calls from other nodes for ever.
     pub fn listen(self: Arc<Network>, shared: Arc<Shared>, listener: TcpListener) {
         let open = Arc::new(AtomicUsize::new(0));
+        // Each call costs some work, so nobody can call all the time.
+        let mut recent: Vec<(IpAddr, Instant)> = Vec::new();
         loop {
-            let stream = match listener.accept() {
-                Ok((stream, _)) => stream,
+            let (stream, address) = match listener.accept() {
+                Ok((stream, address)) => (stream, address.ip()),
                 Err(_) => {
                     pause(50);
                     continue;
                 }
             };
+            recent.retain(|(_, time)| time.elapsed().as_secs() < CALL_AGAIN);
+            if !is_near(&address) {
+                if recent.iter().any(|(other, _)| *other == address) || recent.len() >= MOST_RECENT
+                {
+                    continue;
+                }
+                recent.push((address, Instant::now()));
+            }
             if open.fetch_add(1, Ordering::SeqCst) >= 2 * MOST_PEERS {
                 open.fetch_sub(1, Ordering::SeqCst);
                 continue;
