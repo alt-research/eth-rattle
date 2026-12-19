@@ -7,6 +7,7 @@ use u256::U256;
 
 use hashes::keccak256;
 
+use crate::ahead::decode_all;
 use crate::config::{Config, Rules};
 use crate::error::{Error, TransactionError};
 use crate::execute::{Trial, Usage, execute_transaction, try_transaction};
@@ -360,9 +361,10 @@ fn run_block(
     }
 
     let mut run = Run::start(config, &header, rules, hashes, state);
-    for (index, raw) in parts.transactions.iter().enumerate() {
+    let transactions = decode_all(&parts.transactions, rules.fork, header.gas_limit);
+    for (index, transaction) in transactions.into_iter().enumerate() {
         let fail = |error: TransactionError| Error::Transaction(index, error);
-        let transaction = Transaction::decode(raw).map_err(fail)?;
+        let transaction = transaction.map_err(fail)?;
         run.add(state, &transaction).map_err(fail)?;
     }
     let withdrawals = parts.withdrawals.unwrap_or_default();

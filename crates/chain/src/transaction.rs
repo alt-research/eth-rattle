@@ -349,6 +349,7 @@ fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> 
         state_gas,
         value,
         data,
+        is_proved: None,
     })
 }
 
