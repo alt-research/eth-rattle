@@ -11,9 +11,9 @@ use crate::calls::{DEPTH_LIMIT, Evm};
 use crate::env::Fork;
 use crate::frame::{Frame, STACK_LIMIT};
 use crate::gas::{CALL_STIPEND, HIGH, MID, Meter};
-use crate::interpreter::{Action, Flow, added_in, is_pure_instruction};
+use crate::interpreter::{Action, added_in, is_pure_instruction};
 use crate::state::Log;
-use crate::{Address, Halt, gas, max_code_size, max_init_code_size};
+use crate::{Address, gas, max_code_size, max_init_code_size};
 
 /// About how many bytes a trace may take. A whole block has to share them.
 pub const TRACE_SIZE: usize = 256 << 20;
@@ -421,7 +421,6 @@ struct Before {
 impl<'a> Evm<'a> {
     /// The same as `run_frame`, for a trace.
     pub fn trace_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
-        let is_pure = self.is_pure();
         if self.state.code(frame.code).bytes.is_empty() {
             return Action::Return(Vec::new());
         }
@@ -434,17 +433,10 @@ impl<'a> Evm<'a> {
                 0x00
             };
             let before = self.start_step(frame, op, depth);
-            frame.pc += 1;
-            let result = if (is_pure && !is_pure_instruction(op)) || self.fork < added_in(op) {
-                Err(Halt)
-            } else {
-                self.step(frame, op, depth)
-            };
-            self.end_step(frame, &before, &result);
-            match result {
-                Ok(Flow::Next) => {}
-                Ok(Flow::Leave(action)) => return action,
-                Err(Halt) => return Action::Halt,
+            let ended = self.run_code(frame, depth, true);
+            self.end_step(frame, &before, &ended);
+            if let Some(action) = ended {
+                return action;
             }
         }
     }
@@ -481,16 +473,18 @@ impl<'a> Evm<'a> {
         }
     }
 
-    fn end_step(&mut self, frame: &Frame, before: &Before, result: &Result<Flow, Halt>) {
+    /// `ended` is how the frame has ended, or what it waits for, if it does.
+    fn end_step(&mut self, frame: &Frame, before: &Before, ended: &Option<Action>) {
+        let has_halted = matches!(ended, Some(Action::Halt));
         let is_storage = before.op == 0x54 || before.op == 0x55;
-        let value = if is_storage && before.is_recorded && result.is_ok() {
+        let value = if is_storage && before.is_recorded && !has_halted {
             self.state.slot(&frame.address, &before.arguments[0])
         } else {
             u256::ZERO
         };
-        let reason = match result {
-            Err(Halt) => self.reason(frame, before),
-            Ok(Flow::Leave(Action::Revert(_))) => String::from(REVERTED),
+        let reason = match ended {
+            Some(Action::Halt) => self.reason(frame, before),
+            Some(Action::Revert(_)) => String::from(REVERTED),
             _ => String::new(),
         };
         let trace = match &mut self.state.trace {
@@ -503,7 +497,7 @@ impl<'a> Evm<'a> {
         if !before.is_recorded {
             return;
         }
-        if is_storage && trace.options.storage && result.is_ok() {
+        if is_storage && trace.options.storage && !has_halted {
             trace.add_slot(&frame.address, before.arguments[0], value);
         }
         let correction = trace.correction;
@@ -511,19 +505,16 @@ impl<'a> Evm<'a> {
             Some(step) => step,
             None => return,
         };
-        let flow = match result {
-            Ok(flow) => flow,
-            Err(Halt) => {
-                step.error = Some(reason);
-                return;
-            }
-        };
+        if has_halted {
+            step.error = Some(reason);
+            return;
+        }
         // What has gone to a call isn't here anymore.
         let mut reservoir = frame.gas.reservoir;
         let mut left = frame.gas.left.wrapping_sub(correction);
-        match flow {
-            Flow::Leave(Action::Call(call)) => reservoir += call.gas.reservoir,
-            Flow::Leave(Action::Create(create)) => {
+        match ended {
+            Some(Action::Call(call)) => reservoir += call.gas.reservoir,
+            Some(Action::Create(create)) => {
                 reservoir += create.gas.reservoir;
                 left += create.gas.left;
             }
@@ -851,7 +842,7 @@ mod tests {
         let code = state.add_code(vec![0x5b, op]);
         let mut frame = Frame {
             code,
-            pc: 2,
+            pc: 1,
             gas: Meter::new(1_000_000, 0),
             stack: vec![u256::ZERO; size],
             memory: Vec::new(),
@@ -878,7 +869,7 @@ mod tests {
             fork,
             frames: None,
         };
-        fork >= added_in(op) && evm.step(&mut frame, op, 0).is_ok()
+        !matches!(evm.run_code(&mut frame, 0, true), Some(Action::Halt))
     }
 
     /// What this file says about the instructions has to fit how they run.

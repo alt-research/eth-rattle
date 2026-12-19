@@ -21,7 +21,7 @@ pub enum Action {
 }
 
 /// What to do after an instruction.
-pub enum Flow {
+enum Flow {
     Next,
     Leave(Action),
 }
@@ -33,28 +33,46 @@ impl<'a> Evm<'a> {
         if self.state.trace.is_some() {
             return self.trace_frame(frame, depth);
         }
+        self.run_code(frame, depth, false).unwrap_or(Action::Halt)
+    }
+
+    /// The same without a trace. With `only_one` this stops after one instruction,
+    /// and gives nothing if the frame goes on. Both are in one loop, since the
+    /// compiler makes that faster than a `step` with two callers.
+    pub fn run_code(&mut self, frame: &mut Frame, depth: usize, only_one: bool) -> Option<Action> {
         let is_pure = self.is_pure();
         let is_old = self.fork < Fork::London;
+        // Most of the time, this is the only check before an instruction.
+        let is_special = is_pure || is_old || only_one;
+        let mut is_first = true;
         loop {
             let code = &self.state.code(frame.code).bytes;
             if frame.pc >= code.len() {
-                return Action::Return(Vec::new());
+                if only_one && !is_first {
+                    return None;
+                }
+                return Some(Action::Return(Vec::new()));
             }
             let op = code[frame.pc];
-            frame.pc += 1;
-            if (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op)) {
-                return Action::Halt;
+            if is_special {
+                if only_one && !is_first {
+                    return None;
+                }
+                is_first = false;
+                if (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op)) {
+                    return Some(Action::Halt);
+                }
             }
+            frame.pc += 1;
             match self.step(frame, op, depth) {
                 Ok(Flow::Next) => {}
-                Ok(Flow::Leave(action)) => return action,
-                Err(Halt) => return Action::Halt,
+                Ok(Flow::Leave(action)) => return Some(action),
+                Err(Halt) => return Some(Action::Halt),
             }
         }
     }
 
-    /// Runs one instruction.
-    pub fn step(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
+    fn step(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
         match op >> 4 {
             0x0 | 0x1 => {
                 if op == 0x00 {
