@@ -145,7 +145,7 @@ consensus client and from other execution clients, and keeps the state on disk.
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory. It hasn't been tried with one as large as mainnet's. |
 | 🟡 | Making blocks | Up to 60 million gas |
 | 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced. |
-| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4), connects to them, gets all blocks from them and runs each one. It has no discovery v5 and no snap sync. |
+| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5), connects to them, gets all blocks from them and runs each one. It has no snap sync. |
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.
@@ -324,7 +324,7 @@ standard library.
 | [`crates/chain`](crates/chain) | Transactions, headers, fees, receipts, withdrawals, requests, and whole blocks |
 | [`crates/engine`](crates/engine) | What `engine_newPayload` checks, and the other parts of the Engine API's calls |
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
-| [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
+| [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4 and v5, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
 | [`crates/disk`](crates/disk) | Files for the state: pieces of data that are found by their hash, safe against a crash at any moment |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
