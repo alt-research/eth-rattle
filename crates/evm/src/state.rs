@@ -129,6 +129,12 @@ pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), Stri
     }
 }
 
+/// Whether some code is on a disk.
+pub fn has_code(disk: &Disk, hash: &Hash) -> Result<bool, String> {
+    // A node with the same hash has the same bytes.
+    Ok(disk.has(hash)? || disk.has(&other_name(hash))?)
+}
+
 /// The place of the code with no bytes.
 pub const EMPTY_CODE: usize = 0;
 

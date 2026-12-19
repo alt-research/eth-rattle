@@ -21,12 +21,16 @@ pub struct Place {
     start: u64,
     block_size: usize,
     access_list_size: usize,
-    /// Nothing for a block that an older version has written, which didn't keep
-    /// the receipts.
+    /// Nothing for a block that this node hasn't run, or that an older version has
+    /// written, which didn't keep the receipts.
     receipts_size: Option<usize>,
 }
 
 impl Place {
+    pub fn has_receipts(&self) -> bool {
+        self.receipts_size.is_some()
+    }
+
     /// How many bytes there are in all.
     fn size(&self) -> u64 {
         let receipts = self.receipts_size.unwrap_or(0) as u64;
@@ -38,8 +42,8 @@ impl Place {
 pub struct Record {
     pub header: Vec<u8>,
     pub place: Place,
-    /// Of its transactions, one hash after another. Nothing if the client that
-    /// wrote this kept no receipts.
+    /// Of its transactions, one hash after another. Nothing if there are no
+    /// receipts.
     pub hashes: Option<Vec<u8>>,
 }
 
@@ -150,31 +154,49 @@ impl Store {
         Ok(())
     }
 
+    /// Empties both files.
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.end = 0;
+        self.cut(0)
+            .map_err(|error| format!("{}: {error}", self.folder))
+    }
+
+    /// Makes sure that all of it stays, even if the computer stops.
+    pub fn sync(&self) -> Result<(), String> {
+        self.blocks
+            .sync_all()
+            .and_then(|_| self.index.sync_all())
+            .map_err(|error| format!("{}: {error}", self.folder))
+    }
+
+    /// Adds a block, without receipts if it hasn't been run.
     pub fn add(
         &mut self,
         header: &[u8],
         fork: Fork,
         block: &[u8],
         access_list: &[u8],
-        receipts: &[Vec<u8>],
+        receipts: Option<&[Vec<u8>]>,
     ) -> Result<(Place, Vec<u8>), String> {
         let hashes = hashes_of(block, fork);
         let mut encoded = Vec::new();
-        for receipt in receipts {
+        for receipt in receipts.unwrap_or_default() {
             put_bytes(&mut encoded, receipt);
         }
         let place = Place {
             start: self.end,
             block_size: block.len(),
             access_list_size: access_list.len(),
-            receipts_size: Some(encoded.len()),
+            receipts_size: receipts.map(|_| encoded.len()),
         };
         let mut fields = header.to_vec();
         put_u64(&mut fields, place.start);
         put_u64(&mut fields, block.len() as u64);
         put_u64(&mut fields, access_list.len() as u64);
-        put_u64(&mut fields, encoded.len() as u64);
-        put_bytes(&mut fields, &hashes);
+        if receipts.is_some() {
+            put_u64(&mut fields, encoded.len() as u64);
+            put_bytes(&mut fields, &hashes);
+        }
         let mut line = Vec::new();
         put_list(&mut line, &fields);
         let mut bytes = block.to_vec();

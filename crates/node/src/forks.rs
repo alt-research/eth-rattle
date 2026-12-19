@@ -20,6 +20,7 @@ fn since(number: u64) -> Json {
 pub fn capabilities(node: &Node) -> Answer {
     let header = node.head_header();
     let state = node.oldest_state();
+    let receipts = node.oldest();
     Ok(object(vec![
         (
             "head",
@@ -30,8 +31,8 @@ pub fn capabilities(node: &Node) -> Answer {
         ),
         ("state", since(state)),
         ("tx", since(0)),
-        ("logs", since(0)),
-        ("receipts", since(0)),
+        ("logs", since(receipts)),
+        ("receipts", since(receipts)),
         ("blocks", since(0)),
         ("stateproofs", since(state)),
     ]))

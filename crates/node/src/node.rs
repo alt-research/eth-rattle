@@ -84,6 +84,13 @@ pub struct Known {
     pub(crate) has_state: bool,
 }
 
+impl Known {
+    /// Whether this node has run the block at some time.
+    pub fn was_run(&self) -> bool {
+        self.has_state || self.place.is_none_or(|place| place.has_receipts())
+    }
+}
+
 /// A block that the consensus layer has asked for.
 struct Job {
     id: [u8; 8],
@@ -99,12 +106,12 @@ pub struct Node {
     pub is_for_tests: bool,
     /// Runs the blocks. It has the states after many of them, and is at one.
     pub(crate) runner: Head,
-    blocks: BTreeMap<Hash, Known>,
+    pub(crate) blocks: BTreeMap<Hash, Known>,
     /// The blocks up to the head, by their numbers.
-    chain: BTreeMap<u64, Hash>,
+    pub(crate) chain: BTreeMap<u64, Hash>,
     /// The places in blocks of all transactions, by the transaction's hash and
     /// then the block's.
-    places: BTreeMap<(Hash, Hash), usize>,
+    pub(crate) places: BTreeMap<(Hash, Hash), usize>,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -121,7 +128,7 @@ pub struct Node {
     /// Whether the last choice of a head was one that isn't known.
     pub is_behind: bool,
     /// The last head that the consensus layer has chosen, also if it isn't known.
-    target: Hash,
+    pub target: Hash,
     /// The name by which other nodes can call this one, if they can.
     pub enode: Option<String>,
     /// How many other nodes this one is connected to.
@@ -134,14 +141,16 @@ pub struct Node {
     pub highest: u64,
     pool: Pool,
     jobs: Vec<Job>,
-    store: Store,
+    pub(crate) store: Store,
     /// How many nodes the tries had when the old ones last went.
-    kept_nodes: usize,
+    pub(crate) kept_nodes: usize,
     /// The number of the block whose state is on disk.
-    saved: u64,
+    pub(crate) saved: u64,
+    /// The number of the first block from which on all have receipts.
+    pub(crate) receipts_from: u64,
 }
 
-fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> {
+pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> {
     match config.rules_of(header.number, header.timestamp, &header.difficulty) {
         Some(rules) => Ok(rules.fork),
         None => Err(format!("no fork is known for block {}", header.number)),
@@ -156,7 +165,7 @@ impl Node {
         let fork = fork_of(&config, &first.header)?;
         let first_bytes = first.header.encode(fork);
         if records.is_empty() {
-            store.add(&first_bytes, fork, &[], &[], &[])?;
+            store.add(&first_bytes, fork, &[], &[], Some(&[]))?;
         } else if records.remove(0).header != first_bytes {
             return Err(format!("{folder} has the blocks of another chain"));
         }
@@ -191,6 +200,7 @@ impl Node {
             store,
             kept_nodes: 0,
             saved: 0,
+            receipts_from: 0,
         };
         let header = node.runner.header.clone();
         node.saved = header.number;
@@ -206,6 +216,9 @@ impl Node {
                 None => hashes_of(&node.store.read(&record.place)?.block, rules.fork),
             };
             node.add_places(&header.hash, &hashes);
+            if !record.place.has_receipts() {
+                node.receipts_from = header.number + 1;
+            }
             node.add_known(header, rules.fork, Some(record.place), false);
         }
         node.load_state(folder)?;
@@ -256,7 +269,7 @@ impl Node {
 
     /// What blocks from before the merge have to know, if one with this header is
     /// the last of them.
-    fn past(&mut self, header: &Header) -> Result<Past, String> {
+    pub(crate) fn past(&mut self, header: &Header) -> Result<Past, String> {
         let mut recent = Vec::new();
         let mut at = header.hash;
         while recent.len() <= MAX_AGE as usize {
@@ -307,7 +320,13 @@ impl Node {
         Ok(true)
     }
 
-    fn add_known(&mut self, header: Header, fork: Fork, place: Option<Place>, has_state: bool) {
+    pub(crate) fn add_known(
+        &mut self,
+        header: Header,
+        fork: Fork,
+        place: Option<Place>,
+        has_state: bool,
+    ) {
         if header.number > self.highest {
             self.highest = header.number;
         }
@@ -326,7 +345,7 @@ impl Node {
     }
 
     /// Notes where the transactions of a block are.
-    fn add_places(&mut self, block: &Hash, hashes: &[u8]) {
+    pub(crate) fn add_places(&mut self, block: &Hash, hashes: &[u8]) {
         for (index, hash) in hashes.as_chunks::<32>().0.iter().enumerate() {
             self.places.insert((*hash, *block), index);
         }
@@ -606,7 +625,7 @@ impl Node {
     }
 
     /// The hashes of a block and those before it, from the newest on.
-    fn hashes(&self, header: &Header) -> Vec<(u64, Hash)> {
+    pub(crate) fn hashes(&self, header: &Header) -> Vec<(u64, Hash)> {
         let mut out = vec![(header.number, header.hash)];
         let mut parent = header.parent_hash;
         while out.len() < KNOWN_HASHES {
@@ -682,8 +701,15 @@ impl Node {
         if payload.number > self.highest {
             self.highest = payload.number;
         }
-        if self.blocks.contains_key(&payload.hash) {
-            return Status::Valid;
+        if let Some(known) = self.blocks.get(&payload.hash) {
+            // Until the state after a later block is here, nobody knows this of those
+            // that haven't been run.
+            let is_valid = known.was_run() || self.is_in_chain(&payload.hash);
+            return if is_valid {
+                Status::Valid
+            } else {
+                Status::Waiting
+            };
         }
         if let Some(last_valid) = self.last_valid(&payload) {
             return Status::Invalid {
@@ -815,7 +841,7 @@ impl Node {
             fork,
             block,
             &traces.access_list,
-            &traces.receipts,
+            Some(&traces.receipts),
         )?;
         self.add_places(&header.hash, &hashes);
         self.add_known(header, fork, Some(place), true);
@@ -956,8 +982,8 @@ impl Node {
             return Choice::Invalid(Some(*last_valid));
         }
         let number = match self.blocks.get(&choice.head) {
-            Some(known) => known.header.number,
-            None => {
+            Some(known) if known.was_run() || self.is_in_chain(&choice.head) => known.header.number,
+            _ => {
                 self.is_behind = true;
                 return Choice::Unknown;
             }
@@ -1049,7 +1075,7 @@ impl Node {
         out
     }
 
-    fn set_head(&mut self, head: Hash) {
+    pub(crate) fn set_head(&mut self, head: Hash) {
         self.head = head;
         let mut at = head;
         let mut is_first = true;

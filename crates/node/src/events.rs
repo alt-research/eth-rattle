@@ -134,7 +134,9 @@ impl Filter {
                     let is_wanted = match node.block(&block) {
                         Some(known) => {
                             let number = known.header.number;
-                            first.is_none_or(|first| first <= number)
+                            // Nobody knows the logs of blocks that have only been stored.
+                            known.was_run()
+                                && first.is_none_or(|first| first <= number)
                                 && last.is_none_or(|last| number <= last)
                                 && filter.may_be_in(&known.header.logs_bloom)
                         }

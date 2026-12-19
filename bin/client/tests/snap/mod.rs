@@ -3,6 +3,10 @@
 // of the tests that geth has for this.
 
 use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 
 use p2p::eth::{Hello, read_enode};
 use p2p::snap::{self, AccountRequest, Entries, NodeRequest, SlotRequest};
@@ -81,6 +85,25 @@ fn state_root(client: &Client, block: &str) -> Hash {
     hash(at(&block, &["result", "stateRoot"]).text().unwrap())
 }
 
+fn hello(protocols: &[(&str, u64)], key: &[u8]) -> Vec<u8> {
+    let mut names = Vec::new();
+    for (name, version) in protocols {
+        let mut one = Vec::new();
+        put_bytes(&mut one, name.as_bytes());
+        put_u64(&mut one, *version);
+        put_list(&mut names, &one);
+    }
+    let mut fields = Vec::new();
+    put_u64(&mut fields, 5);
+    put_bytes(&mut fields, b"a test");
+    put_list(&mut fields, &names);
+    put_u64(&mut fields, 0);
+    put_bytes(&mut fields, key);
+    let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    out
+}
+
 /// The other side of a connection to a client.
 struct Other {
     stream: TcpStream,
@@ -94,10 +117,14 @@ struct Other {
 impl Other {
     /// Connects with these protocols.
     fn call(client: &Client, protocols: &[(&str, u64)], start: u64) -> Other {
+        Other::call_by_name(&enode(client), protocols, start).0
+    }
+
+    /// The same for a client with this name. Returns its status too.
+    fn call_by_name(name: &str, protocols: &[(&str, u64)], start: u64) -> (Other, Vec<u8>) {
         static SEED: AtomicU16 = AtomicU16::new(1);
         let mut random = Random::new([SEED.fetch_add(1, Ordering::Relaxed) as u8; 32]);
-        let name = enode(client);
-        let (key, address) = read_enode(&name).unwrap();
+        let (key, address) = read_enode(name).unwrap();
         let own = Key::fresh(&mut random);
         let mut stream = TcpStream::connect(address).unwrap();
         let patience = Some(Duration::from_secs(20));
@@ -118,22 +145,7 @@ impl Other {
             next: 1,
         };
 
-        let mut names = Vec::new();
-        for (name, version) in protocols {
-            let mut one = Vec::new();
-            put_bytes(&mut one, name.as_bytes());
-            put_u64(&mut one, *version);
-            put_list(&mut names, &one);
-        }
-        let mut fields = Vec::new();
-        put_u64(&mut fields, 5);
-        put_bytes(&mut fields, b"a test");
-        put_list(&mut fields, &names);
-        put_u64(&mut fields, 0);
-        put_bytes(&mut fields, &own.public);
-        let mut hello = Vec::new();
-        put_list(&mut hello, &fields);
-        other.send(0, &hello);
+        other.send(0, &hello(protocols, &own.public));
         let (kind, payload) = other.receive().unwrap();
         assert_eq!(kind, 0);
         let hello = Hello::decode(&payload).unwrap();
@@ -147,7 +159,7 @@ impl Other {
         let (kind, payload) = other.receive().unwrap();
         assert_eq!(kind, 16);
         other.send(16, &payload);
-        other
+        (other, payload)
     }
 
     fn send(&mut self, number: u64, payload: &[u8]) {
@@ -511,5 +523,470 @@ fn gives_access_lists() {
     for mut other in [other, newer] {
         let refused = other.try_to_ask(snap::GET_NODES, |id| request.encode(id));
         assert_eq!(refused, None);
+    }
+}
+
+// Getting a state.
+
+/// Another node for a client, which passes its questions on to a client that answers
+/// them. `change` gets the kind of each question, the question, how many there have been,
+/// and the answer, which it can change or hold back. Without an answer the connection
+/// ends.
+struct Between {
+    name: String,
+    count: Arc<AtomicUsize>,
+}
+
+type Change = dyn Fn(u64, &[u8], usize, Vec<u8>) -> Option<Vec<u8>> + Send + Sync;
+
+const GET_BODIES: u64 = p2p::eth::GET_BODIES;
+
+impl Between {
+    fn start(server: &Client, change: Box<Change>) -> Between {
+        static SEED: AtomicU16 = AtomicU16::new(1);
+        let mut seed = [0xaa; 32];
+        seed[0] = SEED.fetch_add(1, Ordering::Relaxed) as u8;
+        let mut random = Random::new(seed);
+        let key = Key::fresh(&mut random);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let name = format!("enode://{}@{address}", &to_hex(&key.public)[2..]);
+        let server = enode(server);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                // It ends when either side has had enough.
+                let _ = pass_on(
+                    &server,
+                    stream.unwrap(),
+                    &key,
+                    &mut random,
+                    &change,
+                    &counter,
+                );
+            }
+        });
+        Between { name, count }
+    }
+}
+
+fn pass_on(
+    server: &str,
+    mut stream: TcpStream,
+    key: &Key,
+    random: &mut Random,
+    change: &Change,
+    count: &AtomicUsize,
+) -> Option<()> {
+    let mut message = vec![0; 2];
+    stream.read_exact(&mut message).ok()?;
+    let size = u16::from_be_bytes([message[0], message[1]]) as usize;
+    message.resize(2 + size, 0);
+    stream.read_exact(&mut message[2..]).ok()?;
+    let (_, answer, session) = p2p::accept(key, &message, random)?;
+    stream.write_all(&answer).ok()?;
+    let protocols = [("eth", 71), ("snap", 1)];
+    let (mut other, status) = Other::call_by_name(server, &protocols, 36);
+    let mut client = Other {
+        stream,
+        sender: session.sender,
+        receiver: session.receiver,
+        start: 36,
+        next: 1,
+    };
+    client.send(0, &hello(&protocols, &key.public));
+    let (_, theirs) = client.receive()?;
+    // A client that looks for a state says that it needs the first version.
+    let theirs = Hello::decode(&theirs).unwrap();
+    assert!(!theirs.protocols.contains(&(String::from("snap"), 2)));
+    client.sender.is_compressed = true;
+    client.receiver.is_compressed = true;
+    client.send(16, &status);
+    loop {
+        let (number, question) = client.receive()?;
+        let kind = match number {
+            1 => return None,
+            2 => {
+                client.send(3, &[0xc0]);
+                continue;
+            }
+            p2p::eth::GET_HEADERS | GET_BODIES => number,
+            36 | 38 | 40 | 42 => number - 36 + snap::GET_ACCOUNTS,
+            _ => continue,
+        };
+        other.send(number, &question);
+        let answer = loop {
+            match other.receive()? {
+                (1, _) => return None,
+                (2, _) => other.send(3, &[0xc0]),
+                (found, answer) if found == number + 1 => break answer,
+                _ => (),
+            }
+        };
+        let before = count.fetch_add(1, Ordering::SeqCst);
+        let answer = change(kind, &question, before, answer)?;
+        let frame = client.sender.seal(number + 1, &answer);
+        client.stream.write_all(&frame).ok()?;
+    }
+}
+
+/// Starts a client that gets its state from these others.
+fn start_new(folder: &Path, genesis: &str, peers: &[&str]) -> Client {
+    let peers = peers.join(",");
+    let options = [
+        "--sync",
+        "snap",
+        "--listen",
+        &next_address(),
+        "--peers",
+        &peers,
+    ];
+    Client::start_with(folder.to_path_buf(), genesis, &options)
+}
+
+fn is_at(client: &Client, block: &Json) -> bool {
+    let chosen = client.choose(&hash_of(block), "null");
+    status(at(&chosen, &["result", "payloadStatus"])) == "VALID"
+}
+
+/// Checks that two clients have the same state after the newest block.
+fn compare(one: &Client, other: &Client, blocks: u64, accounts: u64) {
+    let same = |method: &str, parameters: &str| {
+        let answer = write(&one.user(method, parameters));
+        assert_eq!(answer, write(&other.user(method, parameters)), "{method}");
+        assert!(!answer.contains("error"), "{answer}");
+        answer
+    };
+    same("eth_getBlockByNumber", "[\"latest\",true]");
+    for i in (accounts..(blocks + 1) * accounts).step_by(997) {
+        let address = to_hex(&keccak256(&i.to_be_bytes())[..20]);
+        let balance = same("eth_getBalance", &format!("[\"{address}\",\"latest\"]"));
+        assert!(!balance.contains("\"0x0\""));
+    }
+    for block in 1..=blocks {
+        let slot = (block << 8) + 1 + block % 100;
+        let value = same(
+            "eth_getStorageAt",
+            &format!("[\"{CALLED}\",\"{slot:#066x}\",\"latest\"]"),
+        );
+        assert!(value.contains(&format!("{block:064x}")), "{value}");
+    }
+    same("eth_getCode", &format!("[\"{CALLED}\",\"latest\"]"));
+}
+
+/// The whole way: one client has the chain, and a new one gets the state after one of its
+/// last blocks, runs the others, and goes on from there.
+#[test]
+fn gets_a_state_from_others() {
+    let genesis = genesis("whole");
+    let options = ["--listen", &next_address()];
+    let maker = Client::start_with(folder("maker"), &genesis, &options);
+    let last = grow(&maker, 1..=200, 100);
+    let place = folder("new");
+    let mut client = start_new(&place, &genesis, &[&enode(&maker)]);
+    assert_eq!(status(&client.insert(&last)), "SYNCING");
+    wait_until("it doesn't get the state", &|| is_at(&client, &last));
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0xc8");
+    compare(&maker, &client, 200, 100);
+
+    // It has all blocks, but has run only those after the one with the state.
+    let receipts = |client: &Client, block: u64| {
+        write(&client.user("eth_getBlockReceipts", &format!("[\"{block:#x}\"]")))
+    };
+    // The last one has come from the consensus client, so the other one has been asked for
+    // the one before it, and the state is that of block 199 - 64.
+    for block in [1, 100, 135, 136, 200] {
+        let body = |client: &Client| {
+            let parameters = format!("[\"{block:#x}\",true]");
+            write(&client.user("eth_getBlockByNumber", &parameters))
+        };
+        assert_eq!(body(&maker), body(&client));
+        let is_same = receipts(&maker, block) == receipts(&client, block);
+        assert_eq!(is_same, block > 135, "{block}");
+    }
+    let balance = |block: u64| {
+        let answer = client.user("eth_getBalance", &format!("[\"{CALLED}\",\"{block:#x}\"]"));
+        answer.get("result").is_some()
+    };
+    assert!(balance(135) && balance(200) && !balance(134) && !balance(0));
+    let able = client.user("eth_capabilities", "[]");
+    for (name, oldest) in [("state", "0x87"), ("receipts", "0x88"), ("blocks", "0x0")] {
+        assert_eq!(
+            at(&able, &["result", name, "oldestBlock"]).text(),
+            Some(oldest)
+        );
+    }
+
+    // New blocks, its own and those of the other.
+    let last = grow(&maker, 201..=203, 100);
+    assert_eq!(status(&client.insert(&last)), "SYNCING");
+    wait_until("it doesn't follow", &|| is_at(&client, &last));
+    let last = grow(&client, 204..=210, 100);
+    assert_eq!(status(&maker.insert(&last)), "SYNCING");
+    wait_until("the other doesn't follow", &|| is_at(&maker, &last));
+    compare(&maker, &client, 210, 100);
+
+    // It starts again from the disk, where that state is, also without the option.
+    for options in [&["--sync", "snap"][..], &[]] {
+        client.stop();
+        let peers = enode(&maker);
+        let address = next_address();
+        let mut all = vec!["--listen", &address, "--peers", &peers];
+        all.extend(options);
+        let new = Client::start_with(place.clone(), &genesis, &all);
+        // The old one would remove the folder.
+        std::mem::forget(std::mem::replace(&mut client, new));
+        assert_eq!(client.text("eth_blockNumber", "[]"), "0xd2");
+        compare(&maker, &client, 210, 100);
+    }
+
+    // From this one others can get a state too, or all blocks.
+    let newest = start_new(&folder("newest"), &genesis, &[&enode(&client)]);
+    let peers = enode(&client);
+    let full = Client::start_with(folder("full"), &genesis, &["--peers", &peers]);
+    for other in [&newest, &full] {
+        assert_eq!(status(&other.insert(&last)), "SYNCING");
+        wait_until("it doesn't get all from the new one", &|| {
+            is_at(other, &last)
+        });
+        compare(&maker, other, 210, 100);
+    }
+    assert!(receipts(&full, 100) == receipts(&maker, 100));
+    assert!(receipts(&newest, 100) != receipts(&maker, 100));
+}
+
+/// A short chain is run from its start.
+#[test]
+fn runs_a_short_chain() {
+    let genesis = genesis("short");
+    let options = ["--listen", &next_address()];
+    let maker = Client::start_with(folder("short-maker"), &genesis, &options);
+    let last = grow(&maker, 1..=64, 5);
+    let client = start_new(&folder("short-new"), &genesis, &[&enode(&maker)]);
+    client.insert(&last);
+    wait_until("it doesn't run the blocks", &|| is_at(&client, &last));
+    compare(&maker, &client, 64, 5);
+    let receipts = |client: &Client| write(&client.user("eth_getBlockReceipts", "[\"0x1\"]"));
+    assert_eq!(receipts(&maker), receipts(&client));
+}
+
+/// The fields of a message, from the second on, each in its encoding.
+fn fields(message: &[u8]) -> Vec<Vec<u8>> {
+    let mut reader = rlp::Reader::of_list(message).unwrap();
+    let mut out = Vec::new();
+    while !reader.is_empty() {
+        out.push(reader.raw().unwrap().to_vec());
+    }
+    out.remove(0);
+    out
+}
+
+/// An answer that is wrong in one of many ways, or the right one if there is nothing to
+/// change.
+fn falsify(kind: u64, count: usize, answer: &[u8]) -> Vec<u8> {
+    let id = p2p::eth::answer_id(answer).unwrap();
+    match kind {
+        snap::GET_ACCOUNTS | snap::GET_SLOTS => {
+            let is_account = kind == snap::GET_ACCOUNTS;
+            let (mut all, mut proof) = if is_account {
+                let (accounts, proof) = snap::read_accounts(answer).unwrap();
+                (vec![accounts], proof)
+            } else {
+                snap::read_slots(answer).unwrap()
+            };
+            let last = all.len() - 1;
+            let entries = &mut all[last];
+            let middle = entries.len() / 2;
+            match count % 8 {
+                0 if middle > 0 => drop(entries.remove(middle)),
+                1 if middle > 0 => {
+                    let size = entries[middle].1.len();
+                    entries[middle].1[size - 1] ^= 1;
+                }
+                2 if middle > 0 => entries.swap(0, middle),
+                3 => entries.clear(),
+                4 => proof.clear(),
+                5 if middle > 0 => {
+                    let mut new = entries[middle].clone();
+                    new.0[31] ^= 1;
+                    entries.push(new);
+                    entries.sort();
+                }
+                6 if !proof.is_empty() => drop(proof.pop()),
+                7 => proof = vec![vec![0xff; 100]; 2000],
+                _ => return vec![0xc2, 0x01, 0xb8],
+            }
+            if is_account {
+                snap::answer_accounts(id, &all[0], &proof)
+            } else {
+                snap::answer_slots(id, &all, &proof)
+            }
+        }
+        snap::GET_CODES | snap::GET_NODES => {
+            let mut pieces = snap::read_answer_strings(answer).unwrap();
+            match (pieces.first_mut(), count % 2) {
+                (Some(first), 0) if !first.is_empty() => first[0] ^= 1,
+                _ => pieces.push(vec![1, 2, 3]),
+            }
+            snap::answer_strings(id, &pieces)
+        }
+        _ => answer.to_vec(),
+    }
+}
+
+/// One of two others always lies.
+#[test]
+fn takes_nothing_wrong() {
+    let genesis = genesis("lies");
+    let options = ["--listen", &next_address()];
+    let maker = Client::start_with(folder("lies-maker"), &genesis, &options);
+    let last = grow(&maker, 1..=130, 50);
+    let mut all = Vec::new();
+    // Each client only sees the first lies before it has had enough.
+    for first in 0..8 {
+        let lie = move |kind: u64, _: &[u8], count: usize, answer: Vec<u8>| {
+            Some(falsify(kind, first + count, &answer))
+        };
+        let liar = Between::start(&maker, Box::new(lie));
+        let only = start_new(
+            &folder(&format!("lies-only-{first}")),
+            &genesis,
+            &[&liar.name],
+        );
+        let peers = [&liar.name[..], &enode(&maker)];
+        let both = start_new(&folder(&format!("lies-both-{first}")), &genesis, &peers);
+        for client in [&only, &both] {
+            assert_eq!(status(&client.insert(&last)), "SYNCING");
+        }
+        all.push((liar, only, both));
+    }
+    for (liar, only, both) in &all {
+        wait_until("a liar holds it up", &|| is_at(both, &last));
+        compare(&maker, both, 130, 50);
+        wait_until("nobody asks the liar", &|| {
+            liar.count.load(Ordering::SeqCst) >= 3
+        });
+        // Alone with the liar, a client has nothing, but it is still there.
+        assert!(!is_at(only, &last));
+        assert_eq!(only.text("eth_blockNumber", "[]"), "0x0");
+    }
+}
+
+/// The other one forgets the state when a part of it has come. The new one goes on with
+/// a newer one, in which some of that has changed.
+#[test]
+fn goes_on_with_a_newer_state() {
+    let genesis = genesis("newer");
+    let options = ["--listen", &next_address()];
+    let maker = Client::start_with(folder("newer-maker"), &genesis, &options);
+    let mut last = grow(&maker, 1..=200, 40);
+    for (i, most) in [1usize, 15, 35].into_iter().enumerate() {
+        // The roots that the other one still has come from here.
+        let old: Arc<std::sync::Mutex<Option<Vec<u8>>>> = Arc::default();
+        let is_grown = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let asked = Arc::new(AtomicUsize::new(0));
+        let newer = Arc::new(AtomicUsize::new(0));
+        let forget = {
+            let (old, asked) = (Arc::clone(&old), Arc::clone(&asked));
+            let (is_grown, newer) = (Arc::clone(&is_grown), Arc::clone(&newer));
+            move |kind: u64, question: &[u8], _: usize, answer: Vec<u8>| {
+                if ![snap::GET_ACCOUNTS, snap::GET_SLOTS, snap::GET_NODES].contains(&kind) {
+                    return Some(answer);
+                }
+                let root = fields(question).remove(0);
+                let is_old = *old.lock().unwrap().get_or_insert(root.clone()) == root;
+                if !is_old {
+                    newer.fetch_add(1, Ordering::SeqCst);
+                    return Some(answer);
+                }
+                if asked.fetch_add(1, Ordering::SeqCst) < most {
+                    return Some(answer);
+                }
+                while !is_grown.load(Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                // Both lists are empty, or there is only one.
+                let id = p2p::eth::answer_id(&answer).unwrap();
+                Some(match kind {
+                    snap::GET_ACCOUNTS => snap::answer_accounts(id, &Vec::new(), &[]),
+                    snap::GET_SLOTS => snap::answer_slots(id, &[], &[]),
+                    _ => snap::answer_strings(id, &[]),
+                })
+            }
+        };
+        let between = Between::start(&maker, Box::new(forget));
+        let client = start_new(&folder(&format!("newer-{i}")), &genesis, &[&between.name]);
+        client.insert(&last);
+        assert!(!is_at(&client, &last));
+        wait_until("it has the state too early", &|| {
+            asked.load(Ordering::SeqCst) > most
+        });
+        let start = 201 + 130 * i as u64;
+        last = grow(&maker, start..=start + 129, 40);
+        assert!(!is_at(&client, &last));
+        is_grown.store(true, Ordering::SeqCst);
+        wait_until("it doesn't go on", &|| is_at(&client, &last));
+        assert!(newer.load(Ordering::SeqCst) > 0);
+        compare(&maker, &client, start + 129, 40);
+    }
+}
+
+/// It stops in the middle, again and again, and then starts from the same folder.
+#[test]
+fn starts_again_after_a_crash() {
+    let genesis = genesis("crash");
+    let options = ["--listen", &next_address()];
+    let maker = Client::start_with(folder("crash-maker"), &genesis, &options);
+    let last = grow(&maker, 1..=200, 100);
+    let place = folder("crash");
+    let mut bodies = 0;
+    for most in [1, 5, 20, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70] {
+        // Nothing more comes after so many answers, or after the first blocks.
+        let is_at_blocks = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&is_at_blocks);
+        let hold = move |kind: u64, _: &[u8], count: usize, answer: Vec<u8>| {
+            if kind == GET_BODIES && counter.fetch_add(1, Ordering::SeqCst) < most % 3 {
+                return Some(answer);
+            }
+            if count < most && kind != GET_BODIES {
+                return Some(answer);
+            }
+            std::thread::sleep(Duration::from_secs(60));
+            None
+        };
+        let between = Between::start(&maker, Box::new(hold));
+        let mut client = start_new(&place, &genesis, &[&between.name]);
+        client.insert(&last);
+        assert!(!is_at(&client, &last));
+        wait_until("too little comes", &|| {
+            between.count.load(Ordering::SeqCst) > most
+                || is_at_blocks.load(Ordering::SeqCst) > most % 3
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        bodies += (is_at_blocks.load(Ordering::SeqCst) > 0) as usize;
+        assert_eq!(client.text("eth_blockNumber", "[]"), "0x0");
+        client.stop();
+        std::mem::forget(client);
+    }
+    // Some of these were before the blocks came, and some after.
+    assert!(bodies > 0 && bodies < 14, "{bodies}");
+    // Without the option, it runs the blocks that it has, and then gets the others.
+    let copy = folder("crash-copy");
+    let copied = Command::new("cp")
+        .args(["-r", place.to_str().unwrap(), copy.to_str().unwrap()])
+        .status();
+    assert!(copied.unwrap().success());
+    // With the same key, only one of them could connect.
+    std::fs::remove_file(copy.join("nodekey.hex")).unwrap();
+    let name = enode(&maker);
+    let full = Client::start_with(copy, &genesis, &["--peers", &name]);
+    let number = full.text("eth_blockNumber", "[]");
+    assert!(number == "0x40" || number == "0x80", "{number}");
+    let client = start_new(&place, &genesis, &[&name]);
+    for client in [&full, &client] {
+        client.insert(&last);
+        wait_until("it doesn't start again", &|| is_at(client, &last));
+        compare(&maker, client, 200, 100);
     }
 }

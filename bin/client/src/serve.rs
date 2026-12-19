@@ -179,21 +179,20 @@ pub fn nodes(shared: &Shared, request: &NodeRequest) -> Vec<Vec<u8>> {
     let most = std::cmp::min(request.most, MOST_BYTES);
     let (mut size, mut reads) = (0, 0);
     for group in &request.groups {
-        let (root, ways) = match &group[..] {
-            [] => continue,
-            [way] => (request.root, std::slice::from_ref(way)),
-            [account, ways @ ..] => {
-                let account: Hash = match account[..].try_into() {
-                    Ok(account) => account,
-                    Err(_) => continue,
-                };
-                reads += 8;
-                match shared.node().storage_root(&request.root, &account) {
-                    Some(root) => (root, ways),
-                    None => continue,
-                }
-            }
-        };
+        // With more than one, the first is an account.
+        let (mut root, mut ways) = (request.root, &group[..]);
+        if group.len() > 1 {
+            let account: Hash = match group[0][..].try_into() {
+                Ok(account) => account,
+                Err(_) => continue,
+            };
+            reads += 8;
+            root = match shared.node().storage_root(&request.root, &account) {
+                Some(root) => root,
+                None => continue,
+            };
+            ways = &group[1..];
+        }
         for way in ways {
             let found = match read_path(way) {
                 Some(path) => shared.node().nodes().node_at(&root, &path, &mut reads),
@@ -208,7 +207,7 @@ pub fn nodes(shared: &Shared, request: &NodeRequest) -> Vec<Vec<u8>> {
             if size > most || reads >= MOST_READS || is_late(&begin) {
                 return out;
             }
-            if out.len().is_multiple_of(NODES_AT_ONCE) {
+            if out.len() % NODES_AT_ONCE == 0 {
                 give_turn();
             }
         }

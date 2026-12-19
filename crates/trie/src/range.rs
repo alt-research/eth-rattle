@@ -295,7 +295,7 @@ struct Check<'a> {
     partial: Vec<(Hash, Vec<u8>)>,
 }
 
-impl Check<'_> {
+impl<'a> Check<'a> {
     /// Checks what is below a link. `entries` are those whose keys start with the way to
     /// it. Returns whether nothing is there but them.
     fn go(&mut self, link: &Link, path: &[u8], entries: &[Entry]) -> Result<bool, WrongRange> {
@@ -322,9 +322,9 @@ impl Check<'_> {
             return Ok(false);
         }
         let is_after_start =
-            from_start == Ordering::Greater || self.start[depth..].iter().all(|n| *n == 0);
+            from_start == Ordering::Greater || !self.start[depth..].iter().any(|n| *n != 0);
         let is_before_end = match &self.end {
-            Some(end) => to_end == Ordering::Less || end[depth..].iter().all(|n| *n == 15),
+            Some(end) => to_end == Ordering::Less || !end[depth..].iter().any(|n| *n != 15),
             None => true,
         };
         // The top one always has a hash, also if it is short.
