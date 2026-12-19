@@ -899,10 +899,7 @@ impl Network {
                 return None;
             }
         };
-        for file in &files {
-            // If this doesn't work, the next step finds that too.
-            let _ = std::fs::File::open(file).and_then(|file| file.sync_all());
-        }
+        sync::sync_files(&files);
         let started = shared.node().start_from(&hash);
         if let Err(problem) = started {
             tell(&[problem]);

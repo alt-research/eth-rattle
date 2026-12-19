@@ -1016,10 +1016,19 @@ fn starts_again_after_a_crash() {
     let full = Client::start_with(copy, &genesis, &["--peers", &name]);
     let number = full.text("eth_blockNumber", "[]");
     assert!(number == "0x40" || number == "0x80", "{number}");
-    let client = start_new(&place, &genesis, &[&name]);
+    // With it, the ranges of accounts that were here don't come again.
+    let ranges = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&ranges);
+    let count = move |kind: u64, _: &[u8], _: usize, answer: Vec<u8>| {
+        counter.fetch_add((kind == snap::GET_ACCOUNTS) as usize, Ordering::SeqCst);
+        Some(answer)
+    };
+    let between = Between::start(&maker, Box::new(count));
+    let client = start_new(&place, &genesis, &[&between.name]);
     for client in [&full, &client] {
         client.insert(&last);
         wait_until("it doesn't start again", &|| is_at(client, &last));
         compare(&maker, client, 200, 100);
     }
+    assert_eq!(ranges.load(Ordering::SeqCst), 0);
 }

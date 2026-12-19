@@ -609,7 +609,7 @@ fn run(options: &Options) -> Result<(), String> {
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
         tell(&[String::from(
-            "gets the state again, since it wasn't complete",
+            "has no blocks yet, since the state wasn't complete",
         )]);
     }
     let mut count = 0;

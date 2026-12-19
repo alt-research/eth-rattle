@@ -184,8 +184,8 @@ impl Node {
     }
 
     /// Puts nodes and codes on the disk. All that is below the nodes has to be there
-    /// already, or among them. If this fails, nothing is sure to be there any more that
-    /// has come since `is_new`.
+    /// already, or among them. If this fails, only what `save_parts` has made safe is
+    /// sure to be there.
     pub fn add_parts(
         &mut self,
         nodes: &[(Hash, Vec<u8>)],
@@ -217,8 +217,29 @@ impl Node {
         Ok(())
     }
 
-    /// Prepares `start_from`, and returns files whose content should reach the disk before.
-    /// That can take long, and others can use the node meanwhile.
+    /// Makes the parts safe from a crash that have come so far, together with a note of
+    /// whoever gets them.
+    pub fn save_parts(&mut self, progress: &[u8]) -> Result<(), String> {
+        if !self.is_new() {
+            return Err(String::from("blocks have been run meanwhile"));
+        }
+        // It is still the first state that a restart can go on from.
+        let mut label = self.first.to_vec();
+        label.extend_from_slice(progress);
+        let disk = self.disk()?;
+        disk.need_all();
+        disk.commit(&label)?;
+        self.progress = progress.to_vec();
+        Ok(())
+    }
+
+    /// The note with which parts of a state were last made safe.
+    pub fn progress(&self) -> &[u8] {
+        &self.progress
+    }
+
+    /// Prepares `save_parts` or `start_from`, and returns files whose content should reach
+    /// the disk before. That can take long, and others can use the node meanwhile.
     pub fn end_parts(&mut self) -> Result<[String; 2], String> {
         let disk = self.disk()?;
         disk.spill()?;
@@ -247,6 +268,7 @@ impl Node {
         for known in self.blocks.values_mut() {
             known.has_state = known.header.hash == *hash;
         }
+        self.progress.clear();
         self.saved = header.number;
         self.kept_nodes = 0;
         self.receipts_from = header.number + 1;

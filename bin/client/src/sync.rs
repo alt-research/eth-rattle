@@ -10,6 +10,9 @@
 // of the ranges, which have others below them, stay in memory and are used at the end,
 // when one thread goes down from the root and gets what is still missing.
 //
+// Now and then, and after the ranges, all that has come is made safe together with how far
+// each range is, so that a restart goes on from there.
+//
 // Others keep only the states of the last blocks. If the sync takes longer than that, it
 // goes on with the state after a newer block. The last step then finds what has changed.
 
@@ -52,6 +55,8 @@ const NODES_AT_ONCE: usize = 384;
 const MOST_SPARE: usize = 64 << 20;
 /// For how many seconds a node that doesn't have the state isn't asked again.
 const REST: u64 = 10;
+/// After how many seconds what has come is made safe again.
+const SAVE_TIME: u64 = 600;
 /// After so many seconds without anything new, the sync starts again.
 const MOST_IDLE: u64 = 300;
 
@@ -119,6 +124,44 @@ struct Slots {
     next: Hash,
 }
 
+/// The size of a share's place in the note that comes with what is made safe.
+const PLACE_SIZE: usize = 33;
+
+/// All accounts in shares, from where a note says that they are.
+fn shares_from(note: &[u8]) -> Vec<Share> {
+    let mut shares = Vec::with_capacity(SHARES);
+    for i in 0..SHARES {
+        let (mut next, mut end) = ([0; 32], [0xff; 32]);
+        next[0] = (i as u8) << 4;
+        end[0] = (i as u8) << 4 | 0xf;
+        let mut is_done = false;
+        if note.len() == SHARES * PLACE_SIZE {
+            let place = &note[i * PLACE_SIZE..(i + 1) * PLACE_SIZE];
+            // If a note is wrong, what it leaves out still comes at the end.
+            if place[1] >> 4 == i as u8 {
+                next.copy_from_slice(&place[1..]);
+                is_done = place[0] != 0;
+            }
+        }
+        shares.push(Share {
+            next,
+            end,
+            is_taken: false,
+            is_done,
+            large: BTreeMap::new(),
+        });
+    }
+    shares
+}
+
+/// Waits until files are on the disk, so that less is left for whoever holds the node.
+pub fn sync_files(files: &[String]) {
+    for file in files {
+        // If this doesn't work, the next step finds that too.
+        let _ = std::fs::File::open(file).and_then(|file| file.sync_all());
+    }
+}
+
 /// The hash after this one, or the last one.
 fn after(hash: &Hash) -> Hash {
     let mut out = *hash;
@@ -141,19 +184,7 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
         "gets the state after block {} from other nodes",
         headers[pivot.place].header.number
     )]);
-    let mut shares = Vec::with_capacity(SHARES);
-    for i in 0..SHARES as u8 {
-        let (mut next, mut end) = ([0; 32], [0xff; 32]);
-        next[0] = i << 4;
-        end[0] = i << 4 | 0xf;
-        shares.push(Share {
-            next,
-            end,
-            is_taken: false,
-            is_done: false,
-            large: BTreeMap::new(),
-        });
-    }
+    let shares = shares_from(shared.node().progress());
     let task = Task {
         network,
         shared,
@@ -168,6 +199,10 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
         slots: AtomicUsize::new(0),
         healed: AtomicUsize::new(0),
     };
+    let percent = task.percent();
+    if percent > 0 {
+        tell(&[format!("{percent} % of the accounts are here already")]);
+    }
     let mut done = None;
     thread::scope(|scope| {
         scope.spawn(|| task.watch(headers));
@@ -180,6 +215,7 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
                 std::process::exit(1);
             }
         }
+        task.save();
         done = task.finish();
         task.is_over.store(true, Ordering::SeqCst);
     });
@@ -247,8 +283,13 @@ impl<'a> Task<'a> {
     fn watch(&self, headers: &mut Vec<Wanted>) {
         let mut looked = Instant::now();
         let mut told = Instant::now();
+        let mut saved = Instant::now();
         while !self.is_over() {
             pause(50);
+            if saved.elapsed().as_secs() >= SAVE_TIME {
+                self.save();
+                saved = Instant::now();
+            }
             if told.elapsed().as_secs() >= 8 {
                 told = Instant::now();
                 tell(&[self.progress()]);
@@ -364,6 +405,27 @@ impl<'a> Task<'a> {
     fn let_rest(&self, peer: &Peer, root: &Hash) {
         if self.wants(root) {
             lock(&self.resting).insert(peer.key, Instant::now());
+        }
+    }
+
+    /// Makes all that has come safe from a crash.
+    fn save(&self) {
+        if self.is_over() {
+            return;
+        }
+        // All before these places is here already.
+        let mut note = Vec::with_capacity(SHARES * PLACE_SIZE);
+        for share in lock(&self.shares).iter() {
+            note.push(share.is_done as u8);
+            note.extend_from_slice(&share.next);
+        }
+        let files = self.shared.node_after_others().end_parts();
+        let result = files.and_then(|files| {
+            sync_files(&files);
+            self.shared.node_after_others().save_parts(&note)
+        });
+        if let Err(problem) = result {
+            self.fail(&problem);
         }
     }
 

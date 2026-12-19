@@ -178,6 +178,9 @@ pub struct Node {
     pub(crate) saved: u64,
     /// The number of the first block from which on all have receipts.
     pub(crate) receipts_from: u64,
+    /// How far a state from other nodes had come when it was last made safe, as whoever
+    /// gets it has put it.
+    pub(crate) progress: Vec<u8>,
 }
 
 pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> {
@@ -237,6 +240,7 @@ impl Node {
             kept_nodes: 0,
             saved: 0,
             receipts_from: 0,
+            progress: Vec::new(),
         };
         let header = node.runner.header.clone();
         node.saved = header.number;
@@ -279,8 +283,9 @@ impl Node {
             }
         };
         let mut hash = [0; 32];
-        if label.len() == 32 {
-            hash.copy_from_slice(&label);
+        if label.len() >= 32 {
+            hash.copy_from_slice(&label[..32]);
+            self.progress = label[32..].to_vec();
         }
         let known = match self.blocks.get_mut(&hash) {
             Some(known) => known,
