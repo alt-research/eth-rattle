@@ -457,16 +457,55 @@ impl Nodes {
         self.encoded.is_empty()
     }
 
+    /// A node that nobody needs to know the use of, such as one that has just come.
     fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError> {
         match link {
             Link::Empty => Ok(None),
+            Link::Hash(hash) => Ok(Some(decode_node(self.raw(hash)?)?)),
+            Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
+        }
+    }
+
+    /// A node that is `depth` nibbles below the root of a trie whose keys have `length` of
+    /// them. Somebody else may have made it, so it is checked to fit there.
+    fn checked(
+        &mut self,
+        link: &Link,
+        depth: usize,
+        length: usize,
+    ) -> Result<Option<Node>, TrieError> {
+        let node = match link {
+            Link::Empty => return Ok(None),
+            Link::Inline(raw) => decode_node(raw)?,
             Link::Hash(hash) => {
                 if let Some(used) = &mut self.used {
                     used.insert(*hash);
                 }
-                Ok(Some(decode_node(self.raw(hash)?)?))
+                let raw = self.raw(hash)?;
+                // A short one belongs inside of the one above it, if there is one.
+                if depth > 0 && raw.len() < 32 {
+                    return Err(TrieError::Node);
+                }
+                decode_node(raw)?
             }
-            Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
+        };
+        let fits = match &node {
+            Node::Leaf(rest, _) => depth + rest.len() == length,
+            Node::Extension(path, _) => depth + path.len() < length,
+            Node::Branch(_) => depth < length,
+        };
+        if fits {
+            Ok(Some(node))
+        } else {
+            Err(TrieError::Node)
+        }
+    }
+
+    /// Checks that an extension leads to a branch, as it has to.
+    fn check_branch(&mut self, link: &Link, depth: usize, length: usize) -> Result<(), TrieError> {
+        match self.checked(link, depth, length)? {
+            Some(Node::Branch(_)) => Ok(()),
+            _ => Err(TrieError::Node),
         }
     }
 
@@ -485,12 +524,9 @@ impl Nodes {
         let mut at = 0;
         let mut link = link_to(root);
         loop {
-            match self.node(&link)? {
+            match self.checked(&link, at, path.len())? {
                 None => return Ok(None),
                 Some(Node::Leaf(rest, value)) => {
-                    if at + rest.len() != path.len() {
-                        return Err(TrieError::Node);
-                    }
                     if rest != path[at..] {
                         return Ok(None);
                     }
@@ -501,12 +537,10 @@ impl Nodes {
                         return Ok(None);
                     }
                     at += part.len();
+                    self.check_branch(&next, at, path.len())?;
                     link = next;
                 }
                 Some(Node::Branch(links)) => {
-                    if at >= path.len() {
-                        return Err(TrieError::Node);
-                    }
                     link = links[path[at] as usize].clone();
                     at += 1;
                 }
@@ -525,19 +559,16 @@ impl Nodes {
             if let Link::Hash(hash) = &link {
                 out.push(self.raw(hash)?.clone());
             }
-            match self.node(&link)? {
+            match self.checked(&link, at, path.len())? {
                 None | Some(Node::Leaf(_, _)) => return Ok(out),
                 Some(Node::Extension(part, next)) => {
-                    if at > path.len() || shared(&part, &path[at..]) < part.len() {
+                    if shared(&part, &path[at..]) < part.len() {
                         return Ok(out);
                     }
                     at += part.len();
                     link = next;
                 }
                 Some(Node::Branch(links)) => {
-                    if at >= path.len() {
-                        return Err(TrieError::Node);
-                    }
                     link = links[path[at] as usize].clone();
                     at += 1;
                 }
@@ -573,10 +604,8 @@ impl Nodes {
         if changes.is_empty() {
             return Ok(link.clone());
         }
-        if depth > changes[0].path.len() {
-            return Err(TrieError::Node);
-        }
-        match self.node(link)? {
+        let length = changes[0].path.len();
+        match self.checked(link, depth, length)? {
             None => {
                 let mut entries = Vec::new();
                 for change in changes {
@@ -588,9 +617,6 @@ impl Nodes {
             }
             Some(Node::Leaf(rest, value)) => {
                 let path = joined(&changes[0].path[..depth], &rest);
-                if path.len() != changes[0].path.len() {
-                    return Err(TrieError::Node);
-                }
                 if changes.len() == 1 && changes[0].path == path && changes[0].value == value {
                     return Ok(link.clone());
                 }
@@ -626,6 +652,7 @@ impl Nodes {
                     return Ok(link.clone());
                 }
                 if agreed == path.len() {
+                    self.check_branch(&next, depth + agreed, length)?;
                     let new = self.change(&next, &kept, depth + agreed)?;
                     if new == next {
                         return Ok(link.clone());
@@ -655,31 +682,29 @@ impl Nodes {
         depth: usize,
     ) -> Result<Link, TrieError> {
         let mut is_same = true;
+        let mut is_last_new = false;
         let mut at = 0;
         let mut count = 0;
         let mut last = 0;
         let mut nibble = 0;
         while nibble < 16 {
             let start = at;
-            while at < changes.len() {
-                if depth >= changes[at].path.len() {
-                    return Err(TrieError::Node);
-                }
-                if changes[at].path[depth] as usize != nibble {
-                    break;
-                }
+            while at < changes.len() && changes[at].path[depth] as usize == nibble {
                 at += 1;
             }
+            let mut is_new = link.is_none();
             if start < at {
                 let new = self.change(&links[nibble], &changes[start..at], depth + 1)?;
                 if new != links[nibble] {
                     is_same = false;
+                    is_new = true;
                     links[nibble] = new;
                 }
             }
             if links[nibble] != Link::Empty {
                 count += 1;
                 last = nibble;
+                is_last_new = is_new;
             }
             nibble += 1;
         }
@@ -690,6 +715,9 @@ impl Nodes {
             return Ok(Link::Empty);
         }
         if count == 1 {
+            if !is_last_new {
+                self.checked(&links[last], depth + 1, changes[0].path.len())?;
+            }
             return self.prefixed(&[last as u8], &links[last]);
         }
         Ok(self.store(&Node::Branch(links)))
@@ -842,5 +870,61 @@ mod tests {
                 assert_eq!(nodes.update(&root, changes).map(|_| Vec::new()), bad);
             }
         }
+    }
+
+    /// The same with other things that no right trie has.
+    #[test]
+    fn refuses_nodes_that_are_in_the_wrong_place() {
+        let bad = Err(TrieError::Node);
+        let key = vec![0x12, 0x12];
+        let leaf = |path: &[u8], size| encode_node(&Node::Leaf(path.to_vec(), vec![7; size]));
+
+        // A node that is so short that it belongs inside of the one above it.
+        let mut nodes = Nodes::new();
+        let mut links = vec![Link::Empty; 16];
+        links[1] = Link::Hash(nodes.add(leaf(&[2, 1, 2], 3)));
+        links[2] = Link::Hash(nodes.add(leaf(&[2, 1, 2], 40)));
+        let root = nodes.add(encode_node(&Node::Branch(links)));
+        assert_eq!(nodes.get(&root, &key), bad);
+        assert_eq!(nodes.get(&root, &[0x22, 0x12]), Ok(Some(vec![7; 40])));
+        let change = vec![(key.clone(), vec![1])];
+        assert_eq!(nodes.update(&root, change), Err(TrieError::Node));
+
+        // An extension that leads to a leaf.
+        let mut nodes = Nodes::new();
+        let link = Link::Hash(nodes.add(leaf(&[1, 2], 40)));
+        let root = nodes.add(encode_node(&Node::Extension(vec![1, 2], link)));
+        assert_eq!(nodes.get(&root, &key), bad);
+        let change = vec![(key.clone(), vec![1])];
+        assert_eq!(nodes.update(&root, change), Err(TrieError::Node));
+
+        // A leaf of another length that is left alone when the one beside it goes.
+        for (path, fits) in [(vec![2, 1, 2], true), (vec![2, 1], false)] {
+            let mut nodes = Nodes::new();
+            let mut links = vec![Link::Empty; 16];
+            links[1] = Link::Hash(nodes.add(leaf(&[2, 1, 2], 40)));
+            links[2] = Link::Hash(nodes.add(leaf(&path, 40)));
+            let root = nodes.add(encode_node(&Node::Branch(links)));
+            let change = vec![(key.clone(), Vec::new())];
+            assert_eq!(nodes.update(&root, change).is_ok(), fits);
+        }
+    }
+
+    /// What somebody else needs to do the same must not have nodes that come from it.
+    #[test]
+    fn notes_no_use_of_new_nodes() {
+        let mut nodes = Nodes::new();
+        let (first, second) = (vec![0x12, 0x12], vec![0x22, 0x12]);
+        let entries = vec![(first.clone(), vec![7; 40]), (second.clone(), vec![8; 40])];
+        let root = nodes.update(&EMPTY_ROOT, entries).unwrap();
+        // The first one's new value is in another state too.
+        let entries = vec![(first.clone(), vec![9; 40]), (second.clone(), vec![8; 40])];
+        nodes.update(&EMPTY_ROOT, entries).unwrap();
+        nodes.start_trial();
+        nodes.start_uses();
+        let changes = vec![(first, vec![9; 40]), (second, Vec::new())];
+        nodes.update(&root, changes).unwrap();
+        // The branch and both leaves under it.
+        assert_eq!(nodes.take_uses().unwrap().len(), 3);
     }
 }

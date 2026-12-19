@@ -278,6 +278,8 @@ pub struct State {
 #[derive(Clone, Debug, Default)]
 struct Reads {
     codes: BTreeSet<usize>,
+    /// How many accounts have got each code since then. Nobody has to look such a code up.
+    written: BTreeMap<usize, usize>,
     oldest: Option<u64>,
 }
 
@@ -530,12 +532,10 @@ impl State {
     pub fn take_witness(&mut self) -> Result<Witness, TrieError> {
         let nodes = self.nodes.take_uses()?;
         let read = self.read.take().unwrap_or_default();
-        let before = self.codes_before.unwrap_or(0);
         let mut codes = Vec::new();
         for place in read.codes {
-            let code = &self.codes[place];
-            if place != EMPTY_CODE && (place < before || code.is_saved) {
-                codes.push(code.bytes.clone());
+            if place != EMPTY_CODE {
+                codes.push(self.codes[place].bytes.clone());
             }
         }
         Ok(Witness {
@@ -833,7 +833,9 @@ impl State {
             }
         }
         if let Some(read) = &mut self.read {
-            read.codes.insert(place);
+            if read.written.get(&place).copied().unwrap_or(0) == 0 {
+                read.codes.insert(place);
+            }
         }
         place
     }
@@ -990,6 +992,9 @@ impl State {
         let old = account.code;
         account.code = place;
         self.journal.push(Change::Code(*address, old));
+        if let Some(read) = &mut self.read {
+            *read.written.entry(place).or_insert(0) += 1;
+        }
     }
 
     pub fn set_slot(&mut self, address: &Address, key: U256, value: U256) {
@@ -1240,7 +1245,14 @@ impl State {
             }
             Change::Balance(address, old) => self.existing(&address).balance = old,
             Change::Nonce(address, old) => self.existing(&address).nonce = old,
-            Change::Code(address, old) => self.existing(&address).code = old,
+            Change::Code(address, old) => {
+                let new = std::mem::replace(&mut self.existing(&address).code, old);
+                if let Some(read) = &mut self.read {
+                    if let Some(count) = read.written.get_mut(&new) {
+                        *count -= 1;
+                    }
+                }
+            }
             Change::Slot(address, key, old) => {
                 self.existing(&address).storage.insert(key, old);
             }

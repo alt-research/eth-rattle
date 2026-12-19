@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use chain::{Config, Error, Head, Header, Rules, execute_block, has_enough_headers};
-use evm::Hash;
+use evm::{Hash, Witness};
 use json::Json;
 use rlp::Reader;
 
@@ -40,12 +40,49 @@ fn reason<'a>(entry: &'a Json, network: &str) -> Option<&'a str> {
     None
 }
 
+/// Some bytes as text that isn't too long.
+fn shortened(bytes: &[u8]) -> String {
+    let start = to_hex(&bytes[..std::cmp::min(bytes.len(), 40)]);
+    format!("{start} ({} bytes)", bytes.len())
+}
+
+/// Compares a witness with the one that the test has.
+fn compare_witness(found: &Witness, wanted: &Json) -> Result<(), String> {
+    let (mut nodes, mut codes) = (found.nodes.clone(), found.codes.clone());
+    nodes.sort();
+    codes.sort();
+    let mut headers = found.headers.clone();
+    headers.reverse();
+    for (name, found) in [("state", nodes), ("codes", codes), ("headers", headers)] {
+        let mut wanted_items = Vec::new();
+        for item in wanted.get(name).ok_or("no list in the witness")?.items() {
+            wanted_items.push(item.bytes().ok_or("a bad witness")?);
+        }
+        if found != wanted_items {
+            let mut why = format!("{name} has {} items", found.len());
+            for item in &found {
+                if !wanted_items.contains(item) {
+                    why.push_str(&format!(", too many: {}", shortened(item)));
+                }
+            }
+            for item in &wanted_items {
+                if !found.contains(item) {
+                    why.push_str(&format!(", missing: {}", shortened(item)));
+                }
+            }
+            return Err(why);
+        }
+    }
+    Ok(())
+}
+
 /// Runs a valid block again from nothing but its witness.
 fn check_witness(
     config: &Config,
     heads: &BTreeMap<Hash, Head>,
     block: &[u8],
     wanted: &Head,
+    expected: Option<&Json>,
 ) -> Result<(), String> {
     let parent = &heads[&wanted.header.parent_hash];
     let mut witness = parent
@@ -69,6 +106,9 @@ fn check_witness(
         at = head.header.parent_hash;
     }
     headers.reverse();
+    if let Some(expected) = expected {
+        compare_witness(&witness, expected)?;
+    }
     let run = |nodes: &[Vec<u8>]| {
         let codes = witness.codes.clone();
         match Head::from_witness(headers.clone(), nodes.to_vec(), codes) {
@@ -92,7 +132,15 @@ fn check_witness(
     }
 }
 
+/// In the names of tests whose witnesses have more than they need, or something wrong with
+/// them, on purpose.
+const CHANGED: [&str; 2] = [
+    "test_witness_validation_",
+    "test_witness_headers_extra_unused",
+];
+
 fn run_one(
+    name: &str,
     test: &Json,
     network: &str,
     mut config: Config,
@@ -142,7 +190,11 @@ fn run_one(
             (Err(_), None) => {}
             (Ok(head), None) => {
                 if with_witnesses {
-                    check_witness(&config, &heads, &block, &head)
+                    let mut expected = entry.get("executionWitness");
+                    if CHANGED.iter().any(|part| name.contains(part)) {
+                        expected = None;
+                    }
+                    check_witness(&config, &heads, &block, &head, expected)
                         .map_err(|why| format!("the witness of block {i}: {why}"))?;
                 }
                 last = head.header.hash;
@@ -172,7 +224,9 @@ pub fn run(contents: &Json, bogota: Rules, with_witnesses: bool, report: &mut Re
             }
         };
         match config(test, network, bogota) {
-            Some(config) => report.check(name, run_one(test, network, config, with_witnesses)),
+            Some(config) => {
+                report.check(name, run_one(name, test, network, config, with_witnesses))
+            }
             None => report.skip(&format!("network {network}")),
         }
     }
