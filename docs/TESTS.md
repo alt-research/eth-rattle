@@ -189,7 +189,7 @@ starts with Amsterdam and goes on to Bogota at slot 645.
 | All blocks of slots 1 to 37,200, with 253.9 billion gas, with the client built with proofs | 37,047 of 37,047 valid |
 | The same blocks from 16 other nodes, of geth, Reth, Erigon, Nimbus and ethrex, after the client was told of block 37,046 only, again with the client built with proofs | 37,046 of 37,046 valid, with the same head |
 | Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
-| Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
+| Answers to users about 40 blocks and about 120 accounts, next to a public node's | The same in all fields that both have, except for `to` in the receipts of frame transactions. It is null here and in geth, and the sender in Nimbus. |
 
 A block is valid only if its hash, state root, receipts root, gas, requests and access list
 are all as the network has them. These blocks have 1,342,241 transactions. Of those,
@@ -209,7 +209,27 @@ python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 37200 \
 To get them from other nodes instead, give the client the names of some in `--peers`, and
 hand it only the last block, with `--first 37200 --last 37200`.
 
-What is missing: the client hasn't run beside a real consensus client.
+### Beside a consensus client
+
+On 19 December 2026, [Lighthouse](https://github.com/sigp/lighthouse) (v8.4.0-rc.2 at
+facb45b2, from the image `ethpandaops/lighthouse:hegota-devnet-0`) drove the client built with
+proofs on the live network. Both started from nothing, Lighthouse from a checkpoint.
+
+| What | Result |
+|---|---|
+| Blocks from other nodes, up to the newest one | 37,988 in 335 s, on 32 cores and with the data in memory |
+| After that | Lighthouse reports the head as verified, with no request that timed out. New blocks take 9 ms in the middle, and 13 ms at most. |
+| Other nodes that it was connected to | 16: geth, Reth, Erigon, Nimbus and ethrex |
+| Time for a question of a user during all that, asked again and again | 1 ms in the middle, 0.16 s for 99%, 0.38 s at most, of 5,333 |
+
+Earlier runs found two faults that the tests above didn't:
+
+- The thread that runs old blocks left the consensus client waiting for over 2 seconds, and
+  Lighthouse gave up after one. It now lets others go first.
+- geth's nodes for this network hang up when they get a frame transaction with blobs, which
+  EIP-8141 allows. A node that leaves for that reason isn't sent any more of them.
+
+This says nothing about a validator: nobody has made blocks with it on a live network.
 
 ## hegota-devnet-1
 

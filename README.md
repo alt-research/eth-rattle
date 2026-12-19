@@ -149,8 +149,8 @@ consensus client and from other execution clients, and keeps the state on disk.
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.
-eth-rattle hasn't run beside a real one yet: so far [a script](tools/feed_payloads.py) has
-taken that place.
+[Lighthouse has done that](docs/TESTS.md#beside-a-consensus-client) on hegota-devnet-0.
+[A script](tools/feed_payloads.py) can take its place for tests.
 
 ## Usage
 
