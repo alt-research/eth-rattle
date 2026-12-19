@@ -481,6 +481,111 @@ fn switches_between_forks() {
     assert_eq!(client.text("eth_blockNumber", "[]"), "0x3");
 }
 
+/// The consensus layer lists transactions that a block has to have if it can (EIP-7805).
+#[test]
+fn takes_lists_of_transactions() {
+    let client = Client::start("lists");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let insert = |made: &Json, listed: &[&str]| {
+        let payload = write(at(made, &["executionPayload"]));
+        let requests = write(at(made, &["executionRequests"]));
+        let (root, listed) = (beacon_root(), listed.join("\",\""));
+        let parameters = format!("[{payload},[],\"{root}\",{requests},[\"{listed}\"]]");
+        let answer = client.engine("engine_newPayloadV6", &parameters);
+        let result = at(&answer, &["result"]);
+        let has_listed = at(result, &["inclusionListSatisfied"]).clone();
+        (String::from(status(result)), has_listed)
+    };
+    let choose = |head: &str, attributes: &str| {
+        let choice = format!(
+            "[{{\"headBlockHash\":\"{head}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},{attributes}]"
+        );
+        let answer = client.engine("engine_forkchoiceUpdatedV5", &choice);
+        at(&answer, &["result"]).clone()
+    };
+    let make = |parent: &str, slot: u64, listed: &[&str]| {
+        let mut wanted = attributes(slot);
+        wanted.pop();
+        let listed = listed.join("\",\"");
+        wanted.push_str(&format!(",\"inclusionListTransactions\":[\"{listed}\"]}}"));
+        let chosen = choose(parent, &wanted);
+        let id = String::from(at(&chosen, &["payloadId"]).text().unwrap());
+        let made = client.engine("engine_getPayloadV6", &format!("[\"{id}\"]"));
+        at(&made, &["result"]).clone()
+    };
+    let transactions = |made: &Json| {
+        let all = at(made, &["executionPayload", "transactions"]).items();
+        let texts: Vec<String> = all.iter().map(write).collect();
+        texts.join(",")
+    };
+    let valid = |has_listed: bool| (String::from("VALID"), Json::Bool(has_listed));
+    let [one, two] = TRANSFERS;
+    // Not even a transaction, one with a wrong signature, and one with frames.
+    let mut wrong = String::from(one);
+    wrong.replace_range(one.len() - 2.., "c7");
+    let rest = ["0x00", "0xc0", "0x", wrong.as_str(), KEY_REQUEST];
+
+    // The fork with lists starts at slot 3. The second transfer can only come after the first.
+    let empty = make(&first, 3, &rest);
+    assert_eq!(transactions(&empty), "");
+    let hash = hash_of(&empty);
+    let taken = |chosen: &Json| at(chosen, &["payloadStatus", "inclusionListSatisfied"]).clone();
+    assert_eq!(taken(&choose(&hash, "null")), Json::Null);
+    assert_eq!(insert(&empty, &rest), valid(true));
+    assert_eq!(insert(&empty, &[two]), valid(true));
+    assert_eq!(insert(&empty, &[two, "0x00", one]), valid(false));
+    let chosen = choose(&hash, "null");
+    assert_eq!(status(at(&chosen, &["payloadStatus"])), "VALID");
+    assert_eq!(taken(&chosen), Json::Bool(false));
+    assert_eq!(insert(&empty, &[two]), valid(true));
+    assert_eq!(taken(&choose(&hash, "null")), Json::Bool(true));
+
+    let full = make(&first, 4, &[two, "0x00", one, &wrong]);
+    assert_eq!(transactions(&full), format!("\"{one}\",\"{two}\""));
+    assert_eq!(insert(&full, &[two, one, one]), valid(true));
+    let half = make(&first, 5, &[one]);
+    assert_eq!(insert(&half, &[one]), valid(true));
+    assert_eq!(insert(&half, &[two, one]), valid(false));
+
+    // A block that waits keeps its list, and a wrong one has none.
+    let last = make(&hash_of(&half), 6, &[]);
+    let other = write(&last).replace("\"blockNumber\":\"0x2\"", "\"blockNumber\":\"0x3\"");
+    let invalid = insert(&parse(other.as_bytes()).unwrap(), &[one]);
+    assert_eq!(invalid, (String::from("INVALID"), Json::Null));
+    assert_eq!(insert(&last, &[one]), valid(true));
+    assert_eq!(insert(&last, &[two]), valid(false));
+
+    // What the pool has, except for frames.
+    assert_eq!(
+        write(at(
+            &client.engine("engine_getInclusionListV1", "[]"),
+            &["result"]
+        )),
+        "[]"
+    );
+    choose(&first, "null");
+    for raw in [one, two, KEY_REQUEST] {
+        client.user("eth_sendRawTransaction", &format!("[\"{raw}\"]"));
+    }
+    let listed = client.engine("engine_getInclusionListV1", "[]");
+    assert_eq!(
+        write(at(&listed, &["result"])),
+        format!("[\"{one}\",\"{two}\"]")
+    );
+
+    // Newer versions need the lists, and older ones don't have them.
+    let refused = client.engine("engine_forkchoiceUpdatedV5", &{
+        let choice = format!(
+            "{{\"headBlockHash\":\"{first}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}}"
+        );
+        format!("[{choice},{}]", attributes(9))
+    });
+    assert_eq!(write(at(&refused, &["error", "code"])), "-38003");
+}
+
 #[test]
 fn waits_for_missing_blocks() {
     let maker = Client::start("maker");

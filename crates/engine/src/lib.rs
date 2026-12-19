@@ -47,6 +47,8 @@ pub struct Payload {
     pub block: Vec<u8>,
     /// What the block reads and changes, from Amsterdam on.
     pub access_list: Vec<u8>,
+    /// Transactions that the consensus layer wants to see in there (EIP-7805).
+    pub listed: Vec<Vec<u8>>,
 }
 
 /// A member, where null is the same as missing.
@@ -181,13 +183,15 @@ fn is_for(version: u64, fork: Fork) -> bool {
         Fork::Shanghai => version == 2,
         Fork::Cancun => version == 3,
         Fork::Prague | Fork::Osaka => version == 4,
-        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 5,
+        Fork::Amsterdam => version == 5,
+        // The test networks of this fork have no lists of transactions, and use version 5.
+        Fork::Bogota | Fork::Bogota1 => version == 5 || version == 6,
         // Blocks from before the merge come from no consensus layer.
         _ => false,
     }
 }
 
-/// Reads the parameters of a version of `engine_newPayload`, from 1 to 5, and
+/// Reads the parameters of a version of `engine_newPayload`, from 1 to 6, and
 /// checks what can be checked without the parent.
 pub fn read_payload(
     config: &Config,
@@ -198,6 +202,7 @@ pub fn read_payload(
         1 | 2 => 1,
         3 => 3,
         4 | 5 => 4,
+        6 => 5,
         _ => return Err(PayloadError::UnsupportedFork),
     };
     if parameters.len() != count {
@@ -285,6 +290,10 @@ pub fn read_payload(
         let expected = list(Some(&parameters[1]), "expectedBlobVersionedHashes")?;
         check_blobs(fork, &transactions, expected)?;
     }
+    let mut listed = Vec::new();
+    if version >= 6 {
+        listed = list_of_bytes(Some(&parameters[4]), "inclusionListTransactions")?;
+    }
     let mut withdrawals = None;
     if has_withdrawals {
         withdrawals = Some(paid.as_slice());
@@ -295,6 +304,7 @@ pub fn read_payload(
         number: header.number,
         block: encode_block(&encoded, &transactions, withdrawals),
         access_list,
+        listed,
     })
 }
 
@@ -321,13 +331,14 @@ fn can_ask_for(version: u64, fork: Fork) -> bool {
         Fork::Paris => version == 1 || version == 2,
         Fork::Shanghai => version == 2,
         Fork::Cancun | Fork::Prague | Fork::Osaka => version == 3,
-        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 4,
+        Fork::Amsterdam => version == 4,
+        Fork::Bogota | Fork::Bogota1 => version == 4 || version == 5,
         _ => false,
     }
 }
 
 /// Reads what is wanted in the block after `parent`, as a version of
-/// `engine_forkchoiceUpdated` from 1 to 4 says it.
+/// `engine_forkchoiceUpdated` from 1 to 5 says it.
 pub fn read_attributes(
     config: &Config,
     version: u64,
@@ -357,6 +368,9 @@ pub fn read_attributes(
     if has("targetGasLimit") != (version >= 4) {
         return Err(PayloadError::Attributes("targetGasLimit"));
     }
+    if has("inclusionListTransactions") != (version >= 5) {
+        return Err(PayloadError::Attributes("inclusionListTransactions"));
+    }
     if !can_ask_for(version, fork) {
         return Err(PayloadError::UnsupportedFork);
     }
@@ -375,6 +389,7 @@ pub fn read_attributes(
         parent_beacon_root: [0; 32],
         slot_number: 0,
         gas_limit: parent.gas_limit,
+        listed: Vec::new(),
     };
     if has("withdrawals") {
         wanted.withdrawals = withdrawals(member(value, "withdrawals"))?;
@@ -385,6 +400,11 @@ pub fn read_attributes(
     if version >= 4 {
         wanted.slot_number = small(value, "slotNumber")?;
         wanted.gas_limit = small(value, "targetGasLimit")?;
+    }
+    if version >= 5 {
+        let listed = member(value, "inclusionListTransactions");
+        wanted.listed = list_of_bytes(listed, "inclusionListTransactions")
+            .map_err(|_| PayloadError::Attributes("inclusionListTransactions"))?;
     }
     Ok(wanted)
 }

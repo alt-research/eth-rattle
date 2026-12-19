@@ -5,9 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
+use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
-use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, has_enough_headers, transaction_hash};
+use chain::{MAX_AGE, NO_OMMERS, Traces, counts, decode_block, has_enough_headers};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
 use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
@@ -35,6 +36,10 @@ const SPARE_BYTES: u64 = 1 << 30;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
 const MOST_INVALID: usize = 4096;
+/// For how many blocks the node remembers whether they have the listed transactions.
+const MOST_LISTED: usize = 4096;
+/// How large a list of transactions from this node can be.
+const MOST_LISTED_BYTES: usize = 1 << 13;
 /// How many invalid blocks are kept whole, to look at them.
 const MOST_BAD_BLOCKS: usize = 10;
 const MOST_JOBS: usize = 16;
@@ -137,6 +142,9 @@ pub struct Node {
     pub finalized: Hash,
     /// Invalid blocks, each with the newest valid one before it.
     invalid: BTreeMap<Hash, Hash>,
+    /// For valid blocks, the hash of the transactions that the consensus layer has listed
+    /// last, and whether all are there that could be.
+    listed: BTreeMap<Hash, (Hash, bool)>,
     /// The last of those that were found invalid by running them, encoded.
     pub bad_blocks: VecDeque<Vec<u8>>,
     /// Blocks without a parent, by its hash.
@@ -190,6 +198,16 @@ pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> 
     }
 }
 
+/// A hash for a list of transactions, each of which has its size before it.
+fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
+    let mut all = Vec::new();
+    for raw in listed {
+        all.extend_from_slice(&(raw.len() as u64).to_be_bytes());
+        all.extend_from_slice(raw);
+    }
+    sha256(&all)
+}
+
 impl Node {
     /// Starts from the first block and what is in the folder. Then `restore`
     /// has to run the blocks that came after the saved state.
@@ -217,6 +235,7 @@ impl Node {
             safe: NO_BLOCK,
             finalized: NO_BLOCK,
             invalid: BTreeMap::new(),
+            listed: BTreeMap::new(),
             bad_blocks: VecDeque::new(),
             waiting: BTreeMap::new(),
             waiting_size: 0,
@@ -353,7 +372,7 @@ impl Node {
         }
         let stored = self.store.read(&place)?;
         self.runner
-            .advance(&self.config, &stored.block)
+            .advance(&self.config, &stored.block, &[])
             .map_err(|error| format!("a block on disk is damaged: {error:?}"))?;
         if let Some(known) = self.blocks.get_mut(hash) {
             known.has_state = true;
@@ -792,10 +811,12 @@ impl Node {
             // Until the state after a later block is here, nobody knows this of those
             // that haven't been run.
             let is_valid = known.was_run() || self.is_in_chain(&payload.hash);
-            return if is_valid {
-                Status::Valid
-            } else {
-                Status::Waiting
+            if !is_valid {
+                return Status::Waiting;
+            }
+            return match self.look_for_listed(&payload) {
+                Ok(()) => Status::Valid,
+                Err(problem) => Status::Failed(problem),
             };
         }
         if let Some(last_valid) = self.last_valid(&payload) {
@@ -812,6 +833,69 @@ impl Node {
                 Status::Waiting
             }
         }
+    }
+
+    /// Whether a valid block has all transactions that the consensus layer has listed for
+    /// it last, except for those that couldn't be in there.
+    pub fn has_listed(&self, block: &Hash) -> bool {
+        match self.listed.get(block) {
+            Some((_, has_listed)) => *has_listed,
+            None => true,
+        }
+    }
+
+    fn note_listed(&mut self, payload: &Payload, has_listed: bool) {
+        if payload.listed.is_empty() {
+            self.listed.remove(&payload.hash);
+            return;
+        }
+        if self.listed.len() >= MOST_LISTED {
+            self.listed.clear();
+        }
+        self.listed
+            .insert(payload.hash, (hash_of_list(&payload.listed), has_listed));
+    }
+
+    /// For a block that has been run already, with other transactions in the list. Whether
+    /// they could be in there depends on the state after its last transaction, so it runs
+    /// again, if the state before it is still here.
+    fn look_for_listed(&mut self, payload: &Payload) -> Result<(), String> {
+        let is_known = match self.listed.get(&payload.hash) {
+            Some((hash, _)) => *hash == hash_of_list(&payload.listed),
+            None => payload.listed.is_empty(),
+        };
+        if is_known || !self.go_to(&payload.parent_hash) {
+            return Ok(());
+        }
+        let result = self
+            .runner
+            .advance(&self.config, &payload.block, &payload.listed);
+        match result {
+            Ok(traces) => {
+                self.note_listed(payload, traces.has_listed);
+                Ok(())
+            }
+            Err(error) => Err(format!("a valid block fails: {error:?}")),
+        }
+    }
+
+    /// Transactions from the pool that other nodes should have in the next block, as far as
+    /// they fit into a list.
+    pub fn list(&mut self) -> Vec<Vec<u8>> {
+        let head = self.head;
+        let mut out = Vec::new();
+        if self.is_behind || !self.go_to(&head) {
+            return out;
+        }
+        let mut size = 0;
+        let time = self.runner.header.timestamp + 1;
+        for raw in self.best_transactions(time) {
+            if counts(&raw) && size + raw.len() <= MOST_LISTED_BYTES {
+                size += raw.len();
+                out.push(raw);
+            }
+        }
+        out
     }
 
     /// For a block that is or comes after one that has been found invalid, the
@@ -852,8 +936,12 @@ impl Node {
             return Status::Waiting;
         }
         let start = Instant::now();
-        let traces = match self.runner.advance(&self.config, &payload.block) {
+        let result = self
+            .runner
+            .advance(&self.config, &payload.block, &payload.listed);
+        let traces = match result {
             Ok(traces) => {
+                self.note_listed(payload, traces.has_listed);
                 self.counts.valid += 1;
                 self.counts.gas += self.runner.header.gas_used;
                 self.counts.time += start.elapsed();
@@ -897,7 +985,7 @@ impl Node {
         }
         let traces = self
             .runner
-            .advance(&self.config, block)
+            .advance(&self.config, block, &[])
             .map_err(|error| format!("{error:?}"))?;
         self.keep_block(block, &traces)?;
         Ok(hash)
@@ -1219,6 +1307,7 @@ impl Node {
         for withdrawal in &wanted.withdrawals {
             message.extend_from_slice(withdrawal);
         }
+        message.extend_from_slice(&hash_of_list(&wanted.listed));
         let mut id = [0u8; 8];
         id.copy_from_slice(&sha256(&message)[..8]);
         for job in &self.jobs {

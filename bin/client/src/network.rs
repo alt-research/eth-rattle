@@ -1216,6 +1216,7 @@ impl Network {
                 number: one.header.number,
                 block: encode_block(header, &body.transactions, withdrawals),
                 access_list: Vec::new(),
+                listed: Vec::new(),
             });
         }
         if payloads.len() == before {

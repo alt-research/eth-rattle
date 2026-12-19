@@ -15,6 +15,7 @@ use crate::dao::take_from_dao;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Limits, Trial, Usage, execute_transaction, try_transaction};
 use crate::header::Header;
+use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
@@ -345,13 +346,16 @@ pub struct Traces {
     pub receipts: Vec<Vec<u8>>,
     /// Empty before Amsterdam.
     pub access_list: Vec<u8>,
+    /// Whether the block has all transactions that the consensus layer has listed, except
+    /// for those that couldn't come after its last one (EIP-7805).
+    pub has_listed: bool,
 }
 
 /// Runs an encoded block on top of `parent`, and checks everything that its
 /// header says about it.
 pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Head, Error> {
     let mut next = parent.clone();
-    next.advance(config, bytes)?;
+    next.advance(config, bytes, &[])?;
     Ok(next)
 }
 
@@ -365,9 +369,15 @@ pub fn has_enough_headers(witness: &Witness, header: &Header) -> bool {
 
 impl Head {
     /// The same without a copy of the parent, which this takes the place of. If
-    /// the block isn't valid, nothing changes.
-    pub fn advance(&mut self, config: &Config, bytes: &[u8]) -> Result<Traces, Error> {
-        let result = run_block(config, self, bytes);
+    /// the block isn't valid, nothing changes. `listed` has the transactions that the
+    /// consensus layer wants to see in there.
+    pub fn advance(
+        &mut self,
+        config: &Config,
+        bytes: &[u8],
+        listed: &[Vec<u8>],
+    ) -> Result<Traces, Error> {
+        let result = run_block(config, self, bytes, listed);
         // If the state isn't known well enough, the block is neither valid nor
         // not.
         let problem = self.state.problem();
@@ -394,7 +404,7 @@ impl Head {
     pub fn witness(&mut self, config: &Config, bytes: &[u8]) -> Result<Witness, Error> {
         self.state.start_trial();
         self.state.start_witness();
-        let result = run_block(config, self, bytes);
+        let result = run_block(config, self, bytes, &[]);
         let problem = self.state.problem();
         let witness = self.state.take_witness();
         self.state.end_trial(self.header.state_root);
@@ -512,6 +522,7 @@ fn run_block(
     config: &Config,
     head: &mut Head,
     bytes: &[u8],
+    listed: &[Vec<u8>],
 ) -> Result<(Header, Vec<Ommer>, Traces), Error> {
     let Head {
         header: parent,
@@ -542,6 +553,7 @@ fn run_block(
         let transaction = transaction.map_err(fail)?;
         run.add(state, &transaction).map_err(fail)?;
     }
+    let left_out = shortest(&run, state, &missing(listed, &parts.transactions));
     if rules.fork < Fork::Paris {
         pay_miners(state, rules.fork, &header, &ommers);
     }
@@ -581,6 +593,10 @@ fn run_block(
     if found.bloom != header.logs_bloom {
         return Err(Error::LogsBloom);
     }
+    let has_listed = match left_out {
+        Some(size) => !has_room(&parts.transactions, &found, size),
+        None => true,
+    };
     let traces = Traces {
         receipts: found.receipts,
         access_list: if rules.fork >= Fork::Amsterdam {
@@ -588,6 +604,7 @@ fn run_block(
         } else {
             Vec::new()
         },
+        has_listed,
     };
     match state.commit() {
         Ok(root) if root == header.state_root => Ok((header, ommers, traces)),
@@ -726,6 +743,8 @@ pub struct Attributes {
     pub slot_number: u64,
     /// Where the gas limit should go, as far as it can in one block.
     pub gas_limit: u64,
+    /// The transactions that have to be in there if they can be (EIP-7805).
+    pub listed: Vec<Vec<u8>>,
 }
 
 /// A new block.
@@ -812,6 +831,8 @@ fn build_block(
     let mut run = Run::start(config, &header, rules, hashes, state);
     let mut transactions: Vec<Vec<u8>> = Vec::new();
     let mut size = 0;
+    let mut listed = read_listed(&wanted.listed, rules.fork);
+    add_listed(&mut run, state, &mut listed, &mut transactions, &mut size);
     for raw in candidates {
         if choosing.has_all {
             let index = transactions.len();
@@ -836,6 +857,8 @@ fn build_block(
             transactions.push(raw.clone());
         }
     }
+    // Some may have needed others to come first.
+    add_listed(&mut run, state, &mut listed, &mut transactions, &mut size);
     let mut withdrawals: Vec<&[u8]> = Vec::new();
     for raw in &wanted.withdrawals {
         withdrawals.push(raw);
@@ -864,6 +887,31 @@ fn build_block(
         access_list: found.access_list,
         fees: found.used.fees,
     })
+}
+
+/// Adds listed transactions to a new block, until none of those that are left can come next.
+fn add_listed(
+    run: &mut Run,
+    state: &mut State,
+    listed: &mut Vec<(&[u8], Transaction)>,
+    transactions: &mut Vec<Vec<u8>>,
+    size: &mut usize,
+) {
+    loop {
+        let before = transactions.len();
+        for (raw, transaction) in std::mem::take(listed) {
+            let fits = *size + raw.len() <= MAX_BLOCK_SIZE - SPARE_SIZE;
+            if fits && run.add(state, &transaction).is_ok() {
+                *size += raw.len();
+                transactions.push(raw.to_vec());
+            } else {
+                listed.push((raw, transaction));
+            }
+        }
+        if transactions.len() == before {
+            return;
+        }
+    }
 }
 
 /// Fills in what the header of a new block says about it, once it has run.

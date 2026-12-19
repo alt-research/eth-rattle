@@ -17,7 +17,7 @@ use crate::users::for_users;
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
-const ENGINE_METHODS: [&str; 26] = [
+const ENGINE_METHODS: [&str; 29] = [
     "engine_exchangeCapabilities",
     "engine_exchangeTransitionConfigurationV1",
     "engine_getClientVersionV1",
@@ -26,10 +26,12 @@ const ENGINE_METHODS: [&str; 26] = [
     "engine_newPayloadV3",
     "engine_newPayloadV4",
     "engine_newPayloadV5",
+    "engine_newPayloadV6",
     "engine_forkchoiceUpdatedV1",
     "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
     "engine_forkchoiceUpdatedV4",
+    "engine_forkchoiceUpdatedV5",
     "engine_getPayloadV1",
     "engine_getPayloadV2",
     "engine_getPayloadV3",
@@ -44,6 +46,7 @@ const ENGINE_METHODS: [&str; 26] = [
     "engine_getBlobsV2",
     "engine_getBlobsV3",
     "engine_getBlobsV4",
+    "engine_getInclusionListV1",
 ];
 
 pub const NAME: &str = "eth-rattle";
@@ -313,6 +316,13 @@ fn for_consensus(
             }
             Ok(Json::List(out))
         }
+        "engine_getInclusionList" => {
+            let mut out = Vec::new();
+            for raw in node.list() {
+                out.push(data(&raw));
+            }
+            Ok(Json::List(out))
+        }
         "engine_getBlobs" => get_blobs(node, version, parameters),
         "engine_getClientVersion" => Ok(Json::List(vec![object(vec![
             ("code", text("RA")),
@@ -355,6 +365,21 @@ fn status(name: &str, last_valid: Option<Hash>, reason: Option<String>) -> Json 
     ])
 }
 
+/// Adds whether a block has the listed transactions, for versions that say so.
+fn with_lists(node: &Node, has_lists: bool, status: Json, valid: Option<Hash>) -> Json {
+    match status {
+        Json::Object(mut members) if has_lists => {
+            let value = match valid {
+                Some(hash) => Json::Bool(node.has_listed(&hash)),
+                None => Json::Null,
+            };
+            members.push((String::from("inclusionListSatisfied"), value));
+            Json::Object(members)
+        }
+        status => status,
+    }
+}
+
 /// The start of a hash, for the log.
 fn short(hash: &Hash) -> String {
     to_hex(&hash[..4])
@@ -366,12 +391,24 @@ fn new_payload(
     parameters: &[Json],
     news: &mut Vec<String>,
 ) -> Answer {
+    let (status, valid) = take_payload(node, version, parameters, news)?;
+    Ok(with_lists(node, version >= 6, status, valid))
+}
+
+/// The same without what newer versions add. Also returns the hash of a valid block.
+fn take_payload(
+    node: &mut Node,
+    version: u64,
+    parameters: &[Json],
+    news: &mut Vec<String>,
+) -> Result<(Json, Option<Hash>), Failure> {
     let start = Instant::now();
     let payload = match read_payload(&node.config, version, parameters) {
         Ok(payload) => payload,
         Err(error) if error.code().is_none() => {
             news.push(format!("a payload is invalid: {error:?}"));
-            return Ok(status("INVALID", None, Some(format!("{error:?}"))));
+            let reason = Some(format!("{error:?}"));
+            return Ok((status("INVALID", None, reason), None));
         }
         Err(error) => return Err(error.into()),
     };
@@ -385,15 +422,15 @@ fn new_payload(
             };
             let time = start.elapsed().as_millis();
             news.push(format!("{line} is valid, with {gas} gas, in {time} ms"));
-            Ok(status("VALID", Some(hash), None))
+            Ok((status("VALID", Some(hash), None), Some(hash)))
         }
         Status::Waiting => {
             news.push(format!("{line} waits for those before it"));
-            Ok(status("SYNCING", None, None))
+            Ok((status("SYNCING", None, None), None))
         }
         Status::Invalid { last_valid, reason } => {
             news.push(format!("{line} is invalid: {reason}"));
-            Ok(status("INVALID", Some(last_valid), Some(reason)))
+            Ok((status("INVALID", Some(last_valid), Some(reason)), None))
         }
         Status::Failed(problem) => Err(broken(problem)),
     }
@@ -418,6 +455,11 @@ fn forkchoice(
         Choice::Invalid(last_valid) => status("INVALID", last_valid, None),
         Choice::Refused => return Err(fail(-38002, "invalid forkchoice state")),
     };
+    let valid = match taken {
+        Choice::Taken | Choice::Old => Some(choice.head),
+        _ => None,
+    };
+    let chosen = with_lists(node, version >= 5, chosen, valid);
     let mut id = Json::Null;
     if taken == Choice::Taken {
         if node.head != before {

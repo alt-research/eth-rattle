@@ -411,6 +411,38 @@ fn authorize_since_amsterdam(
     Ok(())
 }
 
+/// Checks a transaction without frames. Returns the gas that it needs at least, in two
+/// ways, and the gas price.
+fn check(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    used: &Usage,
+) -> Result<(u64, u64, U256), TransactionError> {
+    if let Some(chain_id) = transaction.chain_id {
+        if chain_id != block.chain_id {
+            return Err(TransactionError::ChainId);
+        }
+    }
+    let (intrinsic, floor) = check_alone(rules, transaction)?;
+    let gas_price = check_in_place(state, block, rules, transaction, used)?;
+    Ok((intrinsic, floor, gas_price))
+}
+
+/// Whether a transaction without frames could come next in the block. Nothing changes.
+pub(crate) fn could_run(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    used: &Usage,
+) -> bool {
+    let is_valid = check(state, block, rules, transaction, used).is_ok();
+    state.drop_transaction();
+    is_valid
+}
+
 /// Runs a transaction, and adds what it uses to `used`. If it isn't valid,
 /// nothing changes.
 pub fn execute_transaction(
@@ -430,14 +462,8 @@ pub fn execute_transaction(
         }
         return result;
     }
-    if let Some(chain_id) = transaction.chain_id {
-        if chain_id != block.chain_id {
-            return Err(TransactionError::ChainId);
-        }
-    }
-    let (intrinsic, floor) = check_alone(rules, transaction)?;
-    let gas_price = match check_in_place(state, block, rules, transaction, used) {
-        Ok(gas_price) => gas_price,
+    let (intrinsic, floor, gas_price) = match check(state, block, rules, transaction, used) {
+        Ok(checked) => checked,
         Err(error) => {
             state.drop_transaction();
             return Err(error);
