@@ -13,6 +13,8 @@ use hashes::{hmac_sha256, keccak256};
 use json::{Json, hex, parse, to_hex, write};
 use rlp::{put_bytes, put_list, put_u64};
 
+mod snap;
+
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
 /// The same with the contracts of hegota-devnet-1, and so with its rules.
 const GENESIS_1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis-1.json");

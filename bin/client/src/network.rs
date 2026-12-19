@@ -15,10 +15,11 @@ use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
 use node::{Forks, Node, Status as BlockStatus, has_right_proofs};
-use p2p::eth::{self, Body, ForkId, HeaderRequest, Hello, Start, Status};
+use p2p::eth::{self, Agreed, Body, ForkId, HeaderRequest, Hello, Start, Status};
+use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random};
 
-use crate::{Shared, tell};
+use crate::{Shared, serve, tell};
 
 type Hash = [u8; 32];
 
@@ -63,7 +64,7 @@ struct Line {
 pub struct Peer {
     key: PublicKey,
     name: String,
-    version: u64,
+    agreed: Agreed,
     line: Mutex<Line>,
     /// The number of its newest block.
     newest: AtomicUsize,
@@ -98,6 +99,8 @@ pub struct Network {
     peers: Mutex<Vec<Arc<Peer>>>,
     contacts: Mutex<Vec<Contact>>,
     next_request: AtomicUsize,
+    /// Parts of states go to one other node at a time.
+    serving: Mutex<()>,
 }
 
 /// Another thread that has died holding this ends the program.
@@ -125,8 +128,12 @@ impl Peer {
         if payload.len() + 16 > MOST_MESSAGE {
             return false;
         }
+        let number = match self.agreed.number_of(kind) {
+            Some(number) => number,
+            None => return false,
+        };
         let mut line = lock(&self.line);
-        let frame = line.sender.seal(kind, payload);
+        let frame = line.sender.seal(number, payload);
         if line.stream.write_all(&frame).is_err() {
             drop(line);
             self.leave();
@@ -217,6 +224,7 @@ impl Network {
             peers: Mutex::new(Vec::new()),
             contacts: Mutex::new(Vec::new()),
             next_request: AtomicUsize::new(1),
+            serving: Mutex::new(()),
         }
     }
 
@@ -310,7 +318,8 @@ impl Network {
             stream: stream.try_clone()?,
             sender,
         };
-        let hello = Hello::encode(&node::client_name(), self.port, &self.key.public);
+        let versions: &[u64] = &snap::VERSIONS_TO_SYNC;
+        let hello = Hello::encode(&node::client_name(), versions, self.port, &self.key.public);
         line.stream
             .write_all(&line.sender.seal(eth::HELLO, &hello))?;
         let (kind, payload) = read_message(&mut stream, &mut receiver)?;
@@ -331,8 +340,8 @@ impl Network {
             let _ = line.stream.write_all(&frame);
             Err(broken(why))
         };
-        let version = match hello.version() {
-            Some(version) => version,
+        let agreed = match hello.agreed(versions) {
+            Some(agreed) => agreed,
             None => return say_goodbye(USELESS, "it speaks no version of eth from 69 to 71"),
         };
         let peers = self.peers();
@@ -343,7 +352,7 @@ impl Network {
             return say_goodbye(TOO_MANY, "there are enough others");
         }
 
-        let own = self.status(shared, version);
+        let own = self.status(shared, agreed.eth);
         line.stream
             .write_all(&line.sender.seal(eth::STATUS, &own.encode()))?;
         let status = loop {
@@ -369,7 +378,7 @@ impl Network {
         let peer = Arc::new(Peer {
             key: *key,
             name: hello.name,
-            version,
+            agreed,
             line: Mutex::new(line),
             newest: AtomicUsize::new(status.newest as usize),
             answers: Mutex::new(BTreeMap::new()),
@@ -386,10 +395,15 @@ impl Network {
             peers.push(Arc::clone(&peer));
             shared.node().peers = peers.len();
         }
+        let snap = match agreed.snap {
+            Some(version) => format!(" and snap/{version}"),
+            None => String::new(),
+        };
         tell(&[format!(
-            "peer {} {} with eth/{version} is at block {}",
+            "peer {} {} with eth/{}{snap} is at block {}",
             short(key),
             peer.name,
+            agreed.eth,
             status.newest
         )]);
         let result = self.listen_to(shared, &peer, &mut stream, &mut receiver);
@@ -419,13 +433,24 @@ impl Network {
     ) -> std::io::Result<()> {
         let wrong = |_| broken("it has sent a wrong message");
         while peer.is_here() {
-            let (kind, payload) = read_message(stream, receiver)?;
+            let (number, payload) = read_message(stream, receiver)?;
+            let kind = peer
+                .agreed
+                .kind_of(number)
+                .ok_or(broken("it has sent a message that it can't have"))?;
             match kind {
                 eth::DISCONNECT => return Err(refused(&payload)),
                 eth::PING => {
                     peer.send(eth::PONG, &[0xc0]);
                 }
-                eth::HEADERS | eth::BODIES | eth::RECEIPTS | eth::ACCESS_LISTS => {
+                eth::HEADERS
+                | eth::BODIES
+                | eth::RECEIPTS
+                | eth::ACCESS_LISTS
+                | snap::ACCOUNTS
+                | snap::SLOTS
+                | snap::CODES
+                | snap::NODES => {
                     let id = eth::answer_id(&payload).map_err(wrong)?;
                     if let Some(answer) = lock(&peer.answers).get_mut(&id) {
                         *answer = Some(payload);
@@ -446,17 +471,47 @@ impl Network {
                     peer.send(eth::BODIES, &eth::answer(id, &items));
                 }
                 eth::GET_RECEIPTS => {
-                    let asked = eth::read_ask_for_receipts(&payload, peer.version, MOST_ITEMS);
+                    let version = peer.agreed.eth;
+                    let asked = eth::read_ask_for_receipts(&payload, version, MOST_ITEMS);
                     let (id, first, hashes) = asked.map_err(wrong)?;
-                    let (is_partial, items) =
-                        receipts_for(shared, &hashes, first, peer.version >= 70);
-                    let answer = eth::answer_receipts(id, peer.version, is_partial, &items);
+                    let (is_partial, items) = receipts_for(shared, &hashes, first, version >= 70);
+                    let answer = eth::answer_receipts(id, version, is_partial, &items);
                     peer.send(eth::RECEIPTS, &answer);
                 }
                 eth::GET_ACCESS_LISTS => {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
                     let items = access_lists_for(shared, &hashes);
                     peer.send(eth::ACCESS_LISTS, &eth::answer(id, &items));
+                }
+                snap::GET_ACCOUNTS => {
+                    let (id, request) = AccountRequest::decode(&payload).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let (accounts, proof) = serve::accounts(shared, &request).unwrap_or_default();
+                    drop(turn);
+                    let answer = snap::answer_accounts(id, &accounts, &proof);
+                    peer.send(snap::ACCOUNTS, &answer);
+                }
+                snap::GET_SLOTS => {
+                    let (id, request) = SlotRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let (slots, proof) = serve::slots(shared, &request).unwrap_or_default();
+                    drop(turn);
+                    peer.send(snap::SLOTS, &snap::answer_slots(id, &slots, &proof));
+                }
+                snap::GET_CODES => {
+                    let (id, hashes, most) =
+                        snap::read_by_hash(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let codes = serve::codes(shared, &hashes, most);
+                    drop(turn);
+                    peer.send(snap::CODES, &snap::answer_strings(id, &codes));
+                }
+                snap::GET_NODES => {
+                    let (id, request) = NodeRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let turn = lock(&self.serving);
+                    let nodes = serve::nodes(shared, &request);
+                    drop(turn);
+                    peer.send(snap::NODES, &snap::answer_strings(id, &nodes));
                 }
                 eth::NEW_TRANSACTIONS => {
                     let announced = eth::read_announcement(&payload).map_err(wrong)?;
@@ -1015,6 +1070,7 @@ fn headers_for(shared: &Shared, request: &HeaderRequest) -> Vec<u8> {
 fn items_for(
     shared: &Shared,
     hashes: &[Hash],
+    most: usize,
     mut item: impl FnMut(&mut Node, &Hash) -> Option<Vec<u8>>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
@@ -1024,7 +1080,7 @@ fn items_for(
             Some(bytes) => out.extend_from_slice(&bytes),
             None => break,
         }
-        if out.len() > MOST_ANSWER {
+        if out.len() > most {
             break;
         }
     }
@@ -1032,7 +1088,7 @@ fn items_for(
 }
 
 fn bodies_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
-    items_for(shared, hashes, |node, hash| {
+    items_for(shared, hashes, MOST_ANSWER, |node, hash| {
         let stored = node.body(hash).ok()??;
         let body = decode_block(&stored.block).ok()?;
         let body = Body {
@@ -1045,9 +1101,11 @@ fn bodies_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
 
 /// Blocks without a list get an empty string.
 fn access_lists_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
-    items_for(shared, hashes, |node, hash| match node.body(hash) {
-        Ok(Some(stored)) if !stored.access_list.is_empty() => Some(stored.access_list),
-        _ => Some(vec![0x80]),
+    items_for(shared, hashes, MOST_ANSWER, |node, hash| {
+        match node.body(hash) {
+            Ok(Some(stored)) if !stored.access_list.is_empty() => Some(stored.access_list),
+            _ => Some(vec![0x80]),
+        }
     })
 }
 

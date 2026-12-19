@@ -18,7 +18,7 @@ use crate::pool::Pool;
 use crate::store::{Place, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
-const KEPT_STATES: u64 = 256;
+pub(crate) const KEPT_STATES: u64 = 256;
 /// How many blocks a contract can ask about, and one more for a call in the
 /// newest block itself.
 const KNOWN_HASHES: usize = 257;
@@ -81,7 +81,7 @@ pub struct Known {
     pub place: Option<Place>,
     /// The sum of all difficulties up to this block.
     pub work: U256,
-    has_state: bool,
+    pub(crate) has_state: bool,
 }
 
 /// A block that the consensus layer has asked for.
@@ -98,7 +98,7 @@ pub struct Node {
     /// Whether users may make any block that they like.
     pub is_for_tests: bool,
     /// Runs the blocks. It has the states after many of them, and is at one.
-    runner: Head,
+    pub(crate) runner: Head,
     blocks: BTreeMap<Hash, Known>,
     /// The blocks up to the head, by their numbers.
     chain: BTreeMap<u64, Hash>,

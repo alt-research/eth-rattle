@@ -14,6 +14,7 @@
 mod discovery;
 mod http;
 mod network;
+mod serve;
 mod socket;
 mod token;
 

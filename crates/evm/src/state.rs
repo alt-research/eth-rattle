@@ -97,8 +97,8 @@ impl Code {
 /// How many bytes of code stay in memory when all of it is on disk.
 const MOST_CODE: usize = 64 << 20;
 
-/// The root of an account's storage, and the hash of its code.
-fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
+/// The root of an encoded account's storage, and the hash of its code.
+pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
     let mut reader = Reader::of_list(account)?;
     reader.u64()?;
     reader.u256()?;
@@ -677,6 +677,11 @@ impl State {
         Ok(())
     }
 
+    /// The nodes of all tries.
+    pub fn nodes(&mut self) -> &mut Nodes {
+        &mut self.nodes
+    }
+
     /// Puts what a state needs on a disk, without its code.
     fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<(), String> {
         for account in self.nodes.write(disk, root)? {
@@ -737,6 +742,19 @@ impl State {
                 found => found,
             },
             found => found,
+        }
+    }
+
+    /// The code with this hash, if it is known. The nodes of tries don't count.
+    pub fn find_code(&self, hash: &Hash) -> Option<Vec<u8>> {
+        if let Some(place) = self.places.get(hash) {
+            if !self.codes[*place].is_missing {
+                return Some(self.codes[*place].bytes.clone());
+            }
+        }
+        match self.nodes.read(hash) {
+            Ok(bytes) if !trie::is_node(&bytes) => Some(bytes),
+            _ => self.nodes.read(&other_name(hash)).ok(),
         }
     }
 

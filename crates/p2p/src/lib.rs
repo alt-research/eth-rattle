@@ -1,12 +1,13 @@
 // How execution clients find each other and talk: the packets of their discovery,
-// encrypted connections (RLPx), and the messages of `eth` on them. Nothing here opens
-// a connection itself.
+// encrypted connections (RLPx), and the messages of `eth` and `snap` on them. Nothing
+// here opens a connection itself.
 
 mod aes;
 pub mod discovery;
 pub mod eth;
 mod random;
 mod rlpx;
+pub mod snap;
 mod snappy;
 
 pub use aes::{Aes, Stream};

@@ -23,6 +23,7 @@ pub use gas::{
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
+pub use state::parts_of;
 pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses, Witness};
 pub use trace::{
     REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts, TracedCall,
