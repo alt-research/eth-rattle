@@ -5,7 +5,7 @@ use std::time::Instant;
 use chain::decode_block;
 use curves::CELLS;
 use engine::{PayloadError, gives, read_attributes, read_forkchoice, read_payload};
-use evm::{Address, Hash};
+use evm::{Address, Hash, Stop};
 use json::{Json, to_hex};
 use u256::U256;
 
@@ -117,6 +117,7 @@ fn answer(
     subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
+    node.has_stopped = false;
     let id = match request.get("id") {
         Some(id) => id.clone(),
         None => Json::Null,
@@ -142,6 +143,15 @@ fn answer(
             Some(subscriptions) if method == "eth_subscribe" || method == "eth_unsubscribe" => {
                 subscriptions.answer(node, method, parameters)
             }
+            _ if is_long(method) => {
+                node.start_question();
+                let answer = for_users(node, method, parameters);
+                match node.end_question() {
+                    None => answer,
+                    Some(Stop::Waiting) => Err(fail(-32000, "the node has no time for this now")),
+                    Some(Stop::Time) => Err(fail(-32000, "this takes too long")),
+                }
+            }
             _ => for_users(node, method, parameters),
         }
     };
@@ -162,6 +172,22 @@ fn answer(
         }
     };
     object(vec![("jsonrpc", text("2.0")), ("id", id), last])
+}
+
+/// Whether an answer can take long. Such a question changes nothing, so it can stop and be
+/// asked again.
+fn is_long(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_call"
+            | "eth_estimateGas"
+            | "eth_createAccessList"
+            | "eth_simulateV1"
+            | "eth_fillTransaction"
+            | "eth_getLogs"
+            | "eth_getFilterLogs"
+            | "eth_feeHistory"
+    ) || method.starts_with("debug_")
 }
 
 pub fn parameter<'a>(

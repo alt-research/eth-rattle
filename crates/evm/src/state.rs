@@ -16,6 +16,7 @@ use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
+use crate::brake::Brake;
 use crate::precompiles::is_precompile;
 use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
@@ -232,6 +233,8 @@ pub struct State {
     accesses: Option<Accesses>,
     /// Where to write down what the transaction does, if somebody wants to see it.
     pub trace: Option<Box<Trace>>,
+    /// What can stop calls, if they aren't part of a block.
+    pub brake: Option<Box<Brake>>,
 
     /// How much of `codes` belongs to accounts in the tries.
     kept_codes: usize,
@@ -312,6 +315,7 @@ impl State {
             slot_payers: BTreeMap::new(),
             accesses: None,
             trace: None,
+            brake: None,
             kept_codes: 1,
             codes_before: None,
             moved: BTreeMap::new(),

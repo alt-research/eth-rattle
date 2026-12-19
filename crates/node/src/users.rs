@@ -93,8 +93,16 @@ pub fn no_receipts() -> Failure {
     fail(-32000, "the receipts of this block weren't kept")
 }
 
+/// Nobody gets to see this, since whoever asks then says why.
+fn stopped() -> Failure {
+    fail(-32000, "stopped")
+}
+
 /// What is in a block, and its encoding.
 pub fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
+    if node.must_stop() {
+        return Err(stopped());
+    }
     let stored = node.body(hash).map_err(broken)?;
     let known = match node.block(hash) {
         Some(known) => known,
@@ -480,7 +488,7 @@ impl LogFilter {
 
 /// The blocks that a search is about, as their first and last numbers or one
 /// hash.
-fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
+fn range(node: &mut Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     if let Some(hash) = value.get("blockHash") {
         if value.get("fromBlock").is_some() || value.get("toBlock").is_some() {
             return Err(wrong("either a block or a range"));
@@ -515,6 +523,9 @@ fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     let mut out = Vec::new();
     let mut at = from;
     while at <= to {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         if let Some(hash) = node.at_number(at) {
             out.push(hash);
         }
@@ -528,6 +539,9 @@ pub fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
     let mut out = Vec::new();
     let mut searched = 0;
     for hash in range(node, value)? {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         match node.block(&hash) {
             Some(known) if filter.may_be_in(&known.header.logs_bloom) => {}
             _ => continue,
@@ -598,6 +612,9 @@ pub fn add_logs(
 /// What the sender of each transaction has paid to the coinbase for a unit of
 /// gas, with how much gas it has used, from the lowest on.
 fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
+    if node.must_stop() {
+        return Err(stopped());
+    }
     let receipts = node.receipts(hash).map_err(broken)?.ok_or(no_receipts())?;
     if receipts.is_empty() {
         return Ok(Vec::new());

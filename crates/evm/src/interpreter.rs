@@ -30,6 +30,9 @@ impl<'a> Evm<'a> {
     /// Runs until the frame ends or makes a call. `depth` is the number of
     /// frames that wait for this one.
     pub fn run_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
+        if self.must_stop() {
+            return Action::Halt;
+        }
         if self.state.trace.is_some() {
             return self.trace_frame(frame, depth);
         }
@@ -402,7 +405,18 @@ impl<'a> Evm<'a> {
         }
     }
 
-    fn jump(&self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {
+    /// Whether a brake ends this call. Nothing runs for long without a jump or a call.
+    fn must_stop(&mut self) -> bool {
+        match &mut self.state.brake {
+            Some(brake) => brake.is_on(),
+            None => false,
+        }
+    }
+
+    fn jump(&mut self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {
+        if self.must_stop() {
+            return Err(Halt);
+        }
         let to = to.to_u64().ok_or(Halt)? as usize;
         if !self.state.code(frame.code).is_destination(to) {
             return Err(Halt);

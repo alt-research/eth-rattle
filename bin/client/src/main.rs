@@ -35,6 +35,8 @@ use socket::{Look, Socket};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
+/// How often to ask the node the same, if it has to stop for the consensus layer.
+const MOST_TRIES: usize = 10;
 /// For how many seconds a connection may stay silent.
 const PATIENCE: u64 = 120;
 /// The longest body of a request: of the consensus layer, and of users.
@@ -58,6 +60,9 @@ struct Options {
 /// What all connections use.
 struct Shared {
     node: Mutex<Node>,
+    /// How many requests of the consensus layer wait for the node. What users ask stops for
+    /// them.
+    urgent: Arc<AtomicUsize>,
     /// Only one user at a time waits for the node, so that the consensus layer
     /// never waits for more than one of their requests.
     users: Mutex<()>,
@@ -70,6 +75,21 @@ impl Shared {
         match self.users.lock() {
             Ok(turn) => turn,
             Err(_) => std::process::exit(1),
+        }
+    }
+
+    /// The node, for the consensus layer.
+    fn urgent_node(&self) -> MutexGuard<'_, Node> {
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        let node = self.node();
+        self.urgent.fetch_sub(1, Ordering::SeqCst);
+        node
+    }
+
+    /// Waits until the consensus layer has what it wants.
+    fn wait_for_urgent(&self) {
+        while self.urgent.load(Ordering::SeqCst) > 0 {
+            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -197,13 +217,23 @@ fn respond(
     news: &mut Vec<String>,
 ) -> Json {
     let mut one = |request: &Json| {
-        let turn = if is_engine { None } else { Some(shared.turn()) };
-        let answer = match subscriptions.as_deref_mut() {
-            Some(subscriptions) => node::respond_to(&mut shared.node(), request, subscriptions),
-            None => node::respond(&mut shared.node(), request, is_engine, news),
-        };
-        drop(turn);
-        answer
+        if is_engine {
+            return node::respond(&mut shared.urgent_node(), request, true, news);
+        }
+        let _turn = shared.turn();
+        let mut tries = 1;
+        loop {
+            shared.wait_for_urgent();
+            let mut node = shared.node();
+            let answer = match subscriptions.as_deref_mut() {
+                Some(subscriptions) => node::respond_to(&mut node, request, subscriptions),
+                None => node::respond(&mut node, request, false, news),
+            };
+            if !node.has_stopped || tries == MOST_TRIES {
+                return answer;
+            }
+            tries += 1;
+        }
     };
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
@@ -477,6 +507,7 @@ fn run(options: &Options) -> Result<(), String> {
         options.engine, options.rpc
     )]);
     let shared = Arc::new(Shared {
+        urgent: Arc::clone(&node.urgent),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,

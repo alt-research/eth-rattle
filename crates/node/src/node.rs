@@ -1,13 +1,16 @@
 // The blocks that a node knows, and what it does with them.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::Duration;
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, has_enough_headers, transaction_hash};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State, Trace, TraceOptions, Uses, Witness};
+use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
@@ -34,6 +37,8 @@ const MOST_INVALID: usize = 4096;
 /// How many invalid blocks are kept whole, to look at them.
 const MOST_BAD_BLOCKS: usize = 10;
 const MOST_JOBS: usize = 16;
+/// How many seconds a question of a user may take.
+const MOST_SECONDS: u64 = 5;
 /// How much gas the transactions of this node's own blocks may use, so that
 /// they are ready in time.
 const OWN_BLOCK_GAS: u64 = 60_000_000;
@@ -130,6 +135,14 @@ pub struct Node {
     fresh: Vec<(u8, usize, Hash)>,
     pub events: Events,
     pub filters: Filters,
+    /// How many requests of the consensus layer wait for this node. Questions of users
+    /// stop for them.
+    pub urgent: Arc<AtomicUsize>,
+    /// How long a question may take.
+    pub patience: Duration,
+    /// Whether the last question has stopped for something more urgent. It can be asked
+    /// again.
+    pub has_stopped: bool,
     /// The highest number of a block that this node has been told of.
     pub highest: u64,
     pool: Pool,
@@ -185,6 +198,9 @@ impl Node {
             fresh: Vec::new(),
             events: Events::default(),
             filters: Filters::default(),
+            urgent: Arc::new(AtomicUsize::new(0)),
+            patience: Duration::from_secs(MOST_SECONDS),
+            has_stopped: false,
             highest: 0,
             pool: Pool::new(),
             jobs: Vec::new(),
@@ -594,6 +610,31 @@ impl Node {
         } else {
             None
         }
+    }
+
+    // Questions that can take long.
+
+    /// From now on, calls may be stopped.
+    pub fn start_question(&mut self) {
+        self.has_stopped = false;
+        let brake = Brake::new(Arc::clone(&self.urgent), self.patience);
+        self.runner.state.brake = Some(Box::new(brake));
+    }
+
+    /// Whether to give up on the question.
+    pub fn must_stop(&mut self) -> bool {
+        match &mut self.runner.state.brake {
+            Some(brake) => brake.is_on(),
+            None => false,
+        }
+    }
+
+    /// Ends what `start_question` has begun. If this says why the question was stopped,
+    /// its answer is wrong.
+    pub fn end_question(&mut self) -> Option<Stop> {
+        let stop = self.runner.state.brake.take()?.stop;
+        self.has_stopped = stop == Some(Stop::Waiting);
+        stop
     }
 
     /// The state after a block, if it is still there.
