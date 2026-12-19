@@ -546,12 +546,12 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         if name.trim().is_empty() {
             continue;
         }
-        let (key, address) =
+        let (key, address, udp) =
             network::read_name(name).ok_or(format!("{name}: not the name of a node"))?;
         network.add_contact(Contact::new(key, address, true));
         let place = Place {
             ip: address.ip(),
-            udp: address.port(),
+            udp,
             tcp: address.port(),
         };
         first.push(Found { key, place });

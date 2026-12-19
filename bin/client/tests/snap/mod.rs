@@ -124,7 +124,7 @@ impl Other {
     fn call_by_name(name: &str, protocols: &[(&str, u64)], start: u64) -> (Other, Vec<u8>) {
         static SEED: AtomicU16 = AtomicU16::new(1);
         let mut random = Random::new([SEED.fetch_add(1, Ordering::Relaxed) as u8; 32]);
-        let (key, address) = read_enode(name).unwrap();
+        let (key, address, _) = read_enode(name).unwrap();
         let own = Key::fresh(&mut random);
         let mut stream = TcpStream::connect(address).unwrap();
         let patience = Some(Duration::from_secs(20));

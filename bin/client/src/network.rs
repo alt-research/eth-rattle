@@ -144,10 +144,12 @@ fn broken(what: &str) -> std::io::Error {
     std::io::Error::other(String::from(what))
 }
 
-/// The key and the address in the name of a node.
-pub fn read_name(name: &str) -> Option<(PublicKey, SocketAddr)> {
-    let (key, address) = eth::read_enode(name)?;
-    Some((key, address.parse().ok()?))
+/// The key and the address in the name of a node, and where it can be asked for others.
+/// Either port can be 0, if the node does only one of both.
+pub fn read_name(name: &str) -> Option<(PublicKey, SocketAddr, u16)> {
+    let (key, address, port) = eth::read_enode(name)?;
+    let address: SocketAddr = address.parse().ok()?;
+    Some((key, address, port.unwrap_or(address.port())))
 }
 
 fn enode(key: &PublicKey, address: &SocketAddr) -> String {
@@ -306,7 +308,9 @@ impl Network {
     pub fn add_contact(&self, new: Contact) {
         let mut contacts = lock(&self.contacts);
         let is_known = contacts.iter().any(|contact| contact.key == new.key);
-        if new.key != self.key.public && !is_known && contacts.len() < MOST_CONTACTS {
+        // Some nodes only tell others where nodes are.
+        let is_able = new.address.port() != 0 && new.key != self.key.public;
+        if is_able && !is_known && contacts.len() < MOST_CONTACTS {
             contacts.push(new);
         }
     }
@@ -688,7 +692,7 @@ impl Network {
                 (fresh, node.oldest(), head.number, head.hash, to_call)
             };
             for name in &to_call.unwrap_or_default() {
-                if let Some((key, address)) = read_name(name) {
+                if let Some((key, address, _)) = read_name(name) {
                     self.add_contact(Contact::new(key, address, true));
                 }
             }

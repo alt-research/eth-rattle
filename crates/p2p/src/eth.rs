@@ -544,13 +544,16 @@ impl Body {
     }
 }
 
-/// The address and the key of a node, from a name such as
-/// `enode://KEY@ADDRESS:PORT`.
-pub fn read_enode(text: &str) -> Option<(PublicKey, &str)> {
+/// The key and the address of a node, and the port at which it can be asked for others if
+/// that is another one, from a name such as `enode://KEY@ADDRESS:PORT?discport=OTHER`.
+pub fn read_enode(text: &str) -> Option<(PublicKey, &str, Option<u16>)> {
     let (key, rest) = text.trim().strip_prefix("enode://")?.split_once('@')?;
-    let address = match rest.split_once('?') {
-        Some((address, _)) => address,
-        None => rest,
+    let (address, port) = match rest.split_once('?') {
+        Some((address, more)) => match more.strip_prefix("discport=") {
+            Some(port) => (address, Some(port.parse().ok()?)),
+            None => (address, None),
+        },
+        None => (rest, None),
     };
     let key = key.as_bytes();
     if key.len() != 128 {
@@ -568,7 +571,7 @@ pub fn read_enode(text: &str) -> Option<(PublicKey, &str)> {
         out[i] = digit(key[2 * i])? << 4 | digit(key[2 * i + 1])?;
         i += 1;
     }
-    Some((out, address))
+    Some((out, address, port))
 }
 
 #[cfg(test)]
@@ -721,7 +724,10 @@ mod tests {
     #[test]
     fn names_of_nodes() {
         let name = format!("enode://{}@10.0.0.1:30303?discport=0", "0f".repeat(64));
-        assert_eq!(read_enode(&name), Some(([15; 64], "10.0.0.1:30303")));
+        let address = "10.0.0.1:30303";
+        assert_eq!(read_enode(&name), Some(([15; 64], address, Some(0))));
+        assert_eq!(read_enode(&name[..151]), Some(([15; 64], address, None)));
+        assert_eq!(read_enode(&format!("{name}x")), None);
         assert_eq!(read_enode("enode://12@10.0.0.1:30303"), None);
     }
 }
