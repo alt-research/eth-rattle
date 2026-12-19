@@ -918,6 +918,48 @@ fn answers_users() {
     assert_eq!(at(&restored, &["result"]).items(), all);
 }
 
+/// Sends a whole request, and returns the whole answer.
+fn talk(address: &str, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn gives_numbers_to_programs_that_watch_it() {
+    let client = Client::start_with(
+        folder("metrics"),
+        GENESIS,
+        &["--hosts", "a.example, B.example"],
+    );
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    assert_eq!(status(&client.insert(&client.make(first, 1))), "VALID");
+    let ask = |address: &str, host: &str| {
+        let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        talk(address, &request)
+    };
+    for host in [
+        client.rpc.as_str(),
+        "localhost",
+        "a.example:8545",
+        "b.example",
+    ] {
+        let answer = ask(&client.rpc, host);
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{host}: {answer}");
+        assert!(
+            answer.contains("\neth_rattle_valid_blocks_total 1\n"),
+            "{answer}"
+        );
+        assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
+    }
+    // A page could have given this name the address of this machine.
+    assert!(ask(&client.rpc, "evil.example:8545").starts_with("HTTP/1.1 403 "));
+    assert!(ask(&client.engine, &client.engine).starts_with("HTTP/1.1 401 "));
+}
+
 /// The user's side of a WebSocket.
 struct Socket(TcpStream);
 

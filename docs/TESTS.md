@@ -109,8 +109,10 @@ hegota-devnet-1, and many of them fail. The other commands are the same as above
 
 ## The forks before the merge
 
-The official tests for Frontier to London, and for all later forks in the same files. These
-ran with a program that rustc built, and not yet with one that has proofs.
+The official tests for Frontier to London, and for all later forks in the same files. Both the
+program that has proofs and one that rustc built ran them, in a later version than the one
+above: that of commit 34e9128. With the Engine API's tests and those of changes of the chain
+from both archives, this comes to 928,059 tests, and all pass.
 
 | Tests | From | Passed |
 |---|---|---|
@@ -264,8 +266,8 @@ any one of its bytes, of the key's or of the message's, it has to be refused.
 
 | What | Result |
 |---|---|
-| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. | WITNESS_RESULT |
-| The last 240 of the first 12,366 blocks of hegota-devnet-0, from the client's JSON-RPC to `stateless` | WITNESS_DEVNET |
+| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. | 336,246 of 336,246 |
+| The last 240 of the first 12,366 blocks of hegota-devnet-0, from the client's JSON-RPC to `stateless` | 240 of 240 valid |
 
 ```sh
 target/release/conformance witness fixtures/blockchain_tests
@@ -277,7 +279,13 @@ target/release/stateless --genesis genesis.json blocks/*.json
 
 [execution-apis](https://github.com/ethereum/execution-apis) has a chain of 60 blocks with
 recorded requests about it and geth's answers. `conformance rpc FOLDER` runs the chain, sends
-each request to the client's code, and compares the answers. RPC_RESULT
+each request to the client's code, and compares the answers.
+
+468 of the 470 answers are the same. The two others:
+
+- `eth_capabilities` describes how a node deletes old states, and this one has no such
+  strategy.
+- `txpool_content` has the same transactions, but writes the addresses in small letters.
 
 ## Vectors from other clients' repositories
 

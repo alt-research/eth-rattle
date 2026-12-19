@@ -15,9 +15,10 @@ execution clients.
   money, and tell the user so if they ask for that.
 - It needs a genesis file in geth's format. Ask which network it is for. It runs all
   blocks from the first one, so mainnet is out of reach.
-- It knows all forks from Frontier to Bogota. It checks no proofs of work. Bogota's rules are those of hegota-devnet-0, or
-  those planned for hegota-devnet-1. It chooses by the contracts in the genesis file. Later
-  test networks may have other rules. `docs/EIPS.md` has the versions.
+- It knows all forks from Frontier to Bogota. It checks no proofs of work. Bogota's rules are
+  those of hegota-devnet-0, or those planned for hegota-devnet-1. It chooses by the contracts
+  in the genesis file. Later test networks may have other rules. `docs/EIPS.md` has the
+  versions.
 
 ## Start it
 
@@ -29,7 +30,11 @@ target/release/client --genesis genesis.json --data data    # or bazel-bin/bin/c
 It prints the hash of the first block. Compare that with the network's before you go on.
 It makes a secret in `data/jwt.hex`, unless `--jwt` names a file. Never print the secret.
 `--engine` and `--rpc` change the addresses, which are 127.0.0.1:8551 and 127.0.0.1:8545.
-Don't put either on a public address.
+Don't put either on a public address. Users can call the machine by an address or as
+`localhost`. For any other name, such as that of a container, add `--hosts NAME,...`.
+
+`http://127.0.0.1:8545/metrics` has numbers for Prometheus: the newest block, the other nodes,
+the blocks and gas that were run, and how long that took.
 
 ## Connect it to other nodes
 

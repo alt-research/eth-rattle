@@ -1,7 +1,7 @@
 // As much of HTTP/1.1 as a server for JSON-RPC needs.
 
 use std::io::{Error, ErrorKind, Read, Result, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpStream};
 
 const MOST_HEAD: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -10,6 +10,10 @@ const CHUNK: usize = 64 * 1024;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Head {
     pub is_post: bool,
+    /// Whether it asks for the numbers about the node.
+    pub wants_metrics: bool,
+    /// The name of this server, as the client knows it.
+    pub host: Option<String>,
     pub is_json: bool,
     pub token: Option<String>,
     /// Whether the connection stays open for more.
@@ -68,6 +72,8 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
     }
     let mut head = Head {
         is_post: first.starts_with("POST "),
+        wants_metrics: first.starts_with("GET /metrics "),
+        host: None,
         is_json: false,
         token: None,
         keeps: first.ends_with("1.1"),
@@ -109,6 +115,7 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
                     head.keeps = true;
                 }
             }
+            "host" => head.host = Some(value.to_ascii_lowercase()),
             "origin" => head.is_from_page = true,
             "upgrade" => is_upgrade = value.eq_ignore_ascii_case("websocket"),
             "sec-websocket-key" => key = Some(String::from(value)),
@@ -131,6 +138,20 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
         return None;
     }
     Some(head)
+}
+
+/// Whether a request for `host` may have an answer: one for an address, for `localhost`, or
+/// for one of these names. A web page can give a name of its own the address of this machine,
+/// and would then pass as a page from here. It can't hide that name.
+pub fn is_own_name(host: &str, names: &[String]) -> bool {
+    if host.starts_with('[') {
+        return true;
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, _)) => name,
+        None => host,
+    };
+    name == "localhost" || name.parse::<Ipv4Addr>().is_ok() || names.iter().any(|one| one == name)
 }
 
 impl Connection {
@@ -282,7 +303,7 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::{head_end, parse_head};
+    use super::{head_end, is_own_name, parse_head};
 
     #[test]
     fn heads() {
@@ -300,6 +321,29 @@ mod tests {
         let closed = b"POST / HTTP/1.1\r\nConnection: close\r\nExpect: 100-continue\r\n\r\n";
         let closed = parse_head(closed).unwrap();
         assert!(!closed.keeps && closed.waits);
+    }
+
+    #[test]
+    fn names_of_this_server() {
+        let names = [String::from("node.example")];
+        for host in [
+            "127.0.0.1:8545",
+            "10.0.0.1",
+            "localhost:1",
+            "localhost",
+            "[::1]:8545",
+        ] {
+            assert!(is_own_name(host, &[]), "{host}");
+        }
+        assert!(is_own_name("node.example:8545", &names));
+        for host in [
+            "node.example:8545",
+            "evil.example",
+            "127.0.0.1.evil.example",
+            "",
+        ] {
+            assert!(!is_own_name(host, &[]), "{host}");
+        }
     }
 
     #[test]

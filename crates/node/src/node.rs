@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
@@ -17,6 +17,7 @@ use u256::U256;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
 use crate::events::{Event, Events, Filters};
+use crate::metrics::Counts;
 use crate::pool::Pool;
 use crate::store::{Place, Store, Stored, hashes_of};
 
@@ -160,6 +161,7 @@ pub struct Node {
     pub has_stopped: bool,
     /// The highest number of a block that this node has been told of.
     pub highest: u64,
+    pub counts: Counts,
     pool: Pool,
     jobs: Vec<Job>,
     store: Store,
@@ -218,6 +220,7 @@ impl Node {
             patience: Duration::from_secs(MOST_SECONDS),
             has_stopped: false,
             highest: 0,
+            counts: Counts::default(),
             pool: Pool::new(),
             jobs: Vec::new(),
             store,
@@ -373,6 +376,11 @@ impl Node {
     /// The hash of the block with this number before the head, or of the head.
     pub fn at_number(&self, number: u64) -> Option<Hash> {
         self.chain.get(&number).copied()
+    }
+
+    /// The number of the block whose state is on disk.
+    pub fn saved(&self) -> u64 {
+        self.saved
     }
 
     pub fn head_header(&self) -> &Header {
@@ -795,12 +803,19 @@ impl Node {
         if !self.go_to(&payload.parent_hash) {
             return Status::Waiting;
         }
+        let start = Instant::now();
         let traces = match self.runner.advance(&self.config, &payload.block) {
-            Ok(traces) => traces,
+            Ok(traces) => {
+                self.counts.valid += 1;
+                self.counts.gas += self.runner.header.gas_used;
+                self.counts.time += start.elapsed();
+                traces
+            }
             Err(Error::Unknown(problem)) => {
                 return Status::Failed(format!("the state is damaged: {problem:?}"));
             }
             Err(error) => {
+                self.counts.invalid += 1;
                 self.add_invalid(payload.hash, payload.parent_hash);
                 if self.bad_blocks.len() >= MOST_BAD_BLOCKS {
                     self.bad_blocks.pop_front();

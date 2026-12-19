@@ -59,6 +59,8 @@ struct Options {
     listen: String,
     /// The names of other nodes.
     peers: String,
+    /// The names of this machine that users may ask for, besides its addresses.
+    hosts: String,
 }
 
 /// What all connections use.
@@ -71,6 +73,8 @@ struct Shared {
     /// never waits for more than one of their requests.
     users: Mutex<()>,
     secret: Vec<u8>,
+    /// What users may call this machine.
+    names: Vec<String>,
 }
 
 impl Shared {
@@ -137,6 +141,12 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
                 return connection.answer("401 Unauthorized", "text/plain", b"no token", false);
             }
         }
+        if let (Some(host), false) = (&head.host, is_engine) {
+            if !http::is_own_name(host, &shared.names) {
+                let message = b"this host isn't in --hosts";
+                return connection.answer("403 Forbidden", "text/plain", message, false);
+            }
+        }
         if let (Some(key), false) = (&head.socket, is_engine) {
             // Browsers let every page do this, so nobody has asked the user.
             if head.is_from_page {
@@ -144,6 +154,18 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             }
             let (stream, buffer) = connection.into_parts();
             return talk(shared, Socket::start(stream, buffer, key)?);
+        }
+        if head.wants_metrics && !is_engine {
+            let turn = shared.turn();
+            shared.wait_for_urgent();
+            let text = node::metrics(&shared.node());
+            drop(turn);
+            let kind = "text/plain; version=0.0.4";
+            connection.answer("200 OK", kind, text.as_bytes(), head.keeps)?;
+            if !head.keeps {
+                break;
+            }
+            continue;
         }
         if !head.is_post {
             return connection.answer("405 Method Not Allowed", "text/plain", b"", false);
@@ -387,6 +409,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         import: String::new(),
         listen: String::new(),
         peers: String::new(),
+        hosts: String::new(),
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -400,6 +423,7 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--import" => options.import = value,
             "--listen" => options.listen = value,
             "--peers" => options.peers = value,
+            "--hosts" => options.hosts = value,
             _ => return None,
         }
         i += 2;
@@ -560,11 +584,18 @@ fn run(options: &Options) -> Result<(), String> {
         "the consensus client can connect to {}, and users to {}",
         options.engine, options.rpc
     )]);
+    let mut names = Vec::new();
+    for name in options.hosts.split(',') {
+        if !name.trim().is_empty() {
+            names.push(name.trim().to_ascii_lowercase());
+        }
+    }
     let shared = Arc::new(Shared {
         urgent: Arc::clone(&node.urgent),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,
+        names,
     });
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, engine, true));
@@ -583,6 +614,7 @@ fn main() {
             eprintln!(
                 "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
+                 \x20             [--hosts NAME,...]\n\
                  \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]\n\
                  \x20             [--import CHAIN.rlp]"
             );
