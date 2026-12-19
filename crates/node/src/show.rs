@@ -465,7 +465,8 @@ pub fn receipt(
             before += frame.logs.len();
             all.push(object(vec![
                 ("status", small(frame.status)),
-                ("gasUsed", quantity(frame.gas)),
+                ("gasUsed", quantity(frame.gas + frame.state_gas)),
+                ("executionGasUsed", quantity(frame.gas)),
                 ("stateGasUsed", quantity(frame.state_gas)),
                 ("logs", Json::List(logs)),
             ]));
