@@ -339,6 +339,15 @@ fn witness(node: &mut Node, hash: &Hash) -> Answer {
     }
 }
 
+/// How far a node is that is behind.
+pub fn progress(node: &Node) -> Json {
+    object(vec![
+        ("startingBlock", quantity(0)),
+        ("currentBlock", quantity(node.head_header().number)),
+        ("highestBlock", quantity(node.highest)),
+    ])
+}
+
 /// The last blocks that this node found invalid, the newest first.
 fn bad_blocks(node: &Node) -> Answer {
     let mut out = Vec::new();
@@ -361,7 +370,7 @@ fn bad_blocks(node: &Node) -> Answer {
 }
 
 /// The receipts of a block, or the one at a place in there.
-fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Json>, Failure> {
+pub fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Json>, Failure> {
     let all = node.receipts(block).map_err(broken)?.ok_or(no_receipts())?;
     let (body, _) = match read_block(node, block)? {
         Some(found) => found,
@@ -1115,16 +1124,11 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_accounts" => Ok(Json::List(Vec::new())),
         "eth_chainId" => Ok(quantity(node.config.chain_id)),
         "eth_blockNumber" => Ok(quantity(node.head_header().number)),
-        "eth_syncing" => {
-            if !node.is_behind {
-                return Ok(Json::Bool(false));
-            }
-            Ok(object(vec![
-                ("startingBlock", quantity(0)),
-                ("currentBlock", quantity(node.head_header().number)),
-                ("highestBlock", quantity(node.highest)),
-            ]))
-        }
+        "eth_syncing" => Ok(if node.is_behind {
+            progress(node)
+        } else {
+            Json::Bool(false)
+        }),
         "eth_getBlockByNumber" | "eth_getBlockByHash" => {
             let hash = named(node, method, parameters)?;
             show_block(node, hash, parameters)

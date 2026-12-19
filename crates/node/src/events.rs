@@ -2,16 +2,16 @@
 // now and then with a filter, or a connection reads a filter for them: that is a
 // subscription.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use evm::Hash;
 use json::Json;
 
-use crate::answer::{Failure, broken, fail, parameter, to_number, wrong};
+use crate::answer::{Failure, broken, fail, parameter, to_hash, to_number, wrong};
 use crate::node::Node;
 use crate::show::{data, object, quantity, text};
-use crate::users::{LogFilter, add_logs, logs, no_receipts};
-use crate::users::{read_log_filter, show_header, show_waiting};
+use crate::users::{LogFilter, add_logs, logs, no_receipts, progress};
+use crate::users::{read_log_filter, receipts, show_header, show_waiting};
 
 /// How many events are kept.
 const MOST_EVENTS: usize = 1 << 16;
@@ -20,6 +20,8 @@ const MOST_FILTERS: usize = 1024;
 const MOST_NEWS: usize = 10_000;
 /// How many subscriptions a connection can have.
 const MOST_SUBSCRIPTIONS: usize = 128;
+/// The receipts of how many transactions somebody can wait for, as in geth.
+const MOST_RECEIPTS: usize = 200;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Event {
@@ -73,6 +75,11 @@ enum Kind {
         /// The request, for all logs since the first block.
         request: Json,
     },
+    /// The receipts of these transactions, or of all if there are none, in one list for
+    /// each block.
+    Receipts { of: BTreeSet<Hash> },
+    /// Whether the node is behind, and what it has said of that last.
+    Syncing { said: Option<bool> },
 }
 
 /// Something that somebody waits for, and how far they have read.
@@ -103,6 +110,21 @@ impl Filter {
     /// What has happened since the last time, or nothing if that was too long ago.
     fn news(&mut self, node: &mut Node) -> Result<Option<Vec<Json>>, Failure> {
         let mut out = Vec::new();
+        if let Kind::Syncing { said } = &mut self.kind {
+            self.next = node.events.next();
+            if *said != Some(node.is_behind) {
+                *said = Some(node.is_behind);
+                out.push(if node.is_behind {
+                    object(vec![
+                        ("syncing", Json::Bool(true)),
+                        ("status", progress(node)),
+                    ])
+                } else {
+                    Json::Bool(false)
+                });
+            }
+            return Ok(Some(out));
+        }
         while self.next < node.events.next() && out.len() < MOST_NEWS {
             let event = match node.events.get(self.next) {
                 Some(event) => event,
@@ -120,6 +142,21 @@ impl Filter {
                 (Kind::Transactions { whole: true }, Event::Waits(hash)) => {
                     if let Some(transaction) = show_waiting(node, &hash)? {
                         out.push(transaction);
+                    }
+                }
+                (Kind::Receipts { of }, Event::Added(block)) => {
+                    // Nobody knows the receipts of blocks that have only been stored.
+                    if !node.block(&block).is_some_and(|known| known.was_run()) {
+                        continue;
+                    }
+                    let mut wanted = receipts(node, &block, None)?;
+                    wanted.retain(|receipt| {
+                        let hash = receipt.get("transactionHash");
+                        of.is_empty()
+                            || hash.is_some_and(|hash| to_hash(hash).is_ok_and(|h| of.contains(&h)))
+                    });
+                    if !wanted.is_empty() {
+                        out.push(Json::List(wanted));
                     }
                 }
                 (
@@ -183,6 +220,23 @@ fn wanted_logs(request: &Json) -> Result<Kind, Failure> {
         last,
         request: request.clone(),
     })
+}
+
+/// Reads of which transactions somebody wants the receipts.
+fn wanted_receipts(request: Option<&Json>) -> Result<Kind, Failure> {
+    let hashes = match request.and_then(|request| request.get("transactionHashes")) {
+        Some(Json::List(hashes)) => hashes.as_slice(),
+        Some(Json::Null) | None => &[],
+        Some(_) => return Err(wrong("the hashes of transactions have to be in a list")),
+    };
+    if hashes.len() > MOST_RECEIPTS {
+        return Err(wrong("these are too many transactions"));
+    }
+    let mut of = BTreeSet::new();
+    for hash in hashes {
+        of.insert(to_hash(hash)?);
+    }
+    Ok(Kind::Receipts { of })
 }
 
 fn wants_whole(value: Option<&Json>) -> bool {
@@ -289,6 +343,8 @@ impl Subscriptions {
                 Some(request) => wanted_logs(request)?,
                 None => wanted_logs(&Json::Object(Vec::new()))?,
             },
+            Some("transactionReceipts") => wanted_receipts(parameters.get(1))?,
+            Some("syncing") => Kind::Syncing { said: None },
             _ => return Err(wrong("there is no such subscription")),
         };
         self.made += 1;

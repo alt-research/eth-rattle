@@ -1159,6 +1159,9 @@ fn tells_users_the_news() {
     assert_eq!(found, 101);
     let new_waiting = socket.subscribe("[\"newPendingTransactions\"]");
     let new_logs = socket.subscribe("[\"logs\",{}]");
+    // This one comes at once, and then only when it changes.
+    let syncing = socket.subscribe("[\"syncing\"]");
+    assert_eq!(socket.news(&syncing), Json::Bool(false));
 
     // A transfer makes a log since Amsterdam.
     let transfer = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
@@ -1196,6 +1199,11 @@ fn tells_users_the_news() {
     assert_eq!(socket.next(), (0x8a, b"hello".to_vec()));
     assert_eq!(at(&socket.message(), &["result"]), &Json::Bool(true));
     let heads = socket.subscribe("[\"newHeads\"]");
+    let wanted = format!("[\"transactionReceipts\",{{\"transactionHashes\":[\"{transfer}\"]}}]");
+    let its_receipt = socket.subscribe(&wanted);
+    let wanted = format!("[\"transactionReceipts\",{{\"transactionHashes\":[\"{hash}\"]}}]");
+    socket.subscribe(&wanted);
+    let receipts = socket.subscribe("[\"transactionReceipts\"]");
 
     // Another block takes the place of the first, with the same transfer.
     client.choose(&other_hash, "null");
@@ -1208,6 +1216,14 @@ fn tells_users_the_news() {
     let head = socket.news(&heads);
     assert_eq!(at(&head, &["hash"]).text(), Some(other_hash.as_str()));
     assert_eq!(at(&head, &["number"]).text(), Some("0x1"));
+    let found = client.user("eth_getTransactionReceipt", &format!("[\"{transfer}\"]"));
+    let found = [at(&found, &["result"]).clone()];
+    assert_eq!(
+        at(&found[0], &["blockHash"]).text(),
+        Some(other_hash.as_str())
+    );
+    assert_eq!(socket.news(&its_receipt).items(), found);
+    assert_eq!(socket.news(&receipts).items(), found);
     assert_eq!(changes(&logs), [old.clone(), new]);
     assert_eq!(changes(&blocks), hashes(&[&other_hash]));
 

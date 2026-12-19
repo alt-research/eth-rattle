@@ -114,7 +114,7 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | Witnesses | `debug_executionWitness` and `debug_executionWitnessByBlockHash`, in geth's form, for `stateless` |
 | Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, also by block and index, `debug_getRawTransaction`, `eth_fillTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync` |
 | Logs | `eth_getLogs`, over up to 20,000 blocks and with up to 10,000 logs |
-| News | `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`; over a WebSocket also `eth_subscribe` to `newHeads`, `logs` and `newPendingTransactions`, and `eth_unsubscribe` |
+| News | `eth_newBlockFilter`, `eth_newPendingTransactionFilter`, `eth_newFilter`, `eth_getFilterChanges`, `eth_getFilterLogs`, `eth_uninstallFilter`; over a WebSocket also `eth_subscribe` to `newHeads`, `logs`, `newPendingTransactions`, `transactionReceipts` and `syncing`, and `eth_unsubscribe` |
 | The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect` |
 | Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_accounts` |
 | Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block, and with up to 50 million gas |
