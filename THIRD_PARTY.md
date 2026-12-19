@@ -14,8 +14,9 @@ into them.
 | A public key and a signature, in `crates/sphincs/tests/signature144.txt` | A transaction in slot 661 of the public test network hegota-devnet-0 | Public chain data |
 | The code of system contracts, in `bin/client/tests/genesis.json` | The [EIPs](https://github.com/ethereum/EIPs) that define them, as in the genesis file of hegota-devnet-0 | CC0 |
 | The code of two others, in `bin/client/tests/genesis-1.json` | [EIP-8483](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) | CC0 |
-| Transactions with their hashes, in `crates/chain/tests/frame-transactions.txt`, and a signature from one of them, in `crates/sphincs/tests/signature160.txt` | The files that belong to [EIP-8141](https://github.com/ethereum/EIPs/tree/master/assets/eip-8141), as in pull request 12974 | CC0 |
-
+| Transactions with their hashes, in `crates/chain/tests/frame-transactions.txt` | The files that belong to [EIP-8141](https://github.com/ethereum/EIPs/tree/c1f411a6/assets/eip-8141) | CC0 |
+| A transaction with two signatures, in `crates/chain/tests/both-signatures.txt` with another form of its claims, and one of the signatures, in `crates/sphincs/tests/signature160.txt` | The same files, as in [pull request 12932](https://github.com/ethereum/EIPs/pull/12932) | CC0 |
+| A signed list of nodes, in the tests of `crates/p2p/src/lists.rs` | geth's [`p2p/dnsdisc/client_test.go`](https://github.com/ethereum/go-ethereum/blob/07542c4/p2p/dnsdisc/client_test.go) | LGPL 3.0 |
 | The accounts of The DAO, in `crates/chain/src/dao.rs` | [EIP-779](https://eips.ethereum.org/EIPS/eip-779) | CC0 |
 
 ## Not in this repository

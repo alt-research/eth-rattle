@@ -14,8 +14,9 @@ execution clients.
 - It is research that nobody has audited. Never use it with a validator that has real
   money, and tell the user so if they ask for that.
 - It needs a genesis file in geth's format. Ask which network it is for. It runs all
-  blocks from the first one, unless it has `--sync snap`. Mainnet is out of reach either
-  way: it keeps the headers of all blocks in memory.
+  blocks from the first one, unless it has `--sync snap`. It keeps the headers of all blocks
+  that it has in memory, so a long chain also needs `--history N`. It has followed Hoodi that
+  way. Nobody has tried mainnet, whose state is several times as large.
 - It knows all forks from Frontier to Bogota. It checks no proofs of work. Bogota's rules are
   those of hegota-devnet-0, or those planned for hegota-devnet-1. It chooses by the contracts
   in the genesis file. Later test networks may have other rules. `docs/EIPS.md` has the
@@ -50,7 +51,16 @@ to the first one, and runs all of them. Networks publish the names of their firs
 it, and `admin_nodeInfo` gives its own name. With both options it also asks those first
 nodes for more, over UDP on the same port (discovery v4 and v5). One name is enough, but
 among the nodes of all networks, the few of a test network take minutes to find. So give it
-all names that you have.
+all names that you have. Some networks also have a list of nodes in the domain name system
+(EIP-1459), and `--peers` takes the name of such a list too, with hundreds of nodes within
+seconds. This one is for Hoodi:
+
+```text
+enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.hoodi.ethdisco.net
+```
+
+The client keeps the names of those that it has found in `data/nodes`, and
+calls them first after a restart.
 
 ## Start from a recent state
 
@@ -61,17 +71,19 @@ target/release/client --genesis genesis.json --data data \
 
 With `--sync snap`, a client with a new folder gets the state after a block 64 before the
 newest one from the others, and runs only the blocks after that. It still gets all blocks
-from the first one on. Say so when you give results: it hasn't checked the older blocks
-itself, but trusts the consensus client that they were valid. Every part of the state is
-checked against that block's state root, so the other nodes don't have to be trusted.
+from the first one on, or with `--history N` only `N` before that one, which a long chain
+needs. Say so when you give results: it hasn't checked the older blocks itself, but trusts
+the consensus client that they were valid. Every part of the state is checked against that
+block's state root, so the other nodes don't have to be trusted.
 
 - The others have to speak `snap/1` (geth, Nethermind and ethrex do, for example, and so does
   this client) and have the state of that block. If nobody has it, the client says so after 5
   minutes and tries again.
 - It has no receipts, logs or states from before that block. `eth_capabilities` says where
   they start.
-- If it stops before it has the whole state, start it with the same options. It asks for all
-  of the state again. Without `--sync snap` it would run all blocks from the first one.
+- If it stops before it has the whole state, start it with the same options. It goes on from
+  where it was at most 10 minutes before. Without `--sync snap` it would run all blocks from
+  the first one.
 - The option changes nothing in a folder in which blocks have been run.
 
 ## Give it blocks
@@ -104,12 +116,14 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | `goes on with the state after block N` | The sync takes long, so it changes to a newer state. Nothing is lost. |
 | `has the state after block N` | That state is complete. |
 | `saved the state` | A restart goes on from here. It runs all later blocks again. |
+| `copies what is still needed of the state` | Most of the files in `data/tries` is for old states. It makes new files without them while it goes on, which needs room for one more state and can take hours. |
+| `uses the new files` | The old ones are gone. |
 
 ## What users can ask
 
 | About | Methods |
 |---|---|
-| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `admin_peers`, `admin_addPeer`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `admin_peers`, `admin_addPeer`, `admin_prune` (to get rid of old states now), `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
 | Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, the uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts`, `debug_getBadBlocks`. Since Amsterdam also `eth_getBlockAccessList` and `debug_getRawBlockAccessList` |
 | Witnesses | `debug_executionWitness` and `debug_executionWitnessByBlockHash`, in geth's form, for `stateless` |
 | Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, also by block and index, `debug_getRawTransaction`, `eth_fillTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync` |

@@ -6,7 +6,7 @@ since the merge come first, with how many of their own official tests pass, and 
 table is from [eth2030](https://github.com/alt-research/eth2030/blob/master/docs/EIP_SPEC_IMPL.md).
 
 For the forks up to Osaka, the tests are those in the EIP's folder in `fixtures_develop.tar.gz` of
-[execution-spec-tests v5.4.0](TESTS.md#the-official-suite), run with the program
+[execution-spec-tests v5.4.0](TESTS.md#the-official-suite-before-that), run with the program
 built with proofs. None of them fails. A dash means that the EIP has no folder of
 its own there. Passing tests are evidence, and not a proof, that an EIP is done
 right. To count them again:
@@ -118,16 +118,17 @@ as above.
 |---|---|---|
 | [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE also while a contract is created | [d108f5a9](https://github.com/ethereum/EIPs/blob/d108f5a9/EIPS/eip-7851.md) |
 | [8141](https://eips.ethereum.org/EIPS/eip-8141) | Claims with keys and messages of 32 to 64 bytes, a signature hash of 40 bytes by SHAKE256, larger leanSPHINCS signatures, no SELFDESTRUCT in frames, a lower base price | [d2bd6d42](https://github.com/ethereum/EIPs/blob/d2bd6d42/EIPS/eip-8141.md) and [#12932](https://github.com/ethereum/EIPs/pull/12932) at 4cebdca7 |
-| 8141 | 48 gas instead of 64 for each byte of a signature, in the floor price | [#12973](https://github.com/ethereum/EIPs/pull/12973) at 443853a1 |
-| 8141 | The signature hash is also the transaction's hash | [#12974](https://github.com/ethereum/EIPs/pull/12974) at 8fa14ad8 |
+| 8141 | 48 gas instead of 64 for each byte of a signature, in the floor price | [cb3cde07](https://github.com/ethereum/EIPs/blob/cb3cde07/EIPS/eip-8141.md) |
+| 8141 | Another form of the message that is signed, whose hash also names the transaction. Nodes call it by the hash of all its bytes. This was merged after the plan was written, in place of #12974, which the plan still names. | [c1f411a6](https://github.com/ethereum/EIPs/blob/c1f411a6/EIPS/eip-8141.md) |
 | 8141 | Accounts whose key is in their storage, and can change | [#12975](https://github.com/ethereum/EIPs/pull/12975) at 441aaaba |
-| [8151](https://eips.ethereum.org/EIPS/eip-8151) | A lower price, and no vouching with transient storage | [a6ff8bb4](https://github.com/ethereum/EIPs/blob/a6ff8bb4/EIPS/eip-8151.md) and [#12983](https://github.com/ethereum/EIPs/pull/12983) at cda40b7a |
+| [8151](https://eips.ethereum.org/EIPS/eip-8151) | A lower price, and no vouching with transient storage | [a6ff8bb4](https://github.com/ethereum/EIPs/blob/a6ff8bb4/EIPS/eip-8151.md) and [#12983](https://github.com/ethereum/EIPs/pull/12983) at a9c7e355 |
 | [8163](https://eips.ethereum.org/EIPS/eip-8163) | The opcode 0xae stays invalid | Nothing to do |
 | [8483](https://eips.ethereum.org/EIPS/eip-8483) | Other contracts, and room for them in the access list | [113fd339](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) |
 | [8565](https://eips.ethereum.org/EIPS/eip-8565) | VOUCH, with which an account stands by one signature: `vouch` in [evm/state.rs](../crates/evm/src/state.rs) | [b178fd67](https://github.com/ethereum/EIPs/blob/b178fd67/EIPS/eip-8565.md) |
 
-[#12972](https://github.com/ethereum/EIPs/pull/12972) is in the plan too. It is about which
-transactions nodes pass on to each other. This client passes on all that its pool takes.
+EIP-8141 also has rules for which transactions with frames nodes pass on to each other. This client
+only checks the signatures among them, up to 100,000 gas. It passes on all that its pool
+takes.
 
 ## Before the merge
 
@@ -176,7 +177,8 @@ to come at the right total difficulty
 | EIP | Why |
 |---|---|
 | [7549](https://eips.ethereum.org/EIPS/eip-7549), [7917](https://eips.ethereum.org/EIPS/eip-7917) | They are for consensus clients. |
-| [2124](https://eips.ethereum.org/EIPS/eip-2124), [6122](https://eips.ethereum.org/EIPS/eip-6122), [7642](https://eips.ethereum.org/EIPS/eip-7642) | They are about networking. `bin/client` follows them. |
+| [2124](https://eips.ethereum.org/EIPS/eip-2124), [6122](https://eips.ethereum.org/EIPS/eip-6122), [7642](https://eips.ethereum.org/EIPS/eip-7642), [778](https://eips.ethereum.org/EIPS/eip-778), [868](https://eips.ethereum.org/EIPS/eip-868), [1459](https://eips.ethereum.org/EIPS/eip-1459) | They are about networking. `bin/client` follows them. |
 | [7910](https://eips.ethereum.org/EIPS/eip-7910) | It is about JSON-RPC, where `eth_config` follows it. |
+| [8025](https://eips.ethereum.org/EIPS/eip-8025) | It is about proofs that a block is valid, which consensus clients may use. The program that such a proof is about is here, as `stateless --guest`, and [passes its tests](TESTS.md#blocks-as-a-proof-gets-them). It lives in [engine/guest.rs](../crates/engine/src/guest.rs). |
 | [7935](https://eips.ethereum.org/EIPS/eip-7935) | It sets the gas limit that block builders aim for. Here that comes from the consensus client. |
 | [8015](https://eips.ethereum.org/EIPS/eip-8015), [8365](https://eips.ethereum.org/EIPS/eip-8365) | They are in the Hegotá upgrade, but for consensus clients. |

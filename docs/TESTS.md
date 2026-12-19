@@ -5,27 +5,50 @@ are tests and not proofs: see [the README](../README.md#formal-verification) for
 is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
-The programs are from the sources with these SHA-256 hashes. They ran all three archives, the
-600 blocks of mainnet in a row, the altered copies of the v5.4.0 tests, the first six sets of
-vectors from other clients, and the live network beside Lighthouse. The rest ran with earlier
-builds.
+The programs are from the sources with these SHA-256 hashes. They ran all official tests, the
+tests with witnesses, the 600 blocks of mainnet in a row, the blocks of Sepolia, the recorded
+requests of JSON-RPC, and the first six sets of vectors from other clients. The rest ran with
+earlier builds.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# a7601ece407e9132cff59659c8a688d1a290537d390c3ac2dda0d2d9412b476a
+# eda754758f803895cbb3e452eb449d623cf384df5920e31a4610cdf19540b313
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# c43ce502fcce7f4ed0c20a55f5f164afe8313e8360c12f8c3a45b13d154cf585
-# 40c56c5d766ad8538d3c831b5a869d3c8e2ac08cc6ac04cdd5afd9219a7bf977
-# cf8b22e564c6431c18538aa0a85d1a9eb8ab41eccb9e7015804cb57781a96654
+# c31c8a35c0268292b344ee2925252668860199c3318a6d24725937a39489d166
+# fe97e818648c5232c01bed9d1123cd39ba58885f944db9e45f0aa80a1c10a4f9
+# 481ccf3fbdc07ed85b1e87b9f187433500c9afad4170ca05392ada77adc05cb6
 sha256sum bazel-bin/bin/client/client
-# f9a1a6c99da950f9b4f776d859cbe284595e9902c22f1d20b066e013d86a6022
+# a139b8cd9587ddcb9465838f8d6f18599fc22eeeebd2263026b543916384c432
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
 mode with overflow checks. For every file of the Hegotá archive below, that program
 printed the same as the proved one.
 
-## The official suite
+## The newest official suite
+
+Release [tests@v21.0.3](https://github.com/ethereum/execution-specs/releases/tag/tests%40v21.0.3)
+of the execution specs, from 20 November 2026. It has all forks from Frontier to Amsterdam, with
+the rules that mainnet gets in January 2027.
+
+| Tests | Passed |
+|---|---|
+| State | 83,559 of 83,559 |
+| Blockchain | 104,901 of 104,901 |
+| Engine API | 83,694 of 83,694 |
+| Syncing, as calls of the Engine API | 18 of 18 |
+| Changes of the chain (`blockchain_tests_engine_reorg`) | 416 of 416 |
+| Transaction | 750 of 750 |
+
+```sh
+sha256sum fixtures.tar.gz  # 46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24
+bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
+```
+
+The other commands are those of the next section. These 273,338 tests ran here for the first time
+on 19 December 2026, and all passed at once.
+
+## The official suite before that
 
 Both archives of release
 [v5.4.0](https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0) of
@@ -108,12 +131,70 @@ hegota-devnet-1, and many of them fail. The other commands are the same as above
   No state root was wrong. In `crates/chain`, two checks moved or got a name of their own,
   so that a transaction with two faults is refused for the one that the specs name.
 
+## Blocks as a proof gets them
+
+[EIP-8025](https://eips.ethereum.org/EIPS/eip-8025) is about proofs that a block is valid, so that
+others don't have to run it. The program inside of such a proof gets the block in one message with
+the parts of the state that it needs, and answers with a root, a verdict and the chain's id.
+Release [tests-zkevm@v21.0.7](https://github.com/ethereum/execution-specs/releases/tag/tests-zkevm%40v21.0.7)
+of the execution specs has such messages for all its blocks of Amsterdam. Some of them are damaged
+on purpose, or have made-up nodes of tries that lead to the right hashes.
+
+| What | Result |
+|---|---|
+| Tests whose answers have to be the same byte for byte | 26,804 of 26,804 |
+| Tests whose valid blocks come with a witness, which has to be the same as the one made here: the same nodes, codes and headers | 24,512 of 24,512, with 27,996 blocks |
+| The archive's blockchain tests | 26,853 of 26,853 |
+| Its tests for the Engine API | 26,898 of 26,898 |
+
+```sh
+sha256sum fixtures_zkevm.tar.gz  # 240685d8c50a0b8efbe9f911cd78c34552101124d99fb7add475deb6397a0e56
+bazel-bin/tests/conformance/conformance guest fixtures/blockchain_tests
+bazel-bin/tests/conformance/conformance witness fixtures/blockchain_tests
+```
+
+When they first ran, three tests failed and 82 witnesses had something that nobody needs. A node that is
+so short that it belongs inside of another one was taken by its hash, as were an extension that
+leads to a leaf, and a leaf that gets a path of the wrong length when the one beside it goes.
+Nobody can put such nodes into a real state. The witnesses had code or nodes that the block
+itself had made, if an older state had the same ones. Both are fixed. No such proof has been made
+with `stateless` yet.
+
+## Blocks that take the most time
+
+Release
+[tests-benchmark@v0.0.11](https://github.com/ethereum/execution-specs/releases/tag/tests-benchmark%40v0.0.11)
+has blocks of up to 150 million gas that do one thing again and again, to find what a client is slow
+at. All 8,521 tests of its folder `blockchain_tests` pass.
+
+```sh
+sha256sum fixtures_benchmark.tar.gz  # 7ed826b7e6fe9bbf66c027b417cde359ae50fcb3519728c85c1ee9f22c9c2807
+bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
+```
+
+These are the slowest of the blocks with 30 million gas, on one thread of a shared 2.2 GHz Xeon,
+with the time for starting the program and reading the file. No other client ran there to compare.
+
+| What the block does | Million gas per second |
+|---|---|
+| Sums of many multiples of points of BLS12-381, in G2 | 6 to 10 |
+| Numbers mapped to points of G2 | 8 |
+| KZG proofs of single points of a blob | 8 to 9 |
+| Pairings of BN254 | 11 to 23 |
+| Pairings of BLS12-381 | 14 to 16 |
+| Sums of many multiples of points of BLS12-381, in G1 | 17 to 33 |
+| Multiples of points of BN254 | 27 to 40 |
+| Signatures, with ECRECOVER or P-256 | 32 to 35 |
+| BLAKE2b and Keccak-256 | 42 and more |
+
+With 150 million gas, the slowest of these blocks takes 27 seconds. A slot has 12. So anybody who
+pays for such a block can make this client fall behind for a while, on a machine like that one.
+
 ## The forks before the merge
 
 The official tests for Frontier to London, and for all later forks in the same files. Both the
-program that has proofs and one that rustc built ran them, in the version of commit 34e9128.
-The one above ran the first three rows again. With the Engine API's tests and those of changes
-of the chain from both archives, this comes to 928,059 tests, and all pass.
+program that has proofs and one that rustc built ran them. With the Engine API's tests and
+those of changes of the chain from both archives, this comes to 928,059 tests, and all pass.
 
 | Tests | From | Passed |
 |---|---|---|
@@ -178,6 +259,29 @@ python3 tools/alter_block.py blocks/N.json altered
 bazel-bin/bin/stateless/stateless altered/*.json
 ```
 
+## Blocks of Sepolia
+
+Sepolia has had Amsterdam since 6 October 2026. Public nodes there don't make witnesses, so
+`tools/build_witnesses.py` puts them together: a block's access list says what it reads, and
+`eth_getProof` gives that with its proof.
+
+| Blocks | Valid | Hash |
+|---|---|---|
+| 67 blocks between 12371139 and 12371471, with 5.2 billion gas | 64 of 64 that could be checked | The same at another provider |
+
+The other three, 12371243, 12371263 and 12371283, lack a node that only matters when
+something beside it is removed. `stateless` says which one, and calls them neither valid nor
+invalid.
+
+```sh
+python3 tools/build_witnesses.py URL blocks 60 12371139 4
+bazel-bin/bin/stateless/stateless --genesis sepolia.json blocks/*.json
+```
+
+The first state of the network, from which `stateless` takes the dates of the forks, is
+[`metadata/genesis.json`](https://github.com/eth-clients/sepolia/blob/main/metadata/genesis.json)
+in eth-clients/sepolia.
+
 ## Blocks of a test network
 
 `bin/client` was given the blocks of hegota-devnet-0, a public test network for the
@@ -218,10 +322,10 @@ proofs on the live network. Both started from nothing, Lighthouse from a checkpo
 
 | What | Result |
 |---|---|
-| Blocks from other nodes, up to the newest one | 38,084 in 342 s, on 32 cores and with the data in memory |
-| After that | Lighthouse reports the head as verified, with no request that timed out. The first new block took 382 ms, since older ones still ran. The next 91 took 4 to 16 ms each. |
-| Other nodes that it was connected to | 16: geth, Reth, Erigon, Nimbus and ethrex |
-| Time for a question of a user during all that, asked again and again | 1 ms in the middle, 0.15 s for 99%, 0.38 s at most, of 4,771 |
+| Blocks from other nodes, up to the newest one | 39,107 in 341 s, on 32 cores and with the data in memory |
+| After that | Lighthouse reports the head as verified, with no request that timed out. 21 new blocks took 9 ms in the middle, and 15 ms at most. |
+| Other nodes that it was connected to at the end | 16: geth, Reth, Erigon, Nimbus and ethrex |
+| Time for a question of a user during all that, asked again and again | 1 ms in the middle, 0.13 s for 99%, 0.19 s at most, of 5,434 |
 
 Earlier runs found two faults that the tests above didn't:
 
@@ -232,6 +336,31 @@ Earlier runs found two faults that the tests above didn't:
 
 This says nothing about a validator: nobody has made blocks with it on a live network.
 
+### Hoodi
+
+[Hoodi](https://github.com/eth-clients/hoodi) is a public test network with mainnet's rules and
+about a quarter of its state. On 19 December 2026, the client joined it with
+`--sync snap --history 1024`, beside Lighthouse v8.4.0-rc.2 from a checkpoint. The machine has
+32 cores, 128 GB of memory and a network disk.
+
+| What | Result |
+|---|---|
+| The state after block 4,246,507, from nodes of Geth and Nethermind | 47,921,727 accounts and 246,085,577 slots in 54 minutes, with three newer states on the way. The client was stopped once in the middle, replaced by a faster one, and went on. |
+| What was missing at the end, since the state had changed meanwhile | 5,761 nodes of tries, in under a minute |
+| Files | 64 GB of data and 17 GB for finding it |
+| Memory | 0.6 to 1.3 GB |
+| The 117 blocks after that, up to the newest one | All valid, in 37 seconds |
+| After that | Lighthouse reports the head as verified, and no block was called invalid |
+| 44 blocks in a row with little else on the machine, of 105 million gas on average | 0.37 seconds each on average, 0.79 at most, or 285 million gas per second |
+| Time for a question of a user during that, asked again and again | 0.8 ms in the middle, 9 ms for 99%, 0.7 seconds at most, of 5,783 |
+| A restart | 44 seconds, in which the blocks of the last 15 minutes ran again, and 16 more to get to the newest block |
+| Removing old states with `admin_prune` | 385 million pieces copied in 42 minutes, and 55 GB instead of 64. Meanwhile 202 new blocks were valid, in 0.44 seconds each on average. The change to the new files held the client up for 29 ms. |
+| Time for a question of a user during most of that, asked again and again | 1 ms in the middle, 39 ms for 99%, 2.8 seconds at most, of 17,005. Other tests ran on the same machine. |
+
+Cargo built the program that got the state and removed the old ones. The one built with proofs
+followed the chain after that, and gave the numbers for the 44 blocks, the questions during
+them and the restart.
+
 ## hegota-devnet-1
 
 This network changes [some of Bogota's rules](EIPS.md#hegota-devnet-1). On 20 December 2026 it
@@ -239,18 +368,19 @@ hadn't started, and its official tests weren't out. Until then, these stand in f
 
 | What | Where |
 |---|---|
-| Signature hashes of 12 transactions from EIP-8141's own files, and their gas as another program works it out | `hashes_and_prices` in `crates/chain/tests/frames.rs` |
-| The EIP's example with a signature of each kind, and copies of it with one byte changed | `takes_both_kinds_of_signatures` there |
+| Both hashes of 11 transactions from EIP-8141's own files, and their gas as another program works it out | `hashes_and_prices` in `crates/chain/tests/frames.rs` |
+| An example with a signature of each kind, from a pull request for the EIP, and copies of it with one byte changed | `takes_both_kinds_of_signatures` there |
 | Claims, accounts with a key in their storage, delegations, VOUCH, batches and the access list | The other 15 tests there |
 | A block from the client with a request to EIP-8483's contract, signed by another program | `makes_blocks_with_the_rules_of_devnet_1` in `bin/client/tests/engine.rs` |
+| A copy of a transaction with a wrong signature, which must not keep the right one out of the pool | `takes_only_right_signatures_of_frames` in `crates/node/tests/blobs.rs` |
 
 ```sh
-cargo test --release -p chain -p client
+cargo test --release -p chain -p node -p client
 ```
 
-Blocks of random frame transactions were built and then run again: 8.3 million blocks with
-30 million frames that were valid. Both ways gave the same block each time, and nothing
-panicked. That finds crashes and contradictions, but not a rule that is misread.
+Blocks of random frame transactions were built and then run again: 3.9 million blocks with
+14 million frames that were valid, and before the last change of the rules 8.3 million blocks
+with 30 million frames. Both ways gave the same block each time, and nothing panicked. That finds crashes and contradictions, but not a rule that is misread.
 
 Against that, the code was read side by side with the EIPs, and with what others had by
 19 December 2026: the open pull requests of the
@@ -265,6 +395,9 @@ were older than the EIPs in some places:
   it stands for the signature hash.
 - Some have the earlier base price of 12,000 gas, the earlier transaction hash, or the
   smaller leanSPHINCS signatures of hegota-devnet-0.
+
+Later that day, [another form of the signature hash](https://github.com/ethereum/EIPs/pull/12882)
+was merged into EIP-8141. It is in here, but wasn't in any of these.
 
 ## The client
 
@@ -293,10 +426,7 @@ then got the 38,105 blocks before that without running them, and the next 65 wer
 was also killed in the middle and started again, with the same end. Nethermind's nodes took
 only its first connection, so nothing is known about them alone.
 
-What is missing: no other client has got a state from this one, and no larger state than this
-was tried. The nodes of Geth end the connection some seconds after the client has come to the
-newest block, for a reason that this client has no name for. They do the same without
-`--sync snap`, and did so before that was added.
+What is missing: no other client has got a state from this one.
 
 `crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
 any one of its bytes, of the key's or of the message's, it has to be refused.
@@ -351,8 +481,8 @@ clients don't agree with each other:
 | A chain of 600 blocks from Shanghai to Amsterdam, with each fork on the way | geth 07542c4, `cmd/devp2p/internal/ethtest/testdata` | `import` | all 600 blocks, of which 565 are of Amsterdam |
 | Blockchain tests | phant 32ff91d, `src/tests/fixtures` | `conformance blockchain` | 84 of 84 |
 | Opcodes | geth 07542c4, `core/vm/testdata` | `conformance opcodes` | 1,701 of 1,701 |
-| Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,866 of 1,866 |
-| Precompiled contracts, with gas | nimbus 6f3b33a, `tests/fixtures/PrecompileTests` | `conformance precompiles` | 2,115 of 2,115 |
+| Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,883 of 1,883 |
+| Precompiled contracts, with gas | nimbus 6f3b33a, `tests/fixtures/PrecompileTests` | `conformance precompiles` | 2,180 of 2,180 |
 | Blobs and cells with their proofs, kept in `crates/curves/tests/kzg.txt` | c-kzg-4844 a751e2d, `tests` | `cargo test --release -p curves` | 237 of 237 |
 | Blockchain tests | samples in execution-specs, revm, ethrex, erigon and nethermind | `conformance blockchain` | 9 of 12 |
 | State tests | samples in nimbus, execution-specs, ethrex, erigon and besu | `conformance state` | 17 of 21 |

@@ -97,7 +97,8 @@ the consensus client, as for any execution client.
   After a restart it runs the blocks since the last saved state again.
 - **Other nodes** aren't trusted. It asks them for blocks by the hash that the consensus
   client has named, checks every header and body against its hash, and then runs the block.
-  They can still cost it time and memory. There are limits for that, and the code was read
+  The same goes for a state that comes from them: each part of it has to fit the state root of
+  a block that the consensus client has named. They can still cost it time and memory. There are limits for that, and the code was read
   with such an attack in mind, but nobody has tried a real one.
 - **Users** need no token. By default only programs on the same machine can connect. One
   question can take 5 seconds and has to wait when the consensus client needs the node, but
