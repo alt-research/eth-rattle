@@ -15,6 +15,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "client"
+version = "0.1.0"
+dependencies = [
+ "genesis",
+ "hashes",
+ "json",
+ "node",
+]
+
+[[package]]
 name = "conformance"
 version = "0.1.0"
 dependencies = [
@@ -23,6 +33,7 @@ dependencies = [
  "evm",
  "hashes",
  "json",
+ "node",
  "rlp",
  "u256",
 ]
@@ -51,6 +62,7 @@ dependencies = [
  "curves",
  "hashes",
  "rlp",
+ "sphincs",
  "trie",
  "u256",
 ]
@@ -87,10 +99,31 @@ name = "json"
 version = "0.1.0"
 
 [[package]]
+name = "node"
+version = "0.1.0"
+dependencies = [
+ "chain",
+ "engine",
+ "evm",
+ "hashes",
+ "json",
+ "rlp",
+ "trie",
+ "u256",
+]
+
+[[package]]
 name = "rlp"
 version = "0.1.0"
 dependencies = [
  "u256",
+]
+
+[[package]]
+name = "sphincs"
+version = "0.1.0"
+dependencies = [
+ "hashes",
 ]
 
 [[package]]

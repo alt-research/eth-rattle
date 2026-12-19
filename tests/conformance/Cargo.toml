@@ -14,5 +14,6 @@ engine = { path = "../../crates/engine" }
 evm = { path = "../../crates/evm" }
 hashes = { path = "../../crates/hashes" }
 json = { path = "../../crates/json" }
+node = { path = "../../crates/node" }
 rlp = { path = "../../crates/rlp" }
 u256 = { path = "../../crates/u256" }

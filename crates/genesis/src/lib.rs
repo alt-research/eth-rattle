@@ -15,22 +15,18 @@ const FIRST_BASE_FEE: u64 = 1_000_000_000;
 
 /// The forks in a configuration, by the names of their times and of their
 /// entries in the blob schedule.
-const FORKS: [(&str, &str, Rules); 6] = [
+const FORKS: [(&str, &str, Rules); 8] = [
     ("shanghaiTime", "", Rules::SHANGHAI),
     ("cancunTime", "cancun", Rules::CANCUN),
     ("pragueTime", "prague", Rules::PRAGUE),
     ("osakaTime", "osaka", Rules::OSAKA),
     ("bpo1Time", "bpo1", Rules::BPO1),
     ("bpo2Time", "bpo2", Rules::BPO2),
+    ("amsterdamTime", "amsterdam", Rules::AMSTERDAM),
+    ("bogotaTime", "bogota", Rules::BOGOTA),
 ];
 /// Forks that aren't supported, so that the chain ends where one starts.
-const LATER_FORKS: [&str; 5] = [
-    "bpo3Time",
-    "bpo4Time",
-    "bpo5Time",
-    "amsterdamTime",
-    "bogotaTime",
-];
+const LATER_FORKS: [&str; 3] = ["bpo3Time", "bpo4Time", "bpo5Time"];
 
 /// Reads a number, which can be one in JSON, or a string in base 10 or 16.
 fn to_number(value: &Json) -> Option<U256> {
@@ -192,6 +188,8 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
         excess_blob_gas: 0,
         parent_beacon_root: [0; 32],
         requests_hash: [0; 32],
+        access_list_hash: [0; 32],
+        slot_number: 0,
     };
     if rules.fork >= Fork::Shanghai {
         header.withdrawals_root = EMPTY_ROOT;
@@ -203,6 +201,11 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
     }
     if rules.fork >= Fork::Prague {
         header.requests_hash = sha256(&[]);
+    }
+    if rules.fork >= Fork::Amsterdam {
+        // The hash of an empty list.
+        header.access_list_hash = NO_OMMERS;
+        header.slot_number = small(file, "slotNumber", 0)?;
     }
     header.hash = keccak256(&header.encode(rules.fork));
     Ok((config, Head::new(header, state)))

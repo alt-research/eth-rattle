@@ -2,6 +2,7 @@
 
 use u256::U256;
 
+use crate::gas::Meter;
 use crate::state::Snapshot;
 use crate::{Address, Halt, gas};
 
@@ -15,9 +16,15 @@ const MEMORY_LIMIT: u64 = 1 << 35;
 #[derive(Clone, Copy, Debug)]
 pub enum Purpose {
     /// Copy at most `size` bytes of it to `offset`.
-    Call { offset: usize, size: usize },
+    Call {
+        offset: usize,
+        size: usize,
+        /// Whether the caller has paid for a new account, which there won't be
+        /// if the call fails.
+        adds_account: bool,
+    },
     /// Make it the code of the new contract.
-    Create,
+    Create { adds_account: bool },
 }
 
 #[derive(Debug)]
@@ -26,7 +33,7 @@ pub struct Frame {
     pub code: usize,
     /// Where the next instruction is.
     pub pc: usize,
-    pub gas: u64,
+    pub gas: Meter,
     pub stack: Vec<U256>,
     pub memory: Vec<u8>,
     pub input: Vec<u8>,
@@ -51,11 +58,7 @@ pub struct Region {
 
 impl Frame {
     pub fn charge(&mut self, amount: u64) -> Result<(), Halt> {
-        if self.gas < amount {
-            return Err(Halt);
-        }
-        self.gas -= amount;
-        Ok(())
+        self.gas.charge(amount)
     }
 
     pub fn pop(&mut self) -> Result<U256, Halt> {

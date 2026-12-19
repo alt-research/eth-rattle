@@ -34,8 +34,8 @@ executable has undefined behavior.* Three gaps lie between the two.
 
 ### What is covered
 
-Every crate, and every line of the three programs `bin/stateless`, `bin/import` and
-`tests/conformance`, with the parts of Rattle's library that they use. There are no
+Every crate, and every line of the four programs `bin/stateless`, `bin/import`,
+`bin/client` and `tests/conformance`, with the parts of Rattle's library that they use. There are no
 unproved modules, no axioms, no foreign code and no `unsafe`. You can check that:
 
 ```bash
@@ -55,6 +55,7 @@ Both print nothing.
 | It ends | Running a contract uses up its gas, but nothing proves this |
 | It has enough stack and memory | Nothing. Calls between contracts don't use the program's own stack. |
 | It runs in constant time | Nothing, and it doesn't |
+| The client stays correct with many threads, and after a crash | Tests. No undefined behavior means no data races, but a deadlock or a wrong order of writes would be possible. |
 | What Cargo builds | Nothing. Those programs rely on `rustc`, like any Rust program. |
 
 A panic matters more here than in most programs: in a validator, a block that stops
@@ -72,6 +73,22 @@ checked*, and never *valid* or *isn't valid*.
 
 The rules for mainnet end with BPO2, and the program doesn't know when the next fork
 starts. From then on it would call good blocks not valid.
+
+The rules of Amsterdam and Bogota are those of one test network. They were checked with
+its blocks and their official tests, but those EIPs still change, and few others have read
+this code. So they are the least certain part.
+
+### What the client takes on trust
+
+`client` checks every block that it gets, but it doesn't choose the chain. That is up to
+the consensus client, as for any execution client.
+
+- **Whoever has the secret** in its file `jwt.hex` can tell it which chain to follow.
+  Nothing proves that it refuses everyone else. Tests check it.
+- **Its own files.** After a restart it runs the blocks since the last saved state again,
+  but takes that state as it is. Someone who can write to its folder can change it.
+- **Users** need no token. By default only programs on the same machine can connect. Put
+  nothing more on a public address, since there is no limit on how much work users cause.
 
 ## Gap B: does the real system behave like the model?
 

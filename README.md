@@ -14,7 +14,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <br>
   <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Paris_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Paris to BPO2"></a>
-  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-186%2C450_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 186,450 passed"></a>
+  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-357%2C951_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 357,951 passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
   <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
@@ -35,8 +35,9 @@
 ---
 
 eth-rattle runs Ethereum blocks and checks them against their headers, under the
-rules of every fork from the merge (Paris) to Osaka with BPO1 and BPO2. It is written
-in the Rust dialect of [Rattle][Rattle], a language whose compiler can prove the
+rules of every fork from the merge (Paris) to Osaka with BPO1 and BPO2. For test networks of
+the Hegotá upgrade, it also has Amsterdam and Bogota, and a client with the Engine API. It
+is written in the Rust dialect of [Rattle][Rattle], a language whose compiler can prove the
 programs that it builds.
 
 > [!WARNING]
@@ -56,8 +57,10 @@ programs that it builds.
 - 📦 **Whole blocks**: headers, fees, receipts, withdrawals, requests and state roots.
 - 🔍 **Single blocks of mainnet**, with only the part of the state that each one needs.
   Every piece is checked by its hash.
+- 🧪 **A client for test networks**: a consensus client can drive it through the Engine API.
+  It checks blocks, makes them, and follows the chain that it is told to.
 - 🔐 **Its own cryptography**: secp256k1, P-256, BN254, BLS12-381 with pairings, KZG
-  proofs, and all hashes.
+  proofs, leanSPHINCS, and all hashes.
 - 🛡️ **No dependencies, `unsafe`, axioms or foreign code**: the proofs rest on Rattle
   alone.
 
@@ -102,7 +105,8 @@ without that.
 | 🔍 [`check-blocks`](skills/check-blocks/SKILL.md) | "Check the last 5 blocks of mainnet with eth-rattle" |
 | 🛡️ [`check-proofs`](skills/check-proofs/SKILL.md) | "Build eth-rattle and check its proofs" |
 | ✅ [`run-tests`](skills/run-tests/SKILL.md) | "Run the official tests for EIP-7702" |
-| 🧩 [`add-eip`](skills/add-eip/SKILL.md) | "Add EIP-7928 to eth-rattle" |
+| 🧪 [`run-client`](skills/run-client/SKILL.md) | "Run the eth-rattle client on blocks of hegota-devnet-0" |
+| 🧩 [`add-eip`](skills/add-eip/SKILL.md) | "Add EIP-8565 to eth-rattle" |
 
 ## How it works
 
@@ -126,7 +130,8 @@ flowchart LR
 ```
 
 This is `stateless`, which checks one block at a time. `import` does the same for a
-chain of blocks, and keeps the whole state in memory.
+chain of blocks, and keeps the whole state in memory. So does `client`, which gets its
+blocks from a consensus client.
 
 ### What is in the core
 
@@ -134,19 +139,17 @@ chain of blocks, and keeps the whole state in memory.
 |---|---|---|
 | ✅ | EVM, gas, precompiled contracts | All of it |
 | ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
-| 🟡 | State | In memory, from a genesis file or a witness |
-| 🟡 | Consensus interface | The checks of `engine_newPayload`, versions 1 to 4, as a library |
-| ❌ | Database | |
-| ❌ | Engine API server, fork choice, payload building | |
-| ❌ | Networking and sync | |
-| ❌ | Transaction pool and JSON-RPC | |
-| ❌ | Forks before the merge, and Amsterdam and later | |
+| ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6 |
+| ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota), and later test networks may differ |
+| 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
+| 🟡 | Making blocks | Without blobs, and up to 60 million gas |
+| 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here, and the [basic `eth_` methods](skills/run-client/SKILL.md#what-users-can-ask). No receipts, logs or `eth_call`. |
+| ❌ | Networking and sync between execution clients | |
+| ❌ | Forks before the merge | |
 
-So eth-rattle can't follow the chain by itself. Something else has to bring the
-blocks, and say which of them are in the chain.
-
-**Being worked on now:** the rules of Amsterdam and Bogota, and a server for the Engine
-API, so that it can join a test network of the Hegotá upgrade.
+So eth-rattle can't follow a chain by itself. A consensus client has to bring every block,
+and say which of them are in the chain. It hasn't run beside a real one yet: so far
+[a script](tools/feed_payloads.py) has taken that place.
 
 ## Usage
 
@@ -154,6 +157,9 @@ API, so that it can join a test network of the Hegotá upgrade.
 target/release/stateless BLOCK.json...           # single blocks with a witness
 target/release/import GENESIS.json CHAIN.rlp     # a chain from its first state
 target/release/conformance blockchain PATH...    # official tests
+
+# A client for a test network. See skills/run-client for the rest.
+target/release/client --genesis GENESIS.json --data FOLDER
 ```
 
 As a library, `execute_block` runs one block on top of its parent:
@@ -174,7 +180,7 @@ match execute_block(&config, &parent, &block) {
 
 | Code | Property | Tool | Caveats |
 |---|---|---|---|
-| `stateless`, `import` and `conformance`, with all crates and library code in them | No undefined behavior, for any input | Rattle, at commit [`3237c1496`][commit] | Trust, Panics, Resources, Build |
+| `stateless`, `import`, `client` and `conformance`, with all crates and library code in them | No undefined behavior, for any input | Rattle, at commit [`3237c1496`][commit] | Trust, Panics, Resources, Build |
 
 Caveats:
 
@@ -228,11 +234,11 @@ this builds everything and checks all proofs, with those of Rattle's library:
 bazel build //...
 ```
 
-From nothing, that took 14 minutes on 8 vCPUs of a 2.2 GHz Xeon, and the machine used up
-to 13.6 GiB of memory. It ends with:
+Before the client was added, that took 14 minutes from nothing on 8 vCPUs of a 2.2 GHz
+Xeon, and the machine used up to 13.6 GiB of memory. It ends with:
 
 ```text
-INFO: Found 26 targets...
+INFO: Found 32 targets...
 INFO: Build completed successfully
 ```
 
@@ -249,20 +255,25 @@ All of these were run with the programs built with proofs:
 
 | | Tests | Forks | Passed |
 |---|---|---|---|
-| ✅ | Official state tests[^EEST] | Paris to Osaka | 58,542 of 58,542 |
-| ✅ | Official blockchain tests | Paris to Osaka, few for BPO1 and BPO2 | 63,882 of 63,882 |
-| ✅ | Official tests of the Engine API, mostly the blockchain tests again | The same | 63,920 of 63,920 |
+| ✅ | Official state tests[^EEST] | Paris to Bogota | 99,686 of 99,686 |
+| ✅ | Official blockchain tests | Paris to Bogota | 128,516 of 128,516 |
+| ✅ | Official tests of the Engine API, mostly the blockchain tests again | Paris to Bogota | 128,675 of 128,675 |
+| ✅ | Official tests of how the client follows a chain that changes | Paris to Bogota | 502 of 502 |
 | ✅ | [600 blocks of mainnet](docs/mainnet-blocks.csv) in a row, from December 2026 | BPO2 | 600 of 600 |
 | ✅ | 20 older blocks of mainnet. One more [couldn't be checked](docs/TESTS.md#blocks-of-mainnet). | Paris to BPO2 | 20 of 20 |
+| ✅ | [A chain of geth's](docs/TESTS.md#vectors-from-other-clients-repositories), with 600 blocks | Shanghai to Amsterdam | 600 of 600 |
+| ✅ | [The first 2,790 blocks of hegota-devnet-0](docs/TESTS.md#blocks-of-a-test-network), through the Engine API | Amsterdam and Bogota | 2,790 of 2,790 |
 | ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,682 of 5,682 |
 
-The official tests are `fixtures_develop.tar.gz` of release v5.4.0, without those for
-forks before the merge:
+The official tests are `fixtures_hegota-devnet.tar.gz` of release tests-hegota-devnet
+v0.1.0, without those for forks before the merge. All 186,450 tests of the last release for
+mainnet, v5.4.0, pass too.
 
 ```sh
 bazel-bin/tests/conformance/conformance state fixtures/state_tests
 bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
 bazel-bin/tests/conformance/conformance engine fixtures/blockchain_tests_engine
+bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
 ```
 
 - [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few
@@ -278,7 +289,7 @@ bazel-bin/tests/conformance/conformance engine fixtures/blockchain_tests_engine
 | Rattle, with proofs | 9.8 s | 63 million |
 | Stable rustc 1.98 | 10.6 s | 58 million |
 
-This is the fastest of five runs of `stateless` on a shared 2.2 GHz Xeon, where the
+This is the fastest of five runs of `stateless`, from before Amsterdam was added, on a shared 2.2 GHz Xeon, where the
 slowest took about 1.5 times as long. It includes reading the JSON files and checking
 every witness. Both builds stop at an integer overflow, and rustc's has no link-time
 optimization. The numbers say nothing about a full node, which also has a database, and
@@ -290,9 +301,11 @@ weren't compared with other clients.
 flowchart TD
     stateless["bin/stateless"] --> chain
     import["bin/import"] --> genesis["genesis"] --> chain
-    conformance["tests/conformance"] --> engine["engine<br/>engine_newPayload"] --> chain
+    client["bin/client"] --> node["node<br/>chain, storage, Engine API"] --> engine
+    conformance["tests/conformance"] --> engine["engine<br/>payloads"] --> chain
     chain["chain<br/>blocks, transactions, receipts"] --> evm
     evm["evm<br/>interpreter, state, precompiled contracts"] --> curves["curves<br/>signatures, pairings, KZG"]
+    evm --> sphincs["sphincs"] --> hashes
     evm --> trie["trie"] --> rlp["rlp"]
     evm --> hashes["hashes"]
     evm --> u256["u256"]
@@ -305,14 +318,16 @@ standard library.
 |---|---|
 | [`crates/evm`](crates/evm) | The EVM, its state with a journal, and all precompiled contracts |
 | [`crates/chain`](crates/chain) | Transactions, headers, fees, receipts, withdrawals, requests, and whole blocks |
-| [`crates/engine`](crates/engine) | What `engine_newPayload` checks |
+| [`crates/engine`](crates/engine) | What `engine_newPayload` checks, and the other parts of the Engine API's calls |
+| [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
+| [`crates/sphincs`](crates/sphincs) | leanSPHINCS signatures, which quantum computers aren't known to break |
 | [`crates/hashes`](crates/hashes), [`crates/u256`](crates/u256) | Keccak-256, SHA-256, RIPEMD-160, BLAKE2b's compression, and 256-bit integers |
 | [`crates/json`](crates/json), [`crates/genesis`](crates/genesis) | JSON, and genesis files in geth's format |
-| [`bin/`](bin) | `stateless` and `import` |
+| [`bin/`](bin) | `stateless`, `import` and `client` |
 | [`tests/conformance`](tests/conformance) | Runs the test vectors that clients share |
-| [`tools/`](tools) | Scripts that fetch, compare and alter blocks, count tests, made the curves' constants, and build without proofs |
+| [`tools/`](tools) | Scripts that fetch, compare and alter blocks, feed them to the client, count tests, made the curves' constants, and build without proofs |
 | [`skills/`](skills) | Instructions for coding agents |
 
 ## Security
@@ -320,6 +335,9 @@ standard library.
 **Bugs that remain possible.** It could call a wrong block valid, or a right one
 invalid. It could stop with a panic, or run out of memory. The proofs rule out
 none of these, so the tests look for them.
+
+**The client.** Don't put its ports on a public address, and never use it for a validator with
+real money. [SOUNDNESS.md](SOUNDNESS.md#what-the-client-takes-on-trust) says what it trusts.
 
 **Side channels.** Nothing here runs in constant time. That is fine for checking blocks,
 which are public, but never sign with this code.

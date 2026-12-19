@@ -5,20 +5,23 @@ are tests and not proofs: see [the README](../README.md#formal-verification) for
 is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
-The programs are from these sources, and have these SHA-256 hashes. Two builds in
-different folders made the same files:
+The programs are from the sources with these SHA-256 hashes. They ran all three archives,
+all blocks of mainnet, and the first six sets of vectors from other clients. The altered
+blocks and the last two sets ran with an earlier build, from before Amsterdam was added.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# e4a914989fec1b9b8ee497e5ed7587a9cfb790ad23b15b47b3ad7dca00047897
+# ff2cc1583744bb4994f54b5a52a69f0fc4126da1f43866a288ca8d7f9724d7c9
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 12902e3bdd663b4bd7068743fea8093df2202f0ef1e239d69d95370b1dc93b65
-# b0ec184ac0f110d289327adcab868abbb6330386d7aff383c8d1c5d8a9e70d28
-# be985b6e1feb12d0f748777a19acb76ab6243da2036fe420395f138fa7404fbb
+# 1d288b31886744e081f47be9ab69a204a05652a9ee13a8448051d6e2f3b7bbed
+# 67101d464efede6b31a454e2bc858d57158ccfeb297c7a87ab31dd2bbff368ae
+# 97787e46da63cf1a9b7bc7543902130c9afc96c3195cad919a45b04ac0d5452f
+sha256sum bazel-bin/bin/client/client
+# d1d9508cd07b078bb8396dd06ad56103bf8333add9bddc1192096d993a424f4a
 ```
 
 The same sources were also built with stable rustc 1.98 on x86-64 Linux, in release
-mode with overflow checks. For every file of the develop archive below, that program
+mode with overflow checks. For every file of the Hegotá archive below, that program
 prints the same as the proved one.
 
 ## The official suite
@@ -60,6 +63,47 @@ it is quicker to start it for parts of a folder.
   `blockchain_tests_engine_x` wasn't run, since it has the same tests once more.
 - BPO1 and BPO2 have few tests. Only 11 are about the step to one of them, and 12
   more are about BPO3 and BPO4, whose numbers come from the test.
+
+## The official suite for Hegotá
+
+The archive `fixtures_hegota-devnet.tar.gz` of release
+[tests-hegota-devnet@v0.1.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0)
+of the execution specs. It is for the rules of hegota-devnet-0, and has tests for all
+forks up to Bogota.
+
+| Tests | All forks since the merge | Of these, for Amsterdam | For Bogota |
+|---|---|---|---|
+| State | 99,686 of 99,686 | 17,736 | 28,498 |
+| Blockchain | 128,516 of 128,516 | 27,276 | 38,172 |
+| Engine API | 128,648 of 128,648 | 27,319 | 38,221 |
+| Syncing, as calls of the Engine API | 27 of 27 | 9 | 9 |
+| Changes of the chain (`blockchain_tests_engine_reorg`) | 502 of 502 | 83 | 83 |
+| Transaction | 572 of 572 | 94 | 173 |
+
+The last two columns are without the tests for the step from one fork to another and
+for forks that only change blobs.
+
+```sh
+sha256sum fixtures_hegota-devnet.tar.gz  # 481361a8c4e6accde005a3bf47bd14576a31c9dc331aa5d7bc9533c41a6e1f39
+bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
+```
+
+The other commands are the same as above. The archive takes 25 GB once it is unpacked, and
+20 GB without `blockchain_tests_engine_x`, which has the same tests once more.
+
+- Skipped are 31,478 state tests, 34,254 blockchain tests and 351 transaction tests for
+  forks before the merge, and 12 tests that need a network of clients.
+- The tests of changes of the chain go to the code of `bin/client` that answers the
+  consensus client, without HTTP. They also ask for receipts, logs and the status of
+  transactions, which the client has no methods for. These 270 questions are left out.
+  Where a test allows several answers, any of them counts.
+- As a control, one expected answer was changed in copies of those tests: a head, a block,
+  an account, a status, a latest valid block or an error. All 1,380 copies failed.
+- When these tests first ran, 1,411 failed and 1,718 were skipped, almost all because of the
+  runner. It didn't know the new names of the reasons or of some forks, took a wrong hash
+  for transactions made of frames, and didn't look at the chain id of single transactions.
+  No state root was wrong. In `crates/chain`, two checks moved or got a name of their own,
+  so that a transaction with two faults is refused for the one that the specs name.
 
 ## Blocks of mainnet
 
@@ -104,12 +148,54 @@ python3 tools/alter_block.py blocks/N.json altered
 bazel-bin/bin/stateless/stateless altered/*.json
 ```
 
+## Blocks of a test network
+
+`bin/client` was given the blocks of hegota-devnet-0, a public test network for the
+Hegotá upgrade, with `tools/feed_payloads.py`. This stands in for a consensus client: it
+calls `engine_newPayloadV5` and `engine_forkchoiceUpdatedV4` for each block. The network
+starts with Amsterdam and goes on to Bogota at slot 645.
+
+| What | Result |
+|---|---|
+| Blocks of slots 1 to 4,471, with 26.3 billion gas | 4,460 of 4,460 valid |
+| The same up to slot 2800, with the client built with proofs | 2,790 of 2,790 valid |
+| Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
+| Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
+
+A block is valid only if its hash, state root, receipts root, gas, requests and access list
+are all as the network has them. These blocks have 131,153 frame transactions, with 54,043
+leanSPHINCS proofs. They can't show that a wrong block is refused.
+
+To run them again, with the network's
+[genesis file](https://config.hegota-devnet-0.ethpandaops.io/el/genesis.json):
+
+```sh
+bazel-bin/bin/client/client --genesis genesis.json --data data &
+python3 tools/feed_payloads.py --jwt data/jwt.hex --first 1 --last 2800 \
+    --beacon https://beacon.hegota-devnet-0.ethpandaops.io
+```
+
+What is missing: the client hasn't run beside a real consensus client.
+
+## The client
+
+`bin/client/tests/engine.rs` starts the program and talks to it over HTTP. It goes through
+tokens, making blocks, two forks of a chain, blocks that come before their parents, a
+crash, wrong calls, and more connections than it takes. To test the program with proofs:
+
+```sh
+CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
+```
+
+`crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
+any one of its bytes, of the key's or of the message's, it has to be refused.
+
 ## Vectors from other clients' repositories
 
 | Vectors | From | Command | Passed |
 |---|---|---|---|
 | A chain of 24 Osaka blocks with 208 million gas | ethrex 0e65a28, `fixtures/pgo` | `import` | all 24 blocks |
-| A chain from Shanghai to BPO2, with each fork on the way | geth 07542c4, `cmd/devp2p/internal/ethtest/testdata` | `import` | all 35 blocks before Amsterdam |
+| A chain of 600 blocks from Shanghai to Amsterdam, with each fork on the way | geth 07542c4, `cmd/devp2p/internal/ethtest/testdata` | `import` | all 600 blocks, of which 565 are of Amsterdam |
 | Blockchain tests | phant 32ff91d, `src/tests/fixtures` | `conformance blockchain` | 84 of 84 |
 | Opcodes | geth 07542c4, `core/vm/testdata` | `conformance opcodes` | 1,701 of 1,701 |
 | Precompiled contracts, with gas | geth 07542c4, `core/vm/testdata/precompiles` | `conformance precompiles` | 1,866 of 1,866 |
@@ -159,6 +245,10 @@ These were done once, with scripts that aren't here, so take them as notes.
   68,405 tries, none made the program panic. 5,499 changed nothing, 58 were valid because
   the block never needed what had changed, and all others were refused. An earlier run had
   found a panic, which is fixed.
+- Two more fuzzers are for the new forks. One made blocks of random frame transactions and
+  code, and ran each block again: 2.4 million blocks with 3.0 million accepted transactions,
+  with no panic and the same result each time. The other sent 2.0 million altered calls to
+  the client, which went on working.
 - Before that, with slightly older sources: 5.8 million altered blocks, 230 million
   random programs and 17 million calls of precompiled contracts, with no panic.
 - The witnesses of old blocks were put together from `eth_getProof` and traces of

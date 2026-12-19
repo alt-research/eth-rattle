@@ -122,6 +122,7 @@ fn assemble(test: &Json, entry: &Json) -> Result<Transaction, String> {
         blob_hashes,
         authorizations,
         sender: sender(test)?,
+        frames: None,
     })
 }
 
@@ -146,6 +147,11 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
     } else {
         0
     };
+    let slot_number = if environment.get("slotNumber").is_some() {
+        small(environment, "slotNumber")?
+    } else {
+        0
+    };
     Ok(Block {
         chain_id: 1,
         number: number_of_block,
@@ -155,6 +161,7 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
         base_fee: number(environment, "currentBaseFee")?,
         prev_randao,
         blob_base_fee: rules.blob_base_fee(excess),
+        slot_number,
         hashes,
     })
 }

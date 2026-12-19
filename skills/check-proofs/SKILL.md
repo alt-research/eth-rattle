@@ -27,14 +27,15 @@ in the background or in `tmux`.
 git -C ../rattle rev-parse HEAD      # has to be the commit in MODULE.bazel
 git -C ../rattle status --short      # has to be empty
 bazel build //...                    # about 15 minutes the first time, on 8 cores
-for p in bin/stateless/stateless bin/import/import tests/conformance/conformance; do
+for p in bin/stateless/stateless bin/import/import bin/client/client \
+        tests/conformance/conformance; do
     cmp bazel-bin/$p bazel-bin/$p.verdict && echo "$p is proved"
 done
 grep -rnE "proved|axioms|cc_deps" --include=BUILD.bazel bin crates tests
 grep -rnE "unsafe|extern" --include='*.rs' bin crates tests
 ```
 
-The build fails unless every proof checks. It ends with `Found 26 targets` and `Build
+The build fails unless every proof checks. It ends with `Found 32 targets` and `Build
 completed successfully`. The last two commands have to print nothing: a hit may be an
 unproved module, an axiom or foreign code.
 
@@ -43,7 +44,7 @@ For a result that matters, leave out old caches: `bazel --output_base=NEW_FOLDER
 
 ## What to say
 
-- What is proved: no run of these three executables has undefined behavior, for any
+- What is proved: no run of these four executables has undefined behavior, for any
   input, as long as what Rattle trusts is right.
 - What is not: that any result is right, that the programs never panic, and anything that
   Cargo built.

@@ -1,0 +1,17 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "node",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@rattle//library/std",
+        "//crates/chain",
+        "//crates/engine",
+        "//crates/evm",
+        "//crates/hashes",
+        "//crates/json",
+        "//crates/rlp",
+        "//crates/trie",
+        "//crates/u256",
+    ],
+)

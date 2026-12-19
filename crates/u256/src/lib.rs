@@ -11,7 +11,7 @@ pub use limbs::{bit_len, div_rem, mul_limbs};
 use std::cmp::Ordering;
 
 /// Four 64-bit limbs, least significant first.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct U256 {
     pub limbs: [u64; 4],
 }

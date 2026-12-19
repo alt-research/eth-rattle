@@ -29,6 +29,7 @@ impl<'a> Evm<'a> {
     /// Runs until the frame ends or makes a call. `depth` is the number of
     /// frames that wait for this one.
     pub fn run_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
+        let is_pure = self.is_pure();
         loop {
             let code = &self.state.code(frame.code).bytes;
             if frame.pc >= code.len() {
@@ -36,6 +37,9 @@ impl<'a> Evm<'a> {
             }
             let op = code[frame.pc];
             frame.pc += 1;
+            if is_pure && !is_pure_instruction(op) {
+                return Action::Halt;
+            }
             match self.step(frame, op, depth) {
                 Ok(Flow::Next) => {}
                 Ok(Flow::Leave(action)) => return action,
@@ -65,7 +69,18 @@ impl<'a> Evm<'a> {
             0x6 | 0x7 => self.push_constant(frame, op as usize - 0x5f)?,
             0x8 => duplicate(frame, op as usize - 0x7f)?,
             0x9 => swap(frame, op as usize - 0x8f)?,
-            0xa => self.log(frame, op as usize - 0xa0)?,
+            0xa => {
+                if op == 0xaa && self.fork >= Fork::Bogota {
+                    return Ok(Flow::Leave(self.approve(frame)?));
+                }
+                if op == 0xa7 && self.fork >= Fork::Bogota {
+                    self.set_self_delegate(frame)?;
+                    return Ok(Flow::Leave(Action::Return(Vec::new())));
+                }
+                self.log(frame, op as usize - 0xa0)?;
+            }
+            0xb if self.fork >= Fork::Bogota => self.frame_values(frame, op)?,
+            0xe if self.fork >= Fork::Amsterdam => self.reach(frame, op)?,
             0xf => return self.system(frame, op, depth),
             _ => return Err(Halt),
         }
@@ -143,8 +158,11 @@ impl<'a> Evm<'a> {
         match op {
             0x31 | 0x3b | 0x3f => {
                 let address = frame.pop()?.to_address();
-                let is_warm = self.state.warm_address(&address);
-                frame.charge(access_cost(is_warm))?;
+                let mut cost = self.access_cost(&address);
+                if op == 0x3b {
+                    cost += self.code_cost();
+                }
+                frame.charge(cost)?;
                 let value = if op == 0x31 {
                     self.state.balance(&address)
                 } else if op == 0x3b {
@@ -183,13 +201,23 @@ impl<'a> Evm<'a> {
         }
     }
 
+    /// What it costs since Amsterdam to read an account's code, after the
+    /// account itself.
+    fn code_cost(&self) -> u64 {
+        if self.fork >= Fork::Amsterdam {
+            gas::WARM_ACCESS
+        } else {
+            0
+        }
+    }
+
     /// CALLDATACOPY, CODECOPY, EXTCODECOPY and RETURNDATACOPY.
     fn copy(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
         let mut cost = gas::VERY_LOW;
         let mut other = None;
         if op == 0x3c {
             let address = frame.pop()?.to_address();
-            cost = access_cost(self.state.warm_address(&address));
+            cost = self.access_cost(&address) + self.code_cost();
             other = Some(address);
         }
         let to = frame.pop()?;
@@ -252,6 +280,7 @@ impl<'a> Evm<'a> {
             }
             0x48 => self.block.base_fee,
             0x4a if self.fork >= Fork::Cancun => self.block.blob_base_fee,
+            0x4b if self.fork >= Fork::Amsterdam => U256::from_u64(self.block.slot_number),
             _ => return Err(Halt),
         };
         frame.charge(gas::BASE)?;
@@ -317,7 +346,7 @@ impl<'a> Evm<'a> {
             }
             0x5a => {
                 frame.charge(gas::BASE)?;
-                frame.push(U256::from_u64(frame.gas))
+                frame.push(U256::from_u64(frame.gas.left))
             }
             // JUMPDEST
             0x5b => frame.charge(gas::JUMPDEST),
@@ -385,8 +414,11 @@ impl<'a> Evm<'a> {
 
     /// SSTORE, with the prices and refunds of EIP-2200, 2929 and 3529.
     fn store(&mut self, frame: &mut Frame, key: U256, value: U256) -> Result<(), Halt> {
-        if frame.is_static || frame.gas <= gas::CALL_STIPEND {
+        if frame.is_static || frame.gas.left <= gas::CALL_STIPEND {
             return Err(Halt);
+        }
+        if self.fork >= Fork::Amsterdam {
+            return self.store_since_amsterdam(frame, key, value);
         }
         let address = frame.address;
         let mut cost = 0;
@@ -419,6 +451,124 @@ impl<'a> Evm<'a> {
             }
         }
         self.state.set_slot(&address, key, value);
+        Ok(())
+    }
+
+    /// The same with the prices of EIP-8037 and 8038, where a new slot costs
+    /// state gas.
+    fn store_since_amsterdam(
+        &mut self,
+        frame: &mut Frame,
+        key: U256,
+        value: U256,
+    ) -> Result<(), Halt> {
+        let address = frame.address;
+        let mut cost = if self.state.warm_slot(&address, &key) {
+            gas::WARM_ACCESS
+        } else {
+            gas::COLD_SLOT
+        };
+        let original = self.state.original_slot(&address, &key);
+        let current = self.state.slot(&address, &key);
+        let mut is_new = false;
+        if original == current && current != value {
+            cost += gas::SLOT_WRITE;
+            is_new = original.is_zero();
+        }
+        if current != value {
+            if !original.is_zero() {
+                if current.is_zero() {
+                    self.state
+                        .add_refund(-gas::SLOT_CLEAR_REFUND_SINCE_AMSTERDAM);
+                } else if value.is_zero() {
+                    self.state
+                        .add_refund(gas::SLOT_CLEAR_REFUND_SINCE_AMSTERDAM);
+                }
+            }
+            if original == value {
+                self.state.add_refund(gas::SLOT_WRITE as i64);
+                if original.is_zero() {
+                    self.refund_slot(frame, &key);
+                }
+            }
+        }
+        frame.charge(cost)?;
+        if is_new {
+            self.charge_state(&mut frame.gas, gas::NEW_SLOT_STATE)?;
+            if let Some(run) = &self.frames {
+                let payer = Some(run.current);
+                self.state.set_slot_payer(&address, &key, payer);
+            }
+        }
+        self.state.set_slot(&address, key, value);
+        Ok(())
+    }
+
+    /// Gives back what was paid for a slot that is zero again, if need be to an
+    /// earlier frame of the transaction.
+    fn refund_slot(&mut self, frame: &mut Frame, key: &U256) {
+        let current = match &self.frames {
+            Some(run) => run.current,
+            None => return frame.gas.refund_state(gas::NEW_SLOT_STATE),
+        };
+        let payer = match self.state.slot_payer(&frame.address, key) {
+            Some(payer) => payer,
+            None => return,
+        };
+        self.state.set_slot_payer(&frame.address, key, None);
+        if payer == current {
+            self.state.set_pool(self.state.pool() + gas::NEW_SLOT_STATE);
+        } else {
+            let used = self.state.state_gas(payer);
+            self.state.set_state_gas(payer, used - gas::NEW_SLOT_STATE);
+        }
+    }
+
+    /// DUPN, SWAPN and EXCHANGE, which reach further down the stack. The byte
+    /// after them says how far, by EIP-8024.
+    fn reach(&mut self, frame: &mut Frame, op: u8) -> Result<(), Halt> {
+        if op < 0xe6 || op > 0xe8 {
+            return Err(Halt);
+        }
+        frame.charge(gas::VERY_LOW)?;
+        let code = &self.state.code(frame.code).bytes;
+        let byte = if frame.pc < code.len() {
+            code[frame.pc] as usize
+        } else {
+            0
+        };
+        frame.pc += 1;
+        // The bytes between these would look like a JUMPDEST or a PUSH.
+        let last = if op == 0xe8 { 81 } else { 90 };
+        if byte > last && byte < 128 {
+            return Err(Halt);
+        }
+        let size = frame.stack.len();
+        if op == 0xe8 {
+            let high = (byte ^ 143) / 16;
+            let low = (byte ^ 143) % 16;
+            let (a, b) = if high < low {
+                (high + 1, low + 1)
+            } else {
+                (low + 1, 29 - high)
+            };
+            if size <= a || size <= b {
+                return Err(Halt);
+            }
+            frame.stack.swap(size - 1 - a, size - 1 - b);
+            return Ok(());
+        }
+        let depth = (byte + 145) % 256;
+        if op == 0xe6 {
+            if size < depth {
+                return Err(Halt);
+            }
+            return frame.push(frame.stack[size - depth]);
+        }
+        if size <= depth {
+            return Err(Halt);
+        }
+        frame.stack.swap(size - 1, size - 1 - depth);
         Ok(())
     }
 
@@ -491,12 +641,11 @@ impl<'a> Evm<'a> {
     }
 }
 
-fn access_cost(is_warm: bool) -> u64 {
-    if is_warm {
-        gas::WARM_ACCESS
-    } else {
-        gas::COLD_ACCOUNT
-    }
+/// Whether the result of an instruction depends on nothing but the call's input
+/// and gas. Those that write halt in a static call anyway.
+fn is_pure_instruction(op: u8) -> bool {
+    matches!(op, 0x00..=0x0b | 0x10..=0x1e | 0x20 | 0x34..=0x39 | 0x3d | 0x3e | 0x50..=0x53
+        | 0x56..=0x5b | 0x5e..=0x9f | 0xe6..=0xe8 | 0xf3 | 0xfa | 0xfd)
 }
 
 /// A number of bits to shift by, where any from 256 on are the same.

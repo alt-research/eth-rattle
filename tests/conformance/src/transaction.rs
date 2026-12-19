@@ -1,17 +1,19 @@
 // Transaction tests: single transactions that can be judged without a state,
 // most of which aren't valid.
 
-use chain::{Error, Rules, Transaction, TransactionError, check_alone};
-use hashes::keccak256;
+use chain::{Error, Rules, Transaction, TransactionError, check_alone, transaction_hash};
 use json::Json;
 
 use crate::fixture::{address, bytes, hash, rules, small};
 use crate::reasons;
 use crate::report::{Report, to_hex};
 
-/// The transaction with its intrinsic gas.
+/// The transaction with its intrinsic gas. The tests are for mainnet's chain id.
 fn read(rules: &Rules, encoded: &[u8]) -> Result<(Transaction, u64), TransactionError> {
     let transaction = Transaction::decode(encoded)?;
+    if transaction.chain_id.is_some_and(|id| id != 1) {
+        return Err(TransactionError::ChainId);
+    }
     let (gas, _) = check_alone(rules, &transaction)?;
     Ok((transaction, gas))
 }
@@ -30,7 +32,7 @@ fn run_one(rules: &Rules, encoded: &[u8], expected: &Json) -> Result<(), String>
     if gas != small(expected, "intrinsicGas")? {
         return Err(format!("the intrinsic gas is {gas}"));
     }
-    let found = keccak256(encoded);
+    let found = transaction_hash(encoded);
     if found != hash(expected, "hash")? {
         return Err(format!("the hash is {}", to_hex(&found)));
     }

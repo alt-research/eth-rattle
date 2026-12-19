@@ -1,7 +1,7 @@
 // Signed transactions, as they are in a block.
 
 use curves::{is_low_s, recover};
-use evm::{Address, Hash};
+use evm::{Address, CLAIM_SIZE, FrameTransaction, Hash, PROOF, TransactionFrame};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
@@ -46,7 +46,7 @@ impl Authorization {
 /// or zero.
 #[derive(Clone, Debug)]
 pub struct Transaction {
-    /// From 0 to 4.
+    /// From 0 to 4, or 6.
     pub kind: u8,
     /// A transaction of type 0 may have none.
     pub chain_id: Option<u64>,
@@ -63,8 +63,10 @@ pub struct Transaction {
     pub max_blob_fee: U256,
     pub blob_hashes: Vec<Hash>,
     pub authorizations: Vec<Authorization>,
-    /// The account that has signed this.
+    /// The account that this comes from. For types 0 to 4 its key has signed.
     pub sender: Address,
+    /// For type 6. What the frames have isn't in the fields above.
+    pub frames: Option<FrameTransaction>,
 }
 
 /// The address of the key whose signature this is.
@@ -79,6 +81,33 @@ fn signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
     Some(address)
 }
 
+/// The hash that names a transaction, from its encoding. For type 6 it has a hash
+/// in the place of each proof.
+pub fn transaction_hash(raw: &[u8]) -> Hash {
+    if raw.is_empty() || raw[0] != 6 {
+        return keccak256(raw);
+    }
+    let frames = match Transaction::decode(raw) {
+        Ok(Transaction {
+            frames: Some(frames),
+            ..
+        }) => frames,
+        _ => return keccak256(raw),
+    };
+    let mut proofs = Vec::new();
+    for frame in &frames.frames {
+        if frame.mode == PROOF && frame.data.len() >= CLAIM_SIZE {
+            proofs.extend_from_slice(&keccak256(&frame.data[CLAIM_SIZE..]));
+        }
+    }
+    let mut fields = Vec::new();
+    put_bytes(&mut fields, &frames.signature_hash);
+    put_bytes(&mut fields, &keccak256(&proofs));
+    let mut message = vec![6];
+    put_list(&mut message, &fields);
+    keccak256(&message)
+}
+
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
     pub fn decode(bytes: &[u8]) -> Result<Transaction, TransactionError> {
@@ -88,6 +117,7 @@ impl Transaction {
         match bytes[0] {
             0xc0..=0xff => decode_legacy(bytes),
             1..=4 => decode_typed(bytes[0], &bytes[1..]),
+            6 => decode_frames(&bytes[1..]),
             _ => Err(TransactionError::Type),
         }
     }
@@ -139,6 +169,7 @@ fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
         blob_hashes: Vec::new(),
         authorizations: Vec::new(),
         sender,
+        frames: None,
     })
 }
 
@@ -202,6 +233,7 @@ fn decode_typed(kind: u8, bytes: &[u8]) -> Result<Transaction, TransactionError>
         blob_hashes,
         authorizations,
         sender,
+        frames: None,
     })
 }
 
@@ -240,4 +272,147 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
         r,
         s,
     })
+}
+
+/// Reads a transaction of EIP-8141, whose proofs aren't checked here.
+fn decode_frames(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+    let mut reader = Reader::of_list(bytes)?;
+    let chain_id = reader.u64()?;
+    if !reader.list()?.is_empty() {
+        return Err(TransactionError::Frames("nonce keys"));
+    }
+    let nonce = reader.u64()?;
+    let sender = reader.address()?;
+    let mut items = reader.list()?;
+    let mut frames = Vec::new();
+    while !items.is_empty() {
+        frames.push(decode_frame(items.list()?)?);
+    }
+    let mut fees = reader.list()?;
+    let max_fee = fees.u256()?;
+    let max_priority_fee = fees.u256()?;
+    fees.finish()?;
+    let mut blob_hashes = Vec::new();
+    let mut items = reader.list()?;
+    while !items.is_empty() {
+        blob_hashes.push(items.hash()?);
+    }
+    reader.finish()?;
+
+    let mut transaction = FrameTransaction {
+        sender,
+        nonce,
+        max_fee,
+        max_priority_fee,
+        signature_hash: [0; 32],
+        frames,
+    };
+    transaction.signature_hash = signature_hash(chain_id, &transaction, &blob_hashes);
+    Ok(Transaction {
+        kind: 6,
+        chain_id: Some(chain_id),
+        nonce,
+        max_priority_fee: u256::ZERO,
+        max_fee: u256::ZERO,
+        gas: 0,
+        to: None,
+        value: u256::ZERO,
+        data: Vec::new(),
+        access_list: Vec::new(),
+        max_blob_fee: u256::ZERO,
+        blob_hashes,
+        authorizations: Vec::new(),
+        sender,
+        frames: Some(transaction),
+    })
+}
+
+fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> {
+    let mode = item.u64()?;
+    let flags = item.u64()?;
+    if mode > PROOF as u64 || flags > 7 {
+        return Err(TransactionError::Frames("mode or flags"));
+    }
+    let to = item.optional_address()?;
+    let mut limits = item.list()?;
+    let gas = limits.u64()?;
+    let state_gas = limits.u64()?;
+    limits.finish()?;
+    let value = item.u256()?;
+    let data = item.bytes()?.to_vec();
+    item.finish()?;
+    Ok(TransactionFrame {
+        mode: mode as u8,
+        flags: flags as u8,
+        to,
+        gas,
+        state_gas,
+        value,
+        data,
+    })
+}
+
+/// Adds a frame's fields up to its data.
+fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame) {
+    put_u64(out, frame.mode as u64);
+    put_u64(out, frame.flags as u64);
+    match &frame.to {
+        Some(to) => put_bytes(out, to),
+        None => put_bytes(out, &[]),
+    }
+    let mut limits = Vec::new();
+    put_u64(&mut limits, frame.gas);
+    put_u64(&mut limits, frame.state_gas);
+    put_list(out, &limits);
+    put_u256(out, &frame.value);
+}
+
+/// How many bytes a frame takes in its transaction.
+pub fn frame_size(frame: &TransactionFrame) -> usize {
+    let mut fields = Vec::new();
+    put_frame_start(&mut fields, frame);
+    put_bytes(&mut fields, &frame.data);
+    let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    out.len()
+}
+
+/// The hash that the proofs are about. It has only the length of each proof.
+fn signature_hash(chain_id: u64, transaction: &FrameTransaction, blob_hashes: &[Hash]) -> Hash {
+    let mut frames = Vec::new();
+    for frame in &transaction.frames {
+        let mut fields = Vec::new();
+        put_frame_start(&mut fields, frame);
+        if frame.mode == PROOF {
+            let mut start = frame.data.len();
+            if start > CLAIM_SIZE {
+                start = CLAIM_SIZE;
+            }
+            let mut parts = Vec::new();
+            put_bytes(&mut parts, &frame.data[..start]);
+            put_u64(&mut parts, (frame.data.len() - start) as u64);
+            put_list(&mut fields, &parts);
+        } else {
+            put_bytes(&mut fields, &frame.data);
+        }
+        put_list(&mut frames, &fields);
+    }
+    let mut fields = Vec::new();
+    put_u64(&mut fields, chain_id);
+    put_list(&mut fields, &[]);
+    put_u64(&mut fields, transaction.nonce);
+    put_bytes(&mut fields, &transaction.sender);
+    put_list(&mut fields, &frames);
+    let mut fees = Vec::new();
+    put_u256(&mut fees, &transaction.max_fee);
+    put_u256(&mut fees, &transaction.max_priority_fee);
+    put_list(&mut fields, &fees);
+    let mut hashes = Vec::new();
+    for hash in blob_hashes {
+        put_bytes(&mut hashes, hash);
+    }
+    put_list(&mut fields, &hashes);
+    let mut message = vec![6];
+    put_list(&mut message, &fields);
+    keccak256(&message)
 }

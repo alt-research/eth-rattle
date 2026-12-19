@@ -181,6 +181,48 @@ impl Nodes {
         hash
     }
 
+    pub fn len(&self) -> usize {
+        self.encoded.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.encoded.is_empty()
+    }
+
+    /// The nodes in their encoded form.
+    pub fn to_vec(&self) -> Vec<Vec<u8>> {
+        let mut out = Vec::with_capacity(self.encoded.len());
+        for raw in self.encoded.values() {
+            out.push(raw.clone());
+        }
+        out
+    }
+
+    /// Copies a trie to where maybe parts of it are already, and returns the
+    /// values in the parts that weren't.
+    pub fn copy_to(&self, other: &mut Nodes, root: &Hash) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut values = Vec::new();
+        let mut links = vec![link_to(root)];
+        while let Some(link) = links.pop() {
+            if let Link::Hash(hash) = &link {
+                if other.encoded.contains_key(hash) {
+                    continue;
+                }
+                match self.encoded.get(hash) {
+                    Some(raw) => other.encoded.insert(*hash, raw.clone()),
+                    None => return Err(TrieError::Missing(*hash)),
+                };
+            }
+            match self.node(&link)? {
+                None => (),
+                Some(Node::Leaf(_, value)) => values.push(value),
+                Some(Node::Extension(_, next)) => links.push(next),
+                Some(Node::Branch(all)) => links.extend(all),
+            }
+        }
+        Ok(values)
+    }
+
     fn node(&self, link: &Link) -> Result<Option<Node>, TrieError> {
         match link {
             Link::Empty => Ok(None),

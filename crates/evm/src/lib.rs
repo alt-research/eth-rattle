@@ -1,9 +1,11 @@
 // The Ethereum Virtual Machine, and the state that it works on, for the forks
 // since the merge.
 
+mod accesses;
 mod calls;
 mod env;
 mod frame;
+mod frames;
 mod gas;
 mod interpreter;
 mod modexp;
@@ -12,17 +14,33 @@ mod state;
 
 pub use calls::{Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use env::{Block, Fork, Transaction};
-pub use gas::init_code_cost;
-pub use precompiles::{is_precompile, run_precompile};
+pub use frames::{
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, CLAIM_SIZE, FrameError, FrameReceipt,
+    FrameTransaction, PROOF, SENDER, TransactionFrame, VERIFY, run_frames,
+};
+pub use gas::{
+    ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,
+    NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
+};
+pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];
 
 /// The most bytes that a contract may have.
-pub const MAX_CODE_SIZE: usize = 0x6000;
+pub fn max_code_size(fork: Fork) -> usize {
+    if fork >= Fork::Amsterdam {
+        0x10000
+    } else {
+        0x6000
+    }
+}
+
 /// The most bytes that the code which creates a contract may have.
-pub const MAX_INIT_CODE_SIZE: usize = 2 * MAX_CODE_SIZE;
+pub fn max_init_code_size(fork: Fork) -> usize {
+    2 * max_code_size(fork)
+}
 
 /// Execution stops, and all of the frame's gas is gone.
 ///

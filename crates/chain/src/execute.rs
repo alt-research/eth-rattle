@@ -1,45 +1,85 @@
 // Running one transaction, with its fees.
 
+use std::collections::BTreeSet;
+
 use evm::{
-    Address, Block, EMPTY_CODE, Evm, Fork, MAX_INIT_CODE_SIZE, State, create_address, delegated_to,
-    delegation_to, init_code_cost, is_precompile,
+    ACCOUNT_WRITE, Address, Block, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, EMPTY_CODE, Evm,
+    Fork, Halt, Meter, NEW_ACCOUNT_STATE, NEW_DELEGATION_STATE, Outcome, State, create_address,
+    delegated_to, delegation_to, init_code_cost, max_init_code_size, warm_precompiles,
 };
 use u256::U256;
 
 use crate::config::{BLOB_GAS, Rules};
 use crate::error::TransactionError;
+use crate::frames::{check_frames, execute_frames};
 use crate::receipt::Receipt;
 use crate::transaction::{Authorization, Transaction};
 
 const BASE_GAS: u64 = 21_000;
 const CREATE_GAS: u64 = 32_000;
 /// A byte that isn't zero counts as four tokens, and a zero as one.
-const TOKEN_GAS: u64 = 4;
+pub const TOKEN_GAS: u64 = 4;
 const TOKEN_FLOOR_GAS: u64 = 10;
 const ACCESS_ADDRESS_GAS: u64 = 2400;
 const ACCESS_SLOT_GAS: u64 = 1900;
 const AUTHORIZATION_GAS: u64 = 25_000;
 /// What comes back if the account of an authorization exists.
 const AUTHORIZATION_REFUND: u64 = 12_500;
-/// EIP-7825's limit for one transaction.
-const GAS_CAP: u64 = 1 << 24;
+/// EIP-7825's limit for one transaction. Since Amsterdam it isn't about state
+/// gas.
+pub const GAS_CAP: u64 = 1 << 24;
 /// EIP-7594's limit for one transaction.
-const BLOB_CAP: usize = 6;
+pub const BLOB_CAP: usize = 6;
+
+// Since Amsterdam, where the floor counts each byte as four tokens.
+pub const BASE_GAS_SINCE_AMSTERDAM: u64 = 12_000;
+/// For ether that goes to another account.
+pub const VALUE_GAS: u64 = 6000;
+const BYTE_FLOOR_GAS: u64 = 64;
+const ACCESS_ADDRESS_GAS_SINCE_AMSTERDAM: u64 = 2900 + 20 * BYTE_FLOOR_GAS;
+const ACCESS_SLOT_GAS_SINCE_AMSTERDAM: u64 = 2000 + 32 * BYTE_FLOOR_GAS;
+const AUTHORIZATION_GAS_SINCE_AMSTERDAM: u64 = 7816;
+const WHOLE_GAS_CAP: u64 = (1 << 32) - 1;
 
 /// What the block's transactions have used so far.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Usage {
     pub gas: u64,
+    /// What has gone into new state, which only counts since Amsterdam.
+    pub state_gas: u64,
+    /// What was paid for, after refunds.
+    pub paid_gas: u64,
     pub blob_gas: u64,
+    /// What the coinbase has got.
+    pub fees: U256,
+}
+
+impl Usage {
+    /// What the block's header says. The two kinds of gas have the same limit.
+    pub fn in_header(&self) -> u64 {
+        if self.gas < self.state_gas {
+            self.state_gas
+        } else {
+            self.gas
+        }
+    }
+}
+
+pub fn count_tokens(data: &[u8]) -> u64 {
+    let mut tokens = 0;
+    for &byte in data {
+        tokens += if byte == 0 { 1 } else { 4 };
+    }
+    tokens
 }
 
 /// The gas that a transaction takes before it runs, and the least that it
 /// takes in all.
 fn intrinsic_gas(fork: Fork, transaction: &Transaction) -> (u64, u64) {
-    let mut tokens = 0;
-    for &byte in &transaction.data {
-        tokens += if byte == 0 { 1 } else { 4 };
+    if fork >= Fork::Amsterdam {
+        return intrinsic_gas_since_amsterdam(transaction);
     }
+    let tokens = count_tokens(&transaction.data);
     let mut gas = BASE_GAS + tokens * TOKEN_GAS;
     if transaction.to.is_none() {
         gas += CREATE_GAS;
@@ -59,6 +99,34 @@ fn intrinsic_gas(fork: Fork, transaction: &Transaction) -> (u64, u64) {
     (gas, floor)
 }
 
+/// The same with the prices of EIP-2780, 7976 and 7981.
+fn intrinsic_gas_since_amsterdam(transaction: &Transaction) -> (u64, u64) {
+    let mut base = BASE_GAS_SINCE_AMSTERDAM;
+    let mut gas = TOKEN_GAS * count_tokens(&transaction.data);
+    match transaction.to {
+        None => {
+            base += CREATE_ACCESS;
+            gas += init_code_cost(transaction.data.len());
+        }
+        Some(to) if to != transaction.sender => {
+            base += COLD_ACCOUNT_SINCE_AMSTERDAM;
+            if !transaction.value.is_zero() {
+                base += VALUE_GAS;
+            }
+        }
+        Some(_) => {}
+    }
+    let mut floor = base + BYTE_FLOOR_GAS * transaction.data.len() as u64;
+    gas += base;
+    for access in &transaction.access_list {
+        let slots = access.slots.len() as u64;
+        gas += ACCESS_ADDRESS_GAS_SINCE_AMSTERDAM + ACCESS_SLOT_GAS_SINCE_AMSTERDAM * slots;
+        floor += BYTE_FLOOR_GAS * (20 + 32 * slots);
+    }
+    gas += AUTHORIZATION_GAS_SINCE_AMSTERDAM * transaction.authorizations.len() as u64;
+    (gas, floor)
+}
+
 /// Checks what takes neither the block nor the state, and returns the
 /// intrinsic gas with the floor.
 pub fn check_alone(
@@ -67,8 +135,13 @@ pub fn check_alone(
 ) -> Result<(u64, u64), TransactionError> {
     if (transaction.kind == 3 && rules.fork < Fork::Cancun)
         || (transaction.kind == 4 && rules.fork < Fork::Prague)
+        || (transaction.kind == 6 && rules.fork < Fork::Bogota)
     {
         return Err(TransactionError::Type);
+    }
+    if transaction.kind == 6 {
+        let limits = check_frames(transaction)?;
+        return Ok((limits.intrinsic, limits.floor));
     }
     let (intrinsic, floor) = intrinsic_gas(rules.fork, transaction);
     if intrinsic > transaction.gas {
@@ -79,11 +152,18 @@ pub fn check_alone(
     }
     if rules.fork >= Fork::Shanghai
         && transaction.to.is_none()
-        && transaction.data.len() > MAX_INIT_CODE_SIZE
+        && transaction.data.len() > max_init_code_size(rules.fork)
     {
         return Err(TransactionError::InitCodeSize);
     }
-    if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP {
+    if rules.fork >= Fork::Amsterdam {
+        if transaction.gas > WHOLE_GAS_CAP {
+            return Err(TransactionError::GasOverCap);
+        }
+        if intrinsic > GAS_CAP || floor > GAS_CAP {
+            return Err(TransactionError::IntrinsicGasOverCap);
+        }
+    } else if rules.fork >= Fork::Osaka && transaction.gas > GAS_CAP {
         return Err(TransactionError::GasOverCap);
     }
     if transaction.nonce == u64::MAX {
@@ -111,6 +191,24 @@ pub fn check_alone(
     Ok((intrinsic, floor))
 }
 
+/// Checks that the block has room for so much gas of each kind.
+pub fn check_room(
+    block: &Block,
+    rules: &Rules,
+    used: &Usage,
+    gas: u64,
+    state_gas: u64,
+    blob_gas: u64,
+) -> Result<(), TransactionError> {
+    if gas > block.gas_limit - used.gas || state_gas > block.gas_limit - used.state_gas {
+        return Err(TransactionError::GasOverBlock);
+    }
+    if used.blob_gas + blob_gas > BLOB_GAS * rules.blob_max {
+        return Err(TransactionError::BlobGasOverBlock);
+    }
+    Ok(())
+}
+
 /// Checks the transaction against the block and its sender's account, and
 /// returns the gas price.
 fn check_in_place(
@@ -120,20 +218,19 @@ fn check_in_place(
     transaction: &Transaction,
     used: &Usage,
 ) -> Result<U256, TransactionError> {
-    if transaction.gas > block.gas_limit - used.gas {
-        return Err(TransactionError::GasOverBlock);
-    }
     let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
-    if used.blob_gas + blob_gas > BLOB_GAS * rules.blob_max {
-        return Err(TransactionError::BlobGasOverBlock);
+    if rules.fork < Fork::Amsterdam {
+        check_room(block, rules, used, transaction.gas, 0, blob_gas)?;
+    } else {
+        // Any part of the gas may become state gas.
+        let mut gas = transaction.gas;
+        if gas > GAS_CAP {
+            gas = GAS_CAP;
+        }
+        check_room(block, rules, used, gas, transaction.gas, blob_gas)?;
     }
     if rules.fork >= Fork::Osaka && transaction.blob_hashes.len() > BLOB_CAP {
         return Err(TransactionError::TooManyBlobs);
-    }
-    if let Some(chain_id) = transaction.chain_id {
-        if chain_id != block.chain_id {
-            return Err(TransactionError::ChainId);
-        }
     }
     let most_tip = match transaction.max_fee.checked_sub(&block.base_fee) {
         Some(most_tip) => most_tip,
@@ -156,7 +253,7 @@ fn check_in_place(
     }
     let code = state.code_of(&transaction.sender);
     if code != EMPTY_CODE
-        && (rules.fork < Fork::Prague || delegated_to(&state.code(code).bytes).is_none())
+        && (rules.fork < Fork::Prague || !has_key(rules.fork, &state.code(code).bytes))
     {
         return Err(TransactionError::SenderIsContract);
     }
@@ -166,6 +263,12 @@ fn check_in_place(
         most_tip
     };
     Ok(block.base_fee.wrapping_add(&tip))
+}
+
+/// Whether an account with this code still has a key that can sign for it, which
+/// means that the code delegates, but not in the way of EIP-7851.
+fn has_key(fork: Fork, code: &[u8]) -> bool {
+    delegated_to(fork, code).is_some() && code[2] == 0
 }
 
 /// The most that a transaction can cost its sender, unless that is more than
@@ -180,7 +283,7 @@ fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
     gas.checked_add(&blobs)?.checked_add(&transaction.value)
 }
 
-fn times(price: &U256, gas: u64) -> U256 {
+pub fn times(price: &U256, gas: u64) -> U256 {
     price.wrapping_mul(&U256::from_u64(gas))
 }
 
@@ -191,16 +294,7 @@ fn warm_up(state: &mut State, block: &Block, fork: Fork, transaction: &Transacti
     if fork >= Fork::Shanghai {
         state.warm_address(&block.coinbase);
     }
-    let mut number = 0u16;
-    while number <= 0x100 {
-        let mut address = [0u8; 20];
-        address[18] = (number >> 8) as u8;
-        address[19] = number as u8;
-        if is_precompile(fork, &address) {
-            state.warm_address(&address);
-        }
-        number += 1;
-    }
+    warm_precompiles(state, fork);
     for access in &transaction.access_list {
         state.warm_address(&access.address);
         for slot in &access.slots {
@@ -209,40 +303,97 @@ fn warm_up(state: &mut State, block: &Block, fork: Fork, transaction: &Transacti
     }
 }
 
-/// Sets the code that an authorization asks for, and returns the refund. One
-/// that isn't valid does nothing.
-fn authorize(state: &mut State, chain_id: u64, authorization: &Authorization) -> u64 {
+/// The account of an authorization, unless it isn't valid.
+fn authority(
+    state: &mut State,
+    fork: Fork,
+    chain_id: u64,
+    authorization: &Authorization,
+) -> Option<Address> {
     if !authorization.chain_id.is_zero() && authorization.chain_id != U256::from_u64(chain_id) {
-        return 0;
+        return None;
     }
     if authorization.nonce == u64::MAX {
-        return 0;
+        return None;
     }
-    let account = match authorization.signer() {
-        Some(account) => account,
-        None => return 0,
-    };
+    let account = authorization.signer()?;
     state.warm_address(&account);
     let code = state.code_of(&account);
-    if code != EMPTY_CODE && delegated_to(&state.code(code).bytes).is_none() {
-        return 0;
+    if code != EMPTY_CODE && !has_key(fork, &state.code(code).bytes) {
+        return None;
     }
     if state.nonce(&account) != authorization.nonce {
-        return 0;
+        return None;
     }
-    let refund = if state.exists(&account) {
-        AUTHORIZATION_REFUND
-    } else {
-        0
-    };
+    Some(account)
+}
+
+/// Sets the code that an authorization asks for.
+fn delegate(state: &mut State, account: &Address, authorization: &Authorization) {
     let code = if authorization.address == [0u8; 20] {
         Vec::new()
     } else {
         delegation_to(&authorization.address)
     };
-    state.set_code(&account, code);
-    state.set_nonce(&account, authorization.nonce + 1);
+    state.set_code(account, code);
+    state.set_nonce(account, authorization.nonce + 1);
+}
+
+/// Goes through all authorizations, and returns the refund.
+fn authorize(state: &mut State, fork: Fork, chain_id: u64, all: &[Authorization]) -> u64 {
+    let mut refund = 0;
+    for authorization in all {
+        if let Some(account) = authority(state, fork, chain_id, authorization) {
+            if state.exists(&account) {
+                refund += AUTHORIZATION_REFUND;
+            }
+            delegate(state, &account, authorization);
+        }
+    }
     refund
+}
+
+/// The same since Amsterdam, where each authorization is paid for when it is
+/// clear what it adds to the state.
+fn authorize_since_amsterdam(
+    state: &mut State,
+    fork: Fork,
+    chain_id: u64,
+    transaction: &Transaction,
+    gas: &mut Meter,
+) -> Result<(), Halt> {
+    // The accounts whose change is paid for, and those that have had a
+    // delegation.
+    let mut changed = BTreeSet::new();
+    changed.insert(transaction.sender);
+    if let Some(to) = transaction.to {
+        if !transaction.value.is_zero() {
+            changed.insert(to);
+        }
+    }
+    let mut delegated = BTreeSet::new();
+    for authorization in &transaction.authorizations {
+        let account = match authority(state, fork, chain_id, authorization) {
+            Some(account) => account,
+            None => continue,
+        };
+        if !state.exists(&account) {
+            gas.charge_state(NEW_ACCOUNT_STATE)?;
+        }
+        if !changed.contains(&account) {
+            gas.charge(ACCOUNT_WRITE)?;
+            changed.insert(account);
+        }
+        if state.code_of(&account) != EMPTY_CODE {
+            delegated.insert(account);
+        }
+        if authorization.address != [0u8; 20] && !delegated.contains(&account) {
+            gas.charge_state(NEW_DELEGATION_STATE)?;
+            delegated.insert(account);
+        }
+        delegate(state, &account, authorization);
+    }
+    Ok(())
 }
 
 /// Runs a transaction, and adds what it uses to `used`. If it isn't valid,
@@ -254,8 +405,29 @@ pub fn execute_transaction(
     transaction: &Transaction,
     used: &mut Usage,
 ) -> Result<Receipt, TransactionError> {
+    if let Some(frames) = &transaction.frames {
+        if rules.fork < Fork::Bogota {
+            return Err(TransactionError::Type);
+        }
+        let result = execute_frames(state, block, rules, transaction, frames, used);
+        if result.is_err() {
+            state.drop_transaction();
+        }
+        return result;
+    }
+    if let Some(chain_id) = transaction.chain_id {
+        if chain_id != block.chain_id {
+            return Err(TransactionError::ChainId);
+        }
+    }
     let (intrinsic, floor) = check_alone(rules, transaction)?;
-    let gas_price = check_in_place(state, block, rules, transaction, used)?;
+    let gas_price = match check_in_place(state, block, rules, transaction, used) {
+        Ok(gas_price) => gas_price,
+        Err(error) => {
+            state.drop_transaction();
+            return Err(error);
+        }
+    };
     let sender = transaction.sender;
 
     // The sender pays for all of the gas first.
@@ -266,15 +438,94 @@ pub fn execute_transaction(
     state.set_balance(&sender, balance);
     state.set_nonce(&sender, transaction.nonce + 1);
 
+    // What is over EIP-7825's limit can only be state gas.
+    let mut left = transaction.gas - intrinsic;
+    if rules.fork >= Fork::Amsterdam && left > GAS_CAP - intrinsic {
+        left = GAS_CAP - intrinsic;
+    }
+    let reservoir = transaction.gas - intrinsic - left;
+    let start = state.snapshot();
+    let gas = Meter::new(left, reservoir);
+    let (outcome, earned, spilled) = match run(state, block, rules, transaction, gas_price, gas) {
+        Ok(result) => result,
+        Err(Halt) => {
+            // It didn't get as far as to start.
+            state.revert(&start);
+            let outcome = Outcome {
+                success: false,
+                gas: Meter::new(0, reservoir),
+                output: Vec::new(),
+            };
+            (outcome, 0, 0)
+        }
+    };
+
+    // What is left comes back, with a part of what was used.
+    let rest = outcome.gas;
+    let mut gas_used = transaction.gas - rest.left - rest.reservoir;
+    // This is zero before Amsterdam.
+    let state_gas = (reservoir + rest.spilled + spilled).saturating_sub(rest.reservoir);
+    let mut gas = gas_used - state_gas;
+    if gas < floor {
+        gas = floor;
+    }
+    let mut refund = earned + state.refund() as u64;
+    if refund > gas_used / 5 {
+        refund = gas_used / 5;
+    }
+    gas_used -= refund;
+    if gas_used < floor {
+        gas_used = floor;
+    }
+    state.add_balance(&sender, &times(&gas_price, transaction.gas - gas_used));
+    let tip = gas_price.wrapping_sub(&block.base_fee);
+    let tips = times(&tip, gas_used);
+    state.add_balance(&block.coinbase, &tips);
+
+    // A block has less room since Amsterdam, where refunds don't count for it.
+    used.gas += if rules.fork < Fork::Amsterdam {
+        gas_used
+    } else {
+        gas
+    };
+    used.state_gas += state_gas;
+    used.paid_gas += gas_used;
+    used.fees = used.fees.wrapping_add(&tips);
+    used.blob_gas += blob_gas;
+    Ok(Receipt {
+        kind: transaction.kind,
+        success: outcome.success,
+        cumulative_gas: used.paid_gas,
+        logs: state.finish_transaction(rules.fork),
+        frames: None,
+    })
+}
+
+/// Does what a transaction is for, after its sender has paid. Also returns the
+/// refund for its authorizations, and how much of the gas that isn't state gas
+/// has paid for what they add to the state.
+fn run(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    gas_price: U256,
+    mut gas: Meter,
+) -> Result<(Outcome, u64, u64), Halt> {
+    let sender = transaction.sender;
     let to = match transaction.to {
         Some(to) => to,
         None => create_address(&sender, transaction.nonce),
     };
     warm_up(state, block, rules.fork, transaction, &to);
     let mut refund = 0;
-    for authorization in &transaction.authorizations {
-        refund += authorize(state, block.chain_id, authorization);
+    if rules.fork < Fork::Amsterdam {
+        let all = &transaction.authorizations;
+        refund = authorize(state, rules.fork, block.chain_id, all);
+    } else {
+        authorize_since_amsterdam(state, rules.fork, block.chain_id, transaction, &mut gas)?;
     }
+    let spilled = gas.commit();
 
     let environment = evm::Transaction {
         origin: sender,
@@ -286,35 +537,13 @@ pub fn execute_transaction(
         block,
         transaction: &environment,
         fork: rules.fork,
+        frames: None,
     };
-    let gas = transaction.gas - intrinsic;
     let data = transaction.data.clone();
     let outcome = if transaction.to.is_some() {
-        machine.call(sender, to, transaction.value, data, gas)
+        machine.call(sender, to, transaction.value, data, gas, false)?
     } else {
-        machine.create(sender, to, transaction.value, data, gas)
+        machine.create(sender, to, transaction.value, data, gas)?
     };
-
-    // What is left comes back, with a part of what was used.
-    let mut gas_used = transaction.gas - outcome.gas_left;
-    refund += state.refund() as u64;
-    if refund > gas_used / 5 {
-        refund = gas_used / 5;
-    }
-    gas_used -= refund;
-    if gas_used < floor {
-        gas_used = floor;
-    }
-    state.add_balance(&sender, &times(&gas_price, transaction.gas - gas_used));
-    let tip = gas_price.wrapping_sub(&block.base_fee);
-    state.add_balance(&block.coinbase, &times(&tip, gas_used));
-
-    used.gas += gas_used;
-    used.blob_gas += blob_gas;
-    Ok(Receipt {
-        kind: transaction.kind,
-        success: outcome.success,
-        cumulative_gas: used.gas,
-        logs: state.finish_transaction(),
-    })
+    Ok((outcome, refund, spilled))
 }

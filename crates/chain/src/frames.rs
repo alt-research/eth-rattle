@@ -1,0 +1,269 @@
+// Running a transaction of EIP-8141, with its fees.
+
+use evm::{
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, CLAIM_SIZE, FrameTransaction,
+    PROOF, SENDER, State, VERIFY, run_frames,
+};
+use u256::U256;
+
+use crate::config::{BLOB_GAS, Rules};
+use crate::error::TransactionError;
+use crate::execute::{
+    BASE_GAS_SINCE_AMSTERDAM, BLOB_CAP, GAS_CAP, TOKEN_GAS, Usage, VALUE_GAS, check_room,
+    count_tokens, times,
+};
+use crate::receipt::Receipt;
+use crate::transaction::{Transaction, frame_size};
+
+const MAX_FRAMES: usize = 64;
+const FRAME_GAS: u64 = 475;
+const FRAME_BYTE_FLOOR_GAS: u64 = 64;
+
+/// A contract that fails once some time has passed. A frame that calls it has
+/// to have a fixed form, so that everybody can see when the transaction ends.
+const EXPIRY_VERIFIER: Address = [
+    0x81, 0x41, 0x3f, 0x0c, 0xf1, 0x2e, 0x9b, 0x6a, 0x49, 0xb1, 0xd0, 0x43, 0x9e, 0x08, 0x1c, 0x57,
+    0x7d, 0x57, 0xff, 0xff,
+];
+const EXPIRY_SIZE: usize = 8;
+
+/// What a transaction can use.
+pub struct Limits {
+    /// Before any frame runs.
+    pub intrinsic: u64,
+    /// The least that it uses, besides state gas.
+    pub floor: u64,
+    /// The sums over all frames.
+    gas: u64,
+    state_gas: u64,
+}
+
+impl Limits {
+    /// The most gas that it can pay for.
+    fn most(&self) -> u64 {
+        let run = self.intrinsic + self.gas;
+        let least = if run < self.floor { self.floor } else { run };
+        least + self.state_gas
+    }
+}
+
+/// Checks what takes neither the block nor the state.
+pub fn check_frames(transaction: &Transaction) -> Result<Limits, TransactionError> {
+    let sender = transaction.sender;
+    let frames = match &transaction.frames {
+        Some(inner) => &inner.frames,
+        None => return Err(TransactionError::Type),
+    };
+    let wrong = |what| Err(TransactionError::Frames(what));
+    if transaction.nonce == u64::MAX {
+        return Err(TransactionError::NonceIsMax);
+    }
+    if transaction.blob_hashes.len() > BLOB_CAP {
+        return Err(TransactionError::TooManyBlobs);
+    }
+    for hash in &transaction.blob_hashes {
+        if hash[0] != 1 {
+            return Err(TransactionError::BlobHashVersion);
+        }
+    }
+    if frames.is_empty() || frames.len() > MAX_FRAMES {
+        return wrong("their number");
+    }
+
+    let mut intrinsic = BASE_GAS_SINCE_AMSTERDAM + FRAME_GAS * frames.len() as u64;
+    let mut size = 0;
+    let mut gas = 0u64;
+    let mut state_gas = 0u64;
+    let mut has_expiry = false;
+    let mut i = 0;
+    while i < frames.len() {
+        let frame = &frames[i];
+        gas = match gas.checked_add(frame.gas) {
+            Some(gas) => gas,
+            None => return wrong("gas"),
+        };
+        state_gas = match state_gas.checked_add(frame.state_gas) {
+            Some(state_gas) if state_gas <= u64::MAX - gas => state_gas,
+            _ => return wrong("gas"),
+        };
+        if frame.mode != SENDER && !frame.value.is_zero() {
+            return wrong("value");
+        }
+        if frame.mode == PROOF {
+            if i > 0 && frames[i - 1].mode != PROOF {
+                return wrong("a proof after another frame");
+            }
+            if frame.flags != 0 || frame.state_gas != 0 {
+                return wrong("flags or state gas of a proof");
+            }
+            if frame.data.len() < CLAIM_SIZE || frame.data[..32] == [0u8; 32] {
+                return wrong("the claim of a proof");
+            }
+        }
+        let is_for_other = match frame.to {
+            Some(to) => to != sender,
+            None => false,
+        };
+        if frame.flags & APPROVE_EXECUTION != 0 && is_for_other {
+            return wrong("approval by another account");
+        }
+        let goes_on = frame.flags & ATOMIC_BATCH != 0;
+        if goes_on
+            && (frame.mode == VERIFY || i + 1 == frames.len() || frames[i + 1].mode == VERIFY)
+        {
+            return wrong("a batch");
+        }
+        let is_in_batch = goes_on || (i > 0 && frames[i - 1].flags & ATOMIC_BATCH != 0);
+        if is_in_batch && frame.flags & APPROVE_SCOPE != 0 {
+            return wrong("approval in a batch");
+        }
+        if frame.mode == VERIFY && frame.to == Some(EXPIRY_VERIFIER) {
+            if has_expiry
+                || frame.flags != 0
+                || frame.state_gas != 0
+                || frame.data.len() != EXPIRY_SIZE
+            {
+                return wrong("the expiry");
+            }
+            has_expiry = true;
+        }
+
+        let tokens = if frame.mode == PROOF {
+            // Its signature hash has only the length of a proof.
+            count_tokens(&frame.data[..CLAIM_SIZE]) + 4 * (frame.data.len() - CLAIM_SIZE) as u64
+        } else {
+            count_tokens(&frame.data)
+        };
+        intrinsic += TOKEN_GAS * tokens;
+        if !frame.value.is_zero() && is_for_other {
+            intrinsic += VALUE_GAS;
+        }
+        size += frame_size(frame) as u64;
+        i += 1;
+    }
+    let floor = BASE_GAS_SINCE_AMSTERDAM + FRAME_BYTE_FLOOR_GAS * size;
+    if gas > GAS_CAP || intrinsic + gas > GAS_CAP || floor > GAS_CAP {
+        return Err(TransactionError::GasOverCap);
+    }
+    // The sums of all kinds of gas have to stay in 64 bits.
+    if state_gas > u64::MAX - 2 * GAS_CAP {
+        return wrong("gas");
+    }
+    Ok(Limits {
+        intrinsic,
+        floor,
+        gas,
+        state_gas,
+    })
+}
+
+fn least(a: U256, b: U256) -> U256 {
+    if a < b { a } else { b }
+}
+
+/// Runs a transaction, and adds what it uses to `used`. After an error the
+/// state may have changed.
+pub fn execute_frames(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    frames: &FrameTransaction,
+    used: &mut Usage,
+) -> Result<Receipt, TransactionError> {
+    let limits = check_frames(transaction)?;
+    if transaction.chain_id != Some(block.chain_id) {
+        return Err(TransactionError::ChainId);
+    }
+    let most = limits.most();
+    let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
+    check_room(
+        block,
+        rules,
+        used,
+        most - limits.state_gas,
+        limits.state_gas,
+        blob_gas,
+    )?;
+    // What has to be paid, and what can be on top for the block's builder.
+    let blob_fee = times(&block.blob_base_fee, blob_gas);
+    let cost = |gas: u64| -> Option<U256> {
+        let fee = block.base_fee.checked_mul(&U256::from_u64(gas))?;
+        fee.checked_add(&blob_fee)
+    };
+    let room = match cost(most) {
+        Some(required) => frames.max_fee.checked_sub(&required),
+        None => None,
+    };
+    let room = room.ok_or(TransactionError::MaxFeeUnderBaseFee)?;
+    let tip = |gas: u64, most: U256| -> U256 {
+        match frames.max_priority_fee.checked_mul(&U256::from_u64(gas)) {
+            Some(tip) => least(tip, most),
+            None => most,
+        }
+    };
+    let most_tip = tip(most, room);
+    let max_cost = frames.max_fee.wrapping_sub(&room).wrapping_add(&most_tip);
+    let gas_price = block
+        .base_fee
+        .wrapping_add(&most_tip.div(&U256::from_u64(most)));
+
+    let nonce = state.nonce(&transaction.sender);
+    if transaction.nonce < nonce {
+        return Err(TransactionError::NonceTooLow);
+    }
+    if transaction.nonce > nonce {
+        return Err(TransactionError::NonceTooHigh);
+    }
+
+    let common = evm::Transaction {
+        origin: transaction.sender,
+        gas_price,
+        blob_hashes: transaction.blob_hashes.clone(),
+    };
+    let receipts = run_frames(state, block, rules.fork, frames, &common, max_cost)
+        .map_err(TransactionError::Frame)?;
+    let payer = state.approval().payer.unwrap_or(transaction.sender);
+
+    let mut gas = limits.intrinsic;
+    let mut state_gas = 0;
+    let mut logs = Vec::new();
+    for receipt in &receipts {
+        gas += receipt.gas;
+        state_gas += receipt.state_gas;
+        logs.extend_from_slice(&receipt.logs);
+    }
+    let mut refund = state.refund() as u64;
+    if refund > (gas + state_gas) / 5 {
+        refund = (gas + state_gas) / 5;
+    }
+    // The state gas can't come back, and the floor is only about the rest.
+    let mut paid_gas = gas.saturating_sub(refund);
+    if paid_gas < limits.floor {
+        paid_gas = limits.floor;
+    }
+    if gas < limits.floor {
+        gas = limits.floor;
+    }
+    let gas_used = paid_gas + state_gas;
+
+    let base_cost = cost(gas_used).unwrap_or(max_cost);
+    let rest = max_cost.wrapping_sub(&base_cost);
+    let tip = tip(gas_used, rest);
+    state.add_balance(&payer, &rest.wrapping_sub(&tip));
+    state.add_balance(&block.coinbase, &tip);
+
+    used.gas += gas;
+    used.state_gas += state_gas;
+    used.paid_gas += gas_used;
+    used.fees = used.fees.wrapping_add(&tip);
+    used.blob_gas += blob_gas;
+    state.finish_transaction(rules.fork);
+    Ok(Receipt {
+        kind: transaction.kind,
+        success: true,
+        cumulative_gas: used.paid_gas,
+        logs,
+        frames: Some((payer, receipts)),
+    })
+}

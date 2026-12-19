@@ -12,5 +12,6 @@ workspace = true
 curves = { path = "../curves" }
 hashes = { path = "../hashes" }
 rlp = { path = "../rlp" }
+sphincs = { path = "../sphincs" }
 trie = { path = "../trie" }
 u256 = { path = "../u256" }

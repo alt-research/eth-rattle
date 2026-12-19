@@ -9,7 +9,7 @@
 // Whether the block is in the real chain has to be checked by its own hash.
 
 use chain::{Config, Error, Head, Header, execute_block};
-use evm::Unknown;
+use evm::{Fork, Unknown};
 use hashes::keccak256;
 use json::Json;
 use trie::TrieError;
@@ -78,9 +78,15 @@ fn header(value: &Json, config: &Config) -> Result<Header, String> {
         excess_blob_gas: small(value, "excessBlobGas")?,
         parent_beacon_root: hash("parentBeaconBlockRoot")?,
         requests_hash: hash("requestsHash")?,
+        access_list_hash: [0; 32],
+        slot_number: 0,
     };
     let rules = config.rules_at(header.timestamp);
     let rules = rules.ok_or("a header is from an unsupported fork")?;
+    if rules.fork >= Fork::Amsterdam {
+        header.access_list_hash = hash("blockAccessListHash")?;
+        header.slot_number = small(value, "slotNumber")?;
+    }
     header.hash = keccak256(&header.encode(rules.fork));
     Ok(header)
 }

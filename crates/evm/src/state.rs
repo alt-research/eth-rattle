@@ -14,7 +14,8 @@ use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
-use crate::{Address, Hash};
+use crate::accesses::Accesses;
+use crate::{Address, Fork, Halt, Hash};
 
 #[derive(Clone, Debug)]
 struct Account {
@@ -117,6 +118,24 @@ enum Change {
     WarmSlot(Address, U256),
     Created(Address),
     Destroyed(Address),
+    /// All slots, with the root of those that weren't looked at.
+    Storage(Address, BTreeMap<U256, U256>, Hash),
+    /// What the account was about to delegate to.
+    Delegation(Address, Option<Address>),
+    Approval(Approval),
+    Pool(u64),
+    /// The state gas of one of the transaction's frames.
+    StateGas(usize, u64),
+    SlotPayer(Address, U256, Option<usize>),
+}
+
+/// What the accounts have agreed to in a frame transaction, from EIP-8141.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Approval {
+    /// Whether the sender lets the transaction act for it.
+    pub execution: bool,
+    /// Who pays for the gas.
+    pub payer: Option<Address>,
 }
 
 /// Something that was needed and isn't known.
@@ -162,6 +181,20 @@ pub struct State {
     warm_slots: BTreeSet<(Address, U256)>,
     created: BTreeSet<Address>,
     destroyed: BTreeSet<Address>,
+    /// What accounts will delegate to when the call ends, from EIP-7851.
+    delegations: BTreeMap<Address, Address>,
+
+    // For the frames of EIP-8141.
+    approval: Approval,
+    /// What the frame under way has left to pay for what adds to the state.
+    pool: u64,
+    /// What each frame has used of that.
+    state_gas: Vec<u64>,
+    /// Which frame has paid for each new slot.
+    slot_payers: BTreeMap<(Address, U256), usize>,
+
+    /// What the block does, if somebody wants to know.
+    accesses: Option<Accesses>,
 }
 
 impl Default for State {
@@ -190,6 +223,12 @@ impl State {
             warm_slots: BTreeSet::new(),
             created: BTreeSet::new(),
             destroyed: BTreeSet::new(),
+            delegations: BTreeMap::new(),
+            approval: Approval::default(),
+            pool: 0,
+            state_gas: Vec::new(),
+            slot_payers: BTreeMap::new(),
+            accesses: None,
         }
     }
 
@@ -270,6 +309,9 @@ impl State {
 
     /// The account, if it exists.
     fn find(&mut self, address: &Address) -> Option<&mut Account> {
+        if let Some(accesses) = &mut self.accesses {
+            accesses.see(address);
+        }
         if !self.accounts.contains_key(address) {
             let account = match self.read_account(address) {
                 Ok(account) => account,
@@ -321,6 +363,58 @@ impl State {
         self.root = self.nodes.update(&self.root, changes)?;
         self.accounts.clear();
         Ok(self.root)
+    }
+
+    pub fn root(&self) -> Hash {
+        self.root
+    }
+
+    /// Goes to the state with another root, and forgets what isn't committed.
+    pub fn go_to(&mut self, root: Hash) {
+        self.drop_transaction();
+        self.accesses = None;
+        self.problem = None;
+        self.accounts.clear();
+        self.root = root;
+    }
+
+    /// How many nodes the tries have, over all roots.
+    pub fn size(&self) -> usize {
+        self.nodes.len()
+    }
+
+    /// The nodes of the tries of the states with these roots.
+    fn nodes_of(&self, roots: &[Hash]) -> Result<Nodes, TrieError> {
+        let mut kept = Nodes::new();
+        for root in roots {
+            for account in self.nodes.copy_to(&mut kept, root)? {
+                let mut reader = Reader::of_list(&account)?;
+                reader.u64()?;
+                reader.u256()?;
+                let storage_root = reader.hash()?;
+                self.nodes.copy_to(&mut kept, &storage_root)?;
+            }
+        }
+        Ok(kept)
+    }
+
+    /// Forgets all states but those with these roots.
+    pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
+        self.nodes = self.nodes_of(roots).map_err(Unknown::Trie)?;
+        Ok(())
+    }
+
+    /// All of the state with this root, as `at_root` takes it, and maybe more
+    /// code.
+    pub fn export(&self, root: &Hash) -> Result<(Nodes, Vec<Vec<u8>>), Unknown> {
+        let nodes = self.nodes_of(&[*root]).map_err(Unknown::Trie)?;
+        let mut codes = Vec::new();
+        for code in &self.codes {
+            if !code.is_missing {
+                codes.push(code.bytes.clone());
+            }
+        }
+        Ok((nodes, codes))
     }
 
     // Code.
@@ -402,6 +496,9 @@ impl State {
     }
 
     pub fn slot(&mut self, address: &Address, key: &U256) -> U256 {
+        if let Some(accesses) = &mut self.accesses {
+            accesses.see_slot(address, key);
+        }
         let root = match self.find(address) {
             Some(account) => match account.storage.get(key) {
                 Some(value) => return *value,
@@ -428,8 +525,19 @@ impl State {
         }
     }
 
-    /// Whether a contract could be created here.
-    pub fn is_vacant(&mut self, address: &Address) -> bool {
+    /// Whether a contract could be created here. Since Amsterdam only the nonce
+    /// and the code count.
+    pub fn is_free(&mut self, fork: Fork, address: &Address) -> bool {
+        if fork < Fork::Amsterdam {
+            return self.is_vacant(address);
+        }
+        match self.find(address) {
+            Some(account) => account.nonce == 0 && account.code == EMPTY_CODE,
+            None => true,
+        }
+    }
+
+    fn is_vacant(&mut self, address: &Address) -> bool {
         let account = match self.find(address) {
             Some(account) => account,
             None => return true,
@@ -515,6 +623,21 @@ impl State {
         self.journal.push(Change::Slot(*address, key, old));
     }
 
+    /// Removes all of an account's slots.
+    pub fn clear_storage(&mut self, address: &Address) {
+        let account = match self.find(address) {
+            Some(account) => account,
+            None => return,
+        };
+        if account.storage.is_empty() && account.storage_root == EMPTY_ROOT {
+            return;
+        }
+        let old = std::mem::take(&mut account.storage);
+        let old_root = account.storage_root;
+        account.storage_root = EMPTY_ROOT;
+        self.journal.push(Change::Storage(*address, old, old_root));
+    }
+
     pub fn transient(&self, address: &Address, key: &U256) -> U256 {
         match self.transient.get(&(*address, *key)) {
             Some(value) => *value,
@@ -570,6 +693,93 @@ impl State {
         }
     }
 
+    // EIP-7851: the delegations that wait for the end of the call.
+
+    pub fn next_delegation(&self, address: &Address) -> Option<Address> {
+        self.delegations.get(address).copied()
+    }
+
+    pub fn set_next_delegation(&mut self, address: &Address, target: &Address) {
+        let old = self.delegations.insert(*address, *target);
+        self.journal.push(Change::Delegation(*address, old));
+    }
+
+    /// Sets the code of the accounts that have asked for it.
+    pub fn commit_delegations(&mut self) {
+        let mut waiting = Vec::new();
+        for (address, target) in &self.delegations {
+            waiting.push((*address, *target));
+        }
+        for (address, target) in waiting {
+            self.set_code(&address, crate::calls::keyless_delegation_to(&target));
+        }
+        self.delegations.clear();
+    }
+
+    // EIP-8141: the frames of a transaction.
+
+    /// Gets ready for a transaction with this many frames.
+    pub fn start_frames(&mut self, count: usize) {
+        self.state_gas = vec![0; count];
+    }
+
+    pub fn approval(&self) -> Approval {
+        self.approval
+    }
+
+    pub fn set_approval(&mut self, approval: Approval) {
+        self.journal.push(Change::Approval(self.approval));
+        self.approval = approval;
+    }
+
+    /// The state gas that the frame under way has left.
+    pub fn pool(&self) -> u64 {
+        self.pool
+    }
+
+    pub fn set_pool(&mut self, gas: u64) {
+        self.journal.push(Change::Pool(self.pool));
+        self.pool = gas;
+    }
+
+    pub fn charge_pool(&mut self, amount: u64) -> Result<(), Halt> {
+        if self.pool < amount {
+            return Err(Halt);
+        }
+        self.set_pool(self.pool - amount);
+        Ok(())
+    }
+
+    /// The state gas that a frame which has ended has used.
+    pub fn state_gas(&self, frame: usize) -> u64 {
+        self.state_gas[frame]
+    }
+
+    pub fn set_state_gas(&mut self, frame: usize, gas: u64) {
+        self.journal
+            .push(Change::StateGas(frame, self.state_gas[frame]));
+        self.state_gas[frame] = gas;
+    }
+
+    /// Remembers which frame has paid for a new slot, or that none has.
+    pub fn set_slot_payer(&mut self, address: &Address, key: &U256, frame: Option<usize>) {
+        let slot = (*address, *key);
+        let old = match frame {
+            Some(frame) => self.slot_payers.insert(slot, frame),
+            None => self.slot_payers.remove(&slot),
+        };
+        self.journal.push(Change::SlotPayer(*address, *key, old));
+    }
+
+    pub fn slot_payer(&self, address: &Address, key: &U256) -> Option<usize> {
+        self.slot_payers.get(&(*address, *key)).copied()
+    }
+
+    /// Drops the transient storage, as between two frames.
+    pub fn clear_transient(&mut self) {
+        self.transient.clear();
+    }
+
     pub fn add_refund(&mut self, amount: i64) {
         self.refund += amount;
     }
@@ -580,6 +790,11 @@ impl State {
 
     pub fn add_log(&mut self, log: Log) {
         self.logs.push(log);
+    }
+
+    /// Takes the logs so far. Nothing from before can be undone after this.
+    pub fn take_logs(&mut self) -> Vec<Log> {
+        std::mem::take(&mut self.logs)
     }
 
     // Going back, and on to the next transaction.
@@ -629,6 +844,30 @@ impl State {
             Change::Destroyed(address) => {
                 self.destroyed.remove(&address);
             }
+            Change::Storage(address, slots, root) => {
+                let account = self.existing(&address);
+                account.storage = slots;
+                account.storage_root = root;
+            }
+            Change::Delegation(address, old) => match old {
+                Some(target) => {
+                    self.delegations.insert(address, target);
+                }
+                None => {
+                    self.delegations.remove(&address);
+                }
+            },
+            Change::Approval(old) => self.approval = old,
+            Change::Pool(old) => self.pool = old,
+            Change::StateGas(frame, old) => self.state_gas[frame] = old,
+            Change::SlotPayer(address, key, old) => match old {
+                Some(frame) => {
+                    self.slot_payers.insert((address, key), frame);
+                }
+                None => {
+                    self.slot_payers.remove(&(address, key));
+                }
+            },
         }
     }
 
@@ -638,11 +877,19 @@ impl State {
     }
 
     /// Ends the transaction: removes the accounts that it destroyed and those
-    /// that it left empty, and returns its logs.
-    pub fn finish_transaction(&mut self) -> Vec<Log> {
-        for address in &self.destroyed {
-            self.accounts.insert(*address, None);
+    /// that it left empty, and returns its logs. Since Amsterdam a destroyed
+    /// account keeps its balance.
+    pub fn finish_transaction(&mut self, fork: Fork) -> Vec<Log> {
+        for address in std::mem::take(&mut self.destroyed) {
+            if fork < Fork::Amsterdam {
+                self.accounts.insert(address, None);
+            } else {
+                self.set_nonce(&address, 0);
+                self.set_code(&address, Vec::new());
+                self.clear_storage(&address);
+            }
         }
+        self.note_changes();
         for change in &self.journal {
             let address = match change {
                 Change::Account(address) => address,
@@ -659,6 +906,25 @@ impl State {
                 self.accounts.insert(*address, None);
             }
         }
+        self.clear_transaction();
+        std::mem::take(&mut self.logs)
+    }
+
+    /// Undoes everything since the last transaction ended, as if the one under
+    /// way had never been there.
+    pub fn drop_transaction(&mut self) {
+        self.revert(&Snapshot {
+            changes: 0,
+            logs: 0,
+            refund: 0,
+        });
+        self.clear_transaction();
+        if let Some(accesses) = &mut self.accesses {
+            accesses.forget();
+        }
+    }
+
+    fn clear_transaction(&mut self) {
         self.journal.clear();
         self.refund = 0;
         self.originals.clear();
@@ -667,6 +933,98 @@ impl State {
         self.warm_slots.clear();
         self.created.clear();
         self.destroyed.clear();
-        std::mem::take(&mut self.logs)
+        self.delegations.clear();
+        self.approval = Approval::default();
+        self.pool = 0;
+        self.state_gas.clear();
+        self.slot_payers.clear();
+    }
+
+    // The list of what a block does, from EIP-7928.
+
+    /// Starts to remember what happens.
+    pub fn start_accesses(&mut self) {
+        self.accesses = Some(Accesses::default());
+    }
+
+    /// Remembers what the transaction has changed, from its journal. The first
+    /// change of a value tells what it was before.
+    fn note_changes(&mut self) {
+        let accesses = match &mut self.accesses {
+            Some(accesses) => accesses,
+            None => return,
+        };
+        accesses.collect();
+        for change in &self.journal {
+            match change {
+                Change::Balance(address, old) => {
+                    let before = accesses.before.entry(*address).or_default();
+                    if before.balance.is_none() {
+                        before.balance = Some(*old);
+                    }
+                }
+                Change::Nonce(address, old) => {
+                    let before = accesses.before.entry(*address).or_default();
+                    if before.nonce.is_none() {
+                        before.nonce = Some(*old);
+                    }
+                }
+                Change::Code(address, old) => {
+                    let before = accesses.before.entry(*address).or_default();
+                    if before.code.is_none() {
+                        before.code = Some(*old);
+                    }
+                }
+                Change::Slot(address, key, old) => {
+                    let slot = (*address, *key);
+                    if !accesses.slots_before.contains_key(&slot) {
+                        accesses.slots_before.insert(slot, *old);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Ends a part of the block: adds the values that it has changed to the
+    /// list.
+    pub fn end_part(&mut self) {
+        // While this is away, nothing that happens gets into the list.
+        let mut accesses = match self.accesses.take() {
+            Some(accesses) => accesses,
+            None => return,
+        };
+        let part = accesses.part;
+        for (address, before) in std::mem::take(&mut accesses.before) {
+            let touched = accesses.accounts.entry(address).or_default();
+            let balance = self.balance(&address);
+            if before.balance.is_some() && before.balance != Some(balance) {
+                touched.balances.push((part, balance));
+            }
+            let nonce = self.nonce(&address);
+            if before.nonce.is_some() && before.nonce != Some(nonce) {
+                touched.nonces.push((part, nonce));
+            }
+            if before.code.is_some() {
+                let code = self.code_of(&address);
+                if before.code != Some(code) {
+                    touched.codes.push((part, self.codes[code].bytes.clone()));
+                }
+            }
+        }
+        for ((address, key), before) in std::mem::take(&mut accesses.slots_before) {
+            let value = self.slot(&address, &key);
+            if value != before {
+                let touched = accesses.accounts.entry(address).or_default();
+                touched.slots.entry(key).or_default().push((part, value));
+            }
+        }
+        accesses.part += 1;
+        self.accesses = Some(accesses);
+    }
+
+    /// Returns the whole list, and stops to remember what happens.
+    pub fn take_accesses(&mut self) -> Accesses {
+        self.accesses.take().unwrap_or_default()
     }
 }
