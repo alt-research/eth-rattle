@@ -286,12 +286,11 @@ bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_r
 
 | Build | CPU time | Gas per second |
 |---|---|---|
-| Rattle, with proofs | 9.8 s | 63 million |
-| Stable rustc 1.98 | 10.6 s | 58 million |
+| Rattle, with proofs | 7.0 s | 89 million |
+| Stable rustc 1.98 | 8.1 s | 77 million |
 
-This is the fastest of five runs of `stateless`, from before Amsterdam was added, on a shared 2.2 GHz Xeon, where the
-slowest took about 1.5 times as long. It includes reading the JSON files and checking
-every witness. Both builds stop at an integer overflow, and rustc's has no link-time
+This is the fastest of five runs of `stateless` on a shared 2.2 GHz Xeon, where the slowest
+took 7.6 s and 8.1 s. It includes reading the JSON files and checking every witness. Both builds stop at an integer overflow, and rustc's has no link-time
 optimization. The numbers say nothing about a full node, which also has a database, and
 weren't compared with other clients.
 
