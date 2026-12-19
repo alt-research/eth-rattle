@@ -412,14 +412,8 @@ impl<'a> Runner<'a> {
         if let Some(trace) = &mut self.state.trace {
             let op = if is_static { 0xfa } else { 0xf1 };
             trace.touch(&to);
-            trace.enter(TracedCall::new(
-                op,
-                caller,
-                Some(to),
-                frame.value,
-                gas.left,
-                &input,
-            ));
+            let call = TracedCall::new(op, caller, Some(to), frame.value, gas.left);
+            trace.enter(call, &input);
         }
         let outcome = Evm {
             state: &mut *self.state,

@@ -46,7 +46,7 @@ pub fn start_trace(
         }
         if let Some(to) = to {
             trace.touch(&to);
-            let code = state.code_of(&to);
+            let code = state.watch_code(&to);
             if let Some(target) = delegated_to(rules.fork, &state.code(code).bytes) {
                 if rules.fork >= Fork::Prague {
                     trace.touch(&target);
@@ -54,14 +54,8 @@ pub fn start_trace(
             }
         }
     }
-    trace.enter(TracedCall::new(
-        op,
-        sender,
-        to,
-        transaction.value,
-        gas,
-        &transaction.data,
-    ));
+    let call = TracedCall::new(op, sender, to, transaction.value, gas);
+    trace.enter(call, &transaction.data);
     state.trace = Some(trace);
 }
 
@@ -80,7 +74,7 @@ pub fn end_trace(
     if success && transaction.to.is_none() && transaction.frames.is_none() {
         // What a new contract gives is its code.
         let created = create_address(&transaction.sender, transaction.nonce);
-        let code = state.code_of(&created);
+        let code = state.watch_code(&created);
         trace.finish(true, &state.code(code).bytes, gas);
     } else {
         trace.finish(success, output, gas);

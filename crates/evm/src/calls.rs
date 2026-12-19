@@ -607,14 +607,8 @@ impl<'a> Evm<'a> {
             let input = frame.read(input);
             trace.touch(&to);
             trace.touch(&code_address);
-            trace.enter(TracedCall::new(
-                op,
-                frame.address,
-                Some(to),
-                shown,
-                sent,
-                input,
-            ));
+            let call = TracedCall::new(op, frame.address, Some(to), shown, sent);
+            trace.enter(call, input);
         }
         if depth >= DEPTH_LIMIT || self.state.balance(&frame.address) < value {
             if let Some(trace) = &mut self.state.trace {
@@ -723,14 +717,8 @@ impl<'a> Evm<'a> {
         self.state.set_nonce(&caller, nonce + 1);
         if let Some(trace) = &mut self.state.trace {
             trace.touch(&address);
-            trace.enter(TracedCall::new(
-                op,
-                caller,
-                Some(address),
-                value,
-                sent,
-                &code,
-            ));
+            let call = TracedCall::new(op, caller, Some(address), value, sent);
+            trace.enter(call, &code);
         }
         if !self.state.is_free(self.fork, &address) {
             if let Some(trace) = &mut self.state.trace {

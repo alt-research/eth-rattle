@@ -109,14 +109,7 @@ pub struct TracedCall {
 }
 
 impl TracedCall {
-    pub fn new(
-        op: u8,
-        from: Address,
-        to: Option<Address>,
-        value: U256,
-        gas: u64,
-        input: &[u8],
-    ) -> TracedCall {
+    pub fn new(op: u8, from: Address, to: Option<Address>, value: U256, gas: u64) -> TracedCall {
         TracedCall {
             op,
             parent: None,
@@ -125,7 +118,7 @@ impl TracedCall {
             value,
             gas,
             gas_used: 0,
-            input: input.to_vec(),
+            input: Vec::new(),
             output: Vec::new(),
             error: None,
             logs: Vec::new(),
@@ -218,11 +211,11 @@ impl Trace {
         true
     }
 
-    /// Records that a call starts.
-    pub fn enter(&mut self, mut call: TracedCall) {
+    /// Records that a call starts. Its input can be long, and isn't always wanted.
+    pub fn enter(&mut self, mut call: TracedCall, input: &[u8]) {
         self.reason = None;
         let is_wanted = self.open.is_empty() || self.options.nested;
-        if !is_wanted || !self.takes(CALL_SIZE + call.input.len()) {
+        if !is_wanted || !self.takes(CALL_SIZE + input.len()) {
             self.open.push(None);
             return;
         }
@@ -233,6 +226,7 @@ impl Trace {
         if let Some(parent) = call.parent {
             self.calls[parent].children += 1;
         }
+        call.input = input.to_vec();
         self.open.push(Some(self.calls.len()));
         self.calls.push(call);
     }
@@ -273,8 +267,9 @@ impl Trace {
         self.gas = gas;
     }
 
-    /// The same as `leave` for a call that has failed before it could start. `correction` is what
-    /// its instruction costs on top of what the caller's gas says.
+    /// The same as `leave` for a call that has failed before it could start.
+    /// `correction` is what its instruction costs on top of what the caller's gas
+    /// says.
     pub fn refuse(&mut self, reason: &str, gas_left: u64, correction: u64) {
         self.fail(reason);
         self.leave(false, gas_left, &[]);
@@ -283,7 +278,7 @@ impl Trace {
 
     /// Records what SELFDESTRUCT does, which counts as a call.
     pub fn destroy(&mut self, own: Address, heir: Address, balance: U256) {
-        self.enter(TracedCall::new(0xff, own, Some(heir), balance, 0, &[]));
+        self.enter(TracedCall::new(0xff, own, Some(heir), balance, 0), &[]);
         self.leave(true, 0, &[]);
     }
 
@@ -600,7 +595,7 @@ impl<'a> Evm<'a> {
             reason = "the nonce can't grow";
         }
         if let Some(trace) = &mut self.state.trace {
-            trace.enter(TracedCall::new(op, caller, None, value, gas, code));
+            trace.enter(TracedCall::new(op, caller, None, value, gas), code);
             trace.refuse(reason, gas, 0);
         }
     }

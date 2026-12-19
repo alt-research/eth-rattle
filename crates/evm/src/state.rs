@@ -628,6 +628,14 @@ impl State {
         place
     }
 
+    /// The same for somebody who only watches, so that the block doesn't see it.
+    pub fn watch_code(&mut self, address: &Address) -> usize {
+        let accesses = self.accesses.take();
+        let place = self.code_of(address);
+        self.accesses = accesses;
+        place
+    }
+
     pub fn slot(&mut self, address: &Address, key: &U256) -> U256 {
         if let Some(accesses) = &mut self.accesses {
             accesses.see_slot(address, key);
