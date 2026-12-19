@@ -914,7 +914,7 @@ impl Network {
                 pause(1000);
                 continue;
             }
-            let start = Instant::now();
+            let mut start = Instant::now();
             let is_new = self.is_snap && shared.node().is_new();
             if is_new {
                 // Blocks from a try that has failed.
@@ -942,6 +942,7 @@ impl Network {
                         continue;
                     }
                 };
+                start = Instant::now();
             }
             let count = headers.len();
             if count > 1 {
