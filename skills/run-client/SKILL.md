@@ -86,9 +86,11 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | The pool | `txpool_status`, `txpool_content`, `txpool_contentFrom`, `txpool_inspect` |
 | Accounts | `eth_getBalance`, `eth_getTransactionCount` (also `pending`), `eth_getCode`, `eth_getStorageAt`, `eth_getStorageValues`, `eth_getProof`, `eth_accounts` |
 | Calls | `eth_call`, `eth_estimateGas`, `eth_createAccessList` and `eth_simulateV1`, also with changes of the state and of the block, and with up to 50 million gas |
+| Traces | `debug_traceCall`, `debug_traceTransaction`, `debug_traceBlockByNumber`, `debug_traceBlockByHash`, step by step or with `callTracer` or `prestateTracer`, up to 256 MiB |
 | Fees | `eth_gasPrice`, `eth_maxPriorityFeePerGas`, `eth_feeHistory`, `eth_baseFee`, `eth_blobBaseFee` |
 
-- Accounts and calls work for the newest 256 blocks or more, since older states aren't kept.
+- Accounts, calls, traces and witnesses work for the newest 256 blocks or more, since older
+  states aren't kept.
 - A WebSocket is at the same address as HTTP (`ws://127.0.0.1:8545`). Pages in a browser
   can't open one.
 - A filter sees what happens after it was made. If nobody asks for a long time, it can go.

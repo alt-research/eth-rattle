@@ -191,16 +191,16 @@ impl Head {
 }
 
 /// The parts of an encoded block.
-struct Parts<'a> {
-    header: &'a [u8],
+pub struct Parts<'a> {
+    pub header: &'a [u8],
     /// Each as the trie of transactions has it.
-    transactions: Vec<&'a [u8]>,
+    pub transactions: Vec<&'a [u8]>,
     /// The whole list, encoded.
     ommers: &'a [u8],
     withdrawals: Option<Vec<&'a [u8]>>,
 }
 
-fn split(block: &[u8]) -> Result<Parts<'_>, Error> {
+pub fn split(block: &[u8]) -> Result<Parts<'_>, Error> {
     let mut reader = Reader::of_list(block)?;
     let header = reader.raw()?;
     let mut items = reader.list()?;
@@ -467,7 +467,8 @@ impl Head {
         if transaction.max_fee.is_zero() {
             block.base_fee = u256::ZERO;
         }
-        if transaction.max_blob_fee.is_zero() {
+        // Without blobs, the call can ask what they would cost.
+        if transaction.max_blob_fee.is_zero() && !transaction.blob_hashes.is_empty() {
             block.blob_base_fee = u256::ZERO;
         }
         let state = &mut self.state;
@@ -607,7 +608,7 @@ pub(crate) struct Results {
 }
 
 /// A block that is being run.
-pub(crate) struct Run {
+pub struct Run {
     pub block: Block,
     pub rules: Rules,
     pub used: Usage,
@@ -654,8 +655,13 @@ impl Run {
         }
     }
 
+    /// How many logs the transactions have made so far.
+    pub fn log_count(&self) -> usize {
+        self.logs.len()
+    }
+
     /// Runs the next transaction. If it isn't valid, nothing changes.
-    fn add(
+    pub fn add(
         &mut self,
         state: &mut State,
         transaction: &Transaction,

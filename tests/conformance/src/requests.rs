@@ -121,7 +121,9 @@ fn run_one(node: &mut Node, path: &Path) -> Result<(), String> {
             only_form = true;
         } else if let Some(request) = line.strip_prefix(">> ") {
             let request = parse(request.as_bytes()).map_err(|_| "a bad request")?;
-            answer = respond(node, &request, false, &mut Vec::new());
+            let own = respond(node, &request, false, &mut Vec::new());
+            // This is what users get.
+            answer = parse(write(&own).as_bytes()).map_err(|_| "the answer isn't JSON")?;
         } else if let Some(wanted) = line.strip_prefix("<< ") {
             let wanted = parse(wanted.as_bytes()).map_err(|_| "a bad answer")?;
             match (wanted.get("error"), answer.get("error")) {

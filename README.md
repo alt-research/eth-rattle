@@ -144,7 +144,7 @@ consensus client and from other execution clients, and keeps the state on disk.
 | 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory. It hasn't been tried with one as large as mainnet's. |
 | 🟡 | Making blocks | Up to 60 million gas |
-| 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions. |
+| 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced. |
 | 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4), connects to them, gets all blocks from them and runs each one. It has no discovery v5 and no snap sync. |
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 

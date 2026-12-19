@@ -39,6 +39,8 @@ const MOST_CONNECTIONS: usize = 128;
 const PATIENCE: u64 = 120;
 /// The longest body of a request: of the consensus layer, and of users.
 const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
+/// How long the answers to a list of requests can get before there are no more.
+const MOST_ANSWERED: usize = 256_000_000;
 
 struct Options {
     genesis: String,
@@ -136,7 +138,7 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let mut news = Vec::new();
         let answer = match json::parse(&body) {
             Ok(request) => respond(shared, &request, is_engine, None, &mut news),
-            Err(_) => not_json(),
+            Err(_) => problem("-32700", "not valid JSON"),
         };
         tell(&news);
         let text = json::write(&answer);
@@ -162,7 +164,7 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
                         let mut news = Vec::new();
                         respond(shared, &request, false, Some(&mut subscriptions), &mut news)
                     }
-                    Err(_) => not_json(),
+                    Err(_) => problem("-32700", "not valid JSON"),
                 };
                 socket.send(&json::write(&answer))?;
             }
@@ -206,8 +208,15 @@ fn respond(
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
             let mut out = Vec::with_capacity(requests.len());
+            let mut size = 0;
             for request in requests {
-                out.push(one(request));
+                if size > MOST_ANSWERED {
+                    return problem("-32003", "the answers are too long together");
+                }
+                // As text they take less memory.
+                let text = json::write(&one(request));
+                size += text.len();
+                out.push(Json::Written(text));
             }
             Json::List(out)
         }
@@ -215,13 +224,10 @@ fn respond(
     }
 }
 
-fn not_json() -> Json {
+fn problem(code: &str, message: &str) -> Json {
     let error = vec![
-        (String::from("code"), Json::Number(String::from("-32700"))),
-        (
-            String::from("message"),
-            Json::Text(String::from("not valid JSON")),
-        ),
+        (String::from("code"), Json::Number(String::from(code))),
+        (String::from("message"), Json::Text(String::from(message))),
     ];
     Json::Object(vec![
         (String::from("jsonrpc"), Json::Text(String::from("2.0"))),

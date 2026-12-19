@@ -13,6 +13,7 @@ mod pool;
 mod show;
 mod simulate;
 mod store;
+mod trace;
 mod users;
 
 pub use answer::{MOST_IN_BATCH, client_name, respond, respond_to};

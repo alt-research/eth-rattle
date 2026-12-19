@@ -7,7 +7,7 @@ use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, Traces, decode_block, has_enough_headers, transaction_hash};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
-use evm::{Address, Fork, Hash, State, Uses, Witness};
+use evm::{Address, Fork, Hash, State, Trace, TraceOptions, Uses, Witness};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use u256::U256;
@@ -561,6 +561,39 @@ impl Node {
         }
         witness.headers.reverse();
         Ok(Some(witness))
+    }
+
+    /// The same as `attempt`, with a trace of what it does.
+    pub fn trace_attempt(
+        &mut self,
+        block: &Hash,
+        changes: &Changes,
+        transaction: &Transaction,
+        options: &TraceOptions,
+    ) -> Option<Result<Trace, Error>> {
+        if self.go_to(block) {
+            let runner = &mut self.runner;
+            Some(runner.trace_attempt(&self.config, changes, transaction, options))
+        } else {
+            None
+        }
+    }
+
+    /// Runs an encoded block again after its parent, and returns the traces of its
+    /// transactions, or only of the one at some place. Returns nothing if the state
+    /// there isn't known.
+    pub fn trace_block(
+        &mut self,
+        parent: &Hash,
+        block: &[u8],
+        only: Option<usize>,
+        options: &TraceOptions,
+    ) -> Option<Result<Vec<Trace>, Error>> {
+        if self.go_to(parent) {
+            Some(self.runner.trace_block(&self.config, block, only, options))
+        } else {
+            None
+        }
     }
 
     /// The state after a block, if it is still there.

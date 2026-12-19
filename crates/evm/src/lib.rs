@@ -10,6 +10,7 @@ mod interpreter;
 mod modexp;
 mod precompiles;
 mod state;
+mod trace;
 
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use env::{Block, Fork, Transaction};
@@ -23,6 +24,10 @@ pub use gas::{
 };
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses, Witness};
+pub use trace::{
+    REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts, TracedCall,
+    TracedGas, TracedLog, instruction_name, is_known, unknown_name,
+};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];

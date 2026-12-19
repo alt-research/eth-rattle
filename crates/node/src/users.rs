@@ -19,6 +19,7 @@ use crate::node::{Known, Node};
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text, wide};
 use crate::simulate::simulate;
+use crate::trace::{trace_call, trace_transaction, trace_whole_block};
 
 /// How many logs one answer can have, and how many blocks can be read for it.
 const MOST_LOGS: usize = 10_000;
@@ -93,7 +94,7 @@ pub fn no_receipts() -> Failure {
 }
 
 /// What is in a block, and its encoding.
-fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
+pub fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
     let stored = node.body(hash).map_err(broken)?;
     let known = match node.block(hash) {
         Some(known) => known,
@@ -1243,6 +1244,11 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 Some(raw) => data(&raw),
                 None => Json::Null,
             })
+        }
+        "debug_traceCall" => trace_call(node, parameters),
+        "debug_traceTransaction" => trace_transaction(node, parameters),
+        "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
+            trace_whole_block(node, method, parameters)
         }
         "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
             let hash = need_block(node, parameters.first())?;

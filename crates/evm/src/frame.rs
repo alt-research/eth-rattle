@@ -6,7 +6,7 @@ use crate::gas::Meter;
 use crate::state::Snapshot;
 use crate::{Address, Halt, gas};
 
-const STACK_LIMIT: usize = 1024;
+pub const STACK_LIMIT: usize = 1024;
 
 /// Memory past this size would cost more gas than any block has, and any
 /// smaller size leaves room in 64 bits for its cost.

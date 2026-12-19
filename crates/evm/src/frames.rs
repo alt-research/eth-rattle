@@ -11,6 +11,7 @@ use crate::gas::Meter;
 use crate::interpreter::Action;
 use crate::precompiles::is_precompile;
 use crate::state::{EMPTY_CODE, Log, Snapshot, State};
+use crate::trace::TracedCall;
 use crate::{Address, Halt, Hash, gas, warm_precompiles};
 
 // What a frame is for.
@@ -455,6 +456,13 @@ impl<'a> Runner<'a> {
             origin: caller,
             ..self.common.clone()
         };
+        let is_static = frame.mode == VERIFY || frame.mode == PROOF;
+        if let Some(trace) = &mut self.state.trace {
+            let op = if is_static { 0xfa } else { 0xf1 };
+            trace.touch(&to);
+            let call = TracedCall::new(op, caller, Some(to), frame.value, gas.left);
+            trace.enter(call, &input);
+        }
         let outcome = Evm {
             state: &mut *self.state,
             block: self.block,
@@ -468,14 +476,14 @@ impl<'a> Runner<'a> {
                 max_cost: self.max_cost,
             }),
         }
-        .call(
-            caller,
-            to,
-            frame.value,
-            input,
-            gas,
-            frame.mode == VERIFY || frame.mode == PROOF,
-        )?;
+        .call(caller, to, frame.value, input, gas, is_static);
+        if let Some(trace) = &mut self.state.trace {
+            match &outcome {
+                Ok(outcome) => trace.leave(outcome.success, outcome.gas.left, &outcome.output),
+                Err(Halt) => trace.leave(false, 0, &[]),
+            }
+        }
+        let outcome = outcome?;
         Ok(Ended {
             success: outcome.success,
             gas_left: outcome.gas.left,

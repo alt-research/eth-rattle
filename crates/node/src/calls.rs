@@ -233,7 +233,7 @@ pub fn read_with(
 
 // Running calls.
 
-/// The text of a failure that a contract has written with `require`.
+/// Why a contract has failed, as far as Solidity says it.
 fn reason(output: &[u8]) -> Option<String> {
     if output.len() == 36 && output[..4] == [0x4e, 0x48, 0x7b, 0x71] {
         // What Solidity's own checks give.
@@ -242,6 +242,11 @@ fn reason(output: &[u8]) -> Option<String> {
             U256::from_be_slice(&output[4..]).to_u64()?
         ));
     }
+    required(output)
+}
+
+/// The text of a failure that a contract has written with `require`.
+pub fn required(output: &[u8]) -> Option<String> {
     if output.len() < 68 || output[..4] != [0x08, 0xc3, 0x79, 0xa0] {
         return None;
     }
@@ -282,15 +287,18 @@ pub fn attempt(
 ) -> Result<Trial, Failure> {
     match node.attempt(at, changes, call, limits) {
         Some(Ok(trial)) => Ok(trial),
-        Some(Err(Error::Unknown(problem))) => {
-            Err(broken(format!("the state is damaged: {problem:?}")))
-        }
-        Some(Err(Error::Transaction(_, error))) => {
-            Err(fail(-32000, &format!("the call can't run: {error:?}")))
-        }
-        Some(Err(Error::Change(error))) => Err(change_failure(error)),
-        Some(Err(error)) => Err(fail(-32000, &format!("{error:?}"))),
+        Some(Err(error)) => Err(refusal(error)),
         None => Err(no_state()),
+    }
+}
+
+/// What to say of a call that hasn't run.
+pub fn refusal(error: Error) -> Failure {
+    match error {
+        Error::Unknown(problem) => broken(format!("the state is damaged: {problem:?}")),
+        Error::Transaction(_, error) => fail(-32000, &format!("the call can't run: {error:?}")),
+        Error::Change(error) => change_failure(error),
+        error => fail(-32000, &format!("{error:?}")),
     }
 }
 

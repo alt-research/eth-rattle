@@ -13,6 +13,7 @@ mod ommers;
 mod receipt;
 mod requests;
 mod simulate;
+mod trace;
 mod transaction;
 
 pub use block::{Attributes, Body, Built, Choosing, Head, Traces};
