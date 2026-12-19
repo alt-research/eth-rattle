@@ -19,22 +19,34 @@ pub fn bit_len(a: &[u64]) -> usize {
     }
 }
 
-/// `a << shift` in `length` limbs, for a `shift` below 64.
-fn shifted_left(a: &[u64], shift: u32, length: usize) -> Vec<u64> {
-    let mut out = Vec::with_capacity(length);
+/// `a << shift` in as many limbs as `out` has, for a `shift` below 64.
+fn shift_left(a: &[u64], shift: u32, out: &mut [u64]) {
     let mut below = 0u64;
     let mut i = 0;
-    while i < length {
+    while i < out.len() {
         let limb = if i < a.len() { a[i] } else { 0 };
-        out.push(if shift == 0 {
+        out[i] = if shift == 0 {
             limb
         } else {
             limb << shift | below >> (64 - shift)
-        });
+        };
         below = limb;
         i += 1;
     }
-    out
+}
+
+/// `a >> shift` in as many limbs as `out` has, for a `shift` below 64.
+fn shift_right(a: &[u64], shift: u32, out: &mut [u64]) {
+    let mut i = 0;
+    while i < out.len() {
+        let above = if i + 1 < a.len() { a[i + 1] } else { 0 };
+        out[i] = if shift == 0 {
+            a[i]
+        } else {
+            a[i] >> shift | above << (64 - shift)
+        };
+        i += 1;
+    }
 }
 
 pub fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
@@ -55,71 +67,136 @@ pub fn mul_limbs(a: &[u64], b: &[u64]) -> Vec<u64> {
     out
 }
 
-/// The quotient and the remainder, by Knuth's algorithm D.
-///
-/// The divisor can't be zero. The results may have zero limbs at the top.
+/// The quotient and the remainder. The divisor can't be zero. The results may have zero
+/// limbs at the top.
 pub fn div_rem(a: &[u64], b: &[u64]) -> (Vec<u64>, Vec<u64>) {
     let m = significant(a);
     let n = significant(b);
-    assert!(n > 0);
     if m < n {
         return (Vec::new(), a[..m].to_vec());
     }
-    if n == 1 {
-        return div_rem_limb(&a[..m], b[0]);
-    }
-    // Scale both so that the divisor's top bit is set. Then an estimate from
-    // the top limbs is at most two too large.
-    let shift = b[n - 1].leading_zeros();
-    let divisor = shifted_left(&b[..n], shift, n);
-    let mut rest = shifted_left(&a[..m], shift, m + 1);
-    let top = divisor[n - 1] as u128;
-    let next = divisor[n - 2] as u128;
     let mut quotient = vec![0u64; m - n + 1];
-    let mut j = m - n + 1;
-    while j > 0 {
-        j -= 1;
-        let high = (rest[j + n] as u128) << 64 | rest[j + n - 1] as u128;
-        let mut digit = high / top;
-        let mut left = high % top;
-        while digit >> 64 != 0 || digit * next > (left << 64 | rest[j + n - 2] as u128) {
-            digit -= 1;
-            left += top;
-            if left >> 64 != 0 {
-                break;
-            }
-        }
-        if sub_scaled(&mut rest, j, &divisor, digit as u64) {
-            digit -= 1;
-            add_back(&mut rest, j, &divisor);
-        }
-        quotient[j] = digit as u64;
-    }
-    // Undo the scaling of the remainder.
-    let mut remainder = Vec::with_capacity(n);
-    let mut i = 0;
-    while i < n {
-        remainder.push(if shift == 0 {
-            rest[i]
-        } else {
-            rest[i] >> shift | rest[i + 1] << (64 - shift)
-        });
-        i += 1;
-    }
+    let mut remainder = vec![0u64; n];
+    let mut divisor = vec![0u64; n];
+    let mut rest = vec![0u64; m + 1];
+    divide(
+        &a[..m],
+        &b[..n],
+        &mut quotient,
+        &mut remainder,
+        &mut divisor,
+        &mut rest,
+    );
     (quotient, remainder)
 }
 
-fn div_rem_limb(a: &[u64], b: u64) -> (Vec<u64>, Vec<u64>) {
-    let mut quotient = vec![0u64; a.len()];
-    let mut rest = 0u128;
-    let mut i = a.len();
-    while i > 0 {
-        i -= 1;
-        let current = rest << 64 | a[i] as u128;
-        quotient[i] = (current / b as u128) as u64;
-        rest = current % b as u128;
+/// The same for up to eight limbs and four, without any memory from the heap.
+pub fn div_rem_short(a: &[u64], b: &[u64; 4]) -> ([u64; 8], [u64; 4]) {
+    let m = significant(a);
+    let n = significant(b);
+    let mut quotient = [0u64; 8];
+    let mut remainder = [0u64; 4];
+    if m < n {
+        remainder[..m].copy_from_slice(&a[..m]);
+        return (quotient, remainder);
     }
-    (quotient, vec![rest as u64])
+    divide(
+        &a[..m],
+        &b[..n],
+        &mut quotient[..m - n + 1],
+        &mut remainder[..n],
+        &mut [0u64; 4][..n],
+        &mut [0u64; 9][..m + 1],
+    );
+    (quotient, remainder)
+}
+
+/// Knuth's algorithm D. `b` has no zero limb at its top, and no more limbs than `a`. The
+/// last two are room for it to work in, with the lengths of `b`, and of `a` and one more.
+fn divide(
+    a: &[u64],
+    b: &[u64],
+    quotient: &mut [u64],
+    remainder: &mut [u64],
+    divisor: &mut [u64],
+    rest: &mut [u64],
+) {
+    let n = b.len();
+    assert!(n > 0 && b[n - 1] != 0);
+    // Scale both so that the divisor's top bit is set. Then an estimate from
+    // the top limbs is at most two too large.
+    let shift = b[n - 1].leading_zeros();
+    shift_left(b, shift, divisor);
+    shift_left(a, shift, rest);
+    let top = divisor[n - 1];
+    let inverse = reciprocal(top);
+    let mut j = quotient.len();
+    if n == 1 {
+        // All estimates are right.
+        let mut left = rest[j];
+        while j > 0 {
+            j -= 1;
+            (quotient[j], left) = divide_two(left, rest[j], top, inverse);
+        }
+        remainder[0] = left >> shift;
+        return;
+    }
+    let next = divisor[n - 2] as u128;
+    while j > 0 {
+        j -= 1;
+        let (mut digit, mut left, mut is_right) = if rest[j + n] < top {
+            let (digit, left) = divide_two(rest[j + n], rest[j + n - 1], top, inverse);
+            (digit, left, false)
+        } else {
+            let (left, is_right) = rest[j + n - 1].overflowing_add(top);
+            (u64::MAX, left, is_right)
+        };
+        while !is_right && digit as u128 * next > (left as u128) << 64 | rest[j + n - 2] as u128 {
+            digit -= 1;
+            (left, is_right) = left.overflowing_add(top);
+        }
+        if sub_scaled(rest, j, divisor, digit) {
+            digit -= 1;
+            add_back(rest, j, divisor);
+        }
+        quotient[j] = digit;
+    }
+    // Undo the scaling of the remainder.
+    shift_right(&rest[..n + 1], shift, remainder);
+}
+
+/// What `divide_two` has to know of a divisor whose top bit is set: `(2^128 - 1) / divisor`
+/// without its top bit. This and that are from Moller and Granlund, "Improved division by
+/// invariant integers". A short division gives a few bits, and each step more of them.
+fn reciprocal(divisor: u64) -> u64 {
+    let nine = (divisor >> 55) as u32;
+    let forty = (divisor >> 24) + 1;
+    let half = divisor.div_ceil(2);
+    let a = (0x7fd00 / nine) as u64;
+    let b = (a << 11) - ((a * a * forty) >> 40) - 1;
+    let c = (b << 13) + ((b * ((1 << 60) - b * forty)) >> 47);
+    let odd = if divisor % 2 == 1 { c / 2 } else { 0 };
+    let error = odd.wrapping_sub(c.wrapping_mul(half));
+    let d = (c << 31).wrapping_add(((c as u128 * error as u128) >> 65) as u64);
+    let last = ((d as u128 + 1) * divisor as u128) >> 64;
+    d.wrapping_sub(divisor).wrapping_sub(last as u64)
+}
+
+/// Divides two limbs, of which the high one is below the divisor, with just two products.
+fn divide_two(high: u64, low: u64, divisor: u64, inverse: u64) -> (u64, u64) {
+    let both = (high as u128) << 64 | low as u128;
+    let estimate = (inverse as u128 * high as u128).wrapping_add(both);
+    let mut digit = ((estimate >> 64) as u64).wrapping_add(1);
+    let mut left = low.wrapping_sub(digit.wrapping_mul(divisor));
+    if left > estimate as u64 {
+        digit = digit.wrapping_sub(1);
+        left = left.wrapping_add(divisor);
+    }
+    if left >= divisor {
+        digit = digit.wrapping_add(1);
+        left -= divisor;
+    }
+    (digit, left)
 }
 
 /// Subtracts `b * digit` from the limbs of `rest` from `at` on, and returns
@@ -154,4 +231,83 @@ fn add_back(rest: &mut [u64], at: usize, b: &[u64]) {
         i += 1;
     }
     rest[at + i] = rest[at + i].wrapping_add(carry);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Checks that `a = quotient * b + remainder`, with a remainder that is below `b`.
+    fn check(a: &[u64], b: &[u64]) {
+        let (quotient, remainder) = div_rem(a, b);
+        let mut sum = mul_limbs(&quotient, b);
+        sum.resize(std::cmp::max(sum.len(), a.len()) + 1, 0);
+        let mut carry = false;
+        for (i, limb) in sum.iter_mut().enumerate() {
+            let add = remainder.get(i).copied().unwrap_or(0);
+            (*limb, carry) = limb.carrying_add(add, carry);
+        }
+        let size = significant(a);
+        assert_eq!(sum[..significant(&sum)], a[..size], "{a:x?} / {b:x?}");
+        let wrapped = {
+            let mut rest = remainder.clone();
+            rest.resize(b.len() + 1, 0);
+            sub_scaled(&mut rest, 0, b, 1)
+        };
+        assert!(wrapped, "{a:x?} / {b:x?} leaves {remainder:x?}");
+        if a.len() <= 8 && b.len() <= 4 {
+            let mut divisor = [0; 4];
+            divisor[..b.len()].copy_from_slice(b);
+            let short = div_rem_short(a, &divisor);
+            assert_eq!(
+                short.0[..significant(&short.0)],
+                quotient[..significant(&quotient)]
+            );
+            assert_eq!(
+                short.1[..significant(&short.1)],
+                remainder[..significant(&remainder)]
+            );
+        }
+    }
+
+    #[test]
+    fn reciprocals_are_right() {
+        let check = |divisor: u64| {
+            let exact = (u128::MAX / divisor as u128) as u64;
+            assert_eq!(reciprocal(divisor), exact, "{divisor:x}");
+        };
+        let mut seed = 3u64;
+        for i in 0..1_000_000 {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            check(seed | 1 << 63);
+            check(1 << 63 | i);
+            check(u64::MAX - i);
+            // Where the first estimate changes.
+            check(1 << 63 | (i % 256) << 55 | i >> 8);
+            check((1 << 63 | (i % 256) << 55).wrapping_sub(1 + (i >> 8)) | 1 << 63);
+        }
+    }
+
+    #[test]
+    fn divisions_are_right() {
+        // Limbs where estimates are most likely to be wrong, and any others.
+        let edges = [0, 1, 2, u64::MAX, u64::MAX - 1, 1 << 63, (1 << 63) - 1];
+        let mut seed = 7u64;
+        let mut limb = || {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            let place = (seed >> 60) as usize;
+            edges.get(place).copied().unwrap_or(seed ^ seed >> 31)
+        };
+        for m in 0..10 {
+            for n in 1..6 {
+                for _ in 0..4000 {
+                    let a: Vec<u64> = (0..m).map(|_| limb()).collect();
+                    let b: Vec<u64> = (0..n).map(|_| limb()).collect();
+                    if significant(&b) > 0 {
+                        check(&a, &b);
+                    }
+                }
+            }
+        }
+    }
 }

@@ -9,6 +9,7 @@ mod frame;
 mod frames;
 mod gas;
 mod interpreter;
+mod jumps;
 mod modexp;
 mod precompiles;
 mod state;

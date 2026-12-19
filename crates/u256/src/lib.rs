@@ -12,6 +12,8 @@ pub use powers::pow_mod;
 
 use std::cmp::Ordering;
 
+use limbs::div_rem_short;
+
 /// Four 64-bit limbs, least significant first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct U256 {
@@ -68,6 +70,13 @@ fn sub_borrow(a: u64, b: u64, borrow: u64) -> (u64, u64) {
     (second, (under || under_again) as u64)
 }
 
+/// The eight bytes from `at` on as a big-endian number.
+fn limb_at(bytes: &[u8; 32], at: usize) -> u64 {
+    let mut limb = [0u8; 8];
+    limb.copy_from_slice(&bytes[at..at + 8]);
+    u64::from_be_bytes(limb)
+}
+
 impl U256 {
     pub fn from_u64(value: u64) -> U256 {
         U256 {
@@ -105,39 +114,36 @@ impl U256 {
 
     /// Reads a big-endian number of at most 32 bytes. Any more are ignored.
     pub fn from_be_slice(bytes: &[u8]) -> U256 {
-        let mut limbs = [0u64; 4];
-        let mut count = bytes.len();
-        if count > 32 {
-            count = 32;
+        let mut all = [0u8; 32];
+        let count = std::cmp::min(bytes.len(), 32);
+        all[32 - count..].copy_from_slice(&bytes[..count]);
+        U256::from_be_bytes(&all)
+    }
+
+    pub fn from_be_bytes(bytes: &[u8; 32]) -> U256 {
+        U256 {
+            limbs: [
+                limb_at(bytes, 24),
+                limb_at(bytes, 16),
+                limb_at(bytes, 8),
+                limb_at(bytes, 0),
+            ],
         }
-        let mut i = 0;
-        while i < count {
-            // Byte `i` from the end.
-            limbs[i / 8] |= (bytes[count - 1 - i] as u64) << (8 * (i % 8));
-            i += 1;
-        }
-        U256 { limbs }
     }
 
     pub fn to_be_bytes(&self) -> [u8; 32] {
         let mut out = [0u8; 32];
-        let mut i = 0;
-        while i < 32 {
-            out[31 - i] = (self.limbs[i / 8] >> (8 * (i % 8))) as u8;
-            i += 1;
-        }
+        out[..8].copy_from_slice(&self.limbs[3].to_be_bytes());
+        out[8..16].copy_from_slice(&self.limbs[2].to_be_bytes());
+        out[16..24].copy_from_slice(&self.limbs[1].to_be_bytes());
+        out[24..].copy_from_slice(&self.limbs[0].to_be_bytes());
         out
     }
 
     /// The low 20 bytes, which is how the EVM reads an address.
     pub fn to_address(&self) -> [u8; 20] {
-        let bytes = self.to_be_bytes();
         let mut out = [0u8; 20];
-        let mut i = 0;
-        while i < 20 {
-            out[i] = bytes[12 + i];
-            i += 1;
-        }
+        out.copy_from_slice(&self.to_be_bytes()[12..]);
         out
     }
 
@@ -267,14 +273,13 @@ impl U256 {
         if *self < *divisor {
             return (ZERO, *self);
         }
-        if self.limbs[2] | self.limbs[3] == 0 {
-            // The divisor is no larger, so it has two limbs too.
-            let a = (self.limbs[1] as u128) << 64 | self.limbs[0] as u128;
-            let b = (divisor.limbs[1] as u128) << 64 | divisor.limbs[0] as u128;
-            return (U256::from_u128(a / b), U256::from_u128(a % b));
+        if self.limbs[1] | self.limbs[2] | self.limbs[3] == 0 {
+            // The divisor is no larger, so it has one limb too.
+            let (a, b) = (self.limbs[0], divisor.limbs[0]);
+            return (U256::from_u64(a / b), U256::from_u64(a % b));
         }
-        let (quotient, remainder) = div_rem(&self.limbs, &divisor.limbs);
-        (from_limbs(&quotient), from_limbs(&remainder))
+        let (quotient, limbs) = div_rem_short(&self.limbs, &divisor.limbs);
+        (low_half(&quotient), U256 { limbs })
     }
 
     pub fn div(&self, divisor: &U256) -> U256 {
@@ -338,7 +343,8 @@ impl U256 {
             return sum.rem(modulus);
         }
         let wide = [sum.limbs[0], sum.limbs[1], sum.limbs[2], sum.limbs[3], 1];
-        from_limbs(&div_rem(&wide, &modulus.limbs).1)
+        let (_, limbs) = div_rem_short(&wide, &modulus.limbs);
+        U256 { limbs }
     }
 
     /// `(self * other) % modulus` without wrapping, or zero if `modulus` is.
@@ -346,7 +352,8 @@ impl U256 {
         if modulus.is_zero() {
             return ZERO;
         }
-        from_limbs(&div_rem(&self.full_mul(other), &modulus.limbs).1)
+        let (_, limbs) = div_rem_short(&self.full_mul(other), &modulus.limbs);
+        U256 { limbs }
     }
 
     pub fn wrapping_pow(&self, exponent: &U256) -> U256 {

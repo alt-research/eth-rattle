@@ -200,7 +200,7 @@ impl<'a> Evm<'a> {
                     let code = self.state.code_of(&address);
                     U256::from_u64(self.state.code(code).bytes.len() as u64)
                 } else if self.state.is_alive(&address) {
-                    U256::from_be_slice(&self.state.code_hash(&address))
+                    U256::from_be_bytes(&self.state.code_hash(&address))
                 } else {
                     u256::ZERO
                 };
@@ -212,7 +212,7 @@ impl<'a> Evm<'a> {
                 let mut word = [0u8; 32];
                 let whole = Region { start: 0, size: 32 };
                 copy_padded(&mut word, whole, frame.input.bytes(), &offset);
-                frame.push(U256::from_be_slice(&word))
+                frame.push(U256::from_be_bytes(&word))
             }
             0x37 | 0x39 | 0x3c | 0x3e => self.copy(frame, op),
             _ => {
@@ -296,7 +296,7 @@ impl<'a> Evm<'a> {
             let index = frame.pop()?.saturating_u64();
             let hashes = &self.transaction.blob_hashes;
             return frame.push(if index < hashes.len() as u64 {
-                U256::from_be_slice(&hashes[index as usize])
+                U256::from_be_bytes(&hashes[index as usize])
             } else {
                 u256::ZERO
             });
@@ -305,7 +305,7 @@ impl<'a> Evm<'a> {
             0x41 => U256::from_be_slice(&self.block.coinbase),
             0x42 => U256::from_u64(self.block.timestamp),
             0x43 => U256::from_u64(self.block.number),
-            0x44 => U256::from_be_slice(&self.block.prev_randao),
+            0x44 => U256::from_be_bytes(&self.block.prev_randao),
             0x45 => U256::from_u64(self.block.gas_limit),
             0x46 => U256::from_u64(self.block.chain_id),
             0x47 => {
@@ -768,7 +768,7 @@ fn hash(frame: &mut Frame, op: u8) -> Result<(), Halt> {
     let cost = gas::KECCAK + cost_of_words(&size, gas::KECCAK_WORD)?;
     let region = frame.region(&offset, &size, cost)?;
     let digest = keccak256(frame.read(region));
-    frame.push(U256::from_be_slice(&digest))
+    frame.push(U256::from_be_bytes(&digest))
 }
 
 fn duplicate(frame: &mut Frame, from_top: usize) -> Result<(), Halt> {

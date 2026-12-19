@@ -17,6 +17,7 @@ use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
+use crate::jumps::destinations;
 use crate::precompiles::is_precompile;
 use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
@@ -63,22 +64,10 @@ pub struct Code {
 
 impl Code {
     fn new(bytes: Vec<u8>, hash: Hash) -> Code {
-        let mut destinations = vec![0u64; bytes.len() / 64 + 1];
-        let mut at = 0;
-        while at < bytes.len() {
-            let op = bytes[at];
-            if op == 0x5b {
-                destinations[at / 64] |= 1 << (at % 64);
-            } else if op >= 0x60 && op <= 0x7f {
-                // Skip what a PUSH pushes.
-                at += op as usize - 0x5f;
-            }
-            at += 1;
-        }
         Code {
+            destinations: destinations(&bytes),
             bytes,
             hash,
-            destinations,
             is_missing: false,
             is_saved: false,
         }
@@ -764,6 +753,22 @@ impl State {
             self.codes[place] = Code::new(bytes, hash);
         }
         place
+    }
+
+    /// Stores what creates a contract, until `drop_code`. Nobody can look it up, so it
+    /// needs no hash.
+    pub fn hold_code(&mut self, bytes: Vec<u8>) -> usize {
+        self.codes.push(Code::new(bytes, [0; 32]));
+        self.codes.len() - 1
+    }
+
+    /// Forgets what `hold_code` has stored. All others keep their places.
+    pub fn drop_code(&mut self, place: usize) {
+        if place + 1 == self.codes.len() {
+            self.codes.pop();
+        } else {
+            self.codes[place] = Code::missing([0; 32]);
+        }
     }
 
     /// The place of the code with this hash, which may not be known yet.

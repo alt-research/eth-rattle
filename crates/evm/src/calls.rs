@@ -359,7 +359,7 @@ impl<'a> Evm<'a> {
                 halted: true,
             });
         }
-        let code = self.state.add_code(create.code);
+        let code = self.state.hold_code(create.code);
         Started::Running(Frame {
             code,
             pc: 0,
@@ -380,6 +380,9 @@ impl<'a> Evm<'a> {
 
     /// Ends a frame, and undoes what it did if it failed.
     fn finish(&mut self, mut frame: Frame, how: Action) -> Outcome {
+        if let Purpose::Create { .. } = frame.purpose {
+            self.state.drop_code(frame.code);
+        }
         let mut is_revert = false;
         let mut output = Vec::new();
         match how {
