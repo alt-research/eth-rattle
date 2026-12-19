@@ -484,7 +484,7 @@ fn switches_between_forks() {
 /// The consensus layer lists transactions that a block has to have if it can (EIP-7805).
 #[test]
 fn takes_lists_of_transactions() {
-    let client = Client::start("lists");
+    let client = Client::start("wanted");
     let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let insert = |made: &Json, listed: &[&str]| {
@@ -967,6 +967,38 @@ fn shows_lists_and_bad_blocks() {
     let is_root = |node: &Json| to_hex(&keccak256(&hex(node.text().unwrap()).unwrap())) == root;
     assert!(at(witness, &["state"]).items().iter().any(is_root));
     assert!(!at(witness, &["codes"]).items().is_empty());
+
+    // The consensus layer can get the same with the status, encoded and in order.
+    let sorted = |name: &str| {
+        let mut all = Vec::new();
+        for item in at(witness, &[name]).items() {
+            all.push(hex(item.text().unwrap()).unwrap());
+        }
+        all.sort();
+        let mut items = Vec::new();
+        for item in &all {
+            put_bytes(&mut items, item);
+        }
+        items
+    };
+    let mut fields = Vec::new();
+    for items in [parent, sorted("codes"), sorted("state"), Vec::new()] {
+        put_list(&mut fields, &items);
+    }
+    let mut encoded = Vec::new();
+    put_list(&mut encoded, &fields);
+    let requests = write(at(&made, &["executionRequests"]));
+    let (payload_text, root_text) = (write(payload), beacon_root());
+    let answer = client.engine(
+        "engine_newPayloadWithWitnessV5",
+        &format!("[{payload_text},[],\"{root_text}\",{requests}]"),
+    );
+    let answer = at(&answer, &["result"]);
+    assert_eq!(status(answer), "VALID");
+    assert_eq!(
+        at(answer, &["witness"]).text(),
+        Some(to_hex(&encoded).as_str())
+    );
 
     // The same block with another state root, and the hash that this gives.
     let root = at(payload, &["stateRoot"]).text().unwrap();

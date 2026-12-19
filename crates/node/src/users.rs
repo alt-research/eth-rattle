@@ -2,9 +2,10 @@
 
 use chain::{Body, Built, Header, Receipt, Rules, decode_block};
 use chain::{encode_unsigned, next_base_fee, transaction_hash};
-use evm::{Address, Fork, Hash};
+use evm::{Address, Fork, Hash, Witness};
 use hashes::keccak256;
 use json::Json;
+use rlp::{put_bytes, put_list};
 use u256::U256;
 
 use crate::answer::{
@@ -319,6 +320,35 @@ fn access_list_of(node: &mut Node, hash: &Hash) -> Result<Option<Vec<u8>>, Failu
 
 /// A block's witness, in the form that geth gives it and `stateless` takes.
 fn witness(node: &mut Node, hash: &Hash) -> Answer {
+    let witness = find_witness(node, hash)?;
+    Ok(object(vec![
+        ("headers", show::list_of_data(&witness.headers)),
+        ("codes", show::list_of_data(&witness.codes)),
+        ("state", show::list_of_data(&witness.nodes)),
+        ("keys", Json::List(Vec::new())),
+    ]))
+}
+
+/// The same encoded, as geth gives it to the consensus layer.
+pub fn encoded_witness(node: &mut Node, hash: &Hash) -> Result<Vec<u8>, Failure> {
+    let mut witness = find_witness(node, hash)?;
+    witness.codes.sort();
+    witness.nodes.sort();
+    let mut fields = Vec::new();
+    put_list(&mut fields, &witness.headers.concat());
+    for part in [witness.codes, witness.nodes, Vec::new()] {
+        let mut items = Vec::new();
+        for bytes in &part {
+            put_bytes(&mut items, bytes);
+        }
+        put_list(&mut fields, &items);
+    }
+    let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    Ok(out)
+}
+
+fn find_witness(node: &mut Node, hash: &Hash) -> Result<Witness, Failure> {
     let parent = match node.block(hash) {
         Some(known) => known.header.parent_hash,
         None => return Err(no_state()),
@@ -328,12 +358,7 @@ fn witness(node: &mut Node, hash: &Hash) -> Answer {
         return Err(fail(-32000, "the first block has no witness"));
     }
     match node.witness(&parent, &bytes) {
-        Ok(Some(witness)) => Ok(object(vec![
-            ("headers", show::list_of_data(&witness.headers)),
-            ("codes", show::list_of_data(&witness.codes)),
-            ("state", show::list_of_data(&witness.nodes)),
-            ("keys", Json::List(Vec::new())),
-        ])),
+        Ok(Some(witness)) => Ok(witness),
         Ok(None) => Err(no_state()),
         Err(error) => Err(broken(format!("the block can't run again: {error:?}"))),
     }

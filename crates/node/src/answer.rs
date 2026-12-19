@@ -13,11 +13,11 @@ use crate::events::Subscriptions;
 use crate::node::{Choice, Node, Status};
 use crate::show;
 use crate::show::{data, object, text};
-use crate::users::for_users;
+use crate::users::{encoded_witness, for_users};
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
-const ENGINE_METHODS: [&str; 29] = [
+const ENGINE_METHODS: [&str; 35] = [
     "engine_exchangeCapabilities",
     "engine_exchangeTransitionConfigurationV1",
     "engine_getClientVersionV1",
@@ -27,6 +27,12 @@ const ENGINE_METHODS: [&str; 29] = [
     "engine_newPayloadV4",
     "engine_newPayloadV5",
     "engine_newPayloadV6",
+    "engine_newPayloadWithWitnessV1",
+    "engine_newPayloadWithWitnessV2",
+    "engine_newPayloadWithWitnessV3",
+    "engine_newPayloadWithWitnessV4",
+    "engine_newPayloadWithWitnessV5",
+    "engine_newPayloadWithWitnessV6",
     "engine_forkchoiceUpdatedV1",
     "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
@@ -281,7 +287,8 @@ fn for_consensus(
     }
     let (name, version) = version_of(method);
     match name {
-        "engine_newPayload" => new_payload(node, version, parameters, news),
+        "engine_newPayload" => new_payload(node, version, parameters, false, news),
+        "engine_newPayloadWithWitness" => new_payload(node, version, parameters, true, news),
         "engine_forkchoiceUpdated" => forkchoice(node, version, parameters, news),
         "engine_getPayload" => get_payload(node, version, parameters, news),
         "engine_getPayloadBodiesByHash" => {
@@ -389,10 +396,16 @@ fn new_payload(
     node: &mut Node,
     version: u64,
     parameters: &[Json],
+    needs_witness: bool,
     news: &mut Vec<String>,
 ) -> Answer {
     let (status, valid) = take_payload(node, version, parameters, news)?;
-    Ok(with_lists(node, version >= 6, status, valid))
+    let mut answer = with_lists(node, version >= 6, status, valid);
+    if let (Json::Object(members), Some(hash), true) = (&mut answer, valid, needs_witness) {
+        let witness = encoded_witness(node, &hash)?;
+        members.push((String::from("witness"), data(&witness)));
+    }
+    Ok(answer)
 }
 
 /// The same without what newer versions add. Also returns the hash of a valid block.
