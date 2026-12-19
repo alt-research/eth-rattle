@@ -158,7 +158,7 @@ starts with Amsterdam and goes on to Bogota at slot 645.
 | What | Result |
 |---|---|
 | All blocks of slots 1 to 37,200, with 253.9 billion gas, with the client built with proofs | 37,047 of 37,047 valid |
-| The same blocks from 19 other nodes, of six other clients, after the client was told of block 37,046 only | 37,046 of 37,046 valid, with the same head |
+| The same blocks from 16 other nodes, of geth, Reth, Erigon, Nimbus and ethrex, after the client was told of block 37,046 only, again with the client built with proofs | 37,046 of 37,046 valid, with the same head |
 | Blocks that `Head::build` makes from the same transactions | 774 of 774 the same byte for byte, except for the extra data |
 | Answers to users about 14 blocks and 65 accounts, next to a public node's | The same in all fields that both have |
 
