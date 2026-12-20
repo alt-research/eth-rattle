@@ -636,20 +636,25 @@ fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
 
 /// The name by which other nodes can call a client.
 fn enode(client: &Client) -> String {
+    name(client, "enode")
+}
+
+/// One of its names: `enode`, or `enr` for its record.
+fn name(client: &Client, form: &str) -> String {
     let info = client.user("admin_nodeInfo", "[]");
-    String::from(at(&info, &["result", "enode"]).text().unwrap())
+    String::from(at(&info, &["result", form]).text().unwrap())
 }
 
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
     let first = Client::start_with(folder("first"), GENESIS, &["--listen", &next_address()]);
-    let start = |name: &str, peer: &Client| {
-        let options = ["--listen", &next_address(), "--peers", &enode(peer)];
-        Client::start_with(folder(name), GENESIS, &options)
+    let start = |folder_name: &str, peer: &str| {
+        let options = ["--listen", &next_address(), "--peers", peer];
+        Client::start_with(folder(folder_name), GENESIS, &options)
     };
-    let second = start("second", &first);
-    let third = start("third", &second);
+    let second = start("second", &enode(&first));
+    let third = start("third", &name(&second, "enr"));
     wait_until("not all find each other", &|| {
         [&first, &second, &third]
             .iter()
@@ -672,7 +677,9 @@ fn finds_other_nodes() {
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
     let wrong = fourth.user("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
     assert!(wrong.get("error").is_some());
-    fourth.user("admin_addPeer", &format!("[\"{}\"]", enode(&first)));
+    let wrong = fourth.user("admin_addPeer", "[\"enr:-IS4QHCYrYZbAKWCBRlAy5zz\"]");
+    assert!(wrong.get("error").is_some());
+    fourth.user("admin_addPeer", &format!("[\"{}\"]", name(&first, "enr")));
     wait_until("it doesn't call the node", &|| {
         fourth.text("net_peerCount", "[]") != "0x0"
     });

@@ -225,6 +225,13 @@ fn broken(what: &str) -> std::io::Error {
 /// The key and the address in the name of a node, and where it can be asked for others.
 /// Either port can be 0, if the node does only one of both.
 pub fn read_name(name: &str) -> Option<(PublicKey, SocketAddr, u16)> {
+    if let Some(record) = Record::read_name(name) {
+        return Some((
+            record.key,
+            SocketAddr::new(record.ip?, record.tcp),
+            record.udp,
+        ));
+    }
     let (key, address, port) = eth::read_enode(name)?;
     let address: SocketAddr = address.parse().ok()?;
     Some((key, address, port.unwrap_or(address.port())))

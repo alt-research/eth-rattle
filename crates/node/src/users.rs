@@ -1117,20 +1117,26 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         }
         "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
         "net_listening" => Ok(Json::Bool(node.enode.is_some())),
-        "admin_nodeInfo" => Ok(object(vec![
-            (
-                "enode",
-                match &node.enode {
-                    Some(name) => text(name),
-                    None => Json::Null,
-                },
-            ),
-            ("name", Json::Text(client_name())),
-        ])),
+        "admin_nodeInfo" => {
+            let name = |name: &Option<String>| match name {
+                Some(name) => text(name),
+                None => Json::Null,
+            };
+            Ok(object(vec![
+                ("enode", name(&node.enode)),
+                ("enr", name(&node.record)),
+                ("name", Json::Text(client_name())),
+            ]))
+        }
         "admin_peers" => Ok(Json::List(node.peers.iter().map(show::neighbor).collect())),
         "admin_addPeer" => {
             let name = match parameter(parameters, 0, "the name of the node")? {
-                Json::Text(name) if p2p::eth::read_enode(name).is_some() => name.clone(),
+                Json::Text(name)
+                    if p2p::eth::read_enode(name).is_some()
+                        || p2p::Record::read_name(name).is_some() =>
+                {
+                    name.clone()
+                }
                 _ => return Err(wrong("the name of the node")),
             };
             match &mut node.to_call {

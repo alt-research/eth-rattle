@@ -750,6 +750,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
             tcp: own.port(),
         };
         let discovery = Discovery::new(Arc::clone(&network), socket, place, first, seeds[2]);
+        shared.node().record = Some(discovery.record_name());
         let other = Arc::clone(shared);
         thread::spawn(move || discovery.run(other));
     }

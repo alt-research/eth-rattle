@@ -12,7 +12,7 @@ use hashes::keccak256;
 use node::Node;
 use p2p::discovery::{Found, MOST_PACKET, NODES_IN_PACKET, Packet, Place, Signed};
 use p2p::eth::ForkId;
-use p2p::{PublicKey, Random, Record, make_record};
+use p2p::{PublicKey, Random, Record, make_record, record_name};
 
 use crate::discovery5::Table;
 use crate::network::{MOST_BESIDE, Network, is_near, net_of};
@@ -222,6 +222,7 @@ impl Common {
             node.enode = Some(self.network.enode(&SocketAddr::new(ip, self.own.tcp)));
             drop(node);
             self.renew_record(head);
+            shared.node().record = Some(record_name(&self.record));
         }
     }
 
@@ -259,6 +260,11 @@ impl Discovery {
             nodes: BTreeMap::new(),
             first,
         }
+    }
+
+    /// This node's newest record as a text.
+    pub fn record_name(&self) -> String {
+        record_name(&self.common.record)
     }
 
     fn send(&mut self, packet: &Packet, to: &Place) -> Hash {
@@ -311,6 +317,7 @@ impl Discovery {
                 last_record = Instant::now();
                 let head = place_of_head(&shared.node());
                 self.common.renew_record(head);
+                shared.node().record = Some(self.record_name());
                 if count >= told + 10 {
                     told = count;
                     // Some nodes are in both tables.

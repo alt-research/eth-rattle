@@ -8,10 +8,14 @@ use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 use crate::discovery::{Place, put_ip, read_ip, read_port};
 use crate::eth::ForkId;
+use crate::lists::base64;
 use crate::random::Random;
 use crate::rlpx::{Key, PublicKey};
 
 pub const MOST_RECORD: usize = 300;
+/// How a record starts as a text.
+pub(crate) const NODE: &str = "enr:";
+const DIGITS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
 /// What a node says about itself, and has signed.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -80,6 +84,22 @@ pub fn make_record(
     out
 }
 
+/// A record as a text, such as `enr:-IS4QH...`.
+pub fn record_name(bytes: &[u8]) -> String {
+    let mut out = String::from(NODE);
+    for part in bytes.chunks(3) {
+        let mut value = 0u32;
+        for i in 0..3 {
+            value = value << 8 | part.get(i).copied().unwrap_or(0) as u32;
+        }
+        // One byte takes two digits, and two take three.
+        for i in 0..part.len() + 1 {
+            out.push(DIGITS[(value >> (18 - 6 * i)) as usize % 64] as char);
+        }
+    }
+    out
+}
+
 /// Whether the owner of `key` has signed this hash. The signature doesn't say which
 /// of the two keys that fit it is meant.
 pub(crate) fn is_signed(hash: &[u8; 32], signature: &[u8; 64], key: &PublicKey) -> bool {
@@ -101,6 +121,12 @@ fn read_fork(reader: &mut Reader) -> Result<ForkId, RlpError> {
 }
 
 impl Record {
+    /// Reads a record from its text. Some write it with `=` at the end.
+    pub fn read_name(text: &str) -> Option<Record> {
+        let text = text.trim().strip_prefix(NODE)?.trim_end_matches('=');
+        Record::read(&base64(text)?)
+    }
+
     /// Reads a record and checks that its node has signed it.
     pub fn read(bytes: &[u8]) -> Option<Record> {
         if bytes.len() > MOST_RECORD {
@@ -229,6 +255,9 @@ pub(crate) mod tests {
     /// The example of EIP-778, which has no chain.
     #[test]
     fn example_of_the_specification() {
+        let name = "enr:-IS4QHCYrYZbAKWCBRlAy5zzaDZXJBGkcnh4MHcBFZntXNFrdvJjX04jRzjzCBOonrkTfj499SZ\
+            uOh8R33Ls8RRcy5wBgmlkgnY0gmlwhH8AAAGJc2VjcDI1NmsxoQPKY0yuDUmstAHYpMa2_oxVtw0RW_QAdpzBQA8yWM0\
+            xOIN1ZHCCdl8";
         let record = Record::read(&bytes(
             "f884b8407098ad865b00a582051940cb9cf36836572411a47278783077011599ed5cd16b76f2635f4e\
              234738f30813a89eb9137e3e3df5266e3a1f11df72ecf1145ccb9c01826964827634826970847f0000\
@@ -243,6 +272,15 @@ pub(crate) mod tests {
         };
         assert_eq!(record.place(), Some(place));
         assert_eq!((record.number, record.fork), (1, None));
+        assert_eq!(record_name(&record.bytes), name);
+        assert_eq!(Record::read_name(name), Some(record.clone()));
+        assert_eq!(
+            Record::read_name(&format!(" {name}== ")),
+            Some(record.clone())
+        );
+        assert_eq!(Record::read_name(&name[4..]), None);
+        assert_eq!(Record::read_name(&name[..name.len() - 1]), None);
+        assert_eq!(Record::read_name(&name.replace("QHC", "QHD")), None);
         assert_eq!(
             keccak256(&record.key).to_vec(),
             bytes("a448f24c6d18e575453db13171562b71999873db5b286df957af199ec94617f7")

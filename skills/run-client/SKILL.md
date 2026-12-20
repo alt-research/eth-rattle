@@ -50,13 +50,13 @@ target/release/client --genesis genesis.json --data data \
 
 It then gets the blocks from them that the consensus client wants and it doesn't have, back
 to the first one, and runs all of them. Networks publish the names of their first nodes, and
-`--peers` takes any number of them, with commas between. `--listen` lets others connect to
-it, and `admin_nodeInfo` gives its own name. With both options it also asks those first
-nodes for more, over UDP on the same port (discovery v4 and v5). One name is enough, but
-among the nodes of all networks, the few of a test network take minutes to find. So give it
-all names that you have. Some networks also have a list of nodes in the domain name system
-(EIP-1459), and `--peers` takes the name of such a list too, with hundreds of nodes within
-seconds. This one is for Hoodi:
+`--peers` takes any number of them, with commas between, also as records (`enr:...`).
+`--listen` lets others connect to it, and `admin_nodeInfo` gives its own name. With both
+options it also asks those first nodes for more, over UDP on the same port (discovery v4 and
+v5). One name is enough, but among the nodes of all networks, the few of a test network take
+minutes to find. So give it all names that you have. Some networks also have a list of nodes
+in the domain name system (EIP-1459), and `--peers` takes the name of such a list too, with
+hundreds of nodes within seconds. This one is for Hoodi:
 
 ```text
 enrtree://AKA3AM6LPBYEUDMVNU3BSVQJ5AD45Y7YPOHJLEF6W26QOE4VTUDPE@all.hoodi.ethdisco.net

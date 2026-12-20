@@ -216,6 +216,8 @@ pub struct Node {
     pub target: Hash,
     /// The name by which other nodes can call this one, if they can.
     pub enode: Option<String>,
+    /// The same in the newer form, which this node has signed.
+    pub record: Option<String>,
     /// The other nodes that this one is connected to.
     pub peers: Vec<Neighbor>,
     /// The names of nodes that a user wants it to call, if it can call any.
@@ -327,6 +329,7 @@ impl Node {
             is_behind: false,
             target: NO_BLOCK,
             enode: None,
+            record: None,
             peers: Vec::new(),
             to_call: None,
             fresh: Vec::new(),
