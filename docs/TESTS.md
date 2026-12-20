@@ -459,7 +459,7 @@ about a quarter of its state. On 19 December 2026, the client joined it with
 | Memory | 0.6 to 1.3 GB |
 | The 117 blocks after that, up to the newest one | All valid, in 37 seconds |
 | After that | Lighthouse reports the head as verified, and no block was called invalid |
-| 115 blocks in a row with little else on the machine, of 105 million gas on average | 36 ms each on average, 104 ms at most, or 2.9 billion gas per second. Blocks there change little: of 300, none changed more than 44 slots. |
+| 705 blocks in a row while it followed the chain, of 106 million gas on average | 22 ms each on average, 143 ms at most, or 4.8 billion gas per second. Blocks there change little: of 300, none changed more than 44 slots. |
 | Time for a question of a user while it followed the chain, asked again and again | 0.8 ms in the middle, 9 ms for 99%, 0.7 seconds at most, of 5,783 |
 | A restart | 44 seconds, in which the blocks of the last 15 minutes ran again, and 16 more to get to the newest block |
 | Removing old states with `admin_prune` | 385 million pieces copied in 42 minutes, and 55 GB instead of 64. Meanwhile 202 new blocks were valid, in 0.44 seconds each on average. The change to the new files held the client up for 29 ms. |
@@ -467,7 +467,39 @@ about a quarter of its state. On 19 December 2026, the client joined it with
 
 Cargo built the program that got the state and removed the old ones. An earlier one built with
 proofs gave the numbers for the questions while it followed the chain and for the restart, and the
-newest one those for the 115 blocks.
+newest one those for the 705 blocks.
+
+### Beside other clients
+
+On 20 December 2026, each client got the same 90 blocks of Hoodi, 4,250,701 to 4,250,790, through the
+Engine API. They have 104 million gas and 38 transactions on average. The machine has 32 processors
+(EPYC 7B12), 125 GB of memory and a network disk. Each client ran alone, with its default settings
+and without other nodes, from a state of its own. Each was started again for this, with no
+files in memory, and first ran the 8 to 10 blocks before these. Then a block came every second, and
+every half second for eth-rattle. The times are those for the answer to `engine_newPayload`, in
+milliseconds. Small blocks have less than 5 million gas, and full ones at least 190 million.
+
+| Client | Small | Full | All | Slowest | Processor time per block | Own memory |
+|---|---|---|---|---|---|---|
+| Reth 2.12.1 | 8.5 | 14.0 | 11.4 | 32 | 0.30 s | 0.5 GB |
+| Nethermind 2.3.0 | 5.8 | 17.4 | 11.9 | 41 | 0.21 s | 1.2 GB |
+| Erigon 3.8.3 | 10.8 | 23.9 | 17.7 | 40 | 0.32 s | 1.7 GB |
+| eth-rattle, built with proofs | 9.1 | 29.2 | 19.7 | 51 | 0.23 s | 0.2 GB |
+| Besu 26.12.0 | 11.2 | 97.8 | 56.9 | 122 | 1.05 s | 4.3 GB |
+
+Geth 1.17.11 only ran 100 earlier blocks, 4,250,581 to 4,250,680: 20.0 ms for all, where Reth took
+12.1 and Nethermind 10.0.
+
+What to keep in mind:
+
+- Full blocks of Hoodi mostly repeat one loop that burns gas, so they say little about mainnet.
+- All these blocks have access lists (EIP-7928). Here, eth-rattle reads the state ahead and runs
+  transactions at the same time by them. Without a list, as on mainnet before Amsterdam, it runs one
+  transaction after another.
+- Besu and Nethermind compile their code while they run, so they get faster after more blocks than
+  the few that they ran here.
+- eth-rattle ran often while it was made faster, and its blocks were the same ones. Nobody tuned
+  the other clients.
 
 ## hegota-devnet-1
 
