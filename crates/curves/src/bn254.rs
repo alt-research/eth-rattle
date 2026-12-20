@@ -2,8 +2,9 @@
 // EIP-197 call alt_bn128.
 
 use crate::InvalidInput;
+use crate::constants::BN254_GAMMA;
 use crate::field::{Arithmetic, Extension, Field, Pair, SHORT_ZERO, Short, from_be_bytes};
-use crate::pairing::{Tower, Twist};
+use crate::pairing::{Fe12, Tower, Twist};
 use crate::point::{Affine, Curve};
 
 /// The field of the coordinates.
@@ -28,6 +29,7 @@ pub(crate) const FIELD: Field<4> = Field {
         0x06d89f71cab8351f,
     ],
 };
+#[cfg(test)]
 const ORDER: [u64; 4] = [
     0x43e1f593f0000001,
     0x2833e84879b97091,
@@ -35,10 +37,14 @@ const ORDER: [u64; 4] = [
     0x30644e72e131a029,
 ];
 
+/// The curve's parameter x.
+const X: u64 = 4965661367192848881;
+
 /// 6 x + 2 for the curve's parameter x.
 const LOOP_COUNT: u128 = 29793968203157093288;
 
 /// (p^4 - p^2 + 1) / r.
+#[cfg(test)]
 const HARD_EXPONENT: [u64; 12] = [
     0xe81bb482ccdf42b1,
     0x5abf5cc4f49c36d4,
@@ -123,11 +129,40 @@ impl Bn254 {
         if !curve.contains(&x, &y) {
             return Err(InvalidInput);
         }
-        let point = curve.jacobian(&Some((x, y)));
-        if !curve.is_infinity(&curve.mul(&point, &ORDER)) {
+        if !self.has_order(&(x, y)) {
             return Err(InvalidInput);
         }
         Ok(Some((x, y)))
+    }
+
+    /// The map of the twist that is (x, y) -> (x^p, y^p) on the curve, by powers
+    /// of (9 + u)^((p - 1) / 6).
+    fn psi(&self, point: &(Pair<4>, Pair<4>)) -> (Pair<4>, Pair<4>) {
+        let e = &self.ext;
+        (
+            e.mul(&e.conjugate(&point.0), &BN254_GAMMA[2]),
+            e.mul(&e.conjugate(&point.1), &BN254_GAMMA[3]),
+        )
+    }
+
+    /// Whether a point of the twist has the order r of the groups.
+    ///
+    /// On the twist, the map `psi` has psi^2 - t psi + p = 0 for the trace t,
+    /// which is 6 x^2 + 1. If psi multiplies a point by 6 x^2, that makes
+    /// p - 6 x^2 times the point zero, and this number is r. And on the points
+    /// of order r, `psi` multiplies by p, which is 6 x^2 modulo r.
+    fn has_order(&self, point: &(Pair<4>, Pair<4>)) -> bool {
+        let e = &self.ext;
+        let curve = self.g2();
+        let factor = 6 * (X as u128) * (X as u128);
+        let limbs = [factor as u64, (factor >> 64) as u64];
+        let product = curve.mul(&curve.jacobian(&Some(*point)), &limbs);
+        if curve.is_infinity(&product) {
+            return false;
+        }
+        let (x, y) = self.psi(point);
+        let zz = e.mul(&product.z, &product.z);
+        product.x == e.mul(&x, &zz) && product.y == e.mul(&y, &e.mul(&product.z, &zz))
     }
 
     fn write_g1(&self, p: &Affine<Short>) -> [u8; 64] {
@@ -160,32 +195,138 @@ impl Bn254 {
     /// 192 bytes.
     pub fn pairing(&self, input: &[u8]) -> Result<bool, InvalidInput> {
         let e = &self.ext;
-        let tower = Tower::new(self.ext, Twist::Divided, e.small(9, 1));
-        let mut product = tower.one();
+        let tower = Tower::new(self.ext, Twist::Divided, 9, BN254_GAMMA);
+        let mut pairs = Vec::with_capacity(input.len() / 192);
         let mut at = 0;
         while at < input.len() {
             let p = self.read_g1(&input[at..at + 64])?;
             let q = self.read_g2(&input[at + 64..at + 192])?;
             at += 192;
-            let (Some(p), Some(q)) = (p, q) else {
-                continue;
-            };
-            let (mut f, mut t) = tower.miller_loop(LOOP_COUNT, &q, &p);
+            if let (Some(p), Some(q)) = (p, q) {
+                pairs.push((q, p));
+            }
+        }
+        let (mut f, ends) = tower.miller_loop(LOOP_COUNT, &pairs);
+        for (end, (q, p)) in ends.iter().zip(&pairs) {
             // Two more steps, with q to the powers p and -p^2.
-            let frobenius = |point: &(Pair<4>, Pair<4>)| {
-                (
-                    e.mul(&e.conjugate(&point.0), &tower.gamma[2]),
-                    e.mul(&e.conjugate(&point.1), &tower.gamma[3]),
-                )
-            };
-            let q1 = frobenius(&q);
-            let q2 = frobenius(&q1);
+            let mut t = *end;
+            let q1 = self.psi(q);
+            let q2 = self.psi(&q1);
             let minus_q2 = (q2.0, e.neg(&q2.1));
+            let p = tower.scaled(p);
             f = tower.add_step(&f, &mut t, &q1, &p);
             f = tower.add_step(&f, &mut t, &minus_q2, &p);
-            product = tower.mul(&product, &f);
         }
-        let result = tower.pow(&tower.easy_power(&product), &HARD_EXPONENT);
-        Ok(result == tower.one())
+        Ok(hard_power(&tower, &tower.easy_power(&f)) == tower.one())
+    }
+}
+
+/// The power (p^4 - p^2 + 1) / r of an element that conjugation inverts, with
+/// three powers of x. The way is from Scott, Benger, Charlemagne, Dominguez
+/// Perez and Kachisa, "On the final exponentiation for calculating pairings on
+/// ordinary elliptic curves".
+fn hard_power(tower: &Tower<4>, f: &Fe12<4>) -> Fe12<4> {
+    let mul = |a: &Fe12<4>, b: &Fe12<4>| tower.mul(a, b);
+    let square = |a: &Fe12<4>| tower.square_unitary(a);
+    let to_p = |a: &Fe12<4>| tower.frobenius(a);
+    let to_x = |a: &Fe12<4>| tower.pow_unitary(a, &[X]);
+    let fp = to_p(f);
+    let fp2 = to_p(&fp);
+    let fp3 = to_p(&fp2);
+    let fu = to_x(f);
+    let fu2 = to_x(&fu);
+    let fu3 = to_x(&fu2);
+    let fu2p = to_p(&fu2);
+    let y0 = mul(&mul(&fp, &fp2), &fp3);
+    let y1 = tower.conjugate(f);
+    let y2 = to_p(&fu2p);
+    let y3 = tower.conjugate(&to_p(&fu));
+    let y4 = tower.conjugate(&mul(&fu, &fu2p));
+    let y5 = tower.conjugate(&fu2);
+    let y6 = tower.conjugate(&mul(&fu3, &to_p(&fu3)));
+    let t0 = mul(&mul(&square(&y6), &y4), &y5);
+    let t1 = mul(&mul(&y3, &y5), &t0);
+    let t0 = mul(&t0, &y2);
+    let t1 = square(&mul(&square(&t1), &t0));
+    let t0 = mul(&t1, &y1);
+    let t1 = mul(&t1, &y0);
+    mul(&square(&t0), &t1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hashes::sha256;
+
+    fn element(curves: &Bn254, seed: u64) -> Pair<4> {
+        let f = &curves.field;
+        let part = |i: u64| f.reduced(&from_be_bytes(&sha256(&(seed * 2 + i).to_be_bytes())));
+        [part(0), part(1)]
+    }
+
+    /// A point of the twist, which is hardly ever of the right order.
+    fn twist_point(curves: &Bn254, seed: u64) -> (Pair<4>, Pair<4>) {
+        let e = &curves.ext;
+        let curve = curves.g2();
+        let mut x = element(curves, seed);
+        loop {
+            if let Some(y) = e.sqrt(&curve.right_side(&x)) {
+                return (x, y);
+            }
+            x = e.add(&x, &e.one());
+        }
+    }
+
+    #[test]
+    fn has_the_constants_of_the_tower() {
+        let curves = Bn254::new();
+        assert!(Tower::powers(&curves.ext, 9) == BN254_GAMMA);
+    }
+
+    #[test]
+    fn checks_the_order_as_the_long_way() {
+        let curves = Bn254::new();
+        let curve = curves.g2();
+        // The number of points of the twist is r (2 p - r).
+        let (twice, _) = crate::field::raw_add(&FIELD.modulus, &FIELD.modulus);
+        let (cofactor, _) = crate::field::raw_sub(&twice, &ORDER);
+        let (mut inside, mut outside) = (0, 0);
+        for seed in 0..40 {
+            let mut point = curve.jacobian(&Some(twist_point(&curves, seed)));
+            match seed % 4 {
+                0 | 2 => point = curve.mul(&point, &cofactor),
+                1 => point = curve.mul(&point, &ORDER),
+                _ => {}
+            }
+            let Some(point) = curve.affine(&point) else {
+                continue;
+            };
+            let long = curve.mul(&curve.jacobian(&Some(point)), &ORDER);
+            let slow = curve.is_infinity(&long);
+            assert_eq!(curves.has_order(&point), slow, "{seed}");
+            if slow {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(inside >= 20 && outside >= 10, "{inside} {outside}");
+    }
+
+    #[test]
+    fn takes_the_last_power_as_the_long_way() {
+        let curves = Bn254::new();
+        let tower = Tower::new(curves.ext, Twist::Divided, 9, BN254_GAMMA);
+        for seed in 0..5 {
+            let mut any = tower.one();
+            for (i, part) in any.iter_mut().enumerate() {
+                *part = element(&curves, 100 * seed + i as u64);
+            }
+            let unitary = tower.easy_power(&any);
+            let slow = tower.pow(&unitary, &HARD_EXPONENT);
+            assert!(hard_power(&tower, &unitary) == slow, "{seed}");
+            assert!(tower.square_unitary(&unitary) == tower.mul(&unitary, &unitary));
+            assert!(tower.pow_unitary(&unitary, &[X]) == tower.pow(&unitary, &[X]));
+        }
     }
 }

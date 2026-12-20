@@ -223,6 +223,8 @@ fn build(node: &mut Node) -> Option<usize> {
 fn tries_again_without_slow_ones() {
     let mut tester = Tester::start("again");
     tester.node.has_builder = true;
+    // Less time than one of the slow ones takes, however fast pairings are.
+    tester.node.each_time = Duration::from_millis(50);
     // These pay more than the last one, and take all the time that there is.
     for sender in 2..5 {
         tester.send(sender, 0, 16_000_000, &PAIRS);

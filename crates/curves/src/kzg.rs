@@ -41,11 +41,12 @@ pub struct Cell {
 /// A sum of products of points and numbers.
 type Terms = Vec<(Affine<Fe>, Short)>;
 
-/// Whether e(left, power) = e(right, G2), where each side is a sum.
+/// Whether e(left, power) = e(right, G2), where each side is a sum of points of
+/// G1.
 fn are_equal(curves: &Bls12381, left: &Terms, power: &[[Fe; 2]; 2], right: &Terms) -> bool {
     let curve = curves.g1();
-    let left = curve.affine(&curve.sum_of_products(left));
-    let right = curve.affine(&curve.sum_of_products(right));
+    let left = curve.affine(&curves.sum_g1(left));
+    let right = curve.affine(&curves.sum_g1(right));
     curves.product_is_one(&[
         (left, Some(curves.convert(power))),
         (right, Some(curves.minus_generator2())),
@@ -694,6 +695,10 @@ mod tests {
             sum = curve.add(&sum, &product);
             let found = curve.affine(&curve.sum_of_products(&terms));
             assert_eq!(found, curve.affine(&sum), "{i}");
+            let by_tables = curve.affine(&curve.sum_by_tables(&terms, 256));
+            assert_eq!(by_tables, curve.affine(&sum), "{i}");
+            let by_digits = curve.affine(&curve.sum_by_digits(&terms, 256, 1 + i % 9));
+            assert_eq!(by_digits, curve.affine(&sum), "{i}");
             if i % 2 == 0 {
                 let bytes = [number[0].to_be_bytes(), number[3].to_be_bytes()].concat();
                 number = from_be_bytes(&sha256(&bytes));

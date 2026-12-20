@@ -268,7 +268,8 @@ fn makes_blocks_in_time() {
     let time = start.elapsed();
     assert!(time < Duration::from_millis(200), "{time:?}");
     assert_eq!(status(&client.insert(&made)), "VALID");
-    // The slow ones are in neither, and the other is in one of them.
+    // The other one is in one of them, whether the slow ones were done in time
+    // or not.
     found += &write(at(&made, &["executionPayload", "transactions"]));
-    assert_eq!(found.replace("[]", ""), format!("[\"{}\"]", TRANSFERS[0]));
+    assert_eq!(found.matches(TRANSFERS[0]).count(), 1, "{found}");
 }

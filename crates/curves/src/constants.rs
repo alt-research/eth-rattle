@@ -706,6 +706,7 @@ pub const G1_SSWU_B: [u64; 6] = [
 ];
 
 /// The effective cofactor of G2.
+#[cfg(test)]
 pub const G2_H_EFF: [u64; 10] = [
     0xe8020005aaa95551,
     0x59894c0adebbf6b4,
@@ -755,6 +756,207 @@ pub const KZG_S_G2: [[[u64; 6]; 2]; 2] = [
             0xef79de09fc63671f,
             0x03432fcae0181b4b,
             0x1666c54b0a325295,
+        ],
+    ],
+];
+
+/// The powers of (1 + u)^((p - 1) / 6) for BLS12-381, from the zeroth, in Montgomery
+/// form.
+pub const BLS12381_GAMMA: [[[u64; 6]; 2]; 6] = [
+    [
+        [
+            0x760900000002fffd,
+            0xebf4000bc40c0002,
+            0x5f48985753c758ba,
+            0x77ce585370525745,
+            0x5c071a97a256ec6d,
+            0x15f65ec3fa80e493,
+        ],
+        [
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+        ],
+    ],
+    [
+        [
+            0x07089552b319d465,
+            0xc6695f92b50a8313,
+            0x97e83cccd117228f,
+            0xa35baecab2dc29ee,
+            0x1ce393ea5daace4d,
+            0x08f2220fb0fb66eb,
+        ],
+        [
+            0xb2f66aad4ce5d646,
+            0x5842a06bfc497cec,
+            0xcf4895d42599d394,
+            0xc11b9cba40a8e8d0,
+            0x2e3813cbe5a0de89,
+            0x110eefda88847faf,
+        ],
+    ],
+    [
+        [
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+        ],
+        [
+            0xcd03c9e48671f071,
+            0x5dab22461fcda5d2,
+            0x587042afd3851b95,
+            0x8eb60ebe01bacb9e,
+            0x03f97d6e83d050d2,
+            0x18f0206554638741,
+        ],
+    ],
+    [
+        [
+            0x7bcfa7a25aa30fda,
+            0xdc17dec12a927e7c,
+            0x2f088dd86b4ebef1,
+            0xd1ca2087da74d4a7,
+            0x2da2596696cebc1d,
+            0x0e2b7eedbbfd87d2,
+        ],
+        [
+            0x7bcfa7a25aa30fda,
+            0xdc17dec12a927e7c,
+            0x2f088dd86b4ebef1,
+            0xd1ca2087da74d4a7,
+            0x2da2596696cebc1d,
+            0x0e2b7eedbbfd87d2,
+        ],
+    ],
+    [
+        [
+            0x890dc9e4867545c3,
+            0x2af322533285a5d5,
+            0x50880866309b7e2c,
+            0xa20d1b8c7e881024,
+            0x14e4f04fe2db9068,
+            0x14e56d3f1564853a,
+        ],
+        [
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+        ],
+    ],
+    [
+        [
+            0x82d83cf50dbce43f,
+            0xa2813e53df9d018f,
+            0xc6f0caa53c65e181,
+            0x7525cf528d50fe95,
+            0x4a85ed50f4798a6b,
+            0x171da0fd6cf8eebd,
+        ],
+        [
+            0x3726c30af242c66c,
+            0x7c2ac1aad1b6fe70,
+            0xa04007fbba4b14a2,
+            0xef517c3266341429,
+            0x0095ba654ed2226b,
+            0x02e370eccc86f7dd,
+        ],
+    ],
+];
+
+/// The powers of (9 + u)^((p - 1) / 6) for BN254, from the zeroth, in Montgomery form.
+pub const BN254_GAMMA: [[[u64; 4]; 2]; 6] = [
+    [
+        [
+            0xd35d438dc58f0d9d,
+            0x0a78eb28f5c70b3d,
+            0x666ea36f7879462c,
+            0x0e0a77c19a07df2f,
+        ],
+        [
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+            0x0000000000000000,
+        ],
+    ],
+    [
+        [
+            0xaf9ba69633144907,
+            0xca6b1d7387afb78a,
+            0x11bded5ef08a2087,
+            0x02f34d751a1f3a7c,
+        ],
+        [
+            0xa222ae234c492d72,
+            0xd00f02a4565de15b,
+            0xdc2ff3a253dfc926,
+            0x10a75716b3899551,
+        ],
+    ],
+    [
+        [
+            0xb5773b104563ab30,
+            0x347f91c8a9aa6454,
+            0x7a007127242e0991,
+            0x1956bcd8118214ec,
+        ],
+        [
+            0x6e849f1ea0aa4757,
+            0xaa1c7b6d89f89141,
+            0xb6e713cdfae0ca3a,
+            0x26694fbb4e82ebc3,
+        ],
+    ],
+    [
+        [
+            0xe4bbdd0c2936b629,
+            0xbb30f162e133bacb,
+            0x31a9d1b6f9645366,
+            0x253570bea500f8dd,
+        ],
+        [
+            0xa1d77ce45ffe77c7,
+            0x07affd117826d1db,
+            0x6d16bd27bb7edc6b,
+            0x2c87200285defecc,
+        ],
+    ],
+    [
+        [
+            0x7361d77f843abe92,
+            0xa5bb2bd3273411fb,
+            0x9c941f314b3e2399,
+            0x15df9cddbb9fd3ec,
+        ],
+        [
+            0x5dddfd154bd8c949,
+            0x62cb29a5a4445b60,
+            0x37bc870a0c7dd2b9,
+            0x24830a9d3171f0fd,
+        ],
+    ],
+    [
+        [
+            0xc970692f41690fe7,
+            0xe240342127694b0b,
+            0x32bee66b83c459e8,
+            0x12aabced0ab08841,
+        ],
+        [
+            0x0d485d2340aebfa9,
+            0x05193418ab2fcc57,
+            0xd3b0a40b8a4910f5,
+            0x2f21ebb535d2925a,
         ],
     ],
 ];

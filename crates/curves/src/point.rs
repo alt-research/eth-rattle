@@ -20,9 +20,31 @@ pub struct Curve<'a, F: Arithmetic> {
     pub b: F::Element,
 }
 
-/// Some bits of a number from bit `at` on. There are fewer than 64.
-fn bits(number: &Short, at: usize, count: usize) -> usize {
+/// How many terms share a table in `sum_by_tables`.
+const GROUP: usize = 5;
+
+/// The width for `sum_by_digits` with the fewest additions, and about how many
+/// those are.
+fn best_width(terms: usize, bits: usize) -> (usize, usize) {
+    let (mut width, mut least) = (1, usize::MAX);
+    let mut candidate = 1;
+    while candidate <= 12 {
+        let cost = bits.div_ceil(candidate) * (terms + (2 << candidate));
+        if cost < least {
+            (width, least) = (candidate, cost);
+        }
+        candidate += 1;
+    }
+    (width, least)
+}
+
+/// Some bits of a number from bit `at` on. There are fewer than 64. Bits from 256
+/// on are zeros.
+fn digit_of(number: &Short, at: usize, count: usize) -> usize {
     let (limb, shift) = (at / 64, at % 64);
+    if limb > 3 {
+        return 0;
+    }
     let mut value = number[limb] >> shift;
     if shift > 0 && limb < 3 {
         value |= number[limb + 1] << (64 - shift);
@@ -85,12 +107,12 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         let xx = f.mul(&p.x, &p.x);
         let yy = f.mul(&p.y, &p.y);
         let yyyy = f.mul(&yy, &yy);
-        let zz = f.mul(&p.z, &p.z);
         let xyy = f.mul(&p.x, &yy);
         let s = f.add(&xyy, &xyy);
         let s = f.add(&s, &s);
         let mut m = f.add(&f.add(&xx, &xx), &xx);
         if self.a != f.zero() {
+            let zz = f.mul(&p.z, &p.z);
             m = f.add(&m, &f.mul(&self.a, &f.mul(&zz, &zz)));
         }
         let x = f.sub(&f.mul(&m, &m), &f.add(&s, &s));
@@ -189,16 +211,80 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         }
     }
 
-    /// The sum of products of points and numbers of 256 bits, by Pippenger's
-    /// method. From the top, it takes a few bits of all numbers at a time, and
-    /// first adds up the points that have the same bits there.
+    /// The sum of products of points and numbers of 256 bits.
     pub fn sum_of_products(&self, terms: &[(Affine<F::Element>, Short)]) -> Jacobian<F::Element> {
-        let mut width = 2;
-        while width < 12 && terms.len() >> (width + 3) > 0 {
-            width += 1;
+        self.sum_of_short_products(terms, 256)
+    }
+
+    /// The sum of products of points and numbers below 2^`bits`, where `bits` is at
+    /// most 256.
+    pub fn sum_of_short_products(
+        &self,
+        terms: &[(Affine<F::Element>, Short)],
+        bits: usize,
+    ) -> Jacobian<F::Element> {
+        // Roughly how many additions each way takes.
+        let groups = terms.len().div_ceil(GROUP);
+        let by_tables = groups * ((1 << GROUP) + bits);
+        let (width, by_digits) = best_width(terms.len(), bits);
+        if by_tables <= by_digits {
+            self.sum_by_tables(terms, bits)
+        } else {
+            self.sum_by_digits(terms, bits, width)
+        }
+    }
+
+    /// For each group of a few terms, a table of the sums of all subsets of
+    /// their points. Then one bit of all numbers at a time picks one sum of each
+    /// table.
+    pub(crate) fn sum_by_tables(
+        &self,
+        terms: &[(Affine<F::Element>, Short)],
+        bits: usize,
+    ) -> Jacobian<F::Element> {
+        let mut tables = Vec::with_capacity(terms.len().div_ceil(GROUP));
+        for group in terms.chunks(GROUP) {
+            let mut table = vec![self.infinity(); 1 << group.len()];
+            let mut subset = 1;
+            while subset < table.len() {
+                // The subset without its first point, and that point.
+                let rest = &table[subset & (subset - 1)];
+                table[subset] = match &group[subset.trailing_zeros() as usize].0 {
+                    Some(point) => self.add_affine(rest, point),
+                    None => *rest,
+                };
+                subset += 1;
+            }
+            tables.push(table);
         }
         let mut sum = self.infinity();
-        let mut at = 256usize.next_multiple_of(width);
+        let mut at = bits;
+        while at > 0 {
+            at -= 1;
+            sum = self.double(&sum);
+            for (table, group) in tables.iter().zip(terms.chunks(GROUP)) {
+                let mut subset = 0;
+                for (i, (_, number)) in group.iter().enumerate() {
+                    subset |= digit_of(number, at, 1) << i;
+                }
+                if subset > 0 {
+                    sum = self.add(&sum, &table[subset]);
+                }
+            }
+        }
+        sum
+    }
+
+    /// Pippenger's method. From the top, it takes a few bits of all numbers at a
+    /// time, and first adds up the points that have the same bits there.
+    pub(crate) fn sum_by_digits(
+        &self,
+        terms: &[(Affine<F::Element>, Short)],
+        bits: usize,
+        width: usize,
+    ) -> Jacobian<F::Element> {
+        let mut sum = self.infinity();
+        let mut at = bits.next_multiple_of(width);
         while at > 0 {
             at -= width;
             let mut i = 0;
@@ -208,7 +294,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
             }
             let mut same = vec![self.infinity(); 1 << width];
             for (point, number) in terms {
-                let digit = bits(number, at, width);
+                let digit = digit_of(number, at, width);
                 if let (Some(point), true) = (point, digit > 0) {
                     same[digit] = self.add_affine(&same[digit], point);
                 }
