@@ -9,11 +9,12 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use evm::{Accesses, Address, Code, Encoded, Hash, Lookup, Plan, State, Unknown};
+use evm::{Accesses, Address, Code, Encoded, Fork, Hash, Lookup, Plan, State, Unknown};
 use threads::{processors, share_out};
 use trie::{EMPTY_ROOT, TrieError};
 use u256::U256;
 
+use crate::ahead::{Decoded, decode, threads_to_decode};
 use crate::block::Run;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Usage, check_block_room, execute_transaction};
@@ -22,7 +23,7 @@ use crate::transaction::Transaction;
 
 const MOST_THREADS: usize = 32;
 /// Threads that read from a disk mostly wait for it, so there can be more of them.
-const MOST_READERS: usize = 64;
+const MOST_READERS: usize = 32;
 /// How much there has to be for each thread, so that starting it is worth it.
 const GAS_PER_THREAD: u64 = 1 << 20;
 const READS_PER_THREAD: usize = 4;
@@ -161,56 +162,106 @@ pub(crate) fn run_together(
     Ok(())
 }
 
-/// Looks up all that the list names. Returns nothing if the block can't go by a plan.
-pub(crate) fn make_plan(state: &State, list: &Accesses) -> Result<Option<Plan>, Error> {
-    let unknown = |error: TrieError| Error::Unknown(Unknown::Trie(error));
-    let mut plan = Plan::new(list);
+/// A piece of the work before a block.
+enum Piece {
+    Transaction(Box<Decoded>),
+    /// An account, and the first of its slots.
+    Account(Result<(Option<Encoded>, Vec<U256>), TrieError>),
+}
 
-    let mut addresses: Vec<&Address> = Vec::with_capacity(list.accounts.len());
-    addresses.extend(list.accounts.keys());
-    let found = share_out(
-        addresses.len(),
-        readers_for(addresses.len()),
+/// Reads the transactions of a block, and looks up all that its list names. Returns no plan if
+/// the block can't go by one. It costs some time to start threads, so the same ones do both.
+pub(crate) fn prepare(
+    raw: &[&[u8]],
+    fork: Fork,
+    most_gas: u64,
+    state: &State,
+    list: &Accesses,
+) -> Result<(Vec<Decoded>, Option<Plan>), Error> {
+    let unknown = |error: TrieError| Error::Unknown(Unknown::Trie(error));
+    let mut wanted: Vec<(&Address, Vec<U256>)> = Vec::with_capacity(list.accounts.len());
+    let mut count = list.accounts.len();
+    for (address, touched) in &list.accounts {
+        count += touched.slots.len();
+        wanted.push((address, touched.slots.keys().copied().collect()));
+    }
+    let spent = AtomicU64::new(0);
+    // Each transaction has a signature, which takes as long as some reads.
+    let threads = std::cmp::max(readers_for(count), threads_to_decode(raw.len()));
+    let mut found = share_out(
+        raw.len() + wanted.len(),
+        threads,
         || state.lookup(),
-        |own: &mut Result<Lookup, String>, index| match own {
-            Ok(own) => own.account(addresses[index]),
-            Err(_) => Err(TrieError::Disk),
+        |own: &mut Result<Lookup, String>, index| {
+            if index < raw.len() {
+                return Piece::Transaction(Box::new(decode(raw[index], fork, most_gas, &spent)));
+            }
+            let (address, keys) = &wanted[index - raw.len()];
+            Piece::Account(match own {
+                Ok(own) => read(own, address, keys),
+                Err(_) => Err(TrieError::Disk),
+            })
         },
     );
-    let mut wanted: Vec<(&Address, Hash, Vec<U256>)> = Vec::new();
+    let accounts = found.split_off(raw.len());
+    let mut transactions = Vec::with_capacity(raw.len());
+    for piece in found {
+        if let Piece::Transaction(transaction) = piece {
+            transactions.push(*transaction);
+        }
+    }
+
+    let mut plan = Plan::new(list);
+    let mut rest: Vec<(&Address, Hash, &[U256])> = Vec::new();
     let mut count = 0;
-    for (address, found) in addresses.into_iter().zip(found) {
-        let account: Option<Encoded> = found.map_err(unknown)?;
+    for ((address, keys), piece) in wanted.iter().zip(accounts) {
+        let (account, values) = match piece {
+            Piece::Account(found) => found.map_err(unknown)?,
+            Piece::Transaction(_) => continue,
+        };
         let root = match &account {
             Some(account) => account.storage_root,
             None => EMPTY_ROOT,
         };
         if !plan.add_account(address, account) {
-            return Ok(None);
+            return Ok((transactions, None));
         }
-        let mut keys = Vec::new();
-        if let Some(touched) = list.accounts.get(address) {
-            keys.extend(touched.slots.keys().copied());
-        }
-        count += keys.len();
-        for some in keys.chunks(SLOTS_AT_ONCE) {
-            wanted.push((address, root, some.to_vec()));
+        let (first, others) = keys.split_at(values.len());
+        plan.add_slots(address, first, values);
+        count += others.len();
+        for some in others.chunks(SLOTS_AT_ONCE) {
+            rest.push((address, root, some));
         }
     }
     let found = share_out(
-        wanted.len(),
+        rest.len(),
         readers_for(count),
         || state.lookup(),
         |own: &mut Result<Lookup, String>, index| match own {
-            Ok(own) => own.slots(&wanted[index].1, &wanted[index].2),
+            Ok(own) => own.slots(&rest[index].1, rest[index].2),
             Err(_) => Err(TrieError::Disk),
         },
     );
-    for ((address, _, keys), values) in wanted.iter().zip(found) {
+    for ((address, _, keys), values) in rest.iter().zip(found) {
         plan.add_slots(address, keys, values.map_err(unknown)?);
     }
     plan.add_codes(state);
-    Ok(Some(plan))
+    Ok((transactions, Some(plan)))
+}
+
+/// An account and its first slots.
+fn read(
+    own: &mut Lookup,
+    address: &Address,
+    keys: &[U256],
+) -> Result<(Option<Encoded>, Vec<U256>), TrieError> {
+    let account = own.account(address)?;
+    let root = match &account {
+        Some(account) => account.storage_root,
+        None => EMPTY_ROOT,
+    };
+    let values = own.slots(&root, &keys[..std::cmp::min(keys.len(), SLOTS_AT_ONCE)])?;
+    Ok((account, values))
 }
 
 fn readers_for(reads: usize) -> usize {

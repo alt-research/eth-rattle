@@ -14,26 +14,31 @@ use crate::transaction::Transaction;
 const FEWEST: usize = 8;
 const MOST_THREADS: usize = 8;
 
-type Decoded = Result<Transaction, TransactionError>;
+pub(crate) type Decoded = Result<Transaction, TransactionError>;
 
 /// Reads the transactions of a block. All that is wrong with one is in its place,
 /// as if they were read one after the other. The proofs that are checked are worth
 /// no more than `most_gas`, and the rest is left for later.
 pub fn decode_all(raw: &[&[u8]], fork: Fork, most_gas: u64) -> Vec<Decoded> {
     let spent = AtomicU64::new(0);
-    let mut threads = 1;
-    if raw.len() >= FEWEST {
-        threads = std::cmp::min(processors(), MOST_THREADS);
-    }
     share_out(
         raw.len(),
-        threads,
+        threads_to_decode(raw.len()),
         || (),
         |_, index| decode(raw[index], fork, most_gas, &spent),
     )
 }
 
-fn decode(bytes: &[u8], fork: Fork, most_gas: u64, spent: &AtomicU64) -> Decoded {
+/// How many threads are good for so many transactions.
+pub(crate) fn threads_to_decode(transactions: usize) -> usize {
+    if transactions >= FEWEST {
+        std::cmp::min(processors(), MOST_THREADS)
+    } else {
+        1
+    }
+}
+
+pub(crate) fn decode(bytes: &[u8], fork: Fork, most_gas: u64, spent: &AtomicU64) -> Decoded {
     let mut transaction = Transaction::decode(bytes, fork)?;
     if fork >= Fork::Bogota {
         if let Some(frames) = &mut transaction.frames {

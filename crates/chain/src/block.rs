@@ -26,7 +26,7 @@ use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
-use crate::together::{make_plan, run_together, threads_for};
+use crate::together::{prepare, run_together, threads_for};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
@@ -569,8 +569,8 @@ fn run_block(
     if rules.fork >= Fork::Bogota1 {
         most_items += ACCESS_LIST_SYSTEM_ITEMS;
     }
-    let transactions = decode_all(&parts.transactions, rules.fork, header.gas_limit);
-    let mut threads = threads_for(transactions.len(), header.gas_used);
+    let raw = &parts.transactions;
+    let mut threads = threads_for(raw.len(), header.gas_used);
     if threads < extras.threads {
         threads = extras.threads;
     }
@@ -578,19 +578,23 @@ fn run_block(
         && !extras.access_list.is_empty()
         && keccak256(extras.access_list) == header.access_list_hash;
     let mut planned = None;
-    if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
+    let transactions = if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
-        if let Some(plan) = make_plan(state, &list)? {
+        let (transactions, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
+        if let Some(plan) = plan {
             let plan = Arc::new(plan);
             // What comes before and after the transactions reads some of it too.
             state.use_ahead(&plan);
             planned = Some((list, plan));
         }
-    }
+        transactions
+    } else {
+        decode_all(raw, rules.fork, header.gas_limit)
+    };
     let mut run = Run::start(config, &header, rules, hashes, state);
     if let (Some((list, plan)), true) = (&planned, threads > 1) {
         run_together(&mut run, state, &transactions, list, plan, threads)?;
