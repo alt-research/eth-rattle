@@ -86,6 +86,16 @@ kurtosis enclave rm -f rattle                     # the end
 The package doesn't know this client yet. So `start.py` takes the options that the package has
 for ethrex, and turns them into those of this client.
 
+The network comes with an explorer, [Dora](https://github.com/ethpandaops/dora). This shows its
+address on the machine, which a browser there can open:
+
+```sh
+kurtosis port print rattle dora http
+```
+
+Its page "Execution clients" has the block that each node is at, and "Blocks" has the client that
+made each one, in the column "Extra Data".
+
 For the rules of [hegota-devnet-1](EIPS.md#hegota-devnet-1), the images in `network.yaml` have to end
 in `hegota-devnet-1`, with ethrex's own in place of Geth's, and this has to come at the end:
 

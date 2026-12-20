@@ -18,6 +18,7 @@ into them.
 | A transaction with two signatures, in `crates/chain/tests/both-signatures.txt` with another form of its claims, and one of the signatures, in `crates/sphincs/tests/signature160.txt` | The same files, as in [pull request 12932](https://github.com/ethereum/EIPs/pull/12932) | CC0 |
 | A signed list of nodes, in the tests of `crates/p2p/src/lists.rs` | geth's [`p2p/dnsdisc/client_test.go`](https://github.com/ethereum/go-ethereum/blob/07542c4/p2p/dnsdisc/client_test.go) | LGPL 3.0 |
 | The accounts of The DAO, in `crates/chain/src/dao.rs` | [EIP-779](https://eips.ethereum.org/EIPS/eip-779) | CC0 |
+| The picture `docs/images/devnet.png` | Two pages of [Dora](https://github.com/ethpandaops/dora), the explorer of ethPandaOps, as it showed a private network. Some columns are left out, and rows are marked. | GPL 3.0 |
 
 ## Not in this repository
 

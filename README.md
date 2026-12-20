@@ -295,6 +295,29 @@ $C reorg fixtures/blockchain_tests_engine_reorg
   nodes there stop or can't reach each other, and random blocks that other clients judge.
 - [docs/EIPS.md](docs/EIPS.md): each EIP, with its code and its tests.
 
+### In a network with other clients
+
+<p align="center">
+  <img src="docs/images/devnet.png" width="820" alt="The explorer of a private network. Six execution clients, two of them eth-rattle, are at the same block, but for Besu. Below are the latest blocks, with the client that made each one.">
+</p>
+
+On 20 December 2026, a private network with the rules of hegota-devnet-1 ran for 46 minutes. It was
+started with ethPandaOps' [ethereum-package](https://github.com/ethpandaops/ethereum-package) and
+their images for that network: two nodes of this client, built with proofs, beside Reth, ethrex,
+Nethermind and Besu, with Lighthouse, Lodestar and Teku. All had validators, and a program filled
+the blocks with transactions. The picture is from the network's explorer,
+[Dora](https://github.com/ethpandaops/dora), with the rows of this client marked.
+
+- This client, Reth, ethrex and Nethermind had the same 187 blocks, through the change to Bogota,
+  and the network finalized.
+- This client made 49 of these blocks, with 17,658 transactions.
+- Besu's image stopped at the first block of Bogota. It still looks for the contracts of
+  hegota-devnet-0.
+- The package doesn't know this client yet. So it runs in the place of ethrex, as nodes 2 and 6 of
+  the picture, and node 3 is ethrex itself.
+
+[docs/NETWORKS.md](docs/NETWORKS.md#a-private-network) has the commands for such a network.
+
 ## Benchmarks
 
 20 blocks of mainnet (26664172 to 26664191, with 621 million gas), with the program that is built
@@ -310,8 +333,10 @@ work. The program stops at an integer overflow. No other client was measured the
 
 On Hoodi, the client takes 20 ms for a block on average, with 104 million gas and the state on a
 network disk. That is 5.3 billion gas per second with 32 processors. Reth and Nethermind take 11 to
-12 ms for the same blocks, Erigon 18 ms and Besu 57 ms: [the table](docs/TESTS.md#beside-other-clients)
-also has the processor time and the memory.
+12 ms for the same blocks, Erigon 18 ms and Besu 57 ms. It needs the least memory of the five,
+0.2 GB of its own where Reth has 0.5 GB and Besu 4.3 GB. A block costs it 0.23 s of processor
+time, less than Reth's 0.30 s and a little more than Nethermind's 0.21 s.
+[The table](docs/TESTS.md#beside-other-clients) has all of these.
 
 **This says little about mainnet.** Full blocks of Hoodi mostly repeat one loop and change few slots,
 and their access lists let the client read the state ahead and run transactions at the same time.
