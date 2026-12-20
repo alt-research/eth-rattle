@@ -1875,6 +1875,9 @@ fn read_in_time(stream: &mut TcpStream, out: &mut [u8], end: Instant) -> std::io
             Ok(0) => return Err(broken("it has hung up")),
             Ok(count) => done += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                return Err(broken("it was silent for too long"));
+            }
             Err(error) => return Err(error),
         }
     }

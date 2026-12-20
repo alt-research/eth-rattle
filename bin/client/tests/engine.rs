@@ -613,16 +613,12 @@ fn waits_for_missing_blocks() {
     assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "SYNCING");
     assert!(client.user("eth_syncing", "[]").get("result") != Some(&Json::Bool(false)));
     assert_eq!(status(&client.insert(&blocks[0])), "VALID");
-    let start = Instant::now();
-    loop {
-        let chosen = client.choose(&parent, "null");
-        if status(at(&chosen, &["result", "payloadStatus"])) == "VALID" {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(30));
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(client.text("eth_blockNumber", "[]"), "0x6");
+    // Nobody has to tell it again.
+    wait_until("it doesn't go to the head", &|| {
+        client.text("eth_blockNumber", "[]") == "0x6"
+    });
+    let chosen = client.choose(&parent, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
 }
 

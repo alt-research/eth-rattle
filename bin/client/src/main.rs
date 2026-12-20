@@ -569,10 +569,14 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
 /// then.
 fn work(shared: &Shared) {
     loop {
-        let done = shared.node_after_others().step();
+        let (done, head) = {
+            let mut node = shared.node_after_others();
+            (node.step(), node.head)
+        };
         match done {
             Some((number, hash, status)) => {
                 let line = match status {
+                    Status::Valid if hash == head => String::from("is valid, and the head"),
                     Status::Valid => String::from("is valid"),
                     Status::Waiting => String::from("waits for those before it"),
                     Status::Invalid { reason, .. } => format!("is invalid: {reason}"),

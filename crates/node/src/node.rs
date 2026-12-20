@@ -214,6 +214,8 @@ pub struct Node {
     pub is_behind: bool,
     /// The last head that the consensus layer has chosen, also if it isn't known.
     pub target: Hash,
+    /// All that it has chosen then, if that block was missing.
+    postponed: Option<Forkchoice>,
     /// The name by which other nodes can call this one, if they can.
     pub enode: Option<String>,
     /// The same in the newer form, which this node has signed.
@@ -328,6 +330,7 @@ impl Node {
             again: Vec::new(),
             is_behind: false,
             target: NO_BLOCK,
+            postponed: None,
             enode: None,
             record: None,
             peers: Vec::new(),
@@ -1297,6 +1300,9 @@ impl Node {
         } else {
             self.run(&payload)
         };
+        if status == Status::Valid {
+            self.catch_up(&payload.hash);
+        }
         Some((payload.number, payload.hash, status))
     }
 
@@ -1393,8 +1399,23 @@ impl Node {
     /// Makes a valid block the head until the one that the consensus layer has chosen
     /// is here, if it comes after the head.
     pub fn follow(&mut self, hash: &Hash) {
-        if self.is_behind && self.is_before(&self.head, hash) {
+        if !self.catch_up(hash) && self.is_behind && self.is_before(&self.head, hash) {
             self.set_head(*hash);
+        }
+    }
+
+    /// Does what the consensus layer has chosen before if this valid block is the one that
+    /// was missing. It may not say it again. Returns whether it is that one.
+    fn catch_up(&mut self, hash: &Hash) -> bool {
+        match self.postponed.take() {
+            Some(choice) if choice.head == *hash => {
+                self.choose(&choice);
+                true
+            }
+            other => {
+                self.postponed = other;
+                false
+            }
         }
     }
 
@@ -1443,10 +1464,12 @@ impl Node {
             Some(known) if known.was_run() || self.is_in_chain(&choice.head) => known.header.number,
             _ => {
                 self.is_behind = true;
+                self.postponed = Some(*choice);
                 return Choice::Unknown;
             }
         };
         self.is_behind = false;
+        self.postponed = None;
         let is_known = |hash: &Hash| *hash == NO_BLOCK || self.is_before(hash, &choice.head);
         if self.chain.get(&number) == Some(&choice.head) {
             if let Some(known) = self.blocks.get(&self.finalized) {
