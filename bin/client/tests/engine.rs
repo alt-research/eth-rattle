@@ -926,7 +926,7 @@ fn refuses_what_is_wrong() {
 /// What else users ask about blocks and waiting transactions.
 #[test]
 fn shows_lists_and_bad_blocks() {
-    let client = Client::start("lists");
+    let mut client = Client::start("lists");
     let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let empty = client.user("eth_getBlockAccessList", "[\"0x0\"]");
@@ -1041,6 +1041,18 @@ fn shows_lists_and_bad_blocks() {
     assert_eq!(at(&found[0], &["hash"]).text(), Some(bad.as_str()));
     let shown = at(&found[0], &["block", "stateRoot"]).text();
     assert_eq!(shown, Some(other_root.as_str()));
+
+    // It stays on the disk, with the reason.
+    let name = client.folder.join(format!("bad/0000000001-{bad}.txt"));
+    let reason = std::fs::read_to_string(name).unwrap();
+    assert!(reason.starts_with(&format!("block 1 {bad}\nafter {first}\n")));
+    client.stop();
+    let again = Client::start_in(client.folder.clone(), GENESIS);
+    let kept = again.user("debug_getBadBlocks", "[]");
+    assert_eq!(
+        write(at(&kept, &["result"]).items()[0].get("hash").unwrap()),
+        format!("\"{bad}\"")
+    );
 }
 
 /// What users ask about transactions, with the two transfers in the second block.

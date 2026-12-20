@@ -1651,7 +1651,7 @@ impl Network {
                     BlockStatus::Failed(problem) => Some(problem),
                 };
                 if let Some(problem) = problem {
-                    tell(&[format!("block {number} {} {problem}", to_hex(&hash[..4]))]);
+                    tell(&[format!("block {number} {} {problem}", to_hex(&hash))]);
                     work.is_over.store(true, Ordering::SeqCst);
                     return valid;
                 }

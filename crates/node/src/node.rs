@@ -321,7 +321,7 @@ impl Node {
             finalized: NO_BLOCK,
             invalid: BTreeMap::new(),
             listed: BTreeMap::new(),
-            bad_blocks: VecDeque::new(),
+            bad_blocks: store.bad(MOST_BAD_BLOCKS).into(),
             waiting: BTreeMap::new(),
             waiting_size: 0,
             ready: Vec::new(),
@@ -1197,9 +1197,14 @@ impl Node {
                     self.bad_blocks.pop_front();
                 }
                 self.bad_blocks.push_back(payload.block.clone());
+                let reason = format!("{error:?}");
+                // The node can go on without it.
+                if let Err(problem) = self.store.add_bad(payload, &reason) {
+                    self.problems.push(problem);
+                }
                 return Status::Invalid {
                     last_valid: payload.parent_hash,
-                    reason: format!("{error:?}"),
+                    reason,
                 };
             }
         };

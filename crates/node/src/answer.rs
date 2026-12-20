@@ -442,7 +442,9 @@ fn take_payload(
             Ok((status("SYNCING", None, None), None))
         }
         Status::Invalid { last_valid, reason } => {
-            news.push(format!("{line} is invalid: {reason}"));
+            // Whoever looks into this needs the whole hash.
+            let hash = to_hex(&hash);
+            news.push(format!("block {number} {hash} is invalid: {reason}"));
             Ok((status("INVALID", Some(last_valid), Some(reason)), None))
         }
         Status::Failed(problem) => Err(broken(problem)),

@@ -7,18 +7,25 @@
 // - `tries` is a folder with the state after a finalized block, and what is left of
 //   the states before it. `crates/disk` says how. A restart has to run only the
 //   blocks since.
+// - `bad` is a folder with the last blocks that weren't valid, for whoever has to find
+//   out why. Each has a file with the block, one with its access list, and one with
+//   the reason.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use chain::{decode_block, transaction_hash};
+use engine::Payload;
 use evm::Fork;
 use hashes::keccak256;
+use json::to_hex;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 /// How many blocks `Store::open` checks. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
+/// How many blocks that weren't valid stay on the disk.
+const MOST_BAD: usize = 100;
 
 /// Where a block is in the file.
 #[derive(Clone, Copy, Debug)]
@@ -139,6 +146,22 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     })
 }
 
+/// The names of the blocks in the folder `bad`, by their numbers.
+fn bad_names(folder: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str() {
+                if let Some(name) = name.strip_suffix(".txt") {
+                    names.push(String::from(name));
+                }
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 impl Store {
     /// Opens the files in a folder, which it makes if there is none, and returns
     /// what the index has.
@@ -212,6 +235,46 @@ impl Store {
         self.blocks.set_len(self.end)?;
         self.is_torn = false;
         Ok(())
+    }
+
+    /// Keeps a block that isn't valid.
+    pub fn add_bad(&self, payload: &Payload, reason: &str) -> Result<(), String> {
+        let folder = format!("{}/bad", self.folder);
+        let name = format!("{folder}/{:010}-{}", payload.number, to_hex(&payload.hash));
+        let text = format!(
+            "block {} {}\nafter {}\n{reason}\n{}\n",
+            payload.number,
+            to_hex(&payload.hash),
+            to_hex(&payload.parent_hash),
+            crate::client_name()
+        );
+        let write = || {
+            std::fs::create_dir_all(&folder)?;
+            std::fs::write(format!("{name}.rlp"), &payload.block)?;
+            std::fs::write(format!("{name}.list.rlp"), &payload.access_list)?;
+            std::fs::write(format!("{name}.txt"), text)?;
+            let names = bad_names(&folder);
+            for old in &names[..names.len().saturating_sub(MOST_BAD)] {
+                for end in ["rlp", "list.rlp", "txt"] {
+                    let _ = std::fs::remove_file(format!("{folder}/{old}.{end}"));
+                }
+            }
+            Ok(())
+        };
+        write().map_err(|error: std::io::Error| format!("{folder}: {error}"))
+    }
+
+    /// The last blocks that weren't valid, the newest at the end.
+    pub fn bad(&self, most: usize) -> Vec<Vec<u8>> {
+        let folder = format!("{}/bad", self.folder);
+        let names = bad_names(&folder);
+        let mut out = Vec::new();
+        for name in &names[names.len().saturating_sub(most)..] {
+            if let Ok(block) = std::fs::read(format!("{folder}/{name}.rlp")) {
+                out.push(block);
+            }
+        }
+        out
     }
 
     /// Empties both files.

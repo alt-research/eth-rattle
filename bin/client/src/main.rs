@@ -575,7 +575,10 @@ fn work(shared: &Shared) {
                     Status::Invalid { reason, .. } => format!("is invalid: {reason}"),
                     Status::Failed(problem) => problem,
                 };
-                tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
+                // Whoever looks into an invalid one needs the whole hash.
+                let is_short = line.starts_with("is valid") || line.starts_with("waits");
+                let hash = to_hex(if is_short { &hash[..4] } else { &hash });
+                tell(&[format!("block {number} {hash} {line}")]);
             }
             None => {
                 let mut node = shared.node_after_others();
