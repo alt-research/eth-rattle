@@ -601,8 +601,22 @@ them so. All were also run without the fixes, and failed.
   there was more room. After a restart it had all 600 blocks.
 - **A sudden end.** The provider of the machine that followed Hoodi took it away. It began to shut
   down but didn't get to the end, and its file system had to be recovered. The client started from
-  its files and caught up, and no block was called invalid. A real power cut was never tried. The
-  test for that cuts off the ends of the files.
+  its files and caught up, and no block was called invalid.
+- **A power cut.** `tools/power_cuts/cut.sh` lets 16 clients write to a disk that is a file, and
+  copies that file while the disk is frozen, so that the copy has only what had got there. In 20
+  such copies there were 1,931 folders, some of them in several copies. The client started from each
+  one, had no state older than the one that it had called saved, and took all blocks again. It had
+  lost 120 blocks at most, which it gets from other nodes.
+- **A power cut with a large state.** The same was done once with a client that followed Hoodi and
+  had a state of 385 million parts. After the cut the client read all of it while it made new files,
+  which took 41 minutes, and followed Hoodi meanwhile. Nothing was damaged.
+- **A slow disk.** While three other programs filled the disk, the client took 110 blocks and saved
+  one state, and somebody asked for a balance again and again. The save took about a second. The
+  longest time without an answer was 90 ms, and 1.5 seconds before a thread of its own waited for
+  the disk. `goes_on_while_it_saves` in `crates/node/tests/pool.rs` is the test.
+
+No machine has really lost its power, and these cuts can't show what a drive does that loses data
+which it has called written.
 
 What is missing: somebody outside who looks for more, with more time. And it has run for days,
 not for months.
