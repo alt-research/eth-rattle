@@ -61,9 +61,35 @@ pub fn share_out<S, T: Send>(
     out
 }
 
+/// Does some work while another thread does `other`. Nothing comes from that one if it dies.
+pub fn beside<A: Send, B>(
+    other: impl FnOnce() -> A + Send,
+    work: impl FnOnce() -> B,
+) -> (Option<A>, B) {
+    thread::scope(|scope| {
+        let other = scope.spawn(other);
+        let done = work();
+        (other.join().ok(), done)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn does_both() {
+        let numbers = [1, 2, 3];
+        let mut own = 0;
+        let (other, done) = beside(
+            || numbers.len(),
+            || {
+                own += 1;
+                own
+            },
+        );
+        assert_eq!((other, done), (Some(3), 1));
+    }
 
     #[test]
     fn does_each_piece_once() {

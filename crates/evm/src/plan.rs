@@ -13,7 +13,7 @@ use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::{Accesses, Touched, last_before};
-use crate::state::{Code, EMPTY_CODE_HASH, Encoded, State, read_account, read_slot};
+use crate::state::{Code, EMPTY_CODE_HASH, Encoded, State, read_account, read_code, read_slot};
 use crate::{Address, Hash};
 
 /// The root of the storage of an account in a plan, which has the slots.
@@ -61,6 +61,26 @@ impl Lookup {
             out.push(read_slot(&mut self.nodes, root, key)?);
         }
         Ok(out)
+    }
+
+    /// Some code, if it is on the disk.
+    pub fn code(&self, hash: &Hash) -> Option<Arc<Code>> {
+        let bytes = read_code(&self.nodes, hash).ok()?;
+        Some(Arc::new(Code::new(bytes, *hash)))
+    }
+}
+
+/// The state after a block, made from its access list.
+///
+/// This is only right if the list is, so nobody may take it before the block has run.
+pub struct Early {
+    pub(crate) root: Hash,
+    pub(crate) nodes: BTreeMap<Hash, Vec<u8>>,
+}
+
+impl Early {
+    pub fn root(&self) -> Hash {
+        self.root
     }
 }
 

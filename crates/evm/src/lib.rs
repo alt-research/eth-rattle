@@ -29,7 +29,7 @@ pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
-pub use plan::{Lookup, Plan};
+pub use plan::{Early, Lookup, Plan};
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{
     Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Log, State, Unknown, Uses, Witness,

@@ -19,7 +19,7 @@ use u256::U256;
 use crate::accesses::Accesses;
 use crate::brake::Brake;
 use crate::jumps::destinations;
-use crate::plan::{Lookup, PLANNED_ROOT, Plan};
+use crate::plan::{Early, Lookup, PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
@@ -172,6 +172,17 @@ pub(crate) fn other_name(hash: &Hash) -> Hash {
         *byte = !*byte;
     }
     name
+}
+
+/// Code from the disk. If a node with its hash is there, that has the same bytes.
+pub(crate) fn read_code(nodes: &Nodes, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+    match nodes.read(hash) {
+        Err(TrieError::Missing(_)) => match nodes.read(&other_name(hash)) {
+            Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
+            found => found,
+        },
+        found => found,
+    }
 }
 
 /// Puts some code on a disk, if it isn't there yet.
@@ -627,6 +638,23 @@ impl State {
         Ok(self.root)
     }
 
+    /// The same as `commit`, if another thread has made the state already.
+    pub fn commit_early(&mut self, early: Early) -> Result<Hash, Unknown> {
+        if let Some(problem) = self.problem {
+            return Err(problem);
+        }
+        self.nodes.add_own(early.nodes);
+        self.last_commit = Some(Commit {
+            before: self.root,
+            after: early.root,
+            accounts: self.accounts.keys().copied().collect(),
+        });
+        self.root = early.root;
+        self.accounts.clear();
+        self.kept_codes = self.codes.len();
+        Ok(self.root)
+    }
+
     pub fn root(&self) -> Hash {
         self.root
     }
@@ -917,17 +945,6 @@ impl State {
 
     // Code.
 
-    /// Code from the disk. If a node with its hash is there, that has the same bytes.
-    fn read_code(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
-        match self.nodes.read(hash) {
-            Err(TrieError::Missing(_)) => match self.nodes.read(&other_name(hash)) {
-                Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
-                found => found,
-            },
-            found => found,
-        }
-    }
-
     /// The code with this hash, if it is known. The nodes of tries don't count.
     pub fn find_code(&self, hash: &Hash) -> Option<Vec<u8>> {
         if let Some(code) = self.held_code(hash) {
@@ -949,7 +966,7 @@ impl State {
     }
 
     /// The code with this hash, if it is in memory.
-    pub(crate) fn held_code(&self, hash: &Hash) -> Option<Arc<Code>> {
+    pub fn held_code(&self, hash: &Hash) -> Option<Arc<Code>> {
         let held = &self.codes[*self.places.get(hash)?];
         if held.code.is_missing {
             None
@@ -1060,7 +1077,7 @@ impl State {
                 return;
             }
         }
-        match self.read_code(&hash) {
+        match read_code(&self.nodes, &hash) {
             Ok(bytes) => {
                 let code = Arc::new(Code::new(bytes, hash));
                 if self.plan.is_some() {
@@ -1825,6 +1842,24 @@ impl State {
         Ok(state)
     }
 
+    /// A state as of the last commit, for a thread that makes the next one from a list.
+    pub fn start_early(&self) -> Result<State, String> {
+        let mut state = State::new();
+        state.nodes = self.nodes.share()?;
+        state.root = self.root;
+        Ok(state)
+    }
+
+    /// Makes the state after a block from its whole access list.
+    pub fn make_early(mut self, list: &Accesses, plan: &Plan) -> Option<Early> {
+        self.change_by(list, plan);
+        let root = self.commit().ok()?;
+        Some(Early {
+            root,
+            nodes: self.nodes.into_own(),
+        })
+    }
+
     /// Whether the part under way has asked for an account or a slot that the plan doesn't
     /// have. Then the list that it comes from can't be right.
     pub fn is_off_plan(&self) -> bool {
@@ -1882,6 +1917,11 @@ impl State {
             Some(accesses) => accesses,
             None => return,
         };
+        self.change_by(&accesses, plan);
+        self.accesses = Some(accesses);
+    }
+
+    fn change_by(&mut self, accesses: &Accesses, plan: &Plan) {
         for (address, touched) in &accesses.accounts {
             let mut slots = Vec::new();
             for (key, changes) in &touched.slots {
@@ -1921,7 +1961,6 @@ impl State {
                 *place = Some(account);
             }
         }
-        self.accesses = Some(accesses);
     }
 
     /// Returns the whole list, and stops to remember what happens.

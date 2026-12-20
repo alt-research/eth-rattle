@@ -10,6 +10,7 @@ use evm::{
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list};
+use threads::beside;
 use trie::{Nodes, ordered_root};
 use u256::U256;
 
@@ -26,7 +27,7 @@ use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
-use crate::together::{prepare, run_together, threads_for};
+use crate::together::{is_early, prepare, run_together, threads_for};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
@@ -595,66 +596,86 @@ fn run_block(
     } else {
         decode_all(raw, rules.fork, header.gas_limit)
     };
-    let mut run = Run::start(config, &header, rules, hashes, state);
-    if let (Some((list, plan)), true) = (&planned, threads > 1) {
-        run_together(&mut run, state, &transactions, list, plan, threads)?;
-    } else {
-        for (index, transaction) in transactions.into_iter().enumerate() {
-            let fail = |error: TransactionError| Error::Transaction(index, error);
-            let transaction = transaction.map_err(fail)?;
-            run.add(state, &transaction).map_err(fail)?;
+    // The state after the block can be made from its list while the block runs. Nobody looks
+    // at it before it is clear that the list is right.
+    let mut early = None;
+    if let Some((list, plan)) = &planned {
+        if is_early(list) {
+            early = state.start_early().ok().map(|start| (start, list, plan));
         }
     }
-    let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
-    if rules.fork < Fork::Paris {
-        pay_miners(state, rules.fork, &header, &ommers);
-    }
-    let withdrawals = parts.withdrawals.unwrap_or_default();
-    let found = run.finish(config, state, &withdrawals)?;
-
-    if rules.fork >= Fork::Shanghai
-        && ordered_root(to_vectors(&withdrawals)) != header.withdrawals_root
-    {
-        return Err(Error::WithdrawalsRoot);
-    }
-    if rules.fork >= Fork::Prague && requests_hash(&found.requests) != header.requests_hash {
-        return Err(Error::RequestsHash);
-    }
-    if found.access_list_count > most_items {
-        return Err(Error::AccessListSize);
-    }
-    if rules.fork >= Fork::Amsterdam && keccak256(&found.access_list) != header.access_list_hash {
-        return Err(Error::AccessListHash);
-    }
-    if found.used.in_header() != header.gas_used {
-        return Err(Error::GasUsed);
-    }
-    if found.used.blob_gas != header.blob_gas_used {
-        return Err(Error::BlobGasUsed);
-    }
-    if ordered_root(to_vectors(&parts.transactions)) != header.transactions_root {
-        return Err(Error::TransactionsRoot);
-    }
-    if ordered_root(found.receipts.clone()) != header.receipts_root {
-        return Err(Error::ReceiptsRoot);
-    }
-    if found.bloom != header.logs_bloom {
-        return Err(Error::LogsBloom);
-    }
-    let has_listed = match left_out {
-        Some(size) => !has_room(&parts.transactions, &found, size),
-        None => true,
-    };
-    let traces = Traces {
-        receipts: found.receipts,
-        access_list: if rules.fork >= Fork::Amsterdam {
-            found.access_list
+    let work = || {
+        let mut run = Run::start(config, &header, rules, hashes, state);
+        if let (Some((list, plan)), true) = (&planned, threads > 1) {
+            run_together(&mut run, state, &transactions, list, plan, threads)?;
         } else {
-            Vec::new()
-        },
-        has_listed,
+            for (index, transaction) in transactions.iter().enumerate() {
+                let fail = |error: TransactionError| Error::Transaction(index, error);
+                let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
+                run.add(state, transaction).map_err(fail)?;
+            }
+        }
+        let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
+        if rules.fork < Fork::Paris {
+            pay_miners(state, rules.fork, &header, &ommers);
+        }
+        let withdrawals = parts.withdrawals.unwrap_or_default();
+        let found = run.finish(config, state, &withdrawals)?;
+
+        if rules.fork >= Fork::Shanghai
+            && ordered_root(to_vectors(&withdrawals)) != header.withdrawals_root
+        {
+            return Err(Error::WithdrawalsRoot);
+        }
+        if rules.fork >= Fork::Prague && requests_hash(&found.requests) != header.requests_hash {
+            return Err(Error::RequestsHash);
+        }
+        if found.access_list_count > most_items {
+            return Err(Error::AccessListSize);
+        }
+        if rules.fork >= Fork::Amsterdam && keccak256(&found.access_list) != header.access_list_hash
+        {
+            return Err(Error::AccessListHash);
+        }
+        if found.used.in_header() != header.gas_used {
+            return Err(Error::GasUsed);
+        }
+        if found.used.blob_gas != header.blob_gas_used {
+            return Err(Error::BlobGasUsed);
+        }
+        if ordered_root(to_vectors(&parts.transactions)) != header.transactions_root {
+            return Err(Error::TransactionsRoot);
+        }
+        if ordered_root(found.receipts.clone()) != header.receipts_root {
+            return Err(Error::ReceiptsRoot);
+        }
+        if found.bloom != header.logs_bloom {
+            return Err(Error::LogsBloom);
+        }
+        let has_listed = match left_out {
+            Some(size) => !has_room(&parts.transactions, &found, size),
+            None => true,
+        };
+        Ok(Traces {
+            receipts: found.receipts,
+            access_list: if rules.fork >= Fork::Amsterdam {
+                found.access_list
+            } else {
+                Vec::new()
+            },
+            has_listed,
+        })
     };
-    match state.commit() {
+    let (early, traces) = match early {
+        Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
+        None => (None, work()),
+    };
+    let traces = traces?;
+    let root = match early.flatten() {
+        Some(early) if early.root() == header.state_root => state.commit_early(early),
+        _ => state.commit(),
+    };
+    match root {
         Ok(root) if root == header.state_root => Ok((header, ommers, traces)),
         Ok(_) => Err(Error::StateRoot),
         Err(problem) => Err(Error::Unknown(problem)),

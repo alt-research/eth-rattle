@@ -377,3 +377,79 @@ fn reads_ahead() {
     assert_eq!(state.slot(&[7; 20], &key), value);
     let _ = std::fs::remove_dir_all(&place);
 }
+
+/// The state made from a block's list is the one that the block leaves.
+#[test]
+fn makes_the_state_early() {
+    let place = std::env::temp_dir().join(format!("state-early-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let number = U256::from_u64;
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    for name in 1..100 {
+        let slots = BTreeMap::from([(number(5), number(77)), (number(6), number(78))]);
+        state.insert_account([name; 20], 1, number(1000), vec![name], slots);
+    }
+    let before = state.commit().unwrap();
+    state.save(&before, b"1").unwrap();
+
+    // One account gets less, one other slots, one is new with code, and one is only read.
+    let mut list = Accesses::default();
+    list.accounts.entry([1; 20]).or_default().balances = vec![(1, number(900)), (2, number(800))];
+    let touched = list.accounts.entry([2; 20]).or_default();
+    touched.slots.insert(number(5), vec![(1, number(0))]);
+    touched.slots.insert(number(6), Vec::new());
+    touched.slots.insert(number(7), vec![(2, number(79))]);
+    let touched = list.accounts.entry([200; 20]).or_default();
+    touched.nonces = vec![(2, 1)];
+    touched.codes = vec![(2, vec![1, 2, 3])];
+    touched.slots.insert(number(1), vec![(2, number(3))]);
+    list.accounts.entry([3; 20]).or_default();
+    let mut plan = Plan::new(&list);
+    let mut lookup = state.lookup().unwrap();
+    for address in list.accounts.keys() {
+        plan.add_account(address, lookup.account(address).unwrap());
+    }
+    let early = state.start_early().unwrap().make_early(&list, &plan);
+    let early = early.unwrap();
+    assert_eq!(state.root(), before);
+
+    let change = |state: &mut State| {
+        state.set_balance(&[1; 20], number(800));
+        state.set_slot(&[2; 20], number(5), number(0));
+        state.set_slot(&[2; 20], number(7), number(79));
+        state.set_nonce(&[200; 20], 1);
+        state.set_code(&[200; 20], vec![1, 2, 3]);
+        state.set_slot(&[200; 20], number(1), number(3));
+        state.finish_transaction(Fork::Amsterdam);
+    };
+    change(&mut state);
+    let after = state.commit().unwrap();
+    assert_eq!(early.root(), after);
+
+    // Another state takes it, and then has all of it, also on the disk.
+    state.go_to(before);
+    change(&mut state);
+    assert_eq!(state.commit_early(early).unwrap(), after);
+    let commit = state.last_commit().unwrap();
+    assert_eq!((commit.before, commit.after), (before, after));
+    assert_eq!(commit.accounts, vec![[1; 20], [2; 20], [200; 20]]);
+    state.save(&after, b"2").unwrap();
+    drop(state);
+    let disk = Disk::open(place.to_str().unwrap()).unwrap().0;
+    let mut state = State::at_root(after, Nodes::on(disk), Vec::new());
+    assert_eq!(state.balance(&[1; 20]), number(800));
+    assert_eq!(state.slot(&[2; 20], &number(5)), number(0));
+    assert_eq!(state.slot(&[2; 20], &number(6)), number(78));
+    assert_eq!(state.slot(&[2; 20], &number(7)), number(79));
+    assert_eq!(state.slot(&[200; 20], &number(1)), number(3));
+    let code = state.code_of(&[200; 20]);
+    assert_eq!(state.code(code).bytes, vec![1, 2, 3]);
+    assert_eq!(state.balance(&[3; 20]), number(1000));
+    // A thread can read code too.
+    let lookup = state.lookup().unwrap();
+    let hash = state.code_hash(&[200; 20]);
+    assert_eq!(lookup.code(&hash).unwrap().bytes, vec![1, 2, 3]);
+    assert!(lookup.code(&[1; 32]).is_none());
+    let _ = std::fs::remove_dir_all(&place);
+}
