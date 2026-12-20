@@ -1,13 +1,13 @@
 // The blocks that a node knows, and what it does with them.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError};
+use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError, TimeLimits};
 use chain::{MAX_AGE, NO_OMMERS, Traces, counts, decode_block, has_enough_headers};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
@@ -48,6 +48,16 @@ const MOST_SECONDS: u64 = 5;
 /// How much gas the transactions of this node's own blocks may use, so that
 /// they are ready in time.
 const OWN_BLOCK_GAS: u64 = 60_000_000;
+/// For how many milliseconds this node chooses transactions for a block of its own. The
+/// consensus client waits for about a second.
+const CHOOSING_TIME: u64 = 400;
+/// How many milliseconds one of them may take, unless somebody says otherwise.
+const EACH_TIME: u64 = 200;
+/// How many transactions that took longer the node remembers.
+const MOST_SLOW: usize = 4096;
+/// How often it tries to make a block ahead of time, if something more important comes
+/// in between.
+const MOST_PREPARED: usize = 5;
 /// From how many blocks that leave the chain the transactions go back to the
 /// pool.
 const MOST_RETURNED: u64 = 64;
@@ -120,8 +130,21 @@ struct Job {
     id: [u8; 8],
     parent: Hash,
     wanted: Attributes,
+    /// One from before somebody fetches it, for the case that no other can be made then.
+    spare: Option<(Built, Sidecar)>,
+    /// How often the node has tried to make that one better.
+    tries: usize,
     /// The block and the blobs of its transactions.
     built: Option<(Built, Sidecar)>,
+}
+
+/// Which transactions the node takes for a block of its own.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    None,
+    /// The best, unless there is something more important to do.
+    Spare,
+    Best,
 }
 
 pub struct Node {
@@ -171,6 +194,8 @@ pub struct Node {
     pub urgent: Arc<AtomicUsize>,
     /// How long a question may take.
     pub patience: Duration,
+    /// How long a transaction may take in a block of this node's own.
+    pub each_time: Duration,
     /// Whether the last question has stopped for something more urgent. It can be asked
     /// again.
     pub has_stopped: bool,
@@ -179,6 +204,8 @@ pub struct Node {
     pub counts: Counts,
     pool: Pool,
     jobs: Vec<Job>,
+    /// Transactions that take too long for a block of this node's own.
+    slow: BTreeSet<Hash>,
     pub(crate) store: Store,
     /// How many nodes the tries had when the old ones last went.
     pub(crate) kept_nodes: usize,
@@ -256,11 +283,13 @@ impl Node {
             filters: Filters::default(),
             urgent: Arc::new(AtomicUsize::new(0)),
             patience: Duration::from_secs(MOST_SECONDS),
+            each_time: Duration::from_millis(EACH_TIME),
             has_stopped: false,
             highest: 0,
             counts: Counts::default(),
             pool: Pool::new(),
             jobs: Vec::new(),
+            slow: BTreeSet::new(),
             store,
             kept_nodes: 0,
             saved: 0,
@@ -576,6 +605,7 @@ impl Node {
         let choice = Choosing {
             has_all: transactions.is_some(),
             most_gas: u64::MAX,
+            time: None,
             extra_data,
         };
         let all = transactions.unwrap_or(&best);
@@ -1346,6 +1376,8 @@ impl Node {
             id,
             parent: self.head,
             wanted,
+            spare: None,
+            tries: 0,
             built: None,
         });
         id
@@ -1362,25 +1394,90 @@ impl Node {
             return Ok(None);
         }
         if self.jobs[at].built.is_none() {
-            let parent = self.jobs[at].parent;
-            if !self.go_to(&parent) {
-                return Err(String::from("the state after the parent isn't there"));
+            let mut made = self.make(at, Wish::Best);
+            if made.is_err() && self.jobs[at].spare.is_none() {
+                made = self.make(at, Wish::None);
             }
-            let transactions = self.best_transactions(self.jobs[at].wanted.timestamp);
-            let wanted = &self.jobs[at].wanted;
-            let built = self
-                .runner
-                .build(
-                    &self.config,
-                    wanted,
-                    &transactions,
-                    Choosing::most(OWN_BLOCK_GAS),
-                )
-                .map_err(|error| format!("no block can be made: {error:?}"))?;
-            let blobs = self.pool.blobs_of(&built.transactions, built.fork);
-            self.jobs[at].built = Some((built, blobs));
+            let job = &mut self.jobs[at];
+            job.built = match (made, job.spare.take()) {
+                (Ok(made), Some(spare)) if spare.0.fees > made.0.fees => Some(spare),
+                (Ok(made), _) => Some(made),
+                (Err(_), Some(spare)) => Some(spare),
+                (Err(problem), None) => return Err(format!("no block can be made: {problem:?}")),
+            };
         }
         Ok(self.jobs[at].built.as_ref())
+    }
+
+    /// Makes a block ahead of time, if the consensus layer has asked for one and hasn't
+    /// fetched it yet: first one without transactions, and the next time one with them. So
+    /// there is always one to give, and the node finds out which transactions are slow. If
+    /// the head has changed since, nobody will fetch it. Returns whether there was something
+    /// to do.
+    pub fn prepare(&mut self) -> bool {
+        let Some(job) = self.jobs.last() else {
+            return false;
+        };
+        if job.parent != self.head {
+            return false;
+        }
+        let wish = match &job.spare {
+            _ if job.built.is_some() || job.tries >= MOST_PREPARED => return false,
+            None => Wish::None,
+            Some(_) => Wish::Spare,
+        };
+        let at = self.jobs.len() - 1;
+        let made = self.make(at, wish);
+        let job = &mut self.jobs[at];
+        job.tries += 1;
+        if let Ok(made) = made {
+            job.spare = Some(made);
+            if wish == Wish::Spare {
+                job.tries = MOST_PREPARED;
+            }
+        }
+        true
+    }
+
+    /// Makes the block for a job.
+    fn make(&mut self, at: usize, wish: Wish) -> Result<(Built, Sidecar), Error> {
+        let parent = self.jobs[at].parent;
+        if !self.go_to(&parent) {
+            return Err(Error::ParentHash);
+        }
+        let start = Instant::now();
+        let mut transactions = Vec::new();
+        if wish != Wish::None {
+            for raw in self.best_transactions(self.jobs[at].wanted.timestamp) {
+                if !self.slow.contains(&keccak256(&raw)) {
+                    transactions.push(raw);
+                }
+            }
+        }
+        let urgent = match wish {
+            Wish::Spare => Arc::clone(&self.urgent),
+            _ => Arc::new(AtomicUsize::new(0)),
+        };
+        let choosing = Choosing {
+            time: Some(TimeLimits {
+                end: start + Duration::from_millis(CHOOSING_TIME),
+                each: self.each_time,
+                urgent,
+            }),
+            ..Choosing::most(OWN_BLOCK_GAS)
+        };
+        let wanted = &self.jobs[at].wanted;
+        let built = self
+            .runner
+            .build(&self.config, wanted, &transactions, choosing)?;
+        for raw in &built.slow {
+            if self.slow.len() >= MOST_SLOW {
+                self.slow.clear();
+            }
+            self.slow.insert(keccak256(raw));
+        }
+        let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+        Ok((built, blobs))
     }
 
     /// Takes a transaction into the pool, or says why not.

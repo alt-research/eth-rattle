@@ -8,6 +8,8 @@
 // for Bogota are run with the rules of the test network hegota-devnet-1, or with
 // those of the one before it. The kind `witness` is for blockchain tests too, and runs
 // each valid block again from nothing but the parts of the state that it needs. The kind
+// `build` makes each valid block again from its transactions, as for a validator, and `own`
+// checks that a block with as many of them as fit is ready in time. The kind
 // `guest` is for those that have such parts with them (the releases `tests-zkevm`).
 //
 //     conformance rpc FOLDER
@@ -34,6 +36,7 @@ use std::path::{Path, PathBuf};
 use chain::Rules;
 use json::{Json, parse};
 
+use crate::blockchain::Then;
 use crate::report::Report;
 
 /// All JSON files under a path, in order.
@@ -69,7 +72,7 @@ fn main() {
     if arguments.len() < 3 {
         eprintln!(
             "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
-             KIND: state, blockchain, witness, guest, engine, reorg, transaction,\n\
+             KIND: state, blockchain, witness, build, own, guest, engine, reorg, transaction,\n\
              difficulty, opcodes or precompiles\n\
              or: conformance rpc FOLDER"
         );
@@ -104,8 +107,10 @@ fn main() {
         };
         match arguments[1].as_str() {
             "state" => state::run(&contents, bogota, &mut report),
-            "blockchain" => blockchain::run(&contents, bogota, false, &mut report),
-            "witness" => blockchain::run(&contents, bogota, true, &mut report),
+            "blockchain" => blockchain::run(&contents, bogota, Then::Nothing, &mut report),
+            "build" => blockchain::run(&contents, bogota, Then::Build, &mut report),
+            "own" => blockchain::run(&contents, bogota, Then::BuildInTime, &mut report),
+            "witness" => blockchain::run(&contents, bogota, Then::Witness, &mut report),
             "engine" => payloads::run(&contents, bogota, &mut report),
             "guest" => guest::run(&contents, bogota, &mut report),
             "reorg" => reorg::run(&contents, bogota, &mut report),

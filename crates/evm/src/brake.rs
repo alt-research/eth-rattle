@@ -1,5 +1,5 @@
 // Stopping calls that only somebody's question needs, as soon as there is something more
-// important to do.
+// important to do, and transactions that would take too long for a block of this node's own.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,6 +14,10 @@ pub enum Stop {
     Time,
 }
 
+/// How much gas the slowest of the precompiled contracts use in a microsecond, on one
+/// thread of a slow machine.
+const SLOWEST: u64 = 3;
+
 #[derive(Clone, Debug)]
 pub struct Brake {
     /// How many wait for the state.
@@ -21,6 +25,9 @@ pub struct Brake {
     start: Instant,
     most: Duration,
     checks: u32,
+    /// Whether to stop before a precompiled contract that may take longer than there is
+    /// time.
+    is_careful: bool,
     /// Once this is set, all calls fail.
     pub stop: Option<Stop>,
 }
@@ -32,8 +39,27 @@ impl Brake {
             start: Instant::now(),
             most,
             checks: 0,
+            is_careful: false,
             stop: None,
         }
+    }
+
+    /// For a transaction that has to end in time, even if it calls precompiled contracts,
+    /// which nothing can stop once they run.
+    pub fn careful(waiting: Arc<AtomicUsize>, most: Duration) -> Brake {
+        Brake {
+            is_careful: true,
+            ..Brake::new(waiting, most)
+        }
+    }
+
+    /// How much gas a precompiled contract may use.
+    pub fn room(&self) -> u64 {
+        if !self.is_careful {
+            return u64::MAX;
+        }
+        let left = self.most.saturating_sub(self.start.elapsed());
+        (left.as_micros() as u64).saturating_mul(SLOWEST)
     }
 
     /// Whether to stop now. Every loop of a contract asks this each time, so it looks at

@@ -1,9 +1,13 @@
 // Blockchain tests: blocks on top of a first one, some of which aren't valid.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
 
+use chain::{Attributes, Choosing, TimeLimits, decode_block};
 use chain::{Config, Error, Head, Header, Rules, execute_block, has_enough_headers};
-use evm::{Hash, Witness};
+use evm::{Fork, Hash, Witness};
 use json::Json;
 use rlp::Reader;
 
@@ -132,6 +136,103 @@ fn check_witness(
     }
 }
 
+/// With fewer bytes than this, a block has room for all transactions of the one that it
+/// is made after. A block of this node's own is never as large as one may be.
+const SMALL_BLOCK: usize = 7 << 20;
+
+/// How many milliseconds choosing transactions for this node's own block may take, and one
+/// of them.
+const OWN_TIME: [u64; 2] = [400, 200];
+/// After so many milliseconds a consensus client may give up.
+const MOST_TIME: u128 = 1000;
+
+/// Makes a block from what the consensus layer knows of a valid one and from its
+/// transactions, which has to give the same block. Returns whether there is anything to
+/// make, as there isn't before the merge.
+fn check_build(
+    config: &Config,
+    parent: &Head,
+    block: &[u8],
+    wanted: &Header,
+    in_time: bool,
+) -> Result<bool, String> {
+    let rules = config.rules_of(wanted.number, wanted.timestamp, &wanted.difficulty);
+    if rules.is_none_or(|rules| rules.fork < Fork::Paris) {
+        return Ok(false);
+    }
+    let body = decode_block(block).map_err(|error| format!("{error:?}"))?;
+    let attributes = Attributes {
+        timestamp: wanted.timestamp,
+        prev_randao: wanted.prev_randao,
+        coinbase: wanted.coinbase,
+        withdrawals: body.withdrawals.unwrap_or_default(),
+        parent_beacon_root: wanted.parent_beacon_root,
+        slot_number: wanted.slot_number,
+        gas_limit: wanted.gas_limit,
+        listed: Vec::new(),
+    };
+    if in_time {
+        let mut parent = parent.clone();
+        let start = Instant::now();
+        let choosing = Choosing {
+            time: Some(TimeLimits {
+                end: start + Duration::from_millis(OWN_TIME[0]),
+                each: Duration::from_millis(OWN_TIME[1]),
+                urgent: Arc::new(AtomicUsize::new(0)),
+            }),
+            ..Choosing::most(u64::MAX)
+        };
+        let made = parent.build(config, &attributes, &body.transactions, choosing);
+        let time = start.elapsed().as_millis();
+        made.map_err(|error| format!("{error:?}"))?;
+        if time > MOST_TIME {
+            return Err(format!("it took {time} ms"));
+        }
+        return Ok(true);
+    }
+    // First just these transactions, and then the best of them in limited time, as for a
+    // validator. They come in the best order already.
+    for has_all in [true, false] {
+        if !has_all && block.len() > SMALL_BLOCK {
+            break;
+        }
+        let hour = Duration::from_secs(3600);
+        let choosing = Choosing {
+            has_all,
+            most_gas: u64::MAX,
+            time: Some(TimeLimits {
+                end: Instant::now() + hour,
+                each: hour,
+                urgent: Arc::new(AtomicUsize::new(0)),
+            }),
+            extra_data: wanted.extra_data.clone(),
+        };
+        let made = parent
+            .clone()
+            .build(config, &attributes, &body.transactions, choosing)
+            .map_err(|error| format!("{error:?}"))?;
+        if made.header.hash != wanted.hash {
+            return Err(format!("{:?} instead of {wanted:?}", made.header));
+        }
+        if made.transactions != body.transactions {
+            return Err("it has other transactions".to_string());
+        }
+    }
+    Ok(true)
+}
+
+/// What to do with each valid block, after running it.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Then {
+    Nothing,
+    /// Run it again from what it needs of the state.
+    Witness,
+    /// Make it again.
+    Build,
+    /// Make one from its transactions that is ready in time, with as many as fit.
+    BuildInTime,
+}
+
 /// In the names of tests whose witnesses have more than they need, or something wrong with
 /// them, on purpose.
 const CHANGED: [&str; 2] = [
@@ -144,8 +245,8 @@ fn run_one(
     test: &Json,
     network: &str,
     mut config: Config,
-    with_witnesses: bool,
-) -> Result<(), String> {
+    then: Then,
+) -> Result<usize, String> {
     config.chain_id = chain_id(test)?;
     let mut state = state(test.get("pre").ok_or("no pre")?)?;
     let header = match test.get("genesisRLP") {
@@ -164,6 +265,7 @@ fn run_one(
         return Err(format!("the first state root is {}", to_hex(&root)));
     }
 
+    let mut built = 0;
     let mut last = header.hash;
     let mut heads = BTreeMap::new();
     heads.insert(header.hash, Head::new(header, state));
@@ -189,7 +291,14 @@ fn run_one(
             }
             (Err(_), None) => {}
             (Ok(head), None) => {
-                if with_witnesses {
+                if then == Then::Build || then == Then::BuildInTime {
+                    let in_time = then == Then::BuildInTime;
+                    let parent = &heads[&head.header.parent_hash];
+                    let is_built = check_build(&config, parent, &block, &head.header, in_time)
+                        .map_err(|why| format!("making block {i}: {why}"))?;
+                    built += is_built as usize;
+                }
+                if then == Then::Witness {
                     let mut expected = entry.get("executionWitness");
                     if CHANGED.iter().any(|part| name.contains(part)) {
                         expected = None;
@@ -209,12 +318,11 @@ fn run_one(
     if last != wanted && !heads.contains_key(&wanted) {
         return Err(format!("the last block is {}", to_hex(&last)));
     }
-    Ok(())
+    Ok(built)
 }
 
-/// Runs the tests of a file. With witnesses, each valid block has to run again from what
-/// it needs of the state.
-pub fn run(contents: &Json, bogota: Rules, with_witnesses: bool, report: &mut Report) {
+/// Runs the tests of a file.
+pub fn run(contents: &Json, bogota: Rules, then: Then, report: &mut Report) {
     for (name, test) in contents.members() {
         let network = match (test.get("network"), test.get("blocks")) {
             (Some(Json::Text(network)), Some(_)) => network,
@@ -224,9 +332,12 @@ pub fn run(contents: &Json, bogota: Rules, with_witnesses: bool, report: &mut Re
             }
         };
         match config(test, network, bogota) {
-            Some(config) => {
-                report.check(name, run_one(name, test, network, config, with_witnesses))
-            }
+            Some(config) => match run_one(name, test, network, config, then) {
+                Ok(0) if then == Then::Build || then == Then::BuildInTime => {
+                    report.skip("no block to make")
+                }
+                result => report.check(name, result.map(|_| ())),
+            },
             None => report.skip(&format!("network {network}")),
         }
     }

@@ -7,6 +7,7 @@ use hashes::keccak256;
 use rlp::{put_bytes, put_list, put_u64};
 use u256::U256;
 
+use crate::brake::Stop;
 use crate::env::{Block, Fork, Transaction};
 use crate::frame::{Frame, Input, Purpose, cost_of_words};
 use crate::frames::{FrameRun, is_protocol_verifier};
@@ -476,11 +477,38 @@ impl<'a> Evm<'a> {
         let gas = call.gas.left;
         let moved = self.state.precompile_at(self.fork, &call.code_address);
         let address = moved.ok_or(Halt)?;
-        let (left, output) = run_precompile(self.fork, &address, call.input.bytes(), gas)?;
+        let (left, output) = self.run_in_time(&address, call.input.bytes(), gas)?;
         if self.fork >= Fork::Bogota && is_ecrecover(&address) && !output.is_empty() {
             return self.check_recovered(call.input.bytes(), left, output);
         }
         Ok((left, output))
+    }
+
+    /// Runs the precompiled contract at an address. If a brake leaves too little time for
+    /// the gas that it may need, it gets less, and if that isn't enough, the brake is on.
+    fn run_in_time(
+        &mut self,
+        address: &Address,
+        input: &[u8],
+        gas: u64,
+    ) -> Result<(u64, Vec<u8>), Halt> {
+        let room = match &self.state.brake {
+            Some(brake) => brake.room(),
+            None => u64::MAX,
+        };
+        if gas <= room {
+            return run_precompile(self.fork, address, input, gas);
+        }
+        match run_precompile(self.fork, address, input, room) {
+            Ok((left, output)) => Ok((left + (gas - room), output)),
+            Err(halt) => {
+                // Maybe its input was wrong instead. There is no need to know.
+                if let Some(brake) = &mut self.state.brake {
+                    brake.stop = Some(Stop::Time);
+                }
+                Err(halt)
+            }
+        }
     }
 
     /// Holds back a recovered address if that account has code of its own, or
