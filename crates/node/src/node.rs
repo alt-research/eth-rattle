@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
@@ -226,6 +227,8 @@ pub struct Node {
     pub to_call: Option<Vec<String>>,
     /// Transactions that other nodes haven't been told of.
     fresh: Vec<(u8, usize, Hash)>,
+    /// The thread that tells other nodes of those, which may sleep until there are some.
+    pub teller: Option<Thread>,
     pub events: Events,
     pub filters: Filters,
     /// How many requests of the consensus layer wait for this node. Questions of users
@@ -336,6 +339,7 @@ impl Node {
             peers: Vec::new(),
             to_call: None,
             fresh: Vec::new(),
+            teller: None,
             events: Events::default(),
             filters: Filters::default(),
             urgent: Arc::new(AtomicUsize::new(0)),
@@ -1869,6 +1873,9 @@ impl Node {
                     if let Some(whole) = self.pool.find_whole(&name) {
                         let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
                         self.fresh.push((kind, whole.len(), name));
+                        if let Some(teller) = &self.teller {
+                            teller.unpark();
+                        }
                     }
                 }
             }

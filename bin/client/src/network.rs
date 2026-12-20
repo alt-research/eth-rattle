@@ -43,6 +43,8 @@ pub const MOST_BESIDE: usize = 10;
 const PATIENCE: u64 = 60;
 const START_TIME: u64 = 10;
 const SEND_TIME: u64 = 20;
+/// For how many milliseconds new transactions are collected after some have been announced.
+const TOGETHER: u64 = 50;
 const PING_SECONDS: u64 = 15;
 /// How often other nodes are noted for the next start, and how many.
 const NOTE_SECONDS: u64 = 3;
@@ -1075,6 +1077,7 @@ impl Network {
         let mut last_note = Instant::now();
         let mut noted = String::new();
         let mut last_head = 0;
+        shared.node().teller = Some(thread::current());
         loop {
             self.call_more(&shared);
             let peers = self.peers();
@@ -1129,7 +1132,11 @@ impl Network {
                     peer.send(eth::RANGE, &eth::range(oldest, head, &hash));
                 }
             }
-            pause(200);
+            // A transaction goes on at once, and those that come soon after it together.
+            if !fresh.is_empty() {
+                pause(TOGETHER);
+            }
+            thread::park_timeout(Duration::from_millis(200));
         }
     }
 
