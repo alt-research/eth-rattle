@@ -141,7 +141,7 @@ impl Node {
     }
 
     /// Whether a node is on the disk, and so all that is below it.
-    fn has_node(&mut self, hash: &Hash) -> Result<bool, String> {
+    pub(crate) fn has_node(&mut self, hash: &Hash) -> Result<bool, String> {
         self.disk()?.has(hash)
     }
 
@@ -212,7 +212,7 @@ impl Node {
         let (place, hashes) =
             self.store
                 .add(&header.encode(fork), fork, &payload.block, &[], None)?;
-        self.add_places(&payload.hash, &hashes);
+        self.places.add(header.number, &hashes);
         self.add_known(header.clone(), fork, Some(place), false);
         Ok(())
     }

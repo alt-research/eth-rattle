@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
+use chain::{BLOB_GAS, Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
@@ -19,6 +19,8 @@ use u256::U256;
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
 use crate::events::{Event, Events, Filters};
 use crate::metrics::Counts;
+use crate::offer::Offer;
+use crate::places::Places;
 use crate::pool::Pool;
 use crate::store::{Place, Store, Stored, hashes_of};
 
@@ -31,10 +33,14 @@ const KNOWN_HASHES: usize = 257;
 const SPARE_NODES: usize = 1_000_000;
 /// After so many blocks the state goes to the disk again.
 const SAVE_EVERY: u64 = 64;
+/// And again after so many seconds if that has failed, such as because the disk is full.
+const SAVE_AGAIN: u64 = 10;
 /// How much larger than one state the files for it may be at a start.
 pub(crate) const SPARE_BYTES: u64 = 1 << 30;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
+/// How many blocks may run again because the chain changes before them.
+const MOST_AGAIN: usize = 2 * KEPT_STATES as usize;
 const MOST_INVALID: usize = 4096;
 /// For how many blocks the node remembers whether they have the listed transactions.
 const MOST_LISTED: usize = 4096;
@@ -45,19 +51,19 @@ const MOST_BAD_BLOCKS: usize = 10;
 const MOST_JOBS: usize = 16;
 /// How many seconds a question of a user may take.
 const MOST_SECONDS: u64 = 5;
-/// How much gas the transactions of this node's own blocks may use, so that
-/// they are ready in time.
-const OWN_BLOCK_GAS: u64 = 60_000_000;
 /// For how many milliseconds this node chooses transactions for a block of its own. The
 /// consensus client waits for about a second.
 const CHOOSING_TIME: u64 = 400;
+/// The same once there is one to give. So a full block can be ready when its time comes.
+const LONG_TIME: u64 = 2000;
 /// How many milliseconds one of them may take, unless somebody says otherwise.
 const EACH_TIME: u64 = 200;
 /// How many transactions that took longer the node remembers.
 const MOST_SLOW: usize = 4096;
-/// How often it tries to make a block ahead of time, if something more important comes
-/// in between.
-const MOST_PREPARED: usize = 5;
+/// After how many milliseconds there can be a better block with new transactions, and for how
+/// many seconds.
+const BUILD_EVERY: u128 = 500;
+const MOST_BUILDING: u64 = 24;
 /// From how many blocks that leave the chain the transactions go back to the
 /// pool.
 const MOST_RETURNED: u64 = 64;
@@ -130,21 +136,48 @@ struct Job {
     id: [u8; 8],
     parent: Hash,
     wanted: Attributes,
-    /// One from before somebody fetches it, for the case that no other can be made then.
-    spare: Option<(Built, Sidecar)>,
-    /// How often the node has tried to make that one better.
-    tries: usize,
-    /// The block and the blobs of its transactions.
+    /// The best block so far, and the blobs of its transactions.
     built: Option<(Built, Sidecar)>,
+    /// Whether the consensus layer has it. Then it stays the same.
+    is_fetched: bool,
+    since: Instant,
+    /// When somebody last began to make a better one, and how many transactions the pool
+    /// had taken until then.
+    begun: Option<(Instant, u64)>,
 }
 
-/// Which transactions the node takes for a block of its own.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Wish {
-    None,
-    /// The best, unless there is something more important to do.
-    Spare,
-    Best,
+/// Makes a block without the node, so that others can use that meanwhile.
+pub struct Builder {
+    id: [u8; 8],
+    config: Config,
+    head: Head,
+    wanted: Attributes,
+    transactions: Vec<Vec<u8>>,
+    /// How many milliseconds choosing may take, and how long one of them.
+    time: u64,
+    each: Duration,
+}
+
+/// How to choose the transactions of a block that has to be ready in time.
+fn in_time(time: u64, each: Duration) -> Choosing {
+    Choosing {
+        time: Some(TimeLimits {
+            end: Instant::now() + Duration::from_millis(time),
+            each,
+            urgent: Arc::new(AtomicUsize::new(0)),
+        }),
+        ..Choosing::most(u64::MAX)
+    }
+}
+
+impl Builder {
+    /// The result has to go to `Node::end_build`.
+    pub fn run(&mut self) -> Result<Built, String> {
+        let choosing = in_time(self.time, self.each);
+        self.head
+            .build(&self.config, &self.wanted, &self.transactions, choosing)
+            .map_err(|error| format!("no block can be made: {error:?}"))
+    }
 }
 
 pub struct Node {
@@ -156,9 +189,8 @@ pub struct Node {
     pub(crate) blocks: BTreeMap<Hash, Known>,
     /// The blocks up to the head, by their numbers.
     pub(crate) chain: BTreeMap<u64, Hash>,
-    /// The places in blocks of all transactions, by the transaction's hash and
-    /// then the block's.
-    pub(crate) places: BTreeMap<(Hash, Hash), usize>,
+    /// Where the newest transactions are.
+    pub(crate) places: Places,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -175,6 +207,9 @@ pub struct Node {
     waiting_size: usize,
     /// Those parents that have come since.
     ready: Vec<Hash>,
+    /// Blocks to run again, since one needs the state after the first of these. The oldest
+    /// is the last one here.
+    again: Vec<Hash>,
     /// Whether the last choice of a head was one that isn't known.
     pub is_behind: bool,
     /// The last head that the consensus layer has chosen, also if it isn't known.
@@ -204,6 +239,8 @@ pub struct Node {
     pub counts: Counts,
     pool: Pool,
     jobs: Vec<Job>,
+    /// Whether somebody calls `start_build` all the time.
+    pub has_builder: bool,
     /// Transactions that take too long for a block of this node's own.
     slow: BTreeSet<Hash>,
     pub(crate) store: Store,
@@ -213,6 +250,10 @@ pub struct Node {
     pub(crate) saved: u64,
     /// This block and those before it whose states are there too and may still be needed.
     pub(crate) saves: Vec<(u64, Hash)>,
+    /// When the last try to save a state began, if it has failed.
+    failed: Option<Instant>,
+    /// What has gone wrong without harm to a block.
+    problems: Vec<String>,
     /// The blocks whose states go to new files just now, if any do.
     pub(crate) copied: Option<Vec<Hash>>,
     /// Whether a user wants that.
@@ -271,7 +312,7 @@ impl Node {
             runner: first,
             blocks: BTreeMap::new(),
             chain: BTreeMap::new(),
-            places: BTreeMap::new(),
+            places: Places::default(),
             first: hash,
             head: hash,
             safe: NO_BLOCK,
@@ -282,6 +323,7 @@ impl Node {
             waiting: BTreeMap::new(),
             waiting_size: 0,
             ready: Vec::new(),
+            again: Vec::new(),
             is_behind: false,
             target: NO_BLOCK,
             enode: None,
@@ -298,11 +340,14 @@ impl Node {
             counts: Counts::default(),
             pool: Pool::new(),
             jobs: Vec::new(),
+            has_builder: false,
             slow: BTreeSet::new(),
             store,
             kept_nodes: 0,
             saved: 0,
             saves: Vec::new(),
+            failed: None,
+            problems: Vec::new(),
             copied: None,
             wants_copy: false,
             receipts_from: 0,
@@ -322,13 +367,15 @@ impl Node {
                 Some(hashes) => hashes,
                 None => hashes_of(&node.store.read(&record.place)?.block, rules.fork),
             };
-            node.add_places(&header.hash, &hashes);
+            node.places.add(header.number, &hashes);
             if !record.place.has_receipts() {
                 node.receipts_from = header.number + 1;
             }
             node.add_known(header, rules.fork, Some(record.place), false);
         }
         node.load_state(folder)?;
+        // Those before the saved state don't have to run again.
+        order.retain(|hash| node.blocks[hash].header.number > node.saved);
         node.kept_nodes = node.runner.state.size();
         // There may be no blocks right after it.
         node.chain.insert(first_number, hash);
@@ -372,6 +419,31 @@ impl Node {
             header,
             state,
         };
+        self.find_older_states()
+    }
+
+    /// Finds the states on disk after some of the blocks before the saved one, in case that
+    /// the chain changes from there on.
+    fn find_older_states(&mut self) -> Result<(), String> {
+        let mut at = self.runner.header.parent_hash;
+        let mut left = KEPT_STATES;
+        while left > 0 {
+            let (number, root, parent) = match self.blocks.get(&at) {
+                Some(known) if known.was_run() => {
+                    let header = &known.header;
+                    (header.number, header.state_root, header.parent_hash)
+                }
+                _ => break,
+            };
+            if self.has_node(&root)? {
+                self.saves.insert(0, (number, at));
+                if let Some(known) = self.blocks.get_mut(&at) {
+                    known.has_state = true;
+                }
+            }
+            at = parent;
+            left -= 1;
+        }
         Ok(())
     }
 
@@ -402,8 +474,17 @@ impl Node {
         Ok(Past::of(work.unwrap_or(header.difficulty), recent))
     }
 
-    /// Runs a block again that is on disk. Returns whether it could.
+    /// Runs a block again that is on disk, and makes it the head. Returns whether it could.
     pub fn restore(&mut self, hash: &Hash) -> Result<bool, String> {
+        let could = self.run_again(hash)?;
+        if could {
+            self.set_head(*hash);
+            self.clean()?;
+        }
+        Ok(could)
+    }
+
+    fn run_again(&mut self, hash: &Hash) -> Result<bool, String> {
         let (parent, place) = match self.blocks.get(hash) {
             Some(Known {
                 header,
@@ -430,9 +511,53 @@ impl Node {
         if let Some(known) = self.blocks.get_mut(hash) {
             known.has_state = true;
         }
-        self.set_head(*hash);
-        self.clean()?;
         Ok(true)
+    }
+
+    /// If a block has no state any more, plans to run it and those before it again, from
+    /// the newest one that has. Returns whether there is one.
+    fn want_state(&mut self, hash: &Hash) -> bool {
+        let mut again = Vec::new();
+        let mut at = *hash;
+        while again.len() < MOST_AGAIN {
+            match self.blocks.get(&at) {
+                Some(known) if known.has_state => {
+                    if !again.is_empty() {
+                        self.again = again;
+                    }
+                    return true;
+                }
+                Some(known) if known.place.is_some() && known.was_run() => {
+                    again.push(at);
+                    at = known.header.parent_hash;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// Runs the next one of those again.
+    fn step_again(&mut self) -> Option<(u64, Hash, Status)> {
+        let hash = self.again.pop()?;
+        let number = self.blocks.get(&hash)?.header.number;
+        let status = match self.run_again(&hash) {
+            Ok(_) if self.blocks[&hash].has_state => {
+                if self.waiting.contains_key(&hash) {
+                    self.ready.push(hash);
+                }
+                Status::Valid
+            }
+            Ok(_) => {
+                self.again.clear();
+                Status::Waiting
+            }
+            Err(problem) => {
+                self.again.clear();
+                Status::Failed(problem)
+            }
+        };
+        Some((number, hash, status))
     }
 
     pub(crate) fn add_known(
@@ -457,13 +582,6 @@ impl Node {
             header,
         };
         self.blocks.insert(known.header.hash, known);
-    }
-
-    /// Notes where the transactions of a block are.
-    pub(crate) fn add_places(&mut self, block: &Hash, hashes: &[u8]) {
-        for (index, hash) in hashes.as_chunks::<32>().0.iter().enumerate() {
-            self.places.insert((*hash, *block), index);
-        }
     }
 
     // Looking things up.
@@ -499,15 +617,44 @@ impl Node {
         }
     }
 
+    /// The access list of a block, without the rest of it. One that has none gives nothing.
+    pub fn access_list(&mut self, hash: &Hash) -> Result<Vec<u8>, String> {
+        match self.blocks.get(hash) {
+            Some(Known {
+                place: Some(place), ..
+            }) => self.store.access_list(place),
+            _ => Ok(Vec::new()),
+        }
+    }
+
     /// The block of the chain that has a transaction, and its place in there.
-    pub fn find_transaction(&self, hash: &Hash) -> Option<(Hash, usize)> {
-        let range = (*hash, [0; 32])..=(*hash, [0xff; 32]);
-        for ((_, block), index) in self.places.range(range) {
-            if self.is_in_chain(block) {
-                return Some((*block, *index));
+    pub fn find_transaction(&mut self, hash: &Hash) -> Option<(Hash, usize)> {
+        for (number, index) in self.places.find(hash) {
+            let block = match self.at_number(number) {
+                Some(block) => block,
+                None => continue,
+            };
+            let fork = self.blocks.get(&block)?.fork;
+            let body = decode_block(&self.body(&block).ok()??.block).ok()?;
+            if let Some(raw) = body.transactions.get(index) {
+                if transaction_hash(raw, fork) == *hash {
+                    return Some((block, index));
+                }
             }
         }
         None
+    }
+
+    /// Whether the chain has a transaction, or had it in a block that another one has
+    /// replaced, without a look at the disk. Nobody can make another one for which this is
+    /// true.
+    fn has_transaction(&self, hash: &Hash) -> bool {
+        for (number, _) in self.places.find(hash) {
+            if self.chain.contains_key(&number) {
+                return true;
+            }
+        }
+        false
     }
 
     fn is_in_chain(&self, block: &Hash) -> bool {
@@ -530,7 +677,7 @@ impl Node {
 
     /// Whether the transaction that other nodes call this is here.
     pub fn has_payload(&self, payload_hash: &Hash) -> bool {
-        self.pool.has_payload(payload_hash) || self.find_transaction(payload_hash).is_some()
+        self.pool.has_payload(payload_hash) || self.has_transaction(payload_hash)
     }
 
     /// What other nodes call a transaction that waits.
@@ -620,9 +767,8 @@ impl Node {
         }
         let choice = Choosing {
             has_all: transactions.is_some(),
-            most_gas: u64::MAX,
-            time: None,
             extra_data,
+            ..Choosing::most(u64::MAX)
         };
         let all = transactions.unwrap_or(&best);
         let built = self
@@ -892,7 +1038,13 @@ impl Node {
         }
         match self.blocks.get(&payload.parent_hash) {
             Some(known) if known.has_state => self.run(&payload),
-            Some(_) => Status::Waiting,
+            Some(_) => {
+                let parent = payload.parent_hash;
+                if self.want_state(&parent) {
+                    self.wait(payload);
+                }
+                Status::Waiting
+            }
             None => {
                 self.wait(payload);
                 Status::Waiting
@@ -996,6 +1148,26 @@ impl Node {
         self.waiting_size += size;
     }
 
+    /// Drops those that can't come after the finalized block any more.
+    fn drop_waiting(&mut self) {
+        let least = match self.blocks.get(&self.finalized) {
+            Some(known) => known.header.number,
+            None => return,
+        };
+        let mut size = 0;
+        self.waiting.retain(|_, payloads| {
+            payloads.retain(|payload| {
+                let stays = payload.number > least;
+                if !stays {
+                    size += payload.block.len() + payload.access_list.len();
+                }
+                stays
+            });
+            !payloads.is_empty()
+        });
+        self.waiting_size -= size;
+    }
+
     fn run(&mut self, payload: &Payload) -> Status {
         if !self.go_to(&payload.parent_hash) {
             return Status::Waiting;
@@ -1090,7 +1262,7 @@ impl Node {
             &traces.access_list,
             Some(&traces.receipts),
         )?;
-        self.add_places(&header.hash, &hashes);
+        self.places.add(header.number, &hashes);
         self.add_known(header, fork, Some(place), true);
         if self.waiting.contains_key(&hash) {
             self.ready.push(hash);
@@ -1101,6 +1273,9 @@ impl Node {
     /// Runs one of the blocks whose parents have come since. Returns its number,
     /// its hash and what became of it.
     pub fn step(&mut self) -> Option<(u64, Hash, Status)> {
+        if !self.again.is_empty() {
+            return self.step_again();
+        }
         let parent = self.ready.pop()?;
         let mut payloads = self.waiting.remove(&parent)?;
         let payload = payloads.pop()?;
@@ -1121,10 +1296,23 @@ impl Node {
     /// old blocks if there are many nodes in memory.
     fn clean(&mut self) -> Result<(), String> {
         let is_full = self.runner.state.size() >= 2 * self.kept_nodes + SPARE_NODES;
-        if !self.save()? && is_full {
+        let is_saved = match self.save() {
+            Ok(is_saved) => is_saved,
+            Err(problem) => {
+                // The block is fine, even if the disk is full.
+                self.problems.push(problem);
+                false
+            }
+        };
+        if !is_saved && is_full {
             self.forget_old()?;
         }
         Ok(())
+    }
+
+    /// What has gone wrong since the last time, without harm to a block.
+    pub fn take_problems(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.problems)
     }
 
     fn forget_old(&mut self) -> Result<(), String> {
@@ -1166,7 +1354,7 @@ impl Node {
     /// The block that has to come from other nodes first: the last head that was
     /// chosen, or the oldest one before it that hasn't come.
     pub fn wanted(&self) -> Option<Hash> {
-        if !self.ready.is_empty() {
+        if !self.ready.is_empty() || !self.again.is_empty() {
             return None;
         }
         let mut parents = BTreeMap::new();
@@ -1216,9 +1404,19 @@ impl Node {
         if header.number < self.saved + SAVE_EVERY {
             return Ok(false);
         }
+        if self
+            .failed
+            .is_some_and(|last| last.elapsed().as_secs() < SAVE_AGAIN)
+        {
+            return Ok(false);
+        }
+        self.failed = Some(Instant::now());
+        // After a power cut the state on disk has to be one after a block that is there.
+        self.store.sync()?;
         self.runner.state.save(&header.state_root, &header.hash)?;
         self.saved = header.number;
         self.saves.push((header.number, header.hash));
+        self.failed = None;
         self.forget_old()?;
         Ok(true)
     }
@@ -1253,15 +1451,18 @@ impl Node {
             return Choice::Refused;
         }
         let returned = self.leaving(&choice.head);
+        let taken = match returned.is_empty() {
+            true => BTreeSet::new(),
+            false => self.joining(&choice.head),
+        };
         self.set_head(choice.head);
         let fork = self.fork();
         self.safe = choice.safe;
         self.finalized = choice.finalized;
+        self.drop_waiting();
+        self.want_state(&choice.head);
         for raw in returned {
-            if self
-                .find_transaction(&transaction_hash(&raw, fork))
-                .is_none()
-            {
+            if !taken.contains(&transaction_hash(&raw, fork)) {
                 // One that isn't valid any more is gone.
                 let _ = self.add_transaction(raw);
             }
@@ -1275,7 +1476,7 @@ impl Node {
         let (head, fork) = (self.head, self.fork());
         if !self.pool.is_empty() && self.go_to(&head) {
             let Head { header, state, .. } = &mut self.runner;
-            self.pool.clean(header, fork, state);
+            self.pool.clean(&self.config, header, fork, state);
         }
     }
 
@@ -1323,6 +1524,28 @@ impl Node {
                 }
             }
             number += 1;
+        }
+        out
+    }
+
+    /// The hashes of the transactions in the blocks up to this one that aren't in the chain
+    /// yet. The index can't tell, since it also has those of the blocks that are leaving.
+    fn joining(&mut self, head: &Hash) -> BTreeSet<Hash> {
+        let mut out = BTreeSet::new();
+        let mut at = *head;
+        while !self.is_in_chain(&at) {
+            let (parent, fork) = match self.blocks.get(&at) {
+                Some(known) => (known.header.parent_hash, known.fork),
+                None => break,
+            };
+            if let Ok(Some(stored)) = self.body(&at) {
+                if let Ok(body) = decode_block(&stored.block) {
+                    for raw in &body.transactions {
+                        out.insert(transaction_hash(raw, fork));
+                    }
+                }
+            }
+            at = parent;
         }
         out
     }
@@ -1392,15 +1615,109 @@ impl Node {
             id,
             parent: self.head,
             wanted,
-            spare: None,
-            tries: 0,
             built: None,
+            is_fetched: false,
+            since: Instant::now(),
+            begun: None,
         });
         id
     }
 
-    /// The block with this name and its blobs. It is made when somebody fetches it,
-    /// so that it has the newest transactions.
+    /// If the newest block that is wanted could be better, gives somebody what it takes to
+    /// make it.
+    pub fn start_build(&mut self) -> Option<Builder> {
+        let taken = self.pool.taken;
+        let job = self.jobs.last_mut()?;
+        if job.is_fetched || job.since.elapsed().as_secs() > MOST_BUILDING {
+            return None;
+        }
+        // If the head has changed since, nobody will fetch it.
+        if job.parent != self.head {
+            return None;
+        }
+        if let Some((start, before)) = job.begun {
+            if before == taken || start.elapsed().as_millis() < BUILD_EVERY {
+                return None;
+            }
+        }
+        job.begun = Some((Instant::now(), taken));
+        let (id, parent, wanted) = (job.id, job.parent, job.wanted.clone());
+        let time = match job.built {
+            None => CHOOSING_TIME,
+            Some(_) => LONG_TIME,
+        };
+        if !self.go_to(&parent) {
+            return self.fail_build(String::from("the state after its parent isn't there"));
+        }
+        let transactions = self.fast_transactions(wanted.timestamp);
+        let state = match self.runner.state.share() {
+            Ok(state) => state,
+            Err(problem) => return self.fail_build(problem),
+        };
+        let head = Head {
+            header: self.runner.header.clone(),
+            hashes: self.runner.hashes.clone(),
+            past: self.runner.past.clone(),
+            state,
+        };
+        Some(Builder {
+            id,
+            config: self.config.clone(),
+            head,
+            wanted,
+            transactions,
+            time,
+            each: self.each_time,
+        })
+    }
+
+    fn fail_build(&mut self, problem: String) -> Option<Builder> {
+        self.counts.failed_builds += 1;
+        self.problems
+            .push(format!("no block can be made: {problem}"));
+        None
+    }
+
+    /// Takes the new block, if it is better than the last one and nobody has that yet.
+    pub fn end_build(&mut self, builder: &Builder, built: Built) {
+        self.note_slow(&built);
+        let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+        // A transaction whose blobs have gone meanwhile would make it useless.
+        if blobs.blobs.len() as u64 * BLOB_GAS != built.header.blob_gas_used {
+            return;
+        }
+        for job in &mut self.jobs {
+            if job.id != builder.id || job.is_fetched {
+                continue;
+            }
+            // With more time, or without those that took it, there may be room for others.
+            if !built.slow.is_empty() || (built.is_cut && builder.time < LONG_TIME) {
+                job.begun = None;
+            }
+            let is_better = match &job.built {
+                Some((old, _)) => built.fees >= old.fees,
+                None => true,
+            };
+            if is_better {
+                job.built = Some((built, blobs));
+            }
+            return;
+        }
+    }
+
+    /// Whether the block with this name isn't there yet, but somebody makes it.
+    pub fn is_building(&self, id: &[u8]) -> bool {
+        for job in &self.jobs {
+            if job.id == id {
+                return self.has_builder && job.built.is_none();
+            }
+        }
+        false
+    }
+
+    /// The block with this name and its blobs. If nobody makes them in advance, it is made
+    /// now. If somebody should have and it isn't ready, it has no transactions, since the
+    /// consensus layer doesn't wait long.
     pub fn build(&mut self, id: &[u8]) -> Result<Option<&(Built, Sidecar)>, String> {
         let mut at = 0;
         while at < self.jobs.len() && self.jobs[at].id != id {
@@ -1409,91 +1726,54 @@ impl Node {
         if at == self.jobs.len() {
             return Ok(None);
         }
+        self.jobs[at].is_fetched = true;
         if self.jobs[at].built.is_none() {
-            let mut made = self.make(at, Wish::Best);
-            if made.is_err() && self.jobs[at].spare.is_none() {
-                made = self.make(at, Wish::None);
+            let mut made = self.make(at, !self.has_builder);
+            if made.is_err() && !self.has_builder {
+                made = self.make(at, false);
             }
-            let job = &mut self.jobs[at];
-            job.built = match (made, job.spare.take()) {
-                (Ok(made), Some(spare)) if spare.0.fees > made.0.fees => Some(spare),
-                (Ok(made), _) => Some(made),
-                (Err(_), Some(spare)) => Some(spare),
-                (Err(problem), None) => return Err(format!("no block can be made: {problem:?}")),
-            };
+            let made = made.map_err(|error| format!("no block can be made: {error:?}"))?;
+            self.jobs[at].built = Some(made);
         }
         Ok(self.jobs[at].built.as_ref())
     }
 
-    /// Makes a block ahead of time, if the consensus layer has asked for one and hasn't
-    /// fetched it yet: first one without transactions, and the next time one with them. So
-    /// there is always one to give, and the node finds out which transactions are slow. If
-    /// the head has changed since, nobody will fetch it. Returns whether there was something
-    /// to do.
-    pub fn prepare(&mut self) -> bool {
-        let Some(job) = self.jobs.last() else {
-            return false;
-        };
-        if job.parent != self.head {
-            return false;
-        }
-        let wish = match &job.spare {
-            _ if job.built.is_some() || job.tries >= MOST_PREPARED => return false,
-            None => Wish::None,
-            Some(_) => Wish::Spare,
-        };
-        let at = self.jobs.len() - 1;
-        let made = self.make(at, wish);
-        let job = &mut self.jobs[at];
-        job.tries += 1;
-        if let Ok(made) = made {
-            job.spare = Some(made);
-            if wish == Wish::Spare {
-                job.tries = MOST_PREPARED;
-            }
-        }
-        true
-    }
-
-    /// Makes the block for a job.
-    fn make(&mut self, at: usize, wish: Wish) -> Result<(Built, Sidecar), Error> {
+    /// Makes the block for a job now.
+    fn make(&mut self, at: usize, has_transactions: bool) -> Result<(Built, Sidecar), Error> {
         let parent = self.jobs[at].parent;
         if !self.go_to(&parent) {
             return Err(Error::ParentHash);
         }
-        let start = Instant::now();
         let mut transactions = Vec::new();
-        if wish != Wish::None {
-            for raw in self.best_transactions(self.jobs[at].wanted.timestamp) {
-                if !self.slow.contains(&keccak256(&raw)) {
-                    transactions.push(raw);
-                }
-            }
+        if has_transactions {
+            transactions = self.fast_transactions(self.jobs[at].wanted.timestamp);
         }
-        let urgent = match wish {
-            Wish::Spare => Arc::clone(&self.urgent),
-            _ => Arc::new(AtomicUsize::new(0)),
-        };
-        let choosing = Choosing {
-            time: Some(TimeLimits {
-                end: start + Duration::from_millis(CHOOSING_TIME),
-                each: self.each_time,
-                urgent,
-            }),
-            ..Choosing::most(OWN_BLOCK_GAS)
-        };
+        let choosing = in_time(CHOOSING_TIME, self.each_time);
         let wanted = &self.jobs[at].wanted;
         let built = self
             .runner
             .build(&self.config, wanted, &transactions, choosing)?;
+        self.note_slow(&built);
+        let blobs = self.pool.blobs_of(&built.transactions, built.fork);
+        Ok((built, blobs))
+    }
+
+    /// The best transactions without those that take too long.
+    fn fast_transactions(&mut self, time: u64) -> Vec<Vec<u8>> {
+        let mut transactions = self.best_transactions(time);
+        if !self.slow.is_empty() {
+            transactions.retain(|raw| !self.slow.contains(&keccak256(raw)));
+        }
+        transactions
+    }
+
+    fn note_slow(&mut self, built: &Built) {
         for raw in &built.slow {
             if self.slow.len() >= MOST_SLOW {
                 self.slow.clear();
             }
             self.slow.insert(keccak256(raw));
         }
-        let blobs = self.pool.blobs_of(&built.transactions, built.fork);
-        Ok((built, blobs))
     }
 
     /// Takes a transaction into the pool, or says why not.
@@ -1515,6 +1795,11 @@ impl Node {
         raw: &[u8],
         are_checked: bool,
     ) -> Result<Option<Hash>, String> {
+        self.take_offer(&Offer::read(raw, self.fork())?, are_checked)
+    }
+
+    /// The same for one that has been read already, by the rules of the head's fork.
+    pub fn take_offer(&mut self, offer: &Offer, are_checked: bool) -> Result<Option<Hash>, String> {
         let head = self.head;
         if !self.go_to(&head) {
             return Err(String::from("the state after the head isn't there"));
@@ -1523,7 +1808,7 @@ impl Node {
         let before = self.pool.taken;
         let added = self
             .pool
-            .add(&self.config, header, state, raw, are_checked)?;
+            .add(&self.config, header, state, offer, are_checked)?;
         if let (Some(hash), true) = (added, self.pool.taken > before) {
             self.events.add(Event::Waits(hash));
             if !self.peers.is_empty() {

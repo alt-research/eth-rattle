@@ -10,6 +10,8 @@ use crate::node::Node;
 pub struct Counts {
     pub valid: u64,
     pub invalid: u64,
+    /// How often it couldn't make a block of its own.
+    pub failed_builds: u64,
     /// The gas of the valid blocks, and how long these took to run.
     pub gas: u64,
     pub time: Duration,
@@ -66,7 +68,7 @@ pub fn metrics(node: &Node) -> String {
     for (name, help, value) in &gauges {
         add(&mut out, name, "gauge", help, &value.to_string());
     }
-    let counters: [(&str, &str, u64); 3] = [
+    let counters: [(&str, &str, u64); 4] = [
         (
             "valid_blocks_total",
             "Blocks that were run and valid",
@@ -78,6 +80,11 @@ pub fn metrics(node: &Node) -> String {
             counts.invalid,
         ),
         ("gas_total", "Gas of the valid blocks", counts.gas),
+        (
+            "failed_builds_total",
+            "How often a block for a validator could not be made",
+            counts.failed_builds,
+        ),
     ];
     for (name, help, value) in &counters {
         add(&mut out, name, "counter", help, &value.to_string());

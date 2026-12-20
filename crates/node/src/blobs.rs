@@ -147,6 +147,24 @@ struct Kept {
     since: Option<u64>,
 }
 
+/// How many sidecars would wait, and how large they would be.
+pub struct Room {
+    count: usize,
+    size: usize,
+}
+
+impl Room {
+    pub fn is_enough(&self) -> bool {
+        self.count <= MOST_KEPT && self.size <= MOST_BYTES
+    }
+
+    /// Makes more by taking away one that waits.
+    pub fn add(&mut self, sidecar: &Sidecar) {
+        self.count -= 1;
+        self.size -= sidecar.size();
+    }
+}
+
 /// The blobs of many transactions.
 #[derive(Default)]
 pub struct Blobs {
@@ -181,17 +199,19 @@ impl Blobs {
         None
     }
 
-    /// Whether these blobs would have room next to those of transactions that
-    /// wait.
-    pub fn has_room(&self, sidecar: &Sidecar) -> bool {
-        let (mut count, mut size) = (1, sidecar.size());
+    /// How much there would be with these blobs, next to those of transactions that wait.
+    pub fn room(&self, sidecar: &Sidecar) -> Room {
+        let mut room = Room {
+            count: 1,
+            size: sidecar.size(),
+        };
         for kept in self.kept.values() {
             if kept.since.is_none() {
-                count += 1;
-                size += kept.sidecar.size();
+                room.count += 1;
+                room.size += kept.sidecar.size();
             }
         }
-        count <= MOST_KEPT && size <= MOST_BYTES
+        room
     }
 
     /// Keeps the blobs of a transaction that waits. If they need the room, the

@@ -15,7 +15,7 @@ use p2p::eth::ForkId;
 use p2p::{PublicKey, Random, Record, make_record};
 
 use crate::discovery5::Table;
-use crate::network::Network;
+use crate::network::{MOST_BESIDE, Network, is_near, net_of};
 use crate::{Shared, tell};
 
 type Hash = [u8; 32];
@@ -128,18 +128,52 @@ pub fn distance(a: &Hash, b: &Hash) -> Hash {
     out
 }
 
-/// Whether an address is only known in some network of its own.
-fn is_private(ip: &IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(ip) => ip.is_private() || ip.is_link_local() || ip.is_loopback(),
-        IpAddr::V6(ip) => ip.is_loopback() || (ip.octets()[0] & 0xfe) == 0xfc,
-    }
-}
-
 /// Whether a node at `from` can know a node at `ip` that this one could reach too.
 /// So nobody can make it send packets into its own network from outside.
 pub fn is_plausible(ip: &IpAddr, from: &IpAddr) -> bool {
-    !ip.is_unspecified() && !ip.is_multicast() && (!is_private(ip) || is_private(from))
+    !ip.is_unspecified() && !ip.is_multicast() && (!is_near(ip) || is_near(from))
+}
+
+/// Takes a node into the table of the node with this id, if there is room for it. Returns
+/// whether it is there.
+fn add_node(nodes: &mut BTreeMap<PublicKey, Entry>, own_id: &Hash, node: &Found) -> bool {
+    if nodes.contains_key(&node.key) {
+        return true;
+    }
+    let id = keccak256(&node.key);
+    if id == *own_id || node.place.udp == 0 {
+        return false;
+    }
+    let bits = common_bits(&id, own_id);
+    let (mut beside, mut tried, mut in_net) = (0, 0, 0);
+    for entry in nodes.values() {
+        in_net += (net_of(&entry.place.ip) == net_of(&node.place.ip)) as usize;
+        if entry.answered.is_none() {
+            tried += 1;
+        } else if common_bits(&entry.id, own_id) == bits {
+            beside += 1;
+        }
+    }
+    if in_net >= MOST_BESIDE && !is_near(&node.place.ip) {
+        return false;
+    }
+    if beside >= BUCKET_SIZE || tried >= MOST_TRIED {
+        return false;
+    }
+    nodes.insert(
+        node.key,
+        Entry {
+            place: node.place,
+            id,
+            answered: None,
+            ping: None,
+            failures: 0,
+            request: None,
+            has_record: false,
+            asked: None,
+        },
+    );
+    true
 }
 
 /// The number and the time of the newest block.
@@ -181,7 +215,7 @@ impl Common {
         if !self.own.ip.is_unspecified() || port != self.own.udp {
             return;
         }
-        if !ip.is_unspecified() && !is_private(&ip) {
+        if !ip.is_unspecified() && !is_near(&ip) {
             self.own.ip = ip;
             let mut node = shared.node();
             let head = place_of_head(&node);
@@ -334,39 +368,7 @@ impl Discovery {
     /// Takes a node into the table if there is room for it. Returns whether it is
     /// there.
     fn add(&mut self, node: &Found) -> bool {
-        if self.nodes.contains_key(&node.key) {
-            return true;
-        }
-        let id = keccak256(&node.key);
-        if id == self.own_id || node.place.udp == 0 {
-            return false;
-        }
-        let bits = common_bits(&id, &self.own_id);
-        let (mut beside, mut tried) = (0, 0);
-        for entry in self.nodes.values() {
-            if entry.answered.is_none() {
-                tried += 1;
-            } else if common_bits(&entry.id, &self.own_id) == bits {
-                beside += 1;
-            }
-        }
-        if beside >= BUCKET_SIZE || tried >= MOST_TRIED {
-            return false;
-        }
-        self.nodes.insert(
-            node.key,
-            Entry {
-                place: node.place,
-                id,
-                answered: None,
-                ping: None,
-                failures: 0,
-                request: None,
-                has_record: false,
-                asked: None,
-            },
-        );
-        true
+        add_node(&mut self.nodes, &self.own_id, node)
     }
 
     /// The nodes in the table that are nearest to an id, if they have answered.
@@ -514,6 +516,36 @@ impl Discovery {
             if let Some(entry) = self.nodes.get_mut(key) {
                 entry.request = Some(hash);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever has one network can't fill the table.
+    #[test]
+    fn few_nodes_from_one_network() {
+        let mut nodes = BTreeMap::new();
+        let mut number = 0;
+        for (net, most) in [
+            ("8.8.8.", MOST_BESIDE),
+            ("8.8.9.", MOST_BESIDE),
+            ("10.1.2.", 30),
+        ] {
+            let mut count = 0;
+            for i in 1..=30 {
+                number += 1;
+                let place = Place {
+                    ip: format!("{net}{i}").parse().unwrap(),
+                    udp: 30303,
+                    tcp: 30303,
+                };
+                let key = [number; 64];
+                count += add_node(&mut nodes, &[0; 32], &Found { key, place }) as usize;
+            }
+            assert_eq!(count, most, "{net}");
         }
     }
 }
