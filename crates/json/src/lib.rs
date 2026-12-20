@@ -161,26 +161,46 @@ pub fn hex(text: &str) -> Option<Vec<u8>> {
         at = 2;
     }
     let mut out = Vec::with_capacity((digits.len() - at).div_ceil(2));
+    // All that isn't a digit has the high bits, and they stay in here.
+    let mut all = 0;
     if (digits.len() - at) % 2 == 1 {
-        out.push(digit(digits[at])?);
+        all = VALUES[digits[at] as usize];
+        out.push(all);
         at += 1;
     }
     while at < digits.len() {
-        out.push(digit(digits[at])? << 4 | digit(digits[at + 1])?);
+        let high = VALUES[digits[at] as usize];
+        let low = VALUES[digits[at + 1] as usize];
+        all |= high | low;
+        out.push(high << 4 | low);
         at += 2;
+    }
+    if all > 15 {
+        return None;
     }
     Some(out)
 }
 
+/// What each byte is worth as a hexadecimal digit, or 255.
+const VALUES: [u8; 256] = {
+    let mut table = [255; 256];
+    let mut i = 0;
+    while i < 10 {
+        table[b'0' as usize + i] = i as u8;
+        i += 1;
+    }
+    while i < 16 {
+        table[b'a' as usize + i - 10] = i as u8;
+        table[b'A' as usize + i - 10] = i as u8;
+        i += 1;
+    }
+    table
+};
+
 fn digit(byte: u8) -> Option<u8> {
-    if byte >= b'0' && byte <= b'9' {
-        Some(byte - b'0')
-    } else if byte >= b'a' && byte <= b'f' {
-        Some(byte - b'a' + 10)
-    } else if byte >= b'A' && byte <= b'F' {
-        Some(byte - b'A' + 10)
-    } else {
-        None
+    match VALUES[byte as usize] {
+        255 => None,
+        value => Some(value),
     }
 }
 
@@ -354,13 +374,18 @@ impl<'a> Parser<'a> {
         self.at += 1;
         loop {
             let start = self.at;
-            while self.at < self.text.len() && self.peek() >= 0x20 {
-                if self.peek() == b'"' || self.peek() == b'\\' {
-                    break;
-                }
-                self.at += 1;
+            let Some(rest) = self.text.get(start..) else {
+                return self.fail();
+            };
+            let ends = |byte: &u8| *byte < 0x20 || *byte == b'"' || *byte == b'\\';
+            self.at = start + rest.iter().position(ends).unwrap_or(rest.len());
+            let part = self.copy(start)?;
+            // Most strings are one part, which isn't copied again.
+            if out.is_empty() {
+                out = part;
+            } else {
+                out.push_str(&part);
             }
-            out.push_str(&self.copy(start)?);
             match self.peek() {
                 b'"' => {
                     self.at += 1;
@@ -425,5 +450,64 @@ impl<'a> Parser<'a> {
             i += 1;
         }
         Ok(code)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_hexadecimal_digits() {
+        assert_eq!(hex("0x"), Some(vec![]));
+        assert_eq!(hex(""), Some(vec![]));
+        assert_eq!(hex("0x0"), Some(vec![0]));
+        assert_eq!(hex("0Xabc"), Some(vec![0x0a, 0xbc]));
+        assert_eq!(hex("09afAF"), Some(vec![0x09, 0xaf, 0xaf]));
+        let all: Vec<u8> = (0..=255).collect();
+        assert_eq!(hex(&to_hex(&all)), Some(all));
+        // Every other byte is refused, in each place.
+        for byte in 0..=127u8 {
+            let is_digit = byte.is_ascii_hexdigit();
+            let letter = byte as char;
+            for text in [
+                format!("{letter}"),
+                format!("0x{letter}1"),
+                format!("0x1{letter}"),
+                format!("0x12{letter}"),
+            ] {
+                assert_eq!(hex(&text).is_some(), is_digit, "{text:?}");
+            }
+        }
+        assert_eq!(hex("0x1é"), None);
+        assert_eq!(hex("0x0x"), None);
+    }
+
+    #[test]
+    fn reads_strings() {
+        let text = |json: &str| match parse(json.as_bytes()) {
+            Ok(Json::Text(text)) => Some(text),
+            _ => None,
+        };
+        assert_eq!(text("\"\""), Some(String::new()));
+        assert_eq!(text("\"0xab\""), Some("0xab".to_string()));
+        assert_eq!(text("\"a\\nb\\\"c\\\\\""), Some("a\nb\"c\\".to_string()));
+        assert_eq!(
+            text("\"\\u00e9\\ud83d\\ude00é\""),
+            Some("é\u{1f600}é".to_string())
+        );
+        for bad in [
+            "\"",
+            "\"a",
+            "\"a\\",
+            "\"a\\u12",
+            "\"a\nb\"",
+            "\"a\u{1}\"",
+            "\"\\x\"",
+            "\"\\ud83d\"",
+        ] {
+            assert_eq!(text(bad), None, "{bad:?}");
+        }
+        assert!(parse(b"\"\xff\"").is_err());
     }
 }
