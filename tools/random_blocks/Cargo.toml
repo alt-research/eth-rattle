@@ -1,0 +1,22 @@
+[package]
+name = "random_blocks"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+chain = { path = "../../crates/chain" }
+curves = { path = "../../crates/curves" }
+evm = { path = "../../crates/evm" }
+genesis = { path = "../../crates/genesis" }
+hashes = { path = "../../crates/hashes" }
+json = { path = "../../crates/json" }
+rlp = { path = "../../crates/rlp" }
+u256 = { path = "../../crates/u256" }
+
+[profile.release]
+overflow-checks = true
+
+# It isn't a part of the client, so the workspace around it doesn't build it.
+[workspace]

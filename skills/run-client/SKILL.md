@@ -89,6 +89,12 @@ block's state root, so the other nodes don't have to be trusted.
   the first one.
 - The option changes nothing in a folder in which blocks have been run.
 
+## For tests only
+
+`--testing on` lets users make any block the head, with `testing_buildBlockV1` and
+`testing_commitBlockV1`. Never use it on a network that others use. `docs/NETWORKS.md` says how to run
+hive, and a private network with other clients.
+
 ## Give it blocks
 
 With a consensus client for the same network, give that the address `http://127.0.0.1:8551`
@@ -111,8 +117,8 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | Line | Meaning |
 |---|---|
 | `block N HASH is valid` | It follows from its parent by the rules. |
-| `is invalid: REASON` | It breaks a rule, or eth-rattle has a bug, or the network has other rules. |
-| `waits for those before it` | Its parent isn't here. The consensus client has to send it. |
+| `is invalid: REASON` | It breaks a rule, or eth-rattle has a bug, or the network has other rules. The block is in `data/bad`. |
+| `waits for those before it` | Its parent isn't here. It asks other nodes for it, if there are any. Otherwise the consensus client has to send it. |
 | `peer NAME … is at block N` | It is connected to another node. |
 | `gets N blocks up to M from other nodes` | It catches up. |
 | `gets the state after block N from other nodes` | With `--sync snap`. Then it says every 8 seconds how much has come. |

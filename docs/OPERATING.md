@@ -66,6 +66,8 @@ in a container, tell it the one that others can reach: `--public 203.0.113.5`, o
 ## What to watch
 
 `http://127.0.0.1:8545/metrics` has numbers for Prometheus. Their names begin with `eth_rattle_`.
+[`tools/monitoring`](../tools/monitoring) has a file to start Prometheus with, and alerts for most of
+the signs below. `promtool test rules alerts_test.yaml` checks those.
 
 | Sign | What it means |
 |---|---|

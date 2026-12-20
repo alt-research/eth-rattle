@@ -1,0 +1,37 @@
+# eth-rattle twice, under the name of ethrex, beside Geth, Reth, Besu and Nethermind.
+participants:
+  - el_type: geth
+    el_image: ethpandaops/geth:hegota-devnet-0
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:hegota-devnet-0
+    validator_count: 128
+  - el_type: ethrex
+    el_image: eth-rattle:local
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:hegota-devnet-0
+    validator_count: 64
+  - el_type: reth
+    el_image: ethpandaops/reth:hegota-devnet-0
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:hegota-devnet-0
+    validator_count: 128
+  - el_type: besu
+    el_image: ethpandaops/besu:hegota-devnet-0
+    cl_type: teku
+    cl_image: ethpandaops/teku:hegota-devnet-0
+    validator_count: 128
+  - el_type: nethermind
+    el_image: ethpandaops/nethermind:hegota-devnet-0
+    cl_type: lighthouse
+    cl_image: ethpandaops/lighthouse:hegota-devnet-0
+    validator_count: 128
+  - el_type: ethrex
+    el_image: eth-rattle:local
+    cl_type: lodestar
+    cl_image: ethpandaops/lodestar:hegota-devnet-0
+    validator_count: 64
+network_params:
+  gloas_fork_epoch: 0 # Amsterdam
+  heze_fork_epoch: 1 # Bogota
+  genesis_delay: 60
+additional_services: [dora, spamoor]
