@@ -137,6 +137,11 @@ impl Tester {
     /// Adds a block so many seconds after the first one, with the best transactions. Returns
     /// how many it has.
     fn add_block(&mut self, seconds: u64) -> usize {
+        self.fill_block(seconds).len()
+    }
+
+    /// The same, but returns the transactions.
+    fn fill_block(&mut self, seconds: u64) -> Vec<Vec<u8>> {
         let wanted = chain::Attributes {
             timestamp: GENESIS_TIME + seconds,
             prev_randao: [1; 32],
@@ -154,7 +159,7 @@ impl Tester {
             .unwrap();
         assert!(built.fork >= Fork::Amsterdam);
         self.node.commit(&built).unwrap();
-        built.transactions.len()
+        built.transactions
     }
 }
 
@@ -252,6 +257,24 @@ fn long_rows_have_to_go_first() {
     assert_eq!(left.last(), Some(&(MOST as u64 - 65)));
     let result = tester.send(0, MOST as u64, 5 * GWEI);
     tester.refuses(result, "nonce too high");
+}
+
+/// Otherwise somebody could get ahead of others for nothing, with an address that sorts better.
+#[test]
+fn older_ones_go_first_for_the_same_tip() {
+    let mut tester = Tester::start("order", 6, 1_000_000_000);
+    let mut sent = Vec::new();
+    for account in [4, 1, 5, 0, 3] {
+        let account = &tester.accounts[account];
+        let raw = account.transfer(0, GWEI, 10 * GWEI, 21_000, &mut tester.random);
+        tester.node.add_transaction(raw.clone()).unwrap();
+        sent.push(raw);
+    }
+    let account = &tester.accounts[2];
+    let raw = account.transfer(0, 2 * GWEI, 10 * GWEI, 21_000, &mut tester.random);
+    tester.node.add_transaction(raw.clone()).unwrap();
+    sent.insert(0, raw);
+    assert!(tester.fill_block(12) == sent);
 }
 
 #[test]

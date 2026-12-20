@@ -50,6 +50,8 @@ struct Waiting {
     cost: U256,
     /// The time of the head when it came.
     since: u64,
+    /// How many came before it.
+    order: u64,
 }
 
 impl Waiting {
@@ -381,6 +383,7 @@ impl Pool {
             has_frames: transaction.frames.is_some(),
             cost,
             since: head.timestamp,
+            order: self.taken,
             hash,
             payload_hash: offer.payload_hash,
             raw: offer.raw.clone(),
@@ -687,34 +690,40 @@ impl Pool {
     }
 
     /// The transactions in the order in which they should go into a block: the
-    /// highest tip first, but each sender's own by their nonces. Blobs need the
-    /// proofs that the block's fork wants.
+    /// highest tip first and then the oldest, but each sender's own by their nonces.
+    /// Blobs need the proofs that the block's fork wants.
     pub fn best(&self, state: &mut State, base_fee: &U256, fork: Fork) -> Vec<Vec<u8>> {
-        // The next one of each sender, by its tip.
-        let mut next: BTreeMap<(U256, Address), u64> = BTreeMap::new();
+        // The next one of each sender, by its rank.
+        let mut next: BTreeMap<((U256, u64), Address), u64> = BTreeMap::new();
         let mut last = None;
         for key in self.waiting.keys() {
             if last != Some(key.0) {
                 last = Some(key.0);
                 let nonce = state.nonce(&key.0);
-                if let Some(tip) = self.tip_of(&key.0, nonce, base_fee, fork) {
-                    next.insert((tip, key.0), nonce);
+                if let Some(rank) = self.rank_in_block(&key.0, nonce, base_fee, fork) {
+                    next.insert((rank, key.0), nonce);
                 }
             }
         }
         let mut out = Vec::new();
         while let Some(((_, sender), nonce)) = next.pop_last() {
             out.push(self.waiting[&(sender, nonce)].raw.clone());
-            if let Some(tip) = self.tip_of(&sender, nonce + 1, base_fee, fork) {
-                next.insert((tip, sender), nonce + 1);
+            if let Some(rank) = self.rank_in_block(&sender, nonce + 1, base_fee, fork) {
+                next.insert((rank, sender), nonce + 1);
             }
         }
         out
     }
 
     /// What the coinbase gets for each unit of gas, if the transaction is here,
-    /// with the right blobs, and its fee is enough.
-    fn tip_of(&self, sender: &Address, nonce: u64, base_fee: &U256, fork: Fork) -> Option<U256> {
+    /// with the right blobs, and its fee is enough. The second number is higher for older ones.
+    fn rank_in_block(
+        &self,
+        sender: &Address,
+        nonce: u64,
+        base_fee: &U256,
+        fork: Fork,
+    ) -> Option<(U256, u64)> {
         let waiting = self.waiting.get(&(*sender, nonce))?;
         if waiting.max_blob_fee.is_some()
             && self.blobs.of(&waiting.hash)?.has_cells() != wants_cells(fork)
@@ -722,10 +731,6 @@ impl Pool {
             return None;
         }
         let room = waiting.max_fee.checked_sub(base_fee)?;
-        if room < waiting.tip {
-            Some(room)
-        } else {
-            Some(waiting.tip)
-        }
+        Some((std::cmp::min(room, waiting.tip), u64::MAX - waiting.order))
     }
 }
