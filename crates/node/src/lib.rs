@@ -9,5 +9,5 @@ mod show;
 mod store;
 mod users;
 
-pub use answer::{MOST_IN_BATCH, respond};
+pub use answer::{MOST_IN_BATCH, client_name, respond};
 pub use node::{Choice, Node, Status};

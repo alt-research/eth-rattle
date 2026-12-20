@@ -164,7 +164,11 @@ impl Field {
     /// `a` to the power of a little-endian number.
     pub fn pow(&self, a: &Fe, exponent: &[u64]) -> Fe {
         let mut result = self.one;
-        let mut i = 64 * exponent.len();
+        let mut limbs = exponent.len();
+        while limbs > 0 && exponent[limbs - 1] == 0 {
+            limbs -= 1;
+        }
+        let mut i = 64 * limbs;
         while i > 0 {
             i -= 1;
             result = self.mul(&result, &result);

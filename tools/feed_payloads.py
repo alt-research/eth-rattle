@@ -5,7 +5,8 @@
 
 The blocks come from a consensus client's API or from a folder with its answers,
 as SLOT.json or SLOT.json.gz. They have to be from Amsterdam or later. Without a
-last slot, this goes on with each new block.
+last slot, this goes on with each new block. If the client lacks blocks before the
+first one, this waits until it has got them from other nodes.
 
 This checks no signatures and no votes: the client gets whatever the source says.
 So it is only for tests, and to catch up before a consensus client takes over.
@@ -241,9 +242,6 @@ def main():
             continue
         params = parameters(json.loads(raw))
         block_hash = params[0]["blockHash"]
-        answer = engine.call("engine_newPayloadV5", *params)
-        if answer["status"] != "VALID":
-            sys.exit(f"slot {slot}, block {block_hash}: {answer}")
         # A block can take the place of others, which can't be safe any more.
         parent = params[0]["parentHash"]
         while recent and recent[-1] != parent:
@@ -256,9 +254,20 @@ def main():
             "safeBlockHash": recent[-65] if len(recent) > 64 else NO_BLOCK,
             "finalizedBlockHash": recent[-97] if len(recent) > 96 else NO_BLOCK,
         }
-        answer = engine.call("engine_forkchoiceUpdatedV4", choice, None)
-        if answer["payloadStatus"]["status"] != "VALID":
-            sys.exit(f"slot {slot}, block {block_hash}: {answer}")
+        is_told = False
+        while True:
+            answer = engine.call("engine_newPayloadV5", *params)
+            if answer["status"] in ("VALID", "SYNCING"):
+                answer = engine.call("engine_forkchoiceUpdatedV4", choice, None)
+                answer = answer["payloadStatus"]
+            if answer["status"] == "VALID":
+                break
+            if answer["status"] != "SYNCING":
+                sys.exit(f"slot {slot}, block {block_hash}: {answer}")
+            if not is_told:
+                print(f"slot {slot}: the client lacks blocks before this", flush=True)
+                is_told = True
+            time.sleep(2)
         count += 1
         gas += int(params[0]["gasUsed"], 16)
         if count % 500 == 0 or options.last is None and newest - slot < 3:

@@ -78,20 +78,28 @@ impl Place {
     }
 }
 
+/// The most that is hashed at once at a place: the ends of all chains.
+const MOST_INPUT: usize = START + CHAINS * HASH;
+/// The key and the place.
+const START: usize = HASH + 22;
+
 /// Hashes some parts at a place, under the first half of the public key.
 fn hash_whole(key: &[u8], place: &Place, parts: &[&[u8]]) -> [u8; 32] {
-    let mut input = Vec::new();
-    input.extend_from_slice(key);
-    input.push(place.layer);
-    input.extend_from_slice(&place.tree.to_be_bytes());
-    input.push(place.kind);
-    input.extend_from_slice(&place.leaf.to_be_bytes());
-    input.extend_from_slice(&place.first.to_be_bytes());
-    input.extend_from_slice(&place.second.to_be_bytes());
+    // A signature takes hundreds of these, so nothing is put on the heap.
+    let mut input = [0u8; MOST_INPUT];
+    input[..18].copy_from_slice(key);
+    input[18] = place.layer;
+    input[19..27].copy_from_slice(&place.tree.to_be_bytes());
+    input[27] = place.kind;
+    input[28..32].copy_from_slice(&place.leaf.to_be_bytes());
+    input[32..36].copy_from_slice(&place.first.to_be_bytes());
+    input[36..40].copy_from_slice(&place.second.to_be_bytes());
+    let mut size = START;
     for part in parts {
-        input.extend_from_slice(part);
+        input[size..size + part.len()].copy_from_slice(part);
+        size += part.len();
     }
-    keccak256(&input)
+    keccak256(&input[..size])
 }
 
 fn hash(key: &[u8], place: &Place, parts: &[&[u8]]) -> Hash {

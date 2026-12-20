@@ -9,7 +9,10 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+chain = { path = "../../crates/chain" }
+engine = { path = "../../crates/engine" }
 genesis = { path = "../../crates/genesis" }
 hashes = { path = "../../crates/hashes" }
 json = { path = "../../crates/json" }
 node = { path = "../../crates/node" }
+p2p = { path = "../../crates/p2p" }
