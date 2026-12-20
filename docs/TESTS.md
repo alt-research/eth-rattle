@@ -568,6 +568,13 @@ had the same 165 blocks. This client made 46 of these, with 15,889 transactions.
 epoch on, it used all of its 28 turns to make one. The program that fills such networks doesn't make
 frame transactions for hegota-devnet-1 yet, so there were none.
 
+It ran once more for 46 minutes, with the client as it was after the work on its speed (program
+f0ec1ec8). Again all but Besu had the same blocks, 187 of them, and the consensus clients had
+finalized epoch 5. This client made 49 blocks with 17,658 transactions, Nethermind 46, ethrex 43 and
+Reth 40. Asked every 0.15 seconds over five slots, each node had a new block within 0.7 seconds of the
+first one that had it.
+[The README](../README.md#in-a-network-with-other-clients) has a picture of the network's explorer.
+
 ### Read against other clients
 
 The code was also read side by side with the EIPs, and with what others had by
