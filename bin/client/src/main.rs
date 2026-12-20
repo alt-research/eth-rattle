@@ -676,10 +676,26 @@ fn options(arguments: &[String]) -> Option<Options> {
     Some(options)
 }
 
+/// Whether a file is empty, as a power cut leaves one that has only just been written.
+fn is_empty(path: &str) -> std::io::Result<bool> {
+    let about = std::fs::metadata(path)?;
+    Ok(about.is_file() && about.len() == 0)
+}
+
 /// The secret in a file. If there is no such file, makes one.
 fn secret(path: &str) -> Result<Vec<u8>, String> {
     let fail = |error: std::io::Error| format!("{path}: {error}");
-    if !std::fs::exists(path).map_err(fail)? {
+    let mut is_there = std::fs::exists(path).map_err(fail)?;
+    if is_there && is_empty(path).map_err(fail)? {
+        // The consensus client may just be writing it.
+        thread::sleep(Duration::from_secs(1));
+        if is_empty(path).map_err(fail)? {
+            tell(&[format!("{path} is empty, so there is a new one now")]);
+            std::fs::remove_file(path).map_err(fail)?;
+            is_there = false;
+        }
+    }
+    if !is_there {
         let mut secret = [0u8; 32];
         let mut random = std::fs::File::open("/dev/urandom").map_err(fail)?;
         random.read_exact(&mut secret).map_err(fail)?;
@@ -808,7 +824,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes a new file that only its owner can read.
+/// Writes a new file that only its owner can read, and waits until it is on the disk.
 fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -816,7 +832,15 @@ fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    // This is for its name.
+    let folder = match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((folder, _)) => folder,
+        None => ".",
+    };
+    std::fs::File::open(folder)?.sync_all()
 }
 
 /// Makes sure that no other client uses the folder, since each would destroy what the other
