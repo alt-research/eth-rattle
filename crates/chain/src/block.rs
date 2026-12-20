@@ -1,6 +1,11 @@
 // Running a whole block and checking it against its header.
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
+use std::time::{Duration, Instant};
+
 use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses};
+use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list};
 use trie::{Nodes, ordered_root};
@@ -759,6 +764,8 @@ pub struct Built {
     pub access_list: Vec<u8>,
     /// What the transactions pay to the block's coinbase.
     pub fees: U256,
+    /// Those that take too long, and so aren't in there.
+    pub slow: Vec<Vec<u8>>,
 }
 
 /// How to choose the transactions of a new block.
@@ -768,7 +775,20 @@ pub struct Choosing {
     pub has_all: bool,
     /// After so much gas there comes no other.
     pub most_gas: u64,
+    pub time: Option<TimeLimits>,
     pub extra_data: Vec<u8>,
+}
+
+/// How long it may take to choose the transactions of a new block.
+#[derive(Clone, Debug)]
+pub struct TimeLimits {
+    /// After this there comes no other. If the block has to be made again without one that
+    /// takes too long, that may take as much time once more.
+    pub end: Instant,
+    /// What each one may take.
+    pub each: Duration,
+    /// How many wait for something more important. If there are any, there is no block.
+    pub urgent: Arc<AtomicUsize>,
 }
 
 impl Choosing {
@@ -777,6 +797,7 @@ impl Choosing {
         Choosing {
             has_all: false,
             most_gas: gas,
+            time: None,
             extra_data: b"eth-rattle".to_vec(),
         }
     }
@@ -793,7 +814,38 @@ impl Head {
         config: &Config,
         wanted: &Attributes,
         transactions: &[Vec<u8>],
-        choosing: Choosing,
+        mut choosing: Choosing,
+    ) -> Result<Built, Error> {
+        let mut left = transactions.to_vec();
+        let mut slow = Vec::new();
+        loop {
+            match self.build_once(config, wanted, &left, &choosing) {
+                Ok(mut built) => {
+                    built.slow = slow;
+                    return Ok(built);
+                }
+                Err(Error::Slow(place)) if place < left.len() => {
+                    slow.push(left.remove(place));
+                    if let Some(limits) = &choosing.time {
+                        if Instant::now() >= limits.end {
+                            // Those before it were fast enough, and there is no time for
+                            // others.
+                            left.truncate(place);
+                            choosing.time = None;
+                        }
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn build_once(
+        &mut self,
+        config: &Config,
+        wanted: &Attributes,
+        transactions: &[Vec<u8>],
+        choosing: &Choosing,
     ) -> Result<Built, Error> {
         self.state.start_trial();
         let result = build_block(
@@ -821,19 +873,19 @@ fn build_block(
     state: &mut State,
     wanted: &Attributes,
     candidates: &[Vec<u8>],
-    choosing: Choosing,
+    choosing: &Choosing,
 ) -> Result<Built, Error> {
     let rules = config
         .rules_at(wanted.timestamp)
         .ok_or(Error::UnknownFork)?;
     let mut header = Header::after(parent, &rules, wanted)?;
-    header.extra_data = choosing.extra_data;
+    header.extra_data = choosing.extra_data.clone();
     let mut run = Run::start(config, &header, rules, hashes, state);
     let mut transactions: Vec<Vec<u8>> = Vec::new();
     let mut size = 0;
     let mut listed = read_listed(&wanted.listed, rules.fork);
     add_listed(&mut run, state, &mut listed, &mut transactions, &mut size);
-    for raw in candidates {
+    for (place, raw) in candidates.iter().enumerate() {
         if choosing.has_all {
             let index = transactions.len();
             let fail = |error: TransactionError| Error::Transaction(index, error);
@@ -845,6 +897,11 @@ fn build_block(
         if run.used.in_header() >= choosing.most_gas {
             break;
         }
+        if let Some(limits) = &choosing.time {
+            if Instant::now() >= limits.end {
+                break;
+            }
+        }
         if size + raw.len() > MAX_BLOCK_SIZE - SPARE_SIZE {
             continue;
         }
@@ -852,7 +909,15 @@ fn build_block(
             Ok(transaction) => transaction,
             Err(_) => continue,
         };
-        if run.add(state, &transaction).is_ok() {
+        let is_in = match &choosing.time {
+            None => run.add(state, &transaction).is_ok(),
+            Some(limits) => match add_in_time(&mut run, state, &transaction, limits) {
+                Ok(is_in) => is_in,
+                Err(Stop::Time) => return Err(Error::Slow(place)),
+                Err(Stop::Waiting) => return Err(Error::Stopped),
+            },
+        };
+        if is_in {
             size += raw.len();
             transactions.push(raw.clone());
         }
@@ -886,7 +951,25 @@ fn build_block(
         requests,
         access_list: found.access_list,
         fees: found.used.fees,
+        slow: Vec::new(),
     })
+}
+
+/// Adds a transaction to a new block, and returns whether it could be added. If it was
+/// stopped, the state is of no use any more.
+fn add_in_time(
+    run: &mut Run,
+    state: &mut State,
+    transaction: &Transaction,
+    limits: &TimeLimits,
+) -> Result<bool, Stop> {
+    let brake = Brake::careful(Arc::clone(&limits.urgent), limits.each);
+    state.brake = Some(Box::new(brake));
+    let added = run.add(state, transaction);
+    match state.brake.take().and_then(|brake| brake.stop) {
+        Some(stop) => Err(stop),
+        None => Ok(added.is_ok()),
+    }
 }
 
 /// Adds listed transactions to a new block, until none of those that are left can come next.

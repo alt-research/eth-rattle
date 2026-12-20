@@ -481,8 +481,8 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
     }
 }
 
-/// Runs blocks whose parents have come after them, and saves the state now and
-/// then.
+/// Runs blocks whose parents have come after them, makes those of this node's own that
+/// will be wanted soon, and saves the state now and then.
 fn work(shared: &Shared) {
     loop {
         let done = shared.node_after_others().step();
@@ -497,6 +497,10 @@ fn work(shared: &Shared) {
                 tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
             }
             None => {
+                // One at a time, so that others get their turn.
+                if shared.node_after_others().prepare() {
+                    continue;
+                }
                 let mut node = shared.node_after_others();
                 let start = Instant::now();
                 let saved = node.save();

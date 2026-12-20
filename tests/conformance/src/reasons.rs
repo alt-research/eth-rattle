@@ -190,7 +190,7 @@ fn of_block(error: &Error) -> &'static [&'static str] {
         ],
         Error::AccessListSize => &["BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"],
         Error::StateRoot => &["BlockException.INVALID_STATE_ROOT"],
-        Error::Unknown(_) => &[],
+        Error::Unknown(_) | Error::Slow(_) | Error::Stopped => &[],
     }
 }
 

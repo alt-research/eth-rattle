@@ -46,6 +46,11 @@ pub enum Error {
     Unknown(Unknown),
     /// Not about the block: an account can't be changed before a call.
     Change(ChangeError),
+    /// For a new block: the transaction at this place of those to choose from takes too
+    /// long.
+    Slow(usize),
+    /// For a new block: there is something more important to do.
+    Stopped,
 }
 
 /// Why an account can't be changed as somebody wants for a call.

@@ -12,13 +12,13 @@ earlier builds.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# eda754758f803895cbb3e452eb449d623cf384df5920e31a4610cdf19540b313
+# 3e1a703c0f18d3fe89a820a0f61be3b1a983ef0d466f418f910b478646d1cdfa
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# c31c8a35c0268292b344ee2925252668860199c3318a6d24725937a39489d166
-# fe97e818648c5232c01bed9d1123cd39ba58885f944db9e45f0aa80a1c10a4f9
-# 481ccf3fbdc07ed85b1e87b9f187433500c9afad4170ca05392ada77adc05cb6
+# 9a047c15f9496a8dbf7d1aec4eb8f0bcdee7f4f2645e738a584557d34dac35a3
+# a5e4ea6a660f59303c100702b3ab7588981bbd7a0dc6f2450594595bef3168b0
+# dfedb0018aa7aa5ad6bc1ba8e66786c6e5eaf5d900cd6170a2cdc3aeb3768bc4
 sha256sum bazel-bin/bin/client/client
-# a139b8cd9587ddcb9465838f8d6f18599fc22eeeebd2263026b543916384c432
+# 40822bf92bf24808732e2d3365404f30e66d5f9539cc4f9bccd5c7895a3f0aac
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -190,6 +190,55 @@ with the time for starting the program and reading the file. No other client ran
 With 150 million gas, the slowest of these blocks takes 27 seconds. A slot has 12. So anybody who
 pays for such a block can make this client fall behind for a while, on a machine like that one.
 
+## Blocks of its own
+
+A validator's client has to make a block when the consensus client asks for one, in about a
+second. Two kinds of tests look at that. They take the blocks of the official blockchain tests
+apart, and give their transactions to the function that `engine_getPayload` uses.
+
+| What | Result |
+|---|---|
+| Each valid block since the merge, made again from the same transactions, has the same hash. This is so with all of them asked for, and with those chosen that fit. From `fixtures_hegota-devnet.tar.gz`, as above | 119,322 of 119,322 tests that have such blocks |
+| The same with `fixtures.tar.gz` of v21.0.3 and `fixtures_develop.tar.gz` of v5.4.0 | 77,288 of 77,288 and 60,069 of 60,069 |
+| From the transactions of the slowest blocks, those with 60, 100 and 150 million gas of the section before, a block is ready within a second | 3,674 of 3,674 |
+
+```sh
+target/release/conformance build --hegota-devnet-0 fixtures/blockchain_tests
+target/release/conformance own fixtures/blockchain_tests/for_amsterdam_at_0150M
+```
+
+These are the times for the blocks with 150 million gas, with a program that rustc built, on the
+machine of the section before with eight tests at once. To run such a block as a whole takes up to 27 seconds.
+
+| Blocks | Middle | 99% | Longest |
+|---|---|---|---|
+| 1,229 | 415 ms | 617 ms | 743 ms |
+
+The client chooses transactions for 400 ms, and leaves out each one that takes longer than 200 ms.
+A precompiled contract can't be stopped, so it doesn't start one that may take longer than that with
+3 million gas per second, which is slower than all in the table above. It also has a block ready
+from before the consensus client fetches it, at first one without transactions. geth makes such
+a block first too, and stops after a time, but lets a transaction that has started run to its end.
+
+`tools/own_blocks.py` does what a consensus client does for a validator: it asks for a block on
+each new head, fetches it when its slot starts, and gives it back to be checked. It ran next to
+Lighthouse on hegota-devnet-0, with transactions from other nodes and the client built with proofs.
+
+| Blocks in a row | Valid | Made in, middle | Longest | Gas of 59 of them | Gas of the network's own blocks in their place |
+|---|---|---|---|---|---|
+| 60 | 60 | 36 ms | 54 ms | 477 million | 395 million |
+
+Nobody proposed these blocks, so no other client has checked them. The network's blocks may have
+been made a little earlier in the slot, when there were fewer transactions to choose from.
+
+```sh
+python3 tools/own_blocks.py http://127.0.0.1:8551 http://127.0.0.1:8545 data/jwt.hex 60 12
+```
+
+A block that is left with less because of this is still valid, but pays the validator less.
+Transactions of an inclusion list (EIP-7805) have no such limit, since the block needs them. And
+this doesn't help with slow blocks that others make.
+
 ## The forks before the merge
 
 The official tests for Frontier to London, and for all later forks in the same files. Both the
@@ -334,7 +383,7 @@ Earlier runs found two faults that the tests above didn't:
 - geth's nodes for this network hang up when they get a frame transaction with blobs, which
   EIP-8141 allows. A node that leaves for that reason isn't sent any more of them.
 
-This says nothing about a validator: nobody has made blocks with it on a live network.
+This says nothing about a validator: see [Blocks of its own](#blocks-of-its-own) for that.
 
 ### Hoodi
 
