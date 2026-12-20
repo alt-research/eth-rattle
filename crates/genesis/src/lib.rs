@@ -218,11 +218,26 @@ fn state(accounts: &Json) -> Result<State, String> {
     Ok(out)
 }
 
+/// The version of Bogota in a network. The file can name it as `hegotaDevnet`, for a
+/// network that creates the contracts of EIP-8483 later. Otherwise the first state
+/// shows it.
+fn bogota(fields: &Json, state: &mut State) -> Result<Fork, String> {
+    if member(fields, "hegotaDevnet").is_none() {
+        return Ok(Rules::bogota_in(state).fork);
+    }
+    match small(fields, "hegotaDevnet", 0)? {
+        0 => Ok(Fork::Bogota),
+        1 => Ok(Fork::Bogota1),
+        _ => Err("hegotaDevnet can only be 0 or 1".to_string()),
+    }
+}
+
 /// Reads a parsed genesis file.
 pub fn read(file: &Json) -> Result<(Config, Head), String> {
-    let mut config = config(file.get("config").ok_or("no config")?)?;
+    let fields = file.get("config").ok_or("no config")?;
+    let mut config = config(fields)?;
     let mut state = state(file.get("alloc").ok_or("no alloc")?)?;
-    let bogota = Rules::bogota_in(&mut state).fork;
+    let bogota = bogota(fields, &mut state)?;
     for (_, rules) in &mut config.forks {
         if rules.fork == Fork::Bogota1 {
             rules.fork = bogota;
