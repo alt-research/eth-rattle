@@ -6,19 +6,19 @@ is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
 The programs are from the sources with these SHA-256 hashes. They ran all official tests, the
-tests with witnesses, the 600 blocks of mainnet in a row, the blocks of Sepolia, the recorded
-requests of JSON-RPC, and the first six sets of vectors from other clients. The rest ran with
-earlier builds.
+tests with witnesses, the blocks that take the most time, the 600 blocks of mainnet in a row, the
+blocks of Sepolia, the recorded requests of JSON-RPC, and the first six sets of vectors from other
+clients. The rest ran with earlier builds.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 3e1a703c0f18d3fe89a820a0f61be3b1a983ef0d466f418f910b478646d1cdfa
+# 28a4719d664172cdb3f54e3397bcb4d13a8e7effa3d05a9b4b4a43564a265b7f
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 9a047c15f9496a8dbf7d1aec4eb8f0bcdee7f4f2645e738a584557d34dac35a3
-# a5e4ea6a660f59303c100702b3ab7588981bbd7a0dc6f2450594595bef3168b0
-# dfedb0018aa7aa5ad6bc1ba8e66786c6e5eaf5d900cd6170a2cdc3aeb3768bc4
+# b9559c2d4cefb34a41571ed563da63ed6510040f6e77047f3f58cecea3f3562c
+# 6fea3068638e5a71f645401ab13c13af2cf072aa5432f62c72ea768c0471f0e1
+# 103986d57f22b71df0eeaaa052d6d74d10a3a32015c76479597a331a0fae5ed2
 sha256sum bazel-bin/bin/client/client
-# 40822bf92bf24808732e2d3365404f30e66d5f9539cc4f9bccd5c7895a3f0aac
+# 9b7adaae0a258ec72fa365a42e7b1c2dcb408305e5467188775fa42492f6f32a
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -172,23 +172,45 @@ sha256sum fixtures_benchmark.tar.gz  # 7ed826b7e6fe9bbf66c027b417cde359ae50fcb35
 bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
 ```
 
-These are the slowest of the blocks with 30 million gas, on one thread of a shared 2.2 GHz Xeon,
-with the time for starting the program and reading the file. No other client ran there to compare.
+These are the slowest of the blocks with 30 million gas, on one thread of a shared 2.25 GHz
+EPYC 7B12, with the time for starting the program and reading the file. No other client ran there to compare.
 
 | What the block does | Million gas per second |
 |---|---|
-| Sums of many multiples of points of BLS12-381, in G2 | 6 to 10 |
-| Numbers mapped to points of G2 | 8 |
-| KZG proofs of single points of a blob | 8 to 9 |
-| Pairings of BN254 | 11 to 23 |
-| Pairings of BLS12-381 | 14 to 16 |
-| Sums of many multiples of points of BLS12-381, in G1 | 17 to 33 |
-| Multiples of points of BN254 | 27 to 40 |
-| Signatures, with ECRECOVER or P-256 | 32 to 35 |
-| BLAKE2b and Keccak-256 | 42 and more |
+| Sums of many multiples of points of BLS12-381, in G2 | 7 to 13 |
+| Numbers mapped to points of G2 | 10 |
+| KZG proofs of single points of a blob | 10 to 11 |
+| Pairings of BN254 | 13 to 30 |
+| Pairings of BLS12-381 | 17 to 19 |
+| Sums of many multiples of points of BLS12-381, in G1 | 20 to 38 |
+| Multiples of points of BN254 | 33 to 55 |
+| Signatures, with ECRECOVER or P-256 | 37 to 43 |
+| BLAKE2b and Keccak-256 | 49 and more |
 
-With 150 million gas, the slowest of these blocks takes 27 seconds. A slot has 12. So anybody who
-pays for such a block can make this client fall behind for a while, on a machine like that one.
+From Amsterdam on, a block comes with a list of what each of its transactions changes (EIP-7928).
+By this list, the client runs the transactions at the same time, each from the state that those
+before it leave. Then it makes the list again from what they really did, and the two have to be
+the same. These are the slowest of the blocks with 150 million gas, on the same machine with 32
+processors. Each has nine transactions, so more than nine processors don't help.
+
+| What the block does | One after another | By the list |
+|---|---|---|
+| Sums of 128 multiples of points in G2 | 22.5 s | 2.6 s |
+| KZG proofs of single points of a blob | 14.5 s | 1.7 s |
+| Pairings of BN254, of zeros | 11.4 s | 1.4 s |
+| Sums of 128 multiples of points in G1 | 7.5 s | 0.9 s |
+
+A slot has 12 seconds. On a machine with fewer processors, anybody who pays for such blocks can
+still make this client fall behind for a while. So can a block before Amsterdam, which has no list.
+A transaction can use 16.8 million gas at most (EIP-7825), so one alone takes about 2.5 seconds at most.
+
+| What | Result |
+|---|---|
+| Hegotá's official blockchain tests, with all forks. Each valid block that has a list also runs by it, which has to give the same, and then by lists with something wrong, which all have to be refused. | 162,770 of 162,770 |
+
+```sh
+target/release/conformance together --hegota-devnet-0 fixtures/blockchain_tests
+```
 
 ## Blocks of its own
 
@@ -207,8 +229,9 @@ target/release/conformance build --hegota-devnet-0 fixtures/blockchain_tests
 target/release/conformance own fixtures/blockchain_tests/for_amsterdam_at_0150M
 ```
 
-These are the times for the blocks with 150 million gas, with a program that rustc built, on the
-machine of the section before with eight tests at once. To run such a block as a whole takes up to 27 seconds.
+These are the times for the blocks with 150 million gas, with a program that rustc built, on a
+shared 2.2 GHz Xeon with eight tests at once. To run such a block as a whole, one transaction after
+another, takes up to 27 seconds there.
 
 | Blocks | Middle | 99% | Longest |
 |---|---|---|---|
@@ -216,20 +239,41 @@ machine of the section before with eight tests at once. To run such a block as a
 
 The client chooses transactions for 400 ms, and leaves out each one that takes longer than 200 ms.
 A precompiled contract can't be stopped, so it doesn't start one that may take longer than that with
-3 million gas per second, which is slower than all in the table above. It also has a block ready
-from before the consensus client fetches it, at first one without transactions. geth makes such
-a block first too, and stops after a time, but lets a transaction that has started run to its end.
+3 million gas per second, which is slower than all in the table above.
+
+A thread of its own makes the block as soon as the consensus client asks for one. Once there is one
+to give, it makes better ones until one is fetched: when there are new transactions, or when the
+time was over before all had their turn. Each of these may take 2 seconds, and the client goes on
+with everything else meanwhile. If no block is ready 800 ms after somebody wants to fetch it, they
+get one without transactions. geth works in this way too, but lets a transaction that has started
+run to its end.
 
 `tools/own_blocks.py` does what a consensus client does for a validator: it asks for a block on
 each new head, fetches it when its slot starts, and gives it back to be checked. It ran next to
-Lighthouse on hegota-devnet-0, with transactions from other nodes and the client built with proofs.
+Lighthouse on two networks, with transactions from other nodes. On Hoodi, this was the client built
+with proofs. On hegota-devnet-0, Cargo had built it, from slightly older sources.
 
-| Blocks in a row | Valid | Made in, middle | Longest | Gas of 59 of them | Gas of the network's own blocks in their place |
-|---|---|---|---|---|---|
-| 60 | 60 | 36 ms | 54 ms | 477 million | 395 million |
+| Network | Blocks in a row | Valid | Fetched in, middle | Longest | Gas of 59 of them | Gas of the network's own blocks in their place |
+|---|---|---|---|---|---|---|
+| Hoodi | 60 | 60 | 15 ms | 44 ms | 6,579 million | 6,298 million |
+| hegota-devnet-0 | 60 | 60 | 8 ms | 12 ms | 462 million | 405 million |
 
-Nobody proposed these blocks, so no other client has checked them. The network's blocks may have
-been made a little earlier in the slot, when there were fewer transactions to choose from.
+The block is mostly there already when it is fetched, so this isn't the time that it takes to make
+one. Nobody proposed these blocks, so no other client has checked them.
+
+The network's blocks may have been made earlier or later in the slot, with other transactions to
+choose from. In 44 more slots on Hoodi, a script noted when each transaction came. Where the own
+block had room for another 20 million gas, all that it lacked had come less than 0.7 seconds before
+it was fetched, or later, or never by itself.
+
+The official tests above keep the whole state in memory. So they couldn't show a mistake that only
+such a run found: with 128 changes of accounts or slots or more, several threads look for the
+state's new root, and while a block was being made, they didn't find what is only on disk. The
+client then gave an older block with fewer transactions, which is valid too.
+`makes_blocks_with_many_changes` in `crates/node/tests/building.rs` has that case now,
+`failed_builds_total` in [the metrics](OPERATING.md#what-to-watch) counts such failures, and the
+tool below ends with an error if there were any. Hoodi doesn't have this case: in 300 of its blocks,
+none had more than 87 accounts or changed more than 44 slots.
 
 ```sh
 python3 tools/own_blocks.py http://127.0.0.1:8551 http://127.0.0.1:8545 data/jwt.hex 60 12
@@ -400,15 +444,15 @@ about a quarter of its state. On 19 December 2026, the client joined it with
 | Memory | 0.6 to 1.3 GB |
 | The 117 blocks after that, up to the newest one | All valid, in 37 seconds |
 | After that | Lighthouse reports the head as verified, and no block was called invalid |
-| 44 blocks in a row with little else on the machine, of 105 million gas on average | 0.37 seconds each on average, 0.79 at most, or 285 million gas per second |
-| Time for a question of a user during that, asked again and again | 0.8 ms in the middle, 9 ms for 99%, 0.7 seconds at most, of 5,783 |
+| 115 blocks in a row with little else on the machine, of 105 million gas on average | 36 ms each on average, 104 ms at most, or 2.9 billion gas per second. Blocks there change little: of 300, none changed more than 44 slots. |
+| Time for a question of a user while it followed the chain, asked again and again | 0.8 ms in the middle, 9 ms for 99%, 0.7 seconds at most, of 5,783 |
 | A restart | 44 seconds, in which the blocks of the last 15 minutes ran again, and 16 more to get to the newest block |
 | Removing old states with `admin_prune` | 385 million pieces copied in 42 minutes, and 55 GB instead of 64. Meanwhile 202 new blocks were valid, in 0.44 seconds each on average. The change to the new files held the client up for 29 ms. |
 | Time for a question of a user during most of that, asked again and again | 1 ms in the middle, 39 ms for 99%, 2.8 seconds at most, of 17,005. Other tests ran on the same machine. |
 
-Cargo built the program that got the state and removed the old ones. The one built with proofs
-followed the chain after that, and gave the numbers for the 44 blocks, the questions during
-them and the restart.
+Cargo built the program that got the state and removed the old ones. An earlier one built with
+proofs gave the numbers for the questions while it followed the chain and for the restart, and the
+newest one those for the 115 blocks.
 
 ## hegota-devnet-1
 
@@ -459,6 +503,9 @@ get blocks and transactions from each other. To test the program with proofs:
 CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
 ```
 
+`crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
+any one of its bytes, of the key's or of the message's, it has to be refused.
+
 ### A recent state from other nodes
 
 `bin/client/tests/snap` asks a client for parts of its states as geth's own tests do, and
@@ -475,10 +522,43 @@ then got the 38,105 blocks before that without running them, and the next 65 wer
 was also killed in the middle and started again, with the same end. Nethermind's nodes took
 only its first connection, so nothing is known about them alone.
 
-What is missing: no other client has got a state from this one.
+### Geth gets a state from this client
 
-`crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
-any one of its bytes, of the key's or of the message's, it has to be refused.
+On 20 December 2026, Geth 1.17.11 (8f1cb155) started from nothing, with the client built with
+proofs as the only other node. The chain was the one of 600 blocks from Geth's own tests.
+
+| What | Result |
+|---|---|
+| The client takes the 600 blocks over the Engine API | None is called invalid |
+| Geth gets the state after block 536 over `snap/2` | 48 accounts, 1,622 slots and 5 codes, and then the 64 blocks after that |
+| Proofs of accounts at the newest block, from both | The same for 34 of 34 |
+| 20 more blocks that the client has made | Geth finds all of them valid |
+
+That chain is small. Nobody has got a large state from this client yet.
+
+### When something goes wrong
+
+On 20 December 2026, a review looked for ways to stop the client: as another node, as a user, and
+with a computer that fails. It found 13 faults. All are fixed, and these tests are there to keep
+them so. All were also run without the fixes, and failed.
+
+| What | Where |
+|---|---|
+| Nodes that lie about their newest block, have nothing, answer slowly, read slowly, never finish their greeting, take all places, or send the same or wrong transactions again and again | `bin/client/tests/snap/hostile.rs` |
+| A second client in the same folder, a log that can't be written, files that a power cut has left half written, a restart followed by a change to a chain that leaves before the saved state, and transactions that take long when a block is due | `bin/client/tests/trouble` |
+| Transactions that cost nothing or that an account can't pay for, a full pool, and those that can't be in any block | `crates/node/tests/pool.rs` |
+
+- **A full disk.** The client ran on 25 disks from 12 kB to 12 MB, with its log on the same one,
+  and got Geth's 600 blocks. Three were too small to start at all. With the others, no block was
+  called invalid, the client went on running, and got to the newest block without a restart once
+  there was more room. After a restart it had all 600 blocks.
+- **A sudden end.** The provider of the machine that followed Hoodi took it away. It began to shut
+  down but didn't get to the end, and its file system had to be recovered. The client started from
+  its files and caught up, and no block was called invalid. A real power cut was never tried. The
+  test for that cuts off the ends of the files.
+
+What is missing: somebody outside who looks for more, with more time. And it has run for days,
+not for months.
 
 ## Witnesses
 

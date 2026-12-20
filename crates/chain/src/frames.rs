@@ -40,12 +40,12 @@ pub struct Limits {
     pub floor: u64,
     /// The sums over all frames.
     gas: u64,
-    state_gas: u64,
+    pub state_gas: u64,
 }
 
 impl Limits {
     /// The most gas that it can pay for.
-    fn most(&self) -> u64 {
+    pub fn most(&self) -> u64 {
         let run = self.intrinsic + self.gas;
         let least = if run < self.floor { self.floor } else { run };
         least + self.state_gas

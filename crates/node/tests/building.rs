@@ -1,6 +1,5 @@
 // This node's own blocks have to be ready in time, whatever waits in the pool.
 
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use hashes::keccak256;
@@ -11,16 +10,22 @@ use u256::U256;
 
 const GENESIS: &str = include_str!("../../../bin/client/tests/genesis-1.json");
 const NO_BLOCK: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
-/// The accounts of the private keys 1, 2 and 3.
-const SENDERS: [&str; 3] = [
+/// The accounts of the private keys 1, 2, 3 and 4.
+const SENDERS: [&str; 4] = [
     "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf",
     "0x2b5ad5c4795c026514f8317c7a215e218dccd6cf",
     "0x6813eb9362372eef6200f3b1dbc3f819671cba69",
+    "0x1eff47bc3a10a45d4b230b5d10e37751fe6aa718",
 ];
 /// A contract that does nothing until its gas is gone.
 const LOOP: [u8; 20] = [0xbb; 20];
 /// One that calls the contract at 14 with 100 points and numbers, which are all zeros.
 const SUM: [u8; 20] = [0xcc; 20];
+
+/// One that hashes 16 kB again and again.
+const HASHES: [u8; 20] = [0xee; 20];
+/// One that checks two pairs of points with the contract at 8, again and again.
+const PAIRS: [u8; 20] = [0xdd; 20];
 
 struct Tester {
     node: Node,
@@ -44,11 +49,20 @@ impl Tester {
         for sender in SENDERS {
             accounts.push((sender, r#"{"balance":"0xde0b6b3a7640000"}"#));
         }
-        let (a, b) = (to_hex(&LOOP), to_hex(&SUM));
+        let (a, b, c) = (to_hex(&LOOP), to_hex(&SUM), to_hex(&PAIRS));
+        let d = to_hex(&HASHES);
+        accounts.push((
+            &d,
+            r#"{"balance":"0x0","code":"0x5b614000600020506000565b"}"#,
+        ));
         accounts.push((&a, r#"{"balance":"0x0","code":"0x5b600056"}"#));
         accounts.push((
             &b,
             r#"{"balance":"0x0","code":"0x6101006000617080600060006000600e5af1600055"}"#,
+        ));
+        accounts.push((
+            &c,
+            r#"{"balance":"0x0","code":"0x5b60006000610180600060085afa50600056"}"#,
         ));
         if let Json::Object(members) = &mut genesis {
             let found = members.iter_mut().find(|(name, _)| name == "alloc");
@@ -110,9 +124,24 @@ impl Tester {
         text(&self.call("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(&raw))))
     }
 
+    /// Waits until the node would make a better block.
+    fn wait(&self) {
+        std::thread::sleep(Duration::from_millis(600));
+    }
+
     fn head(&mut self) -> String {
         let block = self.call("eth_getBlockByNumber", "[\"latest\",false]");
         text(block.get("hash").unwrap())
+    }
+
+    /// Makes a block the head, and returns the head.
+    fn choose(&mut self, block: &str) -> String {
+        let parameters = format!(
+            "[{{\"headBlockHash\":\"{block}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},null]"
+        );
+        self.call("engine_forkchoiceUpdatedV4", &parameters);
+        self.head()
     }
 
     /// Asks for the next block, and returns its name.
@@ -181,47 +210,114 @@ fn takes_them_if_there_is_time() {
     assert!(count >= 1 && count <= 3, "{count}");
 }
 
+/// Makes a block as a thread of its own would. Returns how many transactions it has.
+fn build(node: &mut Node) -> Option<usize> {
+    let mut builder = node.start_build()?;
+    let built = builder.run().unwrap();
+    let count = built.transactions.len();
+    node.end_build(&builder, built);
+    Some(count)
+}
+
 #[test]
-fn has_a_spare_block() {
-    let mut tester = Tester::start("spare");
-    assert!(!tester.node.prepare());
+fn tries_again_without_slow_ones() {
+    let mut tester = Tester::start("again");
+    tester.node.has_builder = true;
+    // These pay more than the last one, and take all the time that there is.
+    for sender in 2..5 {
+        tester.send(sender, 0, 16_000_000, &PAIRS);
+    }
     tester.send(1, 0, 21_000, &[0xaa; 20]);
     let head = tester.head();
     let id = tester.ask(&head, 1);
-    // First one without transactions, and then one with them.
-    assert!(tester.node.prepare());
-    assert!(tester.node.prepare());
-    assert!(!tester.node.prepare());
-    // What comes after that is in the block too.
+    let mut counts = Vec::new();
+    while let Some(count) = build(&mut tester.node) {
+        counts.push(count);
+    }
+    assert!(counts.len() > 1 && counts.len() < 5, "{counts:?}");
+    assert_eq!(tester.fetch(&id).1, 1);
+}
+
+#[test]
+fn takes_more_time_for_better_blocks() {
+    let mut tester = Tester::start("full");
+    tester.node.has_builder = true;
+    // Each takes a while, and together they take longer than the first block may.
+    for nonce in 0..40 {
+        for sender in 1..5 {
+            tester.send(sender, nonce, 300_000, &HASHES);
+        }
+    }
+    let head = tester.head();
+    let id = tester.ask(&head, 1);
+    let mut counts = Vec::new();
+    while let Some(count) = build(&mut tester.node) {
+        counts.push(count);
+    }
+    assert_eq!(counts.last(), Some(&160), "{counts:?}");
+    assert_eq!(tester.fetch(&id).1, 160);
+}
+
+/// With many changes, several threads look for the new state's root. All of them need what is
+/// only on disk.
+#[test]
+fn makes_blocks_with_many_changes() {
+    let mut tester = Tester::start("many");
+    tester.node.has_builder = true;
+    let mut head = tester.head();
+    for slot in 1..4 {
+        for nonce in 0..64 {
+            for sender in 1..5 {
+                let mut to = [slot as u8; 20];
+                (to[0], to[1]) = (nonce as u8, sender as u8);
+                tester.send(sender, 64 * (slot - 1) + nonce, 300_000, &to);
+            }
+        }
+        let id = tester.ask(&head, slot);
+        while build(&mut tester.node).is_some() {}
+        let (next, count) = tester.fetch(&id);
+        assert_eq!(count, 256);
+        head = tester.choose(&next);
+    }
+}
+
+#[test]
+fn makes_better_blocks_until_one_is_fetched() {
+    let mut tester = Tester::start("better");
+    tester.node.has_builder = true;
+    tester.node.each_time = Duration::from_millis(50);
+    assert_eq!(build(&mut tester.node), None);
+    tester.send(1, 0, 21_000, &[0xaa; 20]);
+    let head = tester.head();
+    let id = tester.ask(&head, 1);
+    assert_eq!(build(&mut tester.node), Some(1));
+    // Only something new is a reason for another one, and not at once.
+    tester.wait();
+    assert_eq!(build(&mut tester.node), None);
     tester.send(2, 0, 21_000, &[0xaa; 20]);
+    tester.send(3, 0, 16_000_000, &PAIRS);
+    assert_eq!(build(&mut tester.node), Some(2));
+    // One that comes too late changes nothing.
+    tester.send(1, 1, 21_000, &[0xaa; 20]);
+    tester.wait();
+    let mut late = tester.node.start_build().unwrap();
     let (one, count) = tester.fetch(&id);
     assert_eq!(count, 2);
-    assert!(!tester.node.prepare());
+    let built = late.run().unwrap();
+    assert_eq!(built.transactions.len(), 3);
+    tester.node.end_build(&late, built);
+    assert_eq!(tester.fetch(&id), (one.clone(), 2));
+    assert_eq!(build(&mut tester.node), None);
 
-    // Something more urgent comes in between each time, so at some point it gives up. Who
-    // fetches the block still gets one with transactions.
-    tester.send(1, 1, 21_000, &[0xaa; 20]);
-    tester.send(2, 1, 100_000, &LOOP);
+    // If it isn't ready when somebody fetches it, there is an empty one.
     let id = tester.ask(&one, 2);
-    tester.node.urgent.fetch_add(1, Ordering::SeqCst);
-    let mut tries = 0;
-    while tester.node.prepare() {
-        tries += 1;
-    }
-    assert!(tries > 1 && tries < 10, "{tries}");
-    tester.node.urgent.fetch_sub(1, Ordering::SeqCst);
+    let start = Instant::now();
     let (two, count) = tester.fetch(&id);
-    assert_eq!(count, 2);
+    assert_eq!(count, 0);
+    assert!(start.elapsed() < Duration::from_millis(500));
 
     // Nobody needs one that comes after another block than the head.
     tester.ask(&one, 3);
-    tester.call(
-        "engine_forkchoiceUpdatedV4",
-        &format!(
-            "[{{\"headBlockHash\":\"{two}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
-             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},null]"
-        ),
-    );
-    assert_eq!(tester.head(), two);
-    assert!(!tester.node.prepare());
+    assert_eq!(tester.choose(&two), two);
+    assert_eq!(build(&mut tester.node), None);
 }

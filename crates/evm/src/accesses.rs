@@ -6,7 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use rlp::{put_bytes, put_list, put_u64, put_u256};
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
 use crate::Address;
@@ -21,13 +21,74 @@ pub struct Before {
 }
 
 /// The changes to one account, each with the number of the block's part.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Touched {
     /// The slots, with no changes for those that were only read.
     pub slots: BTreeMap<U256, Vec<(u64, U256)>>,
     pub balances: Vec<(u64, U256)>,
     pub nonces: Vec<(u64, u64)>,
     pub codes: Vec<(u64, Vec<u8>)>,
+}
+
+impl Touched {
+    /// Adds the changes of later parts.
+    fn extend(&mut self, later: Touched) {
+        for (key, changes) in later.slots {
+            self.slots.entry(key).or_default().extend(changes);
+        }
+        self.balances.extend(later.balances);
+        self.nonces.extend(later.nonces);
+        self.codes.extend(later.codes);
+    }
+
+    /// Whether these are all changes of the parts before `part` in `whole`.
+    fn is_start_of(&self, whole: &Touched, part: u64) -> bool {
+        for (key, changes) in &whole.slots {
+            let same = match self.slots.get(key) {
+                Some(found) => is_start(found, changes, part),
+                None => is_start(&[], changes, part),
+            };
+            if !same {
+                return false;
+            }
+        }
+        for key in self.slots.keys() {
+            if !whole.slots.contains_key(key) {
+                return false;
+            }
+        }
+        is_start(&self.balances, &whole.balances, part)
+            && is_start(&self.nonces, &whole.nonces, part)
+            && is_start(&self.codes, &whole.codes, part)
+    }
+}
+
+/// Whether `found` has exactly those changes that come before `part`.
+fn is_start<T: PartialEq>(found: &[(u64, T)], whole: &[(u64, T)], part: u64) -> bool {
+    let count = before(whole, part);
+    found.len() == count && *found == whole[..count]
+}
+
+/// How many of the changes, which are sorted, come before `part`.
+fn before<T>(changes: &[(u64, T)], part: u64) -> usize {
+    let (mut low, mut high) = (0, changes.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if changes[middle].0 < part {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// The last value that a part before `part` has set.
+pub(crate) fn last_before<T>(changes: &[(u64, T)], part: u64) -> Option<&T> {
+    match before(changes, part) {
+        0 => None,
+        count => Some(&changes[count - 1].1),
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -72,6 +133,91 @@ impl Accesses {
     pub fn forget(&mut self) {
         self.seen.clear();
         self.seen_slots.clear();
+    }
+
+    /// Adds what the next part has read and changed.
+    pub fn add_part(&mut self, next: Accesses) {
+        for (address, touched) in next.accounts {
+            self.accounts.entry(address).or_default().extend(touched);
+        }
+    }
+
+    /// Whether `whole` has the same changes as this up to the part under way, and at least
+    /// the same accounts and slots.
+    pub fn is_start_of(&self, whole: &Accesses) -> bool {
+        let nothing = Touched::default();
+        for (address, touched) in &whole.accounts {
+            let found = self.accounts.get(address).unwrap_or(&nothing);
+            if !found.is_start_of(touched, self.part) {
+                return false;
+            }
+        }
+        for address in self.accounts.keys() {
+            if !whole.accounts.contains_key(address) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reads a list. Anything but the one way to write it is an error.
+    pub fn decode(bytes: &[u8]) -> Result<Accesses, RlpError> {
+        let mut all = Reader::of_list(bytes)?;
+        let mut out = Accesses::default();
+        while !all.is_empty() {
+            let mut fields = all.list()?;
+            let address = fields.address()?;
+            let mut touched = Touched::default();
+            let mut written = fields.list()?;
+            while !written.is_empty() {
+                let mut slot = written.list()?;
+                let key = slot.u256()?;
+                touched.slots.insert(key, read_numbers(&mut slot)?);
+                slot.finish()?;
+            }
+            let mut read = fields.list()?;
+            while !read.is_empty() {
+                touched.slots.insert(read.u256()?, Vec::new());
+            }
+            touched.balances = read_numbers(&mut fields)?;
+            let mut items = fields.list()?;
+            while !items.is_empty() {
+                let mut item = items.list()?;
+                touched.nonces.push((item.u64()?, item.u64()?));
+                item.finish()?;
+            }
+            let mut items = fields.list()?;
+            while !items.is_empty() {
+                let mut item = items.list()?;
+                touched.codes.push((item.u64()?, item.bytes()?.to_vec()));
+                item.finish()?;
+            }
+            fields.finish()?;
+            out.accounts.insert(address, touched);
+        }
+        // This finds whatever isn't sorted or is there twice.
+        if out.is_sorted() && out.encode() == bytes {
+            Ok(out)
+        } else {
+            Err(RlpError::NotCanonical)
+        }
+    }
+
+    fn is_sorted(&self) -> bool {
+        for account in self.accounts.values() {
+            for changes in account.slots.values() {
+                if !is_sorted(changes) {
+                    return false;
+                }
+            }
+            if !is_sorted(&account.balances)
+                || !is_sorted(&account.nonces)
+                || !is_sorted(&account.codes)
+            {
+                return false;
+            }
+        }
+        true
     }
 
     /// How many accounts and slots the list has.
@@ -137,4 +283,27 @@ fn put_numbers(out: &mut Vec<u8>, changes: &[(u64, U256)]) {
         put_list(&mut items, &item);
     }
     put_list(out, &items);
+}
+
+fn read_numbers(reader: &mut Reader) -> Result<Vec<(u64, U256)>, RlpError> {
+    let mut items = reader.list()?;
+    let mut out = Vec::new();
+    while !items.is_empty() {
+        let mut item = items.list()?;
+        out.push((item.u64()?, item.u256()?));
+        item.finish()?;
+    }
+    Ok(out)
+}
+
+/// Whether each change is of a later part than the one before it.
+fn is_sorted<T>(changes: &[(u64, T)]) -> bool {
+    let mut i = 1;
+    while i < changes.len() {
+        if changes[i - 1].0 >= changes[i].0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }

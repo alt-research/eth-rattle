@@ -12,3 +12,4 @@ workspace = true
 disk = { path = "../disk" }
 hashes = { path = "../hashes" }
 rlp = { path = "../rlp" }
+threads = { path = "../threads" }

@@ -1,0 +1,42 @@
+// A transaction that somebody offers, read without the node. That takes most of the time,
+// since it finds out who has signed it, and the node can do something else meanwhile.
+
+use chain::{Transaction, payload_hash, transaction_hash};
+use evm::{Fork, Hash};
+
+use crate::blobs::{Sidecar, split};
+use crate::pool::{MOST_BYTES, has_right_signatures};
+
+pub struct Offer {
+    /// By whose rules it was read.
+    pub(crate) fork: Fork,
+    /// Without its blobs.
+    pub(crate) raw: Vec<u8>,
+    pub(crate) transaction: Transaction,
+    pub(crate) blobs: Option<Sidecar>,
+    pub(crate) hash: Hash,
+    /// What other nodes call it.
+    pub(crate) payload_hash: Hash,
+    pub(crate) has_right_signatures: bool,
+}
+
+impl Offer {
+    /// Reads a transaction by the rules of the head's fork.
+    pub fn read(raw: &[u8], fork: Fork) -> Result<Offer, String> {
+        let (raw, blobs) = split(raw).map_err(|error| format!("not a transaction: {error:?}"))?;
+        if raw.len() > MOST_BYTES {
+            return Err(String::from("the transaction is too long"));
+        }
+        let mut transaction = Transaction::decode(&raw, fork)
+            .map_err(|error| format!("not a transaction: {error:?}"))?;
+        Ok(Offer {
+            fork,
+            hash: transaction_hash(&raw, fork),
+            payload_hash: payload_hash(&raw, fork),
+            has_right_signatures: has_right_signatures(&mut transaction, fork),
+            raw,
+            transaction,
+            blobs,
+        })
+    }
+}

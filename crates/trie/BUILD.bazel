@@ -8,5 +8,6 @@ rattle_library(
         "//crates/disk",
         "//crates/hashes",
         "//crates/rlp",
+        "//crates/threads",
     ],
 )

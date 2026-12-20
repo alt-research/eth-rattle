@@ -11,10 +11,12 @@ mod gas;
 mod interpreter;
 mod jumps;
 mod modexp;
+mod plan;
 mod precompiles;
 mod state;
 mod trace;
 
+pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use copy::Copier;
@@ -27,8 +29,9 @@ pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
+pub use plan::{Lookup, Plan};
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
-pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses, Witness};
+pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Log, State, Unknown, Uses, Witness};
 pub use state::{has_code, parts_of, write_code};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,

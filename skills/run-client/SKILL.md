@@ -35,6 +35,9 @@ It makes a secret in `data/jwt.hex`, unless `--jwt` names a file. Never print th
 Don't put either on a public address. Users can call the machine by an address or as
 `localhost`. For any other name, such as that of a container, add `--hosts NAME,...`.
 
+To keep it running on a server, see `docs/OPERATING.md`: what it needs, a service file, what to
+watch, full disks and upgrades. Only one client can use a folder at a time.
+
 `http://127.0.0.1:8545/metrics` has numbers for Prometheus: the newest block, the other nodes,
 the blocks and gas that were run, and how long that took.
 

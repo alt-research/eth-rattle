@@ -1,0 +1,106 @@
+# Running the client for a long time
+
+For whoever keeps `client` running on a server. [`skills/run-client`](../skills/run-client/SKILL.md)
+says how to start it and what its options mean, and [TESTS.md](TESTS.md) what it was tried with.
+
+It is still research: nobody outside has audited it, it has never followed mainnet, and nobody has
+made blocks with it for a live network. Don't let a validator with real money depend on it.
+
+## What it needs
+
+| | Hoodi, measured | Remarks |
+|---|---|---|
+| Processor | x86-64-v3, so from about 2013 on | The proved program runs on no older one. It uses all cores that it finds. |
+| Memory | 0.5 to 1.3 GB | Leave room for more: waiting transactions, blobs and blocks may take 1.2 GB, the index of transactions 0.5 GB, and large questions of users some more. The system uses free memory to keep files in, which makes blocks faster. |
+| Disk | 55 to 81 GB | It grows by what blocks change until the old states are removed. **Keep twice the size free**, see below. An SSD, since the state is read in small pieces all over the files. |
+| Blocks | 16 kB each on average, so about 0.1 GB a day | They are never removed. |
+
+Mainnet's state is several times as large, and nothing was measured there.
+
+## As a service
+
+A file for systemd, `/etc/systemd/system/eth-rattle.service`, with your own paths and names:
+
+```ini
+[Unit]
+Description=eth-rattle
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+User=eth-rattle
+ExecStart=/usr/local/bin/eth-rattle-client \
+    --genesis /etc/eth-rattle/genesis.json --data /var/lib/eth-rattle \
+    --listen 0.0.0.0:30303 --peers enode://KEY@ADDRESS:PORT,... \
+    --sync snap --history 1024
+Restart=always
+RestartSec=2
+LimitNOFILE=16384
+StateDirectory=eth-rattle
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
+```
+
+- There is nothing to do before it stops. It may be killed at any moment, and so the signal of
+  systemd is enough. After a start it runs again the blocks since the last saved state, which
+  are at most a few minutes old.
+- `Restart` is needed. If one thread stops in the middle of a change, the whole program ends
+  rather than go on with what is half done.
+- The consensus client needs the same secret, which is in `/var/lib/eth-rattle/jwt.hex`. Give it
+  read access to that file only, or name another file with `--jwt`.
+- The log goes to the journal. If it can't be written, the client goes on without it.
+
+Open the port of `--listen` to everybody, for TCP and UDP. Keep the two others, 8551 and 8545, on
+the machine itself: the first lets whoever has the secret choose the chain, and the second needs
+no secret at all.
+
+## What to watch
+
+`http://127.0.0.1:8545/metrics` has numbers for Prometheus. Their names begin with `eth_rattle_`.
+
+| Sign | What it means |
+|---|---|
+| `head_block` stays the same for a minute | The consensus client says nothing, or a block is missing. `highest_block` shows whether others are ahead. |
+| `invalid_blocks_total` grows | On a public network this is most likely a bug here. Keep the folder and the log, and please [report it](../SECURITY.md). `debug_getBadBlocks` has the blocks. |
+| `failed_builds_total` grows | The client couldn't make a block for a validator. It gives an older or an empty one instead. The log says why, and it is a bug here. |
+| `saved_block` stays far behind `head_block` | The state can't be written. The log says why. |
+| `peers` is 0 for some minutes | The port is closed, or none of the names in `--peers` answers. |
+| Less free space than `tries` takes | The old states can't be removed. |
+
+## When the disk is full
+
+No block is called invalid for that reason. The client answers the consensus client with an error
+or `SYNCING`, writes the reason to the log, and tries again every 10 seconds. Once there is room
+again, it goes on by itself, without a restart.
+
+Old states are removed by copying what is still needed to new files while blocks go on. So there
+has to be room for one more state. If there isn't, the new files are removed, and it tries again
+an hour later. `admin_prune` starts this now. On Hoodi it took 42 minutes.
+
+## Copies, moves and upgrades
+
+- **Copying the folder.** Stop the client first. A copy of files that change is worthless.
+- **What is in there.** `blocks` and `index` have the blocks, `tries` the state, `nodes` the names
+  of other nodes, `jwt.hex` the secret, `nodekey.hex` the key that makes up the node's own name,
+  and `lock` nothing. Two clients with the same `nodekey.hex` get in each other's way.
+- **Only one client for one folder.** A second one ends with `another client uses this folder`.
+  The lock goes away with the process, also after a crash, and so never has to be removed.
+- **Another version.** Stop the client, put the new program in the place of the old one, and
+  start it. Newer versions read the files of older ones. The other way around doesn't always
+  work, so keep a copy of the folder if you may want to go back.
+- **A new fork.** The genesis file says when forks start. Get the new file of the network and
+  a version that knows the fork, before it starts.
+
+## After a crash
+
+[These](TESTS.md#when-something-goes-wrong) were tried: a kill, a full disk, a machine that went away
+in the middle of its shutdown, and files as a power cut may leave them. At the start, the client
+checks the newest blocks and drops those that never got to the disk as a whole. It then gets them again from
+the consensus client or from other nodes. If the state itself is damaged, which a broken disk
+could do, nothing finds that before it is read. Then remove the folder, but keep `jwt.hex` and
+`nodekey.hex`, and start again with `--sync snap`.

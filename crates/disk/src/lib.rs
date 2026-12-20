@@ -400,6 +400,11 @@ impl View {
             .map_err(|error| self.disk.fail(error))
     }
 
+    /// A piece, if it is here.
+    pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
+        self.disk.get(hash)
+    }
+
     pub fn numbers(&self) -> u64 {
         self.disk.end / LEAST_ROOM + 1
     }
@@ -420,8 +425,11 @@ pub struct Merge {
 impl Merge {
     /// This can take long, and doesn't need the `Disk`.
     pub fn run(&self) -> Result<(), String> {
-        self.try_run()
-            .map_err(|error| format!("{}: {error}", self.folder))
+        self.try_run().map_err(|error| {
+            // If the disk is full, others need the room.
+            let _ = std::fs::remove_file(table_path(&self.folder, self.new.0));
+            format!("{}: {error}", self.folder)
+        })
     }
 
     fn try_run(&self) -> Result<(), Error> {

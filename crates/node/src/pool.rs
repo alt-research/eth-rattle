@@ -4,17 +4,27 @@
 use std::collections::BTreeMap;
 
 use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Transaction};
-use chain::{check_alone, payload_hash, transaction_hash};
+use chain::{check_alone, next_base_fee, transaction_hash};
 use evm::{Address, Fork, Hash, State};
 use u256::U256;
 
-use crate::blobs::{Blobs, Sidecar, join, split, wants_cells};
+use crate::blobs::{Blobs, Sidecar, join, wants_cells};
+use crate::offer::Offer;
 
 const MOST_TRANSACTIONS: usize = 4096;
+/// How long all of them may be together, without blobs.
+const MOST_IN_ALL: usize = 128 << 20;
+/// Nobody here checks who pays for frames, so they can't have all the room.
+const MOST_WITH_FRAMES: usize = 1024;
+/// When there is no room for a better one, so many of the worst go at once. To find them
+/// takes a look at all.
+const DROPPED_AT_ONCE: usize = 64;
+/// For how many seconds one may wait that no block could have.
+const MOST_WAIT: u64 = 3 * 3600;
 /// How far ahead of its account's nonce a transaction may be.
 const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
-const MOST_BYTES: usize = 128 * 1024;
+pub(crate) const MOST_BYTES: usize = 128 * 1024;
 /// The gas of the signatures that are checked before a transaction with frames may
 /// wait here. EIP-8141 lets nodes pass on no transaction with more.
 const MOST_VERIFY_GAS: u64 = 100_000;
@@ -34,32 +44,82 @@ struct Waiting {
     /// The highest price of blob gas, or for frames the highest fee for everything.
     /// There is none without blobs.
     max_blob_fee: Option<U256>,
+    has_frames: bool,
+    /// The most that its sender can have to pay.
+    cost: U256,
+    /// The time of the head when it came.
+    since: u64,
 }
 
 impl Waiting {
-    /// Whether this offers enough to take the place of another one. Blobs are a
-    /// lot of work for everybody, so those that have some need twice the price.
+    /// Whether this offers enough to take the place of another one, so that others don't
+    /// get many almost for nothing. Blobs are a lot of work for everybody, so those that
+    /// have some need twice the price.
     fn is_worth_more(&self, old: &Waiting) -> bool {
-        if self.max_fee < old.max_fee || self.tip <= old.tip {
-            return false;
-        }
-        if self.max_blob_fee.is_none() && old.max_blob_fee.is_none() {
-            return true;
+        let mut tenths = 11;
+        if self.max_blob_fee.is_some() || old.max_blob_fee.is_some() {
+            tenths = 20;
         }
         if let (Some(new), Some(old)) = (&self.max_blob_fee, &old.max_blob_fee) {
-            if !is_twice(new, old) {
+            if !is_more(new, old, tenths) {
                 return false;
             }
         }
-        is_twice(&self.max_fee, &old.max_fee) && is_twice(&self.tip, &old.tip)
+        is_more(&self.max_fee, &old.max_fee, tenths) && is_more(&self.tip, &old.tip, tenths)
     }
 }
 
-/// Whether a price is at least twice another one, or the highest there is.
-fn is_twice(new: &U256, old: &U256) -> bool {
-    match old.checked_add(old) {
-        Some(least) => *new >= least,
-        None => *new == u256::MAX,
+/// Whether a price is at least so many tenths of another one, or the highest there is.
+fn is_more(new: &U256, old: &U256, tenths: u64) -> bool {
+    let new_tenths = new.checked_mul(&U256::from_u64(10));
+    match (new_tenths, old.checked_mul(&U256::from_u64(tenths))) {
+        (Some(new), Some(least)) => new >= least,
+        (None, Some(_)) => true,
+        (_, None) => *new == u256::MAX,
+    }
+}
+
+/// How much a transaction is worth to the pool, where the last kind is the best.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Rank {
+    /// No block could have it now, since one before it is missing, or its sender doesn't
+    /// have enough.
+    Stuck,
+    /// It offers less than the next block wants. This is how much.
+    Cheap(U256),
+    /// What the next block's maker would get for each unit of gas.
+    Good(U256),
+}
+
+/// What the next block wants for a unit of gas.
+struct Prices {
+    gas: U256,
+    blob_gas: U256,
+}
+
+impl Prices {
+    fn after(head: &Header, rules: &Rules) -> Prices {
+        let gas = next_base_fee(head).unwrap_or(head.base_fee);
+        let excess =
+            rules.excess_blob_gas(head.excess_blob_gas, head.blob_gas_used, &head.base_fee);
+        Prices {
+            gas,
+            blob_gas: rules.blob_base_fee(excess),
+        }
+    }
+
+    /// The rank of one if all before it are fine.
+    fn rank(&self, waiting: &Waiting) -> Rank {
+        if let (Some(fee), false) = (&waiting.max_blob_fee, waiting.has_frames) {
+            if *fee < self.blob_gas {
+                return Rank::Cheap(waiting.max_fee);
+            }
+        }
+        match waiting.max_fee.checked_sub(&self.gas) {
+            None => Rank::Cheap(waiting.max_fee),
+            Some(room) if room < waiting.tip => Rank::Good(room),
+            Some(_) => Rank::Good(waiting.tip),
+        }
     }
 }
 
@@ -70,6 +130,14 @@ fn most_cost(transaction: &Transaction) -> Option<U256> {
     let fee = transaction.max_fee.checked_mul(&gas)?;
     fee.checked_add(&transaction.max_blob_fee.checked_mul(&blob_gas)?)?
         .checked_add(&transaction.value)
+}
+
+/// Whether a block could have it at all.
+fn check(rules: &Rules, transaction: &Transaction) -> Result<(), String> {
+    match check_alone(rules, transaction) {
+        Ok(_) => Ok(()),
+        Err(error) => Err(format!("not a valid transaction: {error:?}")),
+    }
 }
 
 /// What a transaction with blobs has to fulfil besides.
@@ -85,10 +153,7 @@ fn check_blobs(rules: &Rules, transaction: &Transaction, blobs: &Sidecar) -> Res
     if transaction.kind == 3 && transaction.max_blob_fee.is_zero() {
         return Err(String::from("the price for blobs is too low"));
     }
-    // A block could never have it.
-    if let Err(error) = check_alone(rules, transaction) {
-        return Err(format!("not a valid transaction: {error:?}"));
-    }
+    check(rules, transaction)?;
     if blobs.has_cells() != wants_cells(rules.fork) {
         return Err(String::from("the blobs have proofs for another fork"));
     }
@@ -101,7 +166,7 @@ fn check_blobs(rules: &Rules, transaction: &Transaction, blobs: &Sidecar) -> Res
 /// Whether none of the signatures in frames is wrong, as far as they are checked here.
 /// Otherwise a copy with a wrong one could take the place of the right one, as both can
 /// have the same hash.
-fn has_right_signatures(transaction: &mut Transaction, fork: Fork) -> bool {
+pub(crate) fn has_right_signatures(transaction: &mut Transaction, fork: Fork) -> bool {
     let frames = match &mut transaction.frames {
         Some(frames) => frames,
         None => return true,
@@ -122,10 +187,22 @@ fn has_right_signatures(transaction: &mut Transaction, fork: Fork) -> bool {
     true
 }
 
+/// Where the blobs of a new transaction are.
+enum Place {
+    /// In the pool, with the right proofs.
+    Kept,
+    New(Sidecar),
+}
+
 #[derive(Default)]
 pub struct Pool {
     /// By the sender and the nonce.
     waiting: BTreeMap<(Address, u64), Waiting>,
+    /// How long these are together, and how many of them have frames.
+    size: usize,
+    with_frames: usize,
+    /// When one found no room last, the lowest rank of those that had it.
+    least: Option<Rank>,
     /// How many transactions it has ever taken.
     pub taken: u64,
     /// Those of the transactions that wait, and of some that don't any more.
@@ -136,6 +213,9 @@ impl Pool {
     pub fn new() -> Pool {
         Pool {
             waiting: BTreeMap::new(),
+            size: 0,
+            with_frames: 0,
+            least: None,
             taken: 0,
             blobs: Blobs::default(),
         }
@@ -225,33 +305,32 @@ impl Pool {
         config: &Config,
         head: &Header,
         state: &mut State,
-        raw: &[u8],
+        offer: &Offer,
         are_checked: bool,
     ) -> Result<Option<Hash>, String> {
-        let (raw, sent) = split(raw).map_err(|error| format!("not a transaction: {error:?}"))?;
-        if raw.len() > MOST_BYTES {
-            return Err(String::from("the transaction is too long"));
-        }
         let rules = match config.rules_at(head.timestamp) {
             Some(rules) => rules,
             None => return Err(String::from("no fork is known for this time")),
         };
-        let mut transaction = Transaction::decode(&raw, rules.fork)
-            .map_err(|error| format!("not a transaction: {error:?}"))?;
+        if offer.fork != rules.fork {
+            return Err(String::from("the rules have just changed"));
+        }
+        let (transaction, hash, sent) = (&offer.transaction, offer.hash, &offer.blobs);
         if transaction.kind == 4 && rules.fork < Fork::Prague
             || transaction.kind == 6 && rules.fork < Fork::Bogota
         {
             return Err(String::from("this type of transaction isn't in force yet"));
         }
-        let hash = transaction_hash(&raw, rules.fork);
         let has_blobs = transaction.kind == 3 || !transaction.blob_hashes.is_empty();
         if has_blobs {
             match sent.as_ref().or(self.blobs.of(&hash)) {
-                Some(blobs) => check_blobs(&rules, &transaction, blobs)?,
+                Some(blobs) => check_blobs(&rules, transaction, blobs)?,
                 None => return Err(String::from("the transaction came without its blobs")),
             }
         } else if sent.is_some() {
             return Err(String::from("the transaction has no blobs"));
+        } else {
+            check(&rules, transaction)?;
         }
         if let Some(id) = transaction.chain_id {
             if id != config.chain_id {
@@ -268,13 +347,20 @@ impl Pool {
         if transaction.nonce - nonce > MOST_AHEAD {
             return Err(String::from("nonce too high"));
         }
+        let key = (transaction.sender, transaction.nonce);
         // Somebody else may pay for frames.
-        if transaction.frames.is_none() {
-            match most_cost(&transaction) {
-                Some(cost) if cost <= state.balance(&transaction.sender) => (),
+        let cost = match &transaction.frames {
+            Some(_) => Some(u256::ZERO),
+            None => most_cost(transaction),
+        };
+        // The account has to have enough for all of them.
+        let cost = match (cost, self.cost_of_others(&key)) {
+            (Some(cost), Some(others)) => match cost.checked_add(&others) {
+                Some(all) if all <= state.balance(&transaction.sender) => cost,
                 _ => return Err(String::from("insufficient funds for gas * price + value")),
-            }
-        }
+            },
+            _ => return Err(String::from("insufficient funds for gas * price + value")),
+        };
         // The fee of frames has a limit only for all of their gas. Whether it is
         // enough shows when a block is made.
         let (tip, max_fee, max_blob_fee) = match &transaction.frames {
@@ -285,50 +371,204 @@ impl Pool {
                 transaction.max_blob_fee,
             ),
         };
+        if tip.is_zero() {
+            return Err(String::from("transaction underpriced: it offers no tip"));
+        }
         let new = Waiting {
+            has_frames: transaction.frames.is_some(),
+            cost,
+            since: head.timestamp,
             hash,
-            payload_hash: payload_hash(&raw, rules.fork),
-            raw,
+            payload_hash: offer.payload_hash,
+            raw: offer.raw.clone(),
             tip,
             max_fee,
             max_blob_fee: if has_blobs { Some(max_blob_fee) } else { None },
         };
-        let key = (transaction.sender, transaction.nonce);
         match self.waiting.get(&key) {
             Some(old) if old.hash == new.hash => return Ok(Some(hash)),
             Some(old) if !new.is_worth_more(old) => {
                 return Err(String::from("replacement transaction underpriced"));
             }
-            Some(_) => (),
-            None if self.waiting.len() >= MOST_TRANSACTIONS => {
-                return Err(String::from("too many transactions are waiting"));
+            Some(old) if new.has_frames && old.has_frames => (),
+            _ if new.has_frames && self.with_frames >= MOST_WITH_FRAMES => {
+                return Err(String::from(
+                    "too many transactions with frames are waiting",
+                ));
             }
-            None => (),
+            _ => (),
         }
-        if !has_right_signatures(&mut transaction, rules.fork) {
+        if !offer.has_right_signatures {
             return Err(String::from(
                 "not a valid transaction: a signature is wrong",
             ));
         }
-        if has_blobs && !self.add_blobs(&key, hash, sent, are_checked)? {
-            return Ok(None);
+        // Nothing else goes for it before all checks are done.
+        let prices = Prices::after(head, &rules);
+        let mut bundle = None;
+        if has_blobs {
+            let rank = self.rank_of(&key, &new, &prices, state);
+            match self.place_blobs(&key, &hash, sent.clone())? {
+                Place::Kept => (),
+                Place::New(sent) if self.blobs.room(&sent).is_enough() => bundle = Some(sent),
+                Place::New(sent) => {
+                    let worse = self.worse(&key, rank, &prices, state);
+                    let dropped = self.dropped_for(&sent, worse)?;
+                    if are_checked {
+                        for other in dropped {
+                            self.drop_one(&other);
+                        }
+                    }
+                    bundle = Some(sent);
+                }
+            }
+            if bundle.is_some() && !are_checked {
+                return Ok(None);
+            }
+        }
+        self.make_room(&key, &new, &prices, state)?;
+        match bundle {
+            Some(sent) => self.blobs.add(hash, sent),
+            None => self.blobs.mark(&hash, None),
         }
         self.taken += 1;
-        if let Some(old) = self.waiting.insert(key, new) {
-            self.blobs.remove(&old.hash);
-        }
+        self.drop_one(&key);
+        self.size += new.raw.len();
+        self.with_frames += new.has_frames as usize;
+        self.waiting.insert(key, new);
         Ok(Some(hash))
     }
 
-    /// Keeps the blobs of a transaction that is about to wait. Returns whether they
-    /// are here, or their proofs have to be checked first.
-    fn add_blobs(
+    fn remove(&mut self, key: &(Address, u64)) -> Option<Waiting> {
+        let old = self.waiting.remove(key)?;
+        self.size -= old.raw.len();
+        self.with_frames -= old.has_frames as usize;
+        Some(old)
+    }
+
+    /// What the account's other transactions can cost it.
+    fn cost_of_others(&self, key: &(Address, u64)) -> Option<U256> {
+        let mut all = u256::ZERO;
+        for (other, waiting) in self.waiting.range((key.0, 0)..=(key.0, u64::MAX)) {
+            if other != key {
+                all = all.checked_add(&waiting.cost)?;
+            }
+        }
+        Some(all)
+    }
+
+    /// The ranks of all. One can't be in a block before those of its sender that come
+    /// first, so it has no better rank than they.
+    fn ranks(&self, prices: &Prices, state: &mut State) -> Vec<(Rank, (Address, u64))> {
+        let mut out = Vec::with_capacity(self.waiting.len());
+        let mut sender = None;
+        let (mut next, mut left) = (0, u256::ZERO);
+        let mut lowest = Rank::Stuck;
+        for (key, waiting) in &self.waiting {
+            if sender != Some(key.0) {
+                sender = Some(key.0);
+                next = state.nonce(&key.0);
+                left = state.balance(&key.0);
+                lowest = Rank::Good(u256::MAX);
+            }
+            let mut rank = prices.rank(waiting);
+            match left.checked_sub(&waiting.cost) {
+                Some(rest) if key.1 == next => {
+                    left = rest;
+                    next += 1;
+                }
+                _ => rank = Rank::Stuck,
+            }
+            if rank < lowest {
+                lowest = rank;
+            }
+            out.push((lowest, *key));
+        }
+        out
+    }
+
+    /// The rank that a new one would have.
+    fn rank_of(
+        &self,
+        key: &(Address, u64),
+        new: &Waiting,
+        prices: &Prices,
+        state: &mut State,
+    ) -> Rank {
+        let mut lowest = prices.rank(new);
+        let mut nonce = state.nonce(&key.0);
+        while nonce < key.1 {
+            let rank = match self.waiting.get(&(key.0, nonce)) {
+                Some(waiting) => prices.rank(waiting),
+                None => return Rank::Stuck,
+            };
+            if rank < lowest {
+                lowest = rank;
+            }
+            nonce += 1;
+        }
+        lowest
+    }
+
+    /// Those of other senders that have a lower rank, from the lowest on. Of each sender,
+    /// the last one comes first.
+    fn worse(
+        &self,
+        key: &(Address, u64),
+        rank: Rank,
+        prices: &Prices,
+        state: &mut State,
+    ) -> Vec<(Rank, (Address, u64))> {
+        let mut all = self.ranks(prices, state);
+        all.retain(|(other, (sender, _))| *other < rank && *sender != key.0);
+        all.sort_by(|a, b| a.0.cmp(&b.0).then(b.1.cmp(&a.1)));
+        all
+    }
+
+    fn is_full(&self, size: usize) -> bool {
+        self.waiting.len() >= MOST_TRANSACTIONS || self.size + size > MOST_IN_ALL
+    }
+
+    /// If the pool is full, drops the worst that others have sent, as long as they are worse
+    /// than the new one.
+    fn make_room(
         &mut self,
         key: &(Address, u64),
-        transaction: Hash,
+        new: &Waiting,
+        prices: &Prices,
+        state: &mut State,
+    ) -> Result<(), String> {
+        if self.waiting.contains_key(key) || !self.is_full(new.raw.len()) {
+            return Ok(());
+        }
+        let full = String::from("too many transactions are waiting that offer more");
+        let rank = self.rank_of(key, new, prices, state);
+        if self.least.is_some_and(|least| rank <= least) {
+            return Err(full);
+        }
+        let worse = self.worse(key, rank, prices, state);
+        for (count, (_, old)) in worse.iter().enumerate() {
+            if count >= DROPPED_AT_ONCE && !self.is_full(new.raw.len()) {
+                break;
+            }
+            self.drop_one(old);
+        }
+        if self.is_full(new.raw.len()) {
+            self.least = Some(rank);
+            return Err(full);
+        }
+        self.least = None;
+        Ok(())
+    }
+
+    /// Finds out whether the blobs of a transaction that is about to wait are here already,
+    /// or else their proofs have to be checked.
+    fn place_blobs(
+        &self,
+        key: &(Address, u64),
+        transaction: &Hash,
         sent: Option<Sidecar>,
-        are_checked: bool,
-    ) -> Result<bool, String> {
+    ) -> Result<Place, String> {
         let mut count = 0;
         for ((sender, nonce), waiting) in self.waiting.range((key.0, 0)..=(key.0, u64::MAX)) {
             if waiting.max_blob_fee.is_some() && (*sender, *nonce) != *key {
@@ -340,24 +580,45 @@ impl Pool {
         }
         // If they are still here, they have been checked. Those from before Osaka
         // need to come again with other proofs.
-        if let Some(kept) = self.blobs.of(&transaction) {
+        if let Some(kept) = self.blobs.of(transaction) {
             let is_same = match &sent {
                 Some(sent) => sent.has_cells() == kept.has_cells(),
                 None => true,
             };
             if is_same {
-                self.blobs.mark(&transaction, None);
-                return Ok(true);
+                return Ok(Place::Kept);
             }
         }
-        let sent = sent.ok_or(String::from("the transaction came without its blobs"))?;
-        if !self.blobs.has_room(&sent) {
-            return Err(String::from("too many blobs are waiting"));
+        match sent {
+            Some(sent) => Ok(Place::New(sent)),
+            None => Err(String::from("the transaction came without its blobs")),
         }
-        if are_checked {
-            self.blobs.add(transaction, sent);
+    }
+
+    /// Which of the worse ones have to go to make room for blobs.
+    fn dropped_for(
+        &self,
+        sent: &Sidecar,
+        worse: Vec<(Rank, (Address, u64))>,
+    ) -> Result<Vec<(Address, u64)>, String> {
+        let mut dropped = Vec::new();
+        let mut room = self.blobs.room(sent);
+        for (_, key) in worse {
+            if let Some(blobs) = self.blobs.of(&self.waiting[&key].hash) {
+                room.add(blobs);
+                dropped.push(key);
+            }
+            if room.is_enough() {
+                return Ok(dropped);
+            }
         }
-        Ok(are_checked)
+        Err(String::from("too many blobs are waiting"))
+    }
+
+    fn drop_one(&mut self, key: &(Address, u64)) {
+        if let Some(old) = self.remove(key) {
+            self.blobs.remove(&old.hash);
+        }
     }
 
     /// All transactions with their senders and nonces, and whether one before them
@@ -380,10 +641,20 @@ impl Pool {
         out
     }
 
-    /// Drops the transactions whose nonces have been used, and those whose blobs
-    /// have proofs for an older fork. `state` is the one after `head`.
-    pub fn clean(&mut self, head: &Header, fork: Fork, state: &mut State) {
+    /// Drops the transactions whose nonces have been used, those whose blobs have proofs
+    /// for an older fork, and those that no block could have for a long time. `state` is
+    /// the one after `head`.
+    pub fn clean(&mut self, config: &Config, head: &Header, fork: Fork, state: &mut State) {
         let mut old = Vec::new();
+        if let Some(rules) = config.rules_at(head.timestamp) {
+            for (rank, key) in self.ranks(&Prices::after(head, &rules), state) {
+                let is_old = head.timestamp > self.waiting[&key].since.saturating_add(MOST_WAIT);
+                if rank == Rank::Stuck && is_old {
+                    old.push(key);
+                }
+            }
+        }
+        self.least = None;
         for (key, waiting) in &self.waiting {
             let is_usable = match self.blobs.of(&waiting.hash) {
                 Some(blobs) => blobs.has_cells() == wants_cells(fork),
@@ -394,7 +665,7 @@ impl Pool {
             }
         }
         for key in old {
-            if let Some(waiting) = self.waiting.remove(&key) {
+            if let Some(waiting) = self.remove(&key) {
                 self.blobs.mark(&waiting.hash, Some(head.number));
             }
         }

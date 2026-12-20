@@ -8,6 +8,7 @@
 // by walking back over it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use disk::Disk;
 use hashes::keccak256;
@@ -18,6 +19,7 @@ use u256::U256;
 use crate::accesses::Accesses;
 use crate::brake::Brake;
 use crate::jumps::destinations;
+use crate::plan::{Lookup, PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
@@ -51,6 +53,59 @@ impl Account {
     }
 }
 
+/// An account as it is in the trie.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Encoded {
+    pub nonce: u64,
+    pub balance: U256,
+    pub storage_root: Hash,
+    pub code_hash: Hash,
+}
+
+impl Encoded {
+    pub fn new() -> Encoded {
+        Encoded {
+            nonce: 0,
+            balance: u256::ZERO,
+            storage_root: EMPTY_ROOT,
+            code_hash: EMPTY_CODE_HASH,
+        }
+    }
+}
+
+impl Default for Encoded {
+    fn default() -> Encoded {
+        Encoded::new()
+    }
+}
+
+pub(crate) fn read_account(
+    nodes: &mut Nodes,
+    root: &Hash,
+    address: &Address,
+) -> Result<Option<Encoded>, TrieError> {
+    let raw = match nodes.get(root, &keccak256(address))? {
+        Some(raw) => raw,
+        None => return Ok(None),
+    };
+    let mut reader = Reader::of_list(&raw)?;
+    let account = Encoded {
+        nonce: reader.u64()?,
+        balance: reader.u256()?,
+        storage_root: reader.hash()?,
+        code_hash: reader.hash()?,
+    };
+    reader.finish()?;
+    Ok(Some(account))
+}
+
+pub(crate) fn read_slot(nodes: &mut Nodes, root: &Hash, key: &U256) -> Result<U256, TrieError> {
+    match nodes.get(root, &keccak256(&key.to_be_bytes()))? {
+        Some(raw) => Ok(Reader::new(&raw).u256()?),
+        None => Ok(u256::ZERO),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Code {
     pub bytes: Vec<u8>,
@@ -59,17 +114,31 @@ pub struct Code {
     destinations: Vec<u64>,
     /// Whether there are just no bytes because they aren't known.
     is_missing: bool,
+}
+
+/// A code that the state has. Other threads may have it too.
+#[derive(Clone, Debug)]
+struct Held {
+    code: Arc<Code>,
     is_saved: bool,
 }
 
+impl Held {
+    fn new(code: Code) -> Held {
+        Held {
+            code: Arc::new(code),
+            is_saved: false,
+        }
+    }
+}
+
 impl Code {
-    fn new(bytes: Vec<u8>, hash: Hash) -> Code {
+    pub(crate) fn new(bytes: Vec<u8>, hash: Hash) -> Code {
         Code {
             destinations: destinations(&bytes),
             bytes,
             hash,
             is_missing: false,
-            is_saved: false,
         }
     }
 
@@ -205,7 +274,7 @@ pub struct State {
     accounts: BTreeMap<Address, Option<Account>>,
     /// The first thing that was needed and isn't known.
     problem: Option<Unknown>,
-    codes: Vec<Code>,
+    codes: Vec<Held>,
     /// Where each hash is in `codes`.
     places: BTreeMap<Hash, usize>,
 
@@ -260,6 +329,14 @@ pub struct State {
     uses: Option<Uses>,
     /// What was read, if somebody wants a witness of that.
     read: Option<Reads>,
+    /// What the accounts hold before each part of a block, if this is for one thread that
+    /// runs some of them, and the part under way.
+    plan: Option<Arc<Plan>>,
+    part: u64,
+    /// Whether something has asked for what isn't in the plan.
+    is_off_plan: bool,
+    /// The codes that have come from the disk since somebody asked.
+    loaded: Vec<Arc<Code>>,
 }
 
 /// The places of contracts' code that was read, and the lowest number of a block whose
@@ -308,7 +385,7 @@ impl State {
             root: EMPTY_ROOT,
             accounts: BTreeMap::new(),
             problem: None,
-            codes: vec![Code::new(Vec::new(), EMPTY_CODE_HASH)],
+            codes: vec![Held::new(Code::new(Vec::new(), EMPTY_CODE_HASH))],
             places,
             journal: Vec::new(),
             logs: Vec::new(),
@@ -335,6 +412,10 @@ impl State {
             shows_ether: false,
             uses: None,
             read: None,
+            plan: None,
+            part: 0,
+            is_off_plan: false,
+            loaded: Vec::new(),
         }
     }
 
@@ -381,30 +462,42 @@ impl State {
     // Between the tries and the accounts.
 
     fn read_account(&mut self, address: &Address) -> Result<Option<Account>, TrieError> {
-        let raw = match self.nodes.get(&self.root, &keccak256(address))? {
-            Some(raw) => raw,
-            None => return Ok(None),
+        let planned = match &self.plan {
+            Some(plan) => plan.account(address, self.part),
+            None => None,
         };
-        let mut reader = Reader::of_list(&raw)?;
-        let nonce = reader.u64()?;
-        let balance = reader.u256()?;
-        let storage_root = reader.hash()?;
-        let code_hash = reader.hash()?;
-        reader.finish()?;
-        Ok(Some(Account {
-            nonce,
-            balance,
-            code: self.place_of(code_hash),
+        let found = match planned {
+            Some(found) => found,
+            None => {
+                self.is_off_plan |= self.plan.is_some();
+                read_account(&mut self.nodes, &self.root, address)?
+            }
+        };
+        Ok(found.map(|encoded| Account {
+            nonce: encoded.nonce,
+            balance: encoded.balance,
+            code: self.place_of(encoded.code_hash),
             storage: BTreeMap::new(),
-            storage_root,
+            storage_root: encoded.storage_root,
         }))
     }
 
-    fn read_slot(&mut self, root: &Hash, key: &U256) -> Result<U256, TrieError> {
-        match self.nodes.get(root, &keccak256(&key.to_be_bytes()))? {
-            Some(raw) => Ok(Reader::new(&raw).u256()?),
-            None => Ok(u256::ZERO),
+    /// What a slot holds that nothing has asked for yet, in the storage with this root.
+    fn read_slot(&mut self, address: &Address, root: &Hash, key: &U256) -> Result<U256, TrieError> {
+        let mut root = *root;
+        if root == PLANNED_ROOT {
+            if let Some(plan) = &self.plan {
+                if let Some(value) = plan.slot(address, key, self.part) {
+                    return Ok(value);
+                }
+                self.is_off_plan = true;
+                root = match plan.first(address) {
+                    Some(account) => account.storage_root,
+                    None => EMPTY_ROOT,
+                };
+            }
         }
+        read_slot(&mut self.nodes, &root, key)
     }
 
     /// Remembers that something isn't known.
@@ -445,29 +538,41 @@ impl State {
     }
 
     fn update_tries(&mut self) -> Result<Hash, TrieError> {
+        let mut tries = Vec::new();
+        for account in self.accounts.values().flatten() {
+            let mut slots = Vec::with_capacity(account.storage.len());
+            for (key, value) in &account.storage {
+                let mut encoded = Vec::new();
+                if !value.is_zero() {
+                    put_u256(&mut encoded, value);
+                }
+                slots.push((keccak256(&key.to_be_bytes()).to_vec(), encoded));
+            }
+            if !slots.is_empty() {
+                tries.push((account.storage_root, slots));
+            }
+        }
+        let mut roots = self.nodes.update_all(tries)?.into_iter();
         let mut changes = Vec::with_capacity(self.accounts.len());
         for (address, found) in &self.accounts {
             let mut encoded = Vec::new();
             if let Some(account) = found {
-                let mut slots = Vec::with_capacity(account.storage.len());
-                for (key, value) in &account.storage {
-                    let mut encoded = Vec::new();
-                    if !value.is_zero() {
-                        put_u256(&mut encoded, value);
-                    }
-                    slots.push((keccak256(&key.to_be_bytes()).to_vec(), encoded));
+                let mut storage_root = account.storage_root;
+                if !account.storage.is_empty() {
+                    storage_root = roots.next().unwrap_or(storage_root);
                 }
-                let storage_root = self.nodes.update(&account.storage_root, slots)?;
                 let mut fields = Vec::new();
                 put_u64(&mut fields, account.nonce);
                 put_u256(&mut fields, &account.balance);
                 put_bytes(&mut fields, &storage_root);
-                put_bytes(&mut fields, &self.codes[account.code].hash);
+                put_bytes(&mut fields, &self.codes[account.code].code.hash);
                 put_list(&mut encoded, &fields);
             }
             changes.push((keccak256(address).to_vec(), encoded));
         }
-        self.root = self.nodes.update(&self.root, changes)?;
+        for root in self.nodes.update_all(vec![(self.root, changes)])? {
+            self.root = root;
+        }
         self.accounts.clear();
         self.kept_codes = self.codes.len();
         Ok(self.root)
@@ -489,7 +594,7 @@ impl State {
         self.read = None;
         while self.codes.len() > self.kept_codes {
             if let Some(code) = self.codes.pop() {
-                self.places.remove(&code.hash);
+                self.places.remove(&code.code.hash);
             }
         }
         self.root = root;
@@ -524,7 +629,7 @@ impl State {
         let mut codes = Vec::new();
         for place in read.codes {
             if place != EMPTY_CODE {
-                codes.push(self.codes[place].bytes.clone());
+                codes.push(self.codes[place].code.bytes.clone());
             }
         }
         Ok(Witness {
@@ -648,9 +753,9 @@ impl State {
         };
         let mut result = self.write(&mut disk, root);
         // All code goes there, also that of other states.
-        for code in &mut self.codes {
-            if result.is_ok() && !code.is_saved && !code.is_missing {
-                result = write_code(&mut disk, &code.hash, &code.bytes);
+        for held in &self.codes {
+            if result.is_ok() && !held.is_saved && !held.code.is_missing {
+                result = write_code(&mut disk, &held.code.hash, &held.code.bytes);
             }
         }
         if result.is_ok() {
@@ -662,9 +767,9 @@ impl State {
         self.nodes.end_write(result.is_ok());
         result?;
         let mut size = 0;
-        for code in &mut self.codes {
-            code.is_saved = !code.is_missing;
-            size += code.bytes.len();
+        for held in &mut self.codes {
+            held.is_saved = !held.code.is_missing;
+            size += held.code.bytes.len();
         }
         if size > MOST_CODE {
             // It comes back from the disk when it is needed.
@@ -708,8 +813,8 @@ impl State {
         self.nodes.set_disk(disk);
         if result.is_ok() {
             // The copy may lack some that no state needs now. One can need it again.
-            for code in &mut self.codes {
-                code.is_saved = false;
+            for held in &mut self.codes {
+                held.is_saved = false;
             }
         }
         result
@@ -730,10 +835,8 @@ impl State {
 
     /// The code with this hash, if it is known. The nodes of tries don't count.
     pub fn find_code(&self, hash: &Hash) -> Option<Vec<u8>> {
-        if let Some(place) = self.places.get(hash) {
-            if !self.codes[*place].is_missing {
-                return Some(self.codes[*place].bytes.clone());
-            }
+        if let Some(code) = self.held_code(hash) {
+            return Some(code.bytes.clone());
         }
         match self.nodes.read(hash) {
             Ok(bytes) if !trie::is_node(&bytes) => Some(bytes),
@@ -742,15 +845,25 @@ impl State {
     }
 
     pub fn code(&self, place: usize) -> &Code {
-        &self.codes[place]
+        &self.codes[place].code
+    }
+
+    /// The code with this hash, if it is in memory.
+    pub(crate) fn held_code(&self, hash: &Hash) -> Option<Arc<Code>> {
+        let held = &self.codes[*self.places.get(hash)?];
+        if held.code.is_missing {
+            None
+        } else {
+            Some(Arc::clone(&held.code))
+        }
     }
 
     /// Stores some code, and returns its place.
     pub fn add_code(&mut self, bytes: Vec<u8>) -> usize {
         let hash = keccak256(&bytes);
         let place = self.place_of(hash);
-        if self.codes[place].is_missing {
-            self.codes[place] = Code::new(bytes, hash);
+        if self.codes[place].code.is_missing {
+            self.codes[place] = Held::new(Code::new(bytes, hash));
         }
         place
     }
@@ -758,7 +871,7 @@ impl State {
     /// Stores what creates a contract, until `drop_code`. Nobody can look it up, so it
     /// needs no hash.
     pub fn hold_code(&mut self, bytes: Vec<u8>) -> usize {
-        self.codes.push(Code::new(bytes, [0; 32]));
+        self.codes.push(Held::new(Code::new(bytes, [0; 32])));
         self.codes.len() - 1
     }
 
@@ -767,7 +880,7 @@ impl State {
         if place + 1 == self.codes.len() {
             self.codes.pop();
         } else {
-            self.codes[place] = Code::missing([0; 32]);
+            self.codes[place] = Held::new(Code::missing([0; 32]));
         }
     }
 
@@ -777,7 +890,7 @@ impl State {
             return *place;
         }
         let place = self.codes.len();
-        self.codes.push(Code::missing(hash));
+        self.codes.push(Held::new(Code::missing(hash)));
         self.places.insert(hash, place);
         place
     }
@@ -815,7 +928,7 @@ impl State {
         match self.find(address) {
             Some(account) => {
                 let place = account.code;
-                self.codes[place].hash
+                self.codes[place].code.hash
             }
             None => EMPTY_CODE_HASH,
         }
@@ -827,15 +940,8 @@ impl State {
             Some(account) => account.code,
             None => EMPTY_CODE,
         };
-        if self.codes[place].is_missing {
-            let hash = self.codes[place].hash;
-            match self.read_code(&hash) {
-                Ok(bytes) => {
-                    self.codes[place] = Code::new(bytes, hash);
-                    self.codes[place].is_saved = true;
-                }
-                Err(problem) => self.note(Unknown::Trie(problem)),
-            }
+        if self.codes[place].code.is_missing {
+            self.load_code(place);
         }
         if let Some(read) = &mut self.read {
             if read.written.get(&place).copied().unwrap_or(0) == 0 {
@@ -843,6 +949,30 @@ impl State {
             }
         }
         place
+    }
+
+    /// Finds the bytes of a code that isn't in memory.
+    fn load_code(&mut self, place: usize) {
+        let hash = self.codes[place].code.hash;
+        if let Some(plan) = &self.plan {
+            if let Some(code) = plan.codes.get(&hash) {
+                self.codes[place].code = Arc::clone(code);
+                return;
+            }
+        }
+        match self.read_code(&hash) {
+            Ok(bytes) => {
+                let code = Arc::new(Code::new(bytes, hash));
+                if self.plan.is_some() {
+                    self.loaded.push(Arc::clone(&code));
+                }
+                self.codes[place] = Held {
+                    code,
+                    is_saved: true,
+                };
+            }
+            Err(problem) => self.note(Unknown::Trie(problem)),
+        }
     }
 
     /// The same for somebody who only watches, so that the block doesn't see it.
@@ -864,7 +994,7 @@ impl State {
             },
             None => return u256::ZERO,
         };
-        let value = match self.read_slot(&root, key) {
+        let value = match self.read_slot(address, &root, key) {
             Ok(value) => value,
             Err(problem) => {
                 self.note(Unknown::Trie(problem));
@@ -1355,7 +1485,7 @@ impl State {
         }
         for (address, account) in &mut out {
             let code = match codes.get(address) {
-                Some(place) => &self.codes[*place].bytes,
+                Some(place) => &self.codes[*place].code.bytes,
                 None => continue,
             };
             if trace.takes(code.len()) {
@@ -1542,7 +1672,8 @@ impl State {
             if before.code.is_some() {
                 let code = self.code_of(&address);
                 if before.code != Some(code) {
-                    touched.codes.push((part, self.codes[code].bytes.clone()));
+                    let bytes = self.codes[code].code.bytes.clone();
+                    touched.codes.push((part, bytes));
                 }
             }
         }
@@ -1554,6 +1685,137 @@ impl State {
             }
         }
         accesses.part += 1;
+        self.accesses = Some(accesses);
+    }
+
+    // Running the parts of a block at the same time.
+
+    /// Whether the next block can go by a plan.
+    pub fn takes_plan(&self) -> bool {
+        self.trace.is_none() && self.read.is_none() && self.uses.is_none()
+    }
+
+    /// The state as of the last commit, for a thread that looks things up.
+    pub fn lookup(&self) -> Result<Lookup, String> {
+        Ok(Lookup::new(self.nodes.share()?, self.root))
+    }
+
+    /// The same state for another thread, if nothing has changed since the last commit.
+    pub fn share(&self) -> Result<State, String> {
+        let mut state = State::new();
+        state.nodes = self.nodes.share()?;
+        state.root = self.root;
+        state.codes = self.codes.clone();
+        state.places = self.places.clone();
+        state.kept_codes = self.kept_codes;
+        Ok(state)
+    }
+
+    /// A state for a thread that runs some parts of a block by a plan.
+    pub fn follow(&self, plan: &Arc<Plan>) -> Result<State, String> {
+        let mut state = State::new();
+        state.nodes = self.nodes.share()?;
+        state.root = self.root;
+        state.plan = Some(Arc::clone(plan));
+        Ok(state)
+    }
+
+    /// Whether the part under way has asked for an account or a slot that the plan doesn't
+    /// have. Then the list that it comes from can't be right.
+    pub fn is_off_plan(&self) -> bool {
+        self.is_off_plan
+    }
+
+    /// Goes to the start of a part of the block.
+    pub fn start_part(&mut self, part: u64) {
+        self.drop_transaction();
+        self.accounts.clear();
+        self.problem = None;
+        self.is_off_plan = false;
+        self.part = part;
+        let mut accesses = Accesses::default();
+        accesses.part = part;
+        self.accesses = Some(accesses);
+    }
+
+    /// The codes that have come from the disk since the last time.
+    pub fn take_loaded(&mut self) -> Vec<Arc<Code>> {
+        std::mem::take(&mut self.loaded)
+    }
+
+    /// Keeps a code that has come from the disk.
+    pub fn keep_loaded(&mut self, code: Arc<Code>) {
+        let place = self.place_of(code.hash);
+        if self.codes[place].code.is_missing {
+            self.codes[place] = Held {
+                code,
+                is_saved: true,
+            };
+        }
+    }
+
+    /// Adds what the next part of the block has read and changed elsewhere to the list, and
+    /// goes on to the part after that. `change_accounts` then has to change the accounts.
+    pub fn add_part(&mut self, next: Accesses) {
+        if let Some(accesses) = &mut self.accesses {
+            accesses.add_part(next);
+            accesses.part += 1;
+        }
+    }
+
+    /// Whether `whole` has the same changes as the list so far.
+    pub fn agrees_with(&self, whole: &Accesses) -> bool {
+        match &self.accesses {
+            Some(accesses) => accesses.is_start_of(whole),
+            None => false,
+        }
+    }
+
+    /// Gives the accounts what they have last got in the list so far.
+    pub fn change_accounts(&mut self, plan: &Plan) {
+        let accesses = match self.accesses.take() {
+            Some(accesses) => accesses,
+            None => return,
+        };
+        for (address, touched) in &accesses.accounts {
+            let mut slots = Vec::new();
+            for (key, changes) in &touched.slots {
+                if let Some((_, value)) = changes.last() {
+                    slots.push((*key, *value));
+                }
+            }
+            let (balance, nonce) = (touched.balances.last(), touched.nonces.last());
+            let code = touched.codes.last();
+            if slots.is_empty() && balance.is_none() && nonce.is_none() && code.is_none() {
+                continue;
+            }
+            if !self.accounts.contains_key(address) {
+                let account = plan.first(address).map(|before| Account {
+                    nonce: before.nonce,
+                    balance: before.balance,
+                    code: self.place_of(before.code_hash),
+                    storage: BTreeMap::new(),
+                    storage_root: before.storage_root,
+                });
+                self.accounts.insert(*address, account);
+            }
+            let code = code.map(|(_, bytes)| self.add_code(bytes.clone()));
+            let place = self.accounts.entry(*address).or_default();
+            let mut account = place.take().unwrap_or_else(Account::new);
+            account.storage.extend(slots);
+            if let Some((_, balance)) = balance {
+                account.balance = *balance;
+            }
+            if let Some((_, nonce)) = nonce {
+                account.nonce = *nonce;
+            }
+            if let Some(code) = code {
+                account.code = code;
+            }
+            if !account.is_empty() {
+                *place = Some(account);
+            }
+        }
         self.accesses = Some(accesses);
     }
 

@@ -16,6 +16,7 @@ use p2p::{Key, Random, Record};
 use rlp::{put_bytes, put_list, put_u64};
 
 mod snap;
+mod trouble;
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
 /// The same with the contracts of hegota-devnet-1, and so with its rules.
@@ -69,7 +70,8 @@ struct Client {
 /// would have it open too, for a moment.
 fn next_address() -> String {
     static NEXT: AtomicU16 = AtomicU16::new(0);
-    let start = 10_000 + (std::process::id() % 20_000) as u16;
+    // Other processes with these tests have numbers close to this one's.
+    let start = 10_000 + (std::process::id() % 94 * 211) as u16;
     format!("127.0.0.1:{}", start + NEXT.fetch_add(1, Ordering::Relaxed))
 }
 
@@ -129,9 +131,12 @@ fn request(method: &str, parameters: &str) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"{method}\",\"params\":{parameters}}}")
 }
 
-/// A new folder for a client.
+/// A new folder for a client, which no other test has, even if it takes the same name.
 fn folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let number = NEXT.fetch_add(1, Ordering::Relaxed);
+    let name = format!("eth-rattle-{name}-{}-{number}", std::process::id());
+    let folder = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&folder);
     folder
 }

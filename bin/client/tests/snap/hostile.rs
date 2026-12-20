@@ -1,0 +1,515 @@
+// What a client has to bear from other nodes: some lie, some are slow on purpose, and some
+// ask for a lot. None of them may keep it from its blocks, or from its consensus client.
+
+use std::sync::atomic::AtomicBool;
+
+use p2p::eth;
+
+use super::*;
+
+const ETH: [(&str, u64); 1] = [("eth", 71)];
+const START: u64 = 36;
+
+/// A client that others can call.
+fn start_open(name: &str) -> Client {
+    Client::start_with(folder(name), GENESIS, &["--listen", &next_address()])
+}
+
+fn count_peers(client: &Client) -> u64 {
+    number(at(&client.user("net_peerCount", "[]"), &["result"]))
+}
+
+/// Has a client make blocks after this one, and returns the last of them.
+fn extend(maker: &Client, parent: &str, slots: std::ops::RangeInclusive<u64>) -> Json {
+    let mut parent = String::from(parent);
+    let mut last = Json::Null;
+    for slot in slots {
+        last = maker.make(&parent, slot);
+        maker.insert(&last);
+        parent = hash_of(&last);
+    }
+    maker.choose(&parent, "null");
+    last
+}
+
+fn first_of(client: &Client) -> String {
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    String::from(at(&first, &["result", "hash"]).text().unwrap())
+}
+
+/// Waits until this holds, but not for longer than so many seconds.
+fn holds_within(seconds: u64, holds: &dyn Fn() -> bool) -> bool {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(seconds) {
+        if holds() {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    false
+}
+
+/// A client gets a chain from the one that has it, whoever else is there.
+#[test]
+fn asks_others_than_the_useless_one() {
+    let maker = start_open("parity-maker");
+    let last = extend(&maker, &first_of(&maker), 1..=100);
+    let behind = start_open("parity-behind");
+    for round in 0..6 {
+        let mut peers = [enode(&maker), enode(&behind)];
+        if round % 2 == 1 {
+            peers.reverse();
+        }
+        let options = ["--peers", &peers.join(",")];
+        let client = Client::start_with(folder("parity"), GENESIS, &options);
+        wait_until("it has two", &|| count_peers(&client) == 2);
+        client.insert(&last);
+        assert!(holds_within(10, &|| is_at(&client, &last)), "round {round}");
+        // A node that is only behind may stay.
+        assert_eq!(count_peers(&client), 2);
+    }
+}
+
+/// How a node behaves that gives the answers of another one.
+#[derive(Clone, Copy)]
+struct Manner {
+    /// The newest block that it says it has.
+    newest: u64,
+    pause: Duration,
+    /// How many of the items it gives, from the kind of the question and how many of this
+    /// kind there have been.
+    count: fn(u64, usize) -> usize,
+}
+
+fn start_liar(server: &Client, manner: Manner) -> String {
+    let mut random = Random::new([0xbb; 32]);
+    let key = Key::fresh(&mut random);
+    let listener = TcpListener::bind(next_address()).unwrap();
+    let address = listener.local_addr().unwrap();
+    let name = format!("enode://{}@{address}", &to_hex(&key.public)[2..]);
+    let server = enode(server);
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let _ = lie(&server, stream.unwrap(), &key, &mut random, manner);
+        }
+    });
+    name
+}
+
+fn lie(
+    server: &str,
+    mut stream: TcpStream,
+    key: &Key,
+    random: &mut Random,
+    manner: Manner,
+) -> Option<()> {
+    let mut message = vec![0; 2];
+    stream.read_exact(&mut message).ok()?;
+    let size = u16::from_be_bytes([message[0], message[1]]) as usize;
+    message.resize(2 + size, 0);
+    stream.read_exact(&mut message[2..]).ok()?;
+    let (_, answer, session) = p2p::accept(key, &message, random)?;
+    stream.write_all(&answer).ok()?;
+    let (mut other, status) = Other::call_by_name(server, &ETH, START);
+    let mut client = Other {
+        stream,
+        sender: session.sender,
+        receiver: session.receiver,
+        start: START,
+        next: 1,
+    };
+    client.send(0, &hello(&ETH, &key.public));
+    client.receive()?;
+    client.sender.is_compressed = true;
+    client.receiver.is_compressed = true;
+    let mut status = eth::Status::decode(&status).unwrap();
+    status.newest = manner.newest;
+    client.send(16, &status.encode());
+    client.stream.set_read_timeout(None).unwrap();
+    other.stream.set_read_timeout(None).unwrap();
+    let Other {
+        mut stream,
+        sender,
+        mut receiver,
+        ..
+    } = client;
+    let line = Arc::new(std::sync::Mutex::new((sender, stream.try_clone().unwrap())));
+    let reply = &|number: u64, payload: &[u8]| {
+        let mut line = line.lock().unwrap();
+        let frame = line.0.seal(number, payload);
+        let _ = line.1.write_all(&frame);
+    };
+    let mut counts = [0; 2];
+    std::thread::scope(|scope| {
+        loop {
+            let mut start = [0u8; FRAME_START];
+            stream.read_exact(&mut start).ok()?;
+            let (size, rest) = receiver.open_start(&start)?;
+            let mut frame = vec![0; rest];
+            stream.read_exact(&mut frame).ok()?;
+            let (number, question) = receiver.open_rest(size, &frame)?;
+            if number == eth::PING {
+                reply(eth::PONG, &[0xc0]);
+            }
+            if number != eth::GET_HEADERS && number != eth::GET_BODIES {
+                continue;
+            }
+            other.send(number, &question);
+            let answer = loop {
+                match other.receive()? {
+                    (eth::PING, _) => other.send(eth::PONG, &[0xc0]),
+                    (found, answer) if found == number + 1 => break answer,
+                    _ => (),
+                }
+            };
+            let id = eth::answer_id(&answer).unwrap();
+            let items = eth::read_answer(&answer).unwrap();
+            let before = &mut counts[(number == eth::GET_BODIES) as usize];
+            let count = (manner.count)(number, *before);
+            *before += 1;
+            // Each question is answered in time, also if there are several.
+            scope.spawn(move || {
+                std::thread::sleep(manner.pause);
+                let some = &items[..count.min(items.len())];
+                reply(number + 1, &eth::answer(id, &some.concat()));
+            });
+        }
+    })
+}
+
+/// One node claims to be far ahead of the others, and gives so little that nobody could
+/// get a chain from it.
+#[test]
+fn a_liar_does_not_stop_the_sync() {
+    let maker = start_open("liar-maker");
+    let before = extend(&maker, &first_of(&maker), 1..=60);
+    let manner = Manner {
+        newest: 1 << 62,
+        pause: Duration::from_secs(8),
+        count: |_, _| 1,
+    };
+    let liar = start_liar(&maker, manner);
+    // The client calls the liar first.
+    let options = ["--peers", &format!("{liar},{}", enode(&maker))];
+    let client = Client::start_with(folder("liar"), GENESIS, &options);
+    wait_until("they are there", &|| count_peers(&client) == 2);
+    // The honest one has said that it is at block 60, and tells others after 32 more.
+    let last = extend(&maker, &hash_of(&before), 61..=85);
+    client.insert(&last);
+    assert!(holds_within(30, &|| is_at(&client, &last)));
+}
+
+/// The only other node often gives nothing. What has come meanwhile isn't lost.
+#[test]
+fn keeps_headers_for_the_next_try() {
+    let maker = start_open("kept-maker");
+    let last = extend(&maker, &first_of(&maker), 1..=1100);
+    let manner = Manner {
+        newest: 1100,
+        pause: Duration::ZERO,
+        count: |kind, before| {
+            let is_empty = kind == eth::GET_HEADERS && before % 13 != 12;
+            if is_empty { 0 } else { usize::MAX }
+        },
+    };
+    let other = start_liar(&maker, manner);
+    let client = Client::start_with(folder("kept"), GENESIS, &["--peers", &other]);
+    wait_until("it is there", &|| count_peers(&client) == 1);
+    client.insert(&last);
+    assert!(holds_within(40, &|| is_at(&client, &last)));
+}
+
+/// Whoever calls can't take the places of the nodes that a client calls itself, or that its
+/// user wants.
+#[test]
+fn callers_leave_places_for_others() {
+    let client = start_open("places");
+    let name = enode(&client);
+    let mut callers = Vec::new();
+    while let Some((caller, _)) = Other::try_to_call(&name, &ETH, START) {
+        callers.push(caller);
+        assert!(callers.len() <= 25, "callers get all places");
+    }
+    assert_eq!(callers.len(), 25);
+    wait_until("they are there", &|| count_peers(&client) == 25);
+
+    // It calls the node that its user names, and takes a call from one that is named.
+    let wanted = start_open("places-wanted");
+    client.user("admin_addPeer", &format!("[\"{}\"]", enode(&wanted)));
+    assert!(holds_within(10, &|| count_peers(&wanted) == 1));
+    let key = Key::fresh(&mut Random::new([0xcc; 32]));
+    assert!(Other::try_to_call_as(&key, &name, &ETH, START).is_none());
+    let own = format!("enode://{}@{}", &to_hex(&key.public)[2..], next_address());
+    client.user("admin_addPeer", &format!("[\"{own}\"]"));
+    std::thread::sleep(Duration::from_secs(1));
+    let _named = Other::try_to_call_as(&key, &name, &ETH, START).unwrap();
+    wait_until("it isn't there", &|| count_peers(&client) == 27);
+}
+
+/// Some ask for large answers all the time and hardly read them. They get less than they
+/// want, and nobody else has to wait for them.
+#[test]
+fn slow_readers_hold_up_nobody() {
+    let maker = start_open("slow-maker");
+    let chosen = maker.choose(&first_of(&maker), &many(1, 3000));
+    let id = String::from(at(&chosen, &["result", "payloadId"]).text().unwrap());
+    let made = maker.engine("engine_getPayloadV6", &format!("[\"{id}\"]"));
+    let big = at(&made, &["result"]).clone();
+    assert_eq!(status(&maker.insert(&big)), "VALID");
+    let last = extend(&maker, &hash_of(&big), 2..=100);
+
+    let options = ["--listen", &next_address(), "--peers", &enode(&maker)];
+    let client = Client::start_with(folder("slow"), GENESIS, &options);
+    client.insert(&big);
+    client.choose(&hash_of(&big), "null");
+    wait_until("it has one", &|| count_peers(&client) == 1);
+    let is_over = Arc::new(AtomicBool::new(false));
+    for _ in 0..3 {
+        let Other {
+            mut stream,
+            mut sender,
+            ..
+        } = Other::call(&client, &ETH, START);
+        let hashes = vec![hash(&hash_of(&big)); 1024];
+        let mut reading = stream.try_clone().unwrap();
+        std::thread::spawn(move || {
+            let mut id = 0;
+            loop {
+                id += 1;
+                let frame = sender.seal(eth::GET_BODIES, &eth::ask_for(id, &hashes));
+                if stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+        });
+        let is_over = Arc::clone(&is_over);
+        std::thread::spawn(move || {
+            let mut some = vec![0; 30_000];
+            while !is_over.load(Ordering::SeqCst) && reading.read(&mut some).unwrap_or(0) > 0 {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    }
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(count_peers(&client), 4);
+
+    client.insert(&last);
+    assert!(holds_within(10, &|| is_at(&client, &last)));
+    let third = start_open("slow-third");
+    client.user("admin_addPeer", &format!("[\"{}\"]", enode(&third)));
+    assert!(holds_within(10, &|| count_peers(&third) == 1));
+    // Nobody keeps them for ever either.
+    assert!(holds_within(60, &|| count_peers(&client) == 2));
+    is_over.store(true, Ordering::SeqCst);
+}
+
+/// Whoever calls has only some seconds until it has shown who it is.
+#[test]
+fn nobody_says_hello_for_ever() {
+    let client = start_open("hello");
+    let name = enode(&client);
+    let (_, address, _) = read_enode(&name).unwrap();
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    // The size of a handshake that would be that long, and then one byte after another.
+    stream.write_all(&[1, 200]).unwrap();
+    let start = Instant::now();
+    loop {
+        let is_over = match stream.read(&mut [0; 1]) {
+            Ok(_) => true,
+            Err(error) => !matches!(
+                error.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+            ),
+        };
+        if is_over || stream.write_all(&[1]).is_err() {
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(15));
+    }
+    assert!(start.elapsed() > Duration::from_secs(5));
+}
+
+/// A transaction with a signature that nobody has made. Half of them have some sender.
+fn junk(random: &mut Random) -> Vec<u8> {
+    let mut fields = Vec::new();
+    put_u64(&mut fields, 1337);
+    put_u64(&mut fields, 0);
+    put_u64(&mut fields, 1_000_000_000);
+    put_u64(&mut fields, 3_000_000_000);
+    put_u64(&mut fields, 21_000);
+    put_bytes(&mut fields, &[0xaa; 20]);
+    put_u64(&mut fields, 0);
+    put_bytes(&mut fields, &[]);
+    put_list(&mut fields, &[]);
+    put_u64(&mut fields, 0);
+    let mut r = random.take();
+    r[0] = 0x11;
+    put_bytes(&mut fields, &r);
+    put_u64(&mut fields, 1);
+    let mut out = vec![2];
+    put_list(&mut out, &fields);
+    out
+}
+
+fn message(transactions: &[Vec<u8>]) -> Vec<u8> {
+    let mut items = Vec::new();
+    for raw in transactions {
+        eth::put_transaction(&mut items, raw);
+    }
+    eth::list(&items)
+}
+
+/// Waits until a client has read all that was sent to it.
+fn wait_for_pong(other: &mut Other) {
+    other.send(eth::PING, &[0xc0]);
+    loop {
+        match other.receive().unwrap() {
+            (eth::PONG, _) => return,
+            (eth::PING, _) => other.send(eth::PONG, &[0xc0]),
+            _ => (),
+        }
+    }
+}
+
+/// How many seconds of a processor's time a client has used.
+fn used_time(client: &Client) -> f64 {
+    let path = format!("/proc/{}/stat", client.process.id());
+    let text = std::fs::read_to_string(path).unwrap();
+    let (_, rest) = text.rsplit_once(") ").unwrap();
+    let fields: Vec<&str> = rest.split(' ').collect();
+    let ticks: u64 = fields[11].parse::<u64>().unwrap() + fields[12].parse::<u64>().unwrap();
+    ticks as f64 / 100.0
+}
+
+/// How many bytes a client has read, from files too.
+fn read_bytes(client: &Client) -> u64 {
+    let path = format!("/proc/{}/io", client.process.id());
+    let text = std::fs::read_to_string(path).unwrap();
+    let line = text.lines().next().unwrap();
+    line.strip_prefix("rchar: ").unwrap().parse().unwrap()
+}
+
+/// The same transaction many times costs no more than once.
+#[cfg(target_os = "linux")]
+#[test]
+fn repeats_cost_little() {
+    let client = start_open("repeats");
+    client.choose(&first_of(&client), "null");
+    let mut other = Other::call(&client, &ETH, START);
+    let one = junk(&mut Random::new([8; 32]));
+    let before = used_time(&client);
+    other.send(eth::TRANSACTIONS, &message(&vec![one; 60_000]));
+    wait_for_pong(&mut other);
+    let time = used_time(&client) - before;
+    println!("{time} s");
+    assert!(time < 0.5, "{time} s");
+}
+
+/// While others send transactions that nobody can use, the consensus client gets its
+/// answers as before.
+#[test]
+fn junk_holds_up_nobody() {
+    let client = start_open("junk");
+    let mut parent = first_of(&client);
+    client.choose(&parent, "null");
+    let mut median = |slots: std::ops::RangeInclusive<u64>| {
+        let mut times = Vec::new();
+        for slot in slots {
+            let start = Instant::now();
+            let made = client.make(&parent, slot);
+            client.insert(&made);
+            times.push(start.elapsed());
+            parent = hash_of(&made);
+        }
+        times.sort();
+        times[times.len() / 2]
+    };
+    let quiet = median(1..=60);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let mut threads = Vec::new();
+    for i in 0..10 {
+        let mut other = Other::call(&client, &ETH, START);
+        let is_over = Arc::clone(&is_over);
+        threads.push(std::thread::spawn(move || {
+            let mut random = Random::new([20 + i; 32]);
+            let mut some = Vec::new();
+            for _ in 0..20_000 {
+                some.push(junk(&mut random));
+            }
+            let some = message(&some);
+            while !is_over.load(Ordering::SeqCst) {
+                let frame = other.sender.seal(eth::TRANSACTIONS, &some);
+                if other.stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+        }));
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let busy = median(61..=120);
+    is_over.store(true, Ordering::SeqCst);
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    println!("{quiet:?} and {busy:?}");
+    assert!(busy < 4 * quiet, "{quiet:?} and {busy:?}");
+}
+
+/// The first block of a chain with the rules of today's mainnet.
+fn before_amsterdam(name: &str) -> String {
+    let text = std::fs::read_to_string(GENESIS).unwrap();
+    let text = text
+        .replace("\"amsterdamTime\": 0,", "")
+        .replace("\"bogotaTime\": 1800000030", "\"unusedTime\": 0");
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-genesis.json"));
+    std::fs::write(&path, text).unwrap();
+    String::from(path.to_str().unwrap())
+}
+
+/// Nothing is read from the disk to say that blocks have no access lists.
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_lists_cost_little() {
+    let genesis = before_amsterdam("no-lists");
+    let options = ["--listen", &next_address()];
+    let client = Client::start_with(folder("no-lists"), &genesis, &options);
+    let wanted = many(1, 10_000).replace(
+        "\"slotNumber\":\"0x1\",\"targetGasLimit\":\"0x3938700\",",
+        "",
+    );
+    let first = first_of(&client);
+    let choice = format!(
+        "[{{\"headBlockHash\":\"{first}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+         \"finalizedBlockHash\":\"{NO_BLOCK}\"}},{wanted}]"
+    );
+    let chosen = client.engine("engine_forkchoiceUpdatedV3", &choice);
+    let id = at(&chosen, &["result", "payloadId"]).text().unwrap();
+    let made = client.engine("engine_getPayloadV5", &format!("[\"{id}\"]"));
+    let made = at(&made, &["result"]);
+    let payload = write(at(made, &["executionPayload"]));
+    let requests = write(at(made, &["executionRequests"]));
+    let inserted = client.engine(
+        "engine_newPayloadV4",
+        &format!("[{payload},[],\"{}\",{requests}]", beacon_root()),
+    );
+    assert_eq!(status(at(&inserted, &["result"])), "VALID");
+
+    let mut other = Other::call(&client, &ETH, START);
+    let hashes = vec![hash(&hash_of(made)); 1024];
+    let before = read_bytes(&client);
+    other.send(eth::GET_ACCESS_LISTS, &eth::ask_for(7, &hashes));
+    let items = loop {
+        match other.receive().unwrap() {
+            (eth::ACCESS_LISTS, answer) => break eth::read_answer(&answer).unwrap(),
+            (eth::PING, _) => other.send(eth::PONG, &[0xc0]),
+            _ => (),
+        }
+    };
+    assert_eq!(items, vec![vec![0x80]; 1024]);
+    let bytes = read_bytes(&client) - before;
+    println!("{bytes} bytes");
+    assert!(bytes < 1_000_000, "{bytes} bytes");
+}

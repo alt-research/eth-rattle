@@ -15,6 +15,8 @@ use trie::{EMPTY_ROOT, check_range, read_path, write_path};
 
 use super::*;
 
+mod hostile;
+
 type Hash = [u8; 32];
 
 const ZERO: Hash = [0; 32];
@@ -120,21 +122,36 @@ impl Other {
 
     /// The same for a client with this name. Returns its status too.
     fn call_by_name(name: &str, protocols: &[(&str, u64)], start: u64) -> (Other, Vec<u8>) {
+        Other::try_to_call(name, protocols, start).unwrap()
+    }
+
+    /// Returns nothing if the client has enough others.
+    fn try_to_call(name: &str, protocols: &[(&str, u64)], start: u64) -> Option<(Other, Vec<u8>)> {
         static SEED: AtomicU16 = AtomicU16::new(1);
         let mut random = Random::new([SEED.fetch_add(1, Ordering::Relaxed) as u8; 32]);
-        let (key, address, _) = read_enode(name).unwrap();
         let own = Key::fresh(&mut random);
+        Other::try_to_call_as(&own, name, protocols, start)
+    }
+
+    fn try_to_call_as(
+        own: &Key,
+        name: &str,
+        protocols: &[(&str, u64)],
+        start: u64,
+    ) -> Option<(Other, Vec<u8>)> {
+        let mut random = Random::new(keccak256(&own.public));
+        let (key, address, _) = read_enode(name).unwrap();
         let mut stream = TcpStream::connect(address).unwrap();
         let patience = Some(Duration::from_secs(20));
         stream.set_read_timeout(patience).unwrap();
-        let opening = Opening::new(&own, &key, &mut random).unwrap();
+        let opening = Opening::new(own, &key, &mut random).unwrap();
         stream.write_all(&opening.message).unwrap();
         let mut answer = vec![0; 2];
         stream.read_exact(&mut answer).unwrap();
         let size = u16::from_be_bytes([answer[0], answer[1]]) as usize;
         answer.resize(2 + size, 0);
         stream.read_exact(&mut answer[2..]).unwrap();
-        let session = opening.finish(&own, &answer, &mut random).unwrap();
+        let session = opening.finish(own, &answer, &mut random).unwrap();
         let mut other = Other {
             stream,
             sender: session.sender,
@@ -154,10 +171,14 @@ impl Other {
         other.sender.is_compressed = true;
         other.receiver.is_compressed = true;
         // It has the same status, but for the version.
-        let (kind, payload) = other.receive().unwrap();
+        let (kind, payload) = other.receive()?;
+        if kind == p2p::eth::DISCONNECT {
+            assert_eq!(p2p::eth::read_reason(&payload), 4);
+            return None;
+        }
         assert_eq!(kind, 16);
         other.send(16, &payload);
-        (other, payload)
+        Some((other, payload))
     }
 
     fn send(&mut self, number: u64, payload: &[u8]) {
@@ -973,8 +994,16 @@ fn starts_again_after_a_crash() {
     let maker = Client::start_with(folder("crash-maker"), &genesis, &options);
     let last = grow(&maker, 1..=200, 100);
     let place = folder("crash");
-    let mut bodies = 0;
-    for most in [1, 5, 20, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70] {
+    let has_blocks = || std::fs::metadata(place.join("blocks")).is_ok_and(|about| about.len() > 0);
+    let (mut rounds, mut bodies) = (0, 0);
+    let first = [1, 5, 20, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70];
+    // Blocks are kept in order, but the client may ask for later ones first. Then none of
+    // them are kept, and there is another round.
+    for most in first.into_iter().chain([70; 20]) {
+        if rounds >= first.len() && has_blocks() {
+            break;
+        }
+        rounds += 1;
         // Nothing more comes after so many answers, or after the first blocks.
         let is_at_blocks = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&is_at_blocks);
@@ -1003,7 +1032,7 @@ fn starts_again_after_a_crash() {
         std::mem::forget(client);
     }
     // Some of these were before the blocks came, and some after.
-    assert!(bodies > 0 && bodies < 14, "{bodies}");
+    assert!(bodies > 0 && bodies < rounds, "{bodies}");
     // Without the option, it runs the blocks that it has, and then gets the others.
     let copy = folder("crash-copy");
     let copied = Command::new("cp")
@@ -1015,7 +1044,9 @@ fn starts_again_after_a_crash() {
     let name = enode(&maker);
     let full = Client::start_with(copy, &genesis, &["--peers", &name]);
     let number = full.text("eth_blockNumber", "[]");
-    assert!(number == "0x40" || number == "0x80", "{number}");
+    let number = u64::from_str_radix(number.trim_start_matches("0x"), 16).unwrap();
+    // It may have been stopped while it wrote them.
+    assert!(number >= 1 && number <= 128, "{number}");
     // With it, the ranges of accounts that were here don't come again.
     let ranges = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&ranges);

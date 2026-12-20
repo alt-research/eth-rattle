@@ -2,19 +2,19 @@
 // answering their questions, passing transactions on, and getting the blocks that
 // the consensus client wants and this node doesn't have.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::thread;
+use std::thread::{self, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chain::{Config, Header, decode_block, encode_block};
 use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
-use node::{Forks, Neighbor, Node, Status as BlockStatus, has_right_proofs};
+use node::{Forks, Neighbor, Node, Offer, Status as BlockStatus, has_right_proofs};
 use p2p::eth::{self, Agreed, Body, ForkId, HeaderRequest, Hello, Start, Status};
 use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random, Record};
@@ -23,9 +23,10 @@ use crate::{Shared, serve, sync, tell};
 
 type Hash = [u8; 32];
 
-const MOST_PEERS: usize = 50;
-/// How many of them this node calls itself.
+/// How many other nodes this one calls itself, and how many calls it takes, besides those
+/// that the user has named. Whoever calls can't take the places of the others.
 const MOST_CALLED: usize = 25;
+const MOST_TAKEN: usize = 25;
 /// How many of those may be nodes that don't say that they are in the newest fork. They may
 /// be behind, or never have heard of it.
 const MOST_OLD: usize = 5;
@@ -33,8 +34,14 @@ const MOST_OLD: usize = 5;
 const FULL_WAIT: u64 = 40;
 /// How many it knows to call.
 const MOST_CONTACTS: usize = 1000;
-/// For how many seconds another node may stay silent.
+/// How many of the known ones, and of those that have called, may be in the same network,
+/// as in geth. Whoever has one address there mostly has others too.
+pub const MOST_BESIDE: usize = 10;
+/// How many seconds another node has for a message of its own, for everything up to its
+/// status, and to take one from here.
 const PATIENCE: u64 = 60;
+const START_TIME: u64 = 10;
+const SEND_TIME: u64 = 20;
 const PING_SECONDS: u64 = 15;
 /// How often other nodes are noted for the next start, and how many.
 const NOTE_SECONDS: u64 = 3;
@@ -43,8 +50,10 @@ const MOST_NAMES: usize = 200;
 const ANSWER_TIME: u64 = 15_000;
 /// How many seconds have to be between two calls from one address, as in geth.
 const CALL_AGAIN: u64 = 30;
-/// How many calls are taken in that time.
+/// How many calls are taken in that time, and how many connections there can be that others
+/// have started.
 const MOST_RECENT: usize = 1000;
+const MOST_OPEN: usize = 100;
 /// After so many bad or missing answers a node has to go.
 const MOST_TROUBLE: usize = 3;
 
@@ -52,6 +61,10 @@ const MOST_TROUBLE: usize = 3;
 const MOST_HEADERS: u64 = 1024;
 const MOST_ITEMS: usize = 1024;
 const MOST_ANSWER: usize = 2 << 20;
+/// When so much waits to be sent to a node, it gets no more answers until it has taken
+/// some, and at the second number nothing more at all.
+const MUCH_WAITING: usize = 1 << 20;
+const MOST_WAITING: usize = 4 << 20;
 
 /// How many headers, and the blocks of how many, are asked for at once.
 const HEADERS_AT_ONCE: u64 = 512;
@@ -59,6 +72,19 @@ const BODIES_AT_ONCE: usize = 64;
 /// How many of those groups are on their way or wait to be run.
 const MOST_GROUPS: usize = 16;
 const FETCHERS: usize = 8;
+/// For how many seconds a node isn't asked for a block that it didn't have.
+const REST: u64 = 5;
+/// By how many blocks a node may be ahead of what it says. It tells others only now and
+/// then.
+const UNTOLD: u64 = 64;
+/// With fewer items than this, an answer doesn't show how fast a node is.
+const LEAST_SHOWN: u64 = 16;
+/// After so many milliseconds without an answer, another node is asked if it would be
+/// faster, or if nobody knows yet how fast it is.
+const SLOW: u64 = 2_000;
+const SLOW_IF_NEW: u64 = 3_000;
+/// For how many seconds no block may come until all of them are asked for again.
+const MOST_IDLE: u64 = 120;
 /// How many transactions of others are remembered for each of them.
 const MOST_REMEMBERED: usize = 20_000;
 
@@ -73,13 +99,45 @@ struct Line {
     sender: p2p::Sender,
 }
 
+/// Messages that wait to be sent, each with its number. Only the node's own thread sends
+/// them, so nobody else has to wait for a node that reads slowly.
+#[derive(Default)]
+struct Outbox {
+    messages: VecDeque<(u64, Vec<u8>)>,
+    /// How many bytes they have, with the one that is being sent.
+    size: usize,
+}
+
+/// What a node is asked for when blocks are missing.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum What {
+    Headers,
+    Bodies,
+}
+
+/// How well a node gives them.
+#[derive(Clone, Copy, Default)]
+struct Pace {
+    /// How many questions it has.
+    asked: u64,
+    /// About how many microseconds it needs for one item. Zero if nobody knows.
+    cost: u64,
+    /// The first block that it didn't have, and when that was. It has no later one either.
+    lacked: Option<(u64, Instant)>,
+}
+
 pub struct Peer {
     pub key: PublicKey,
     name: String,
     agreed: Agreed,
-    line: Mutex<Line>,
-    /// The number of its newest block.
-    newest: AtomicUsize,
+    /// The connection, for ending it.
+    stream: TcpStream,
+    outbox: Mutex<Outbox>,
+    /// The thread that sends what is in there.
+    writer: Mutex<Option<Thread>>,
+    /// The numbers of its oldest and its newest block, as it says itself.
+    range: Mutex<(u64, u64)>,
+    paces: Mutex<[Pace; 2]>,
     /// The requests that wait for an answer, and the answers that have come.
     answers: Mutex<BTreeMap<u64, Option<Vec<u8>>>>,
     trouble: AtomicUsize,
@@ -136,14 +194,24 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
-/// Whether an address is in the same computer or network.
-fn is_near(address: &IpAddr) -> bool {
-    match address {
+/// Whether an address is in the same computer or network, and only known there.
+pub fn is_near(address: &IpAddr) -> bool {
+    match address.to_canonical() {
         IpAddr::V4(address) => {
             address.is_loopback() || address.is_private() || address.is_link_local()
         }
-        IpAddr::V6(address) => address.is_loopback(),
+        IpAddr::V6(address) => address.is_loopback() || (address.octets()[0] & 0xfe) == 0xfc,
     }
+}
+
+/// The network that an address is in: the first 24 bits, or 64 of a long one.
+pub fn net_of(address: &IpAddr) -> [u8; 8] {
+    let mut out = [0; 8];
+    match address.to_canonical() {
+        IpAddr::V4(address) => out[5..].copy_from_slice(&address.octets()[..3]),
+        IpAddr::V6(address) => out.copy_from_slice(&address.octets()[..8]),
+    }
+    out
 }
 
 pub fn pause(milliseconds: u64) {
@@ -194,27 +262,74 @@ fn short(key: &PublicKey) -> String {
 }
 
 impl Peer {
+    /// Has a message sent after those that wait. Returns false if that can't be, such as for
+    /// a node that takes nothing.
     fn send(&self, kind: u64, payload: &[u8]) -> bool {
-        if payload.len() + 16 > MOST_MESSAGE {
+        if payload.len() + 16 > MOST_MESSAGE || !self.is_here() {
             return false;
         }
         let number = match self.agreed.number_of(kind) {
             Some(number) => number,
             None => return false,
         };
-        let mut line = lock(&self.line);
-        let frame = line.sender.seal(number, payload);
-        if line.stream.write_all(&frame).is_err() {
-            drop(line);
-            self.leave();
-            return false;
+        {
+            let mut outbox = lock(&self.outbox);
+            if outbox.size > MOST_WAITING {
+                return false;
+            }
+            outbox.size += payload.len();
+            let message = (number, payload.to_vec());
+            if number == eth::DISCONNECT {
+                outbox.messages.push_front(message);
+            } else {
+                outbox.messages.push_back(message);
+            }
         }
+        self.wake_writer();
         true
+    }
+
+    /// The same for an answer. Whoever asks for a lot has to take it too, so this waits.
+    fn answer(&self, kind: u64, payload: &[u8]) {
+        while self.is_here() && lock(&self.outbox).size >= MUCH_WAITING {
+            pause(2);
+        }
+        self.send(kind, payload);
+    }
+
+    /// Sends the messages, until the connection ends.
+    fn write(&self, mut line: Line) {
+        *lock(&self.writer) = Some(thread::current());
+        while self.is_here() {
+            let next = lock(&self.outbox).messages.pop_front();
+            let (number, payload) = match next {
+                Some(next) => next,
+                None => {
+                    thread::park_timeout(Duration::from_secs(1));
+                    continue;
+                }
+            };
+            let frame = line.sender.seal(number, &payload);
+            let is_sent = write_in_time(&mut line.stream, &frame, in_seconds(SEND_TIME)).is_ok();
+            let mut outbox = lock(&self.outbox);
+            outbox.size -= payload.len();
+            drop(outbox);
+            if !is_sent || number == eth::DISCONNECT {
+                self.leave();
+            }
+        }
+    }
+
+    fn wake_writer(&self) {
+        if let Some(writer) = &*lock(&self.writer) {
+            writer.unpark();
+        }
     }
 
     fn leave(&self) {
         if !self.is_gone.swap(true, Ordering::SeqCst) {
-            let _ = lock(&self.line).stream.shutdown(Shutdown::Both);
+            let _ = self.stream.shutdown(Shutdown::Both);
+            self.wake_writer();
         }
     }
 
@@ -225,8 +340,10 @@ impl Peer {
     /// Counts a bad or missing answer.
     pub fn blame(&self) {
         if self.trouble.fetch_add(1, Ordering::SeqCst) + 1 >= MOST_TROUBLE {
-            let _ = self.send(eth::DISCONNECT, &eth::reason(USELESS));
-            self.leave();
+            // The connection ends when this has been sent.
+            if !self.send(eth::DISCONNECT, &eth::reason(USELESS)) {
+                self.leave();
+            }
         }
     }
 
@@ -242,14 +359,33 @@ impl Peer {
         kind: u64,
         payload: impl Fn(u64) -> Vec<u8>,
     ) -> Option<Vec<u8>> {
+        self.ask_until(network, kind, payload, |_| false)
+    }
+
+    /// The same, but gives up earlier if this holds after so many milliseconds.
+    fn ask_until(
+        &self,
+        network: &Network,
+        kind: u64,
+        payload: impl Fn(u64) -> Vec<u8>,
+        is_enough: impl Fn(u64) -> bool,
+    ) -> Option<Vec<u8>> {
         let id = network.next_request.fetch_add(1, Ordering::SeqCst) as u64;
         lock(&self.answers).insert(id, None);
         let mut found = None;
         if self.send(kind, &payload(id)) {
             let start = Instant::now();
-            while self.is_here() && (start.elapsed().as_millis() as u64) < ANSWER_TIME {
-                if matches!(lock(&self.answers).get(&id), Some(Some(_))) {
+            let mut looked = 0;
+            while self.is_here() {
+                let time = start.elapsed().as_millis() as u64;
+                if time >= ANSWER_TIME || matches!(lock(&self.answers).get(&id), Some(Some(_))) {
                     break;
+                }
+                if time >= looked + 100 {
+                    looked = time;
+                    if is_enough(time) {
+                        break;
+                    }
                 }
                 pause(2);
             }
@@ -258,6 +394,51 @@ impl Peer {
             found = Some(answer);
         }
         found
+    }
+
+    fn pace(&self, what: What) -> Pace {
+        lock(&self.paces)[what as usize]
+    }
+
+    /// Whether it probably doesn't have the block with this number.
+    fn is_lacking(&self, what: What, number: u64) -> bool {
+        if let Some((first, since)) = self.pace(what).lacked {
+            if number >= first && since.elapsed().as_secs() < REST {
+                return true;
+            }
+        }
+        // Headers are there for all blocks, and the caller may not know the number.
+        let (oldest, newest) = *lock(&self.range);
+        what == What::Bodies && (number < oldest || number > newest.saturating_add(UNTOLD))
+    }
+
+    /// Notes how long an answer with so many of the wanted items has taken. `ahead` is how
+    /// many questions it had then, with this one.
+    fn note(&self, what: What, number: u64, time: Duration, ahead: u64, got: u64, wanted: u64) {
+        let time = time.as_micros() as u64;
+        let mut paces = lock(&self.paces);
+        let pace = &mut paces[what as usize];
+        if got == 0 {
+            pace.lacked = Some((number, Instant::now()));
+            // It may be slow, or just have nothing.
+            if time / 1000 >= SLOW {
+                pace.cost = std::cmp::max(pace.cost, 2 * time / LEAST_SHOWN);
+            }
+            return;
+        }
+        pace.lacked = None;
+        // Few items show something only if more were wanted.
+        let count = if got < wanted {
+            got
+        } else {
+            std::cmp::max(got, LEAST_SHOWN)
+        };
+        let cost = time / (ahead * count) + 1;
+        pace.cost = if pace.cost == 0 {
+            cost
+        } else {
+            (3 * pace.cost + cost) / 4
+        };
     }
 
     fn remember(&self, hash: &Hash) -> bool {
@@ -324,13 +505,47 @@ impl Network {
     }
 
     pub fn add_contact(&self, new: Contact) {
-        let mut contacts = lock(&self.contacts);
-        let is_known = contacts.iter().any(|contact| contact.key == new.key);
         // Some nodes only tell others where nodes are.
-        let is_able = new.address.port() != 0 && new.key != self.key.public;
-        if is_able && !is_known && contacts.len() < MOST_CONTACTS {
-            contacts.push(new);
+        if new.address.port() != 0 && new.key != self.key.public {
+            add_contact(&mut lock(&self.contacts), new);
         }
+    }
+
+    /// Whether the user has named a node.
+    fn is_fixed(&self, key: &PublicKey) -> bool {
+        lock(&self.contacts)
+            .iter()
+            .any(|contact| contact.is_fixed && contact.key == *key)
+    }
+
+    /// Why another node can't be connected besides these, if so.
+    fn refusal(
+        &self,
+        peers: &[Arc<Peer>],
+        key: &PublicKey,
+        address: &IpAddr,
+        was_called: bool,
+    ) -> Option<(u64, &'static str)> {
+        if peers.iter().any(|peer| peer.key == *key) {
+            return Some((ALREADY, "it is connected already"));
+        }
+        // This node calls no more than it wants.
+        if was_called || self.is_fixed(key) {
+            return None;
+        }
+        let (mut taken, mut beside) = (0, 0);
+        for peer in peers {
+            if !peer.was_called && !self.is_fixed(&peer.key) {
+                taken += 1;
+                if net_of(&peer.address.ip()) == net_of(address) {
+                    beside += 1;
+                }
+            }
+        }
+        if taken >= MOST_TAKEN || (beside >= MOST_BESIDE && !is_near(address)) {
+            return Some((TOO_MANY, "there are enough others"));
+        }
+        None
     }
 
     /// Adds the node with this record, at `ip`, if it has the same chain.
@@ -389,27 +604,29 @@ impl Network {
 
     fn call(&self, shared: &Shared, key: &PublicKey, address: &SocketAddr) -> std::io::Result<()> {
         let mut stream = TcpStream::connect_timeout(address, Duration::from_secs(5))?;
-        prepare(&stream)?;
+        let end = in_seconds(START_TIME);
+        stream.set_nodelay(true)?;
         let opening = Opening::new(&self.key, key, &mut lock(&self.random))
             .ok_or(broken("it has no valid key"))?;
-        stream.write_all(&opening.message)?;
-        let answer = read_handshake(&mut stream)?;
+        write_in_time(&mut stream, &opening.message, end)?;
+        let answer = read_handshake(&mut stream, end)?;
         let session = opening
             .finish(&self.key, &answer, &mut lock(&self.random))
             .ok_or(broken("its handshake is wrong"))?;
-        self.talk(shared, stream, session, key, true)
+        self.talk(shared, stream, session, key, true, end)
     }
 
     fn take_call(&self, shared: &Shared, mut stream: TcpStream) -> std::io::Result<()> {
-        prepare(&stream)?;
-        let message = read_handshake(&mut stream)?;
+        let end = in_seconds(START_TIME);
+        stream.set_nodelay(true)?;
+        let message = read_handshake(&mut stream, end)?;
         let taken = p2p::accept(&self.key, &message, &mut lock(&self.random));
         let (key, answer, session) = taken.ok_or(broken("its handshake is wrong"))?;
-        stream.write_all(&answer)?;
-        self.talk(shared, stream, session, &key, false)
+        write_in_time(&mut stream, &answer, end)?;
+        self.talk(shared, stream, session, &key, false, end)
     }
 
-    /// Runs a connection until it ends.
+    /// Runs a connection until it ends. The other node has to send its status until `end`.
     fn talk(
         &self,
         shared: &Shared,
@@ -417,6 +634,7 @@ impl Network {
         session: p2p::Session,
         key: &PublicKey,
         was_called: bool,
+        end: Instant,
     ) -> std::io::Result<()> {
         let p2p::Session {
             sender,
@@ -433,9 +651,9 @@ impl Network {
             &snap::VERSIONS
         };
         let hello = Hello::encode(&node::client_name(), versions, self.port, &self.key.public);
-        line.stream
-            .write_all(&line.sender.seal(eth::HELLO, &hello))?;
-        let (kind, payload) = read_message(&mut stream, &mut receiver)?;
+        let frame = line.sender.seal(eth::HELLO, &hello);
+        write_in_time(&mut line.stream, &frame, end)?;
+        let (kind, payload) = read_message(&mut stream, &mut receiver, end)?;
         if kind == eth::DISCONNECT {
             return Err(refused(&payload));
         }
@@ -450,34 +668,32 @@ impl Network {
         receiver.is_compressed = true;
         let mut say_goodbye = |reason: u64, why: &str| {
             let frame = line.sender.seal(eth::DISCONNECT, &eth::reason(reason));
-            let _ = line.stream.write_all(&frame);
+            let _ = write_in_time(&mut line.stream, &frame, end);
             Err(broken(why))
         };
         let agreed = match hello.agreed(versions) {
             Some(agreed) => agreed,
             None => return say_goodbye(USELESS, "it speaks no version of eth from 69 to 71"),
         };
-        let peers = self.peers();
-        if peers.iter().any(|peer| peer.key == *key) {
-            return say_goodbye(ALREADY, "it is connected already");
-        }
-        if peers.len() >= MOST_PEERS {
-            return say_goodbye(TOO_MANY, "there are enough others");
+        let address = stream.peer_addr()?;
+        if let Some((reason, why)) = self.refusal(&self.peers(), key, &address.ip(), was_called) {
+            return say_goodbye(reason, why);
         }
 
         let own = self.status(shared, agreed.eth);
-        line.stream
-            .write_all(&line.sender.seal(eth::STATUS, &own.encode()))?;
+        let frame = line.sender.seal(eth::STATUS, &own.encode());
+        write_in_time(&mut line.stream, &frame, end)?;
         let status = loop {
-            let (kind, payload) = read_message(&mut stream, &mut receiver)?;
+            let (kind, payload) = read_message(&mut stream, &mut receiver, end)?;
             match kind {
                 eth::STATUS => {
                     break Status::decode(&payload).map_err(|_| broken("its status is wrong"))?;
                 }
                 eth::DISCONNECT => return Err(refused(&payload)),
-                eth::PING => line
-                    .stream
-                    .write_all(&line.sender.seal(eth::PONG, &[0xc0]))?,
+                eth::PING => {
+                    let frame = line.sender.seal(eth::PONG, &[0xc0]);
+                    write_in_time(&mut line.stream, &frame, end)?;
+                }
                 _ => return Err(broken("it doesn't start with its status")),
             }
         };
@@ -492,25 +708,31 @@ impl Network {
             key: *key,
             name: hello.name,
             agreed,
-            line: Mutex::new(line),
-            newest: AtomicUsize::new(status.newest as usize),
+            stream: stream.try_clone()?,
+            outbox: Mutex::new(Outbox::default()),
+            writer: Mutex::new(None),
+            range: Mutex::new((status.oldest, status.newest)),
+            paces: Mutex::new([Pace::default(); 2]),
             answers: Mutex::new(BTreeMap::new()),
             trouble: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
             was_called,
-            address: stream.peer_addr()?,
+            address,
             own_address: stream.local_addr()?,
             has: Mutex::new(BTreeSet::new()),
             given: Mutex::new(None),
         });
         {
             let mut peers = lock(&self.peers);
-            if peers.iter().any(|other| other.key == *key) {
-                return Err(broken("it is connected already"));
+            // Others may have come since.
+            if let Some((_, why)) = self.refusal(&peers, key, &address.ip(), was_called) {
+                return Err(broken(why));
             }
             peers.push(Arc::clone(&peer));
             shared.node().peers = neighbors(&peers);
         }
+        let writer = Arc::clone(&peer);
+        thread::spawn(move || writer.write(line));
         let snap = match agreed.snap {
             Some(version) => format!(" and snap/{version}"),
             None => String::new(),
@@ -560,7 +782,7 @@ impl Network {
     ) -> std::io::Result<()> {
         let wrong = |_| broken("it has sent a wrong message");
         while peer.is_here() {
-            let (number, payload) = read_message(stream, receiver)?;
+            let (number, payload) = read_message(stream, receiver, in_seconds(PATIENCE))?;
             let kind = peer
                 .agreed
                 .kind_of(number)
@@ -568,7 +790,7 @@ impl Network {
             match kind {
                 eth::DISCONNECT => return Err(refused(&payload)),
                 eth::PING => {
-                    peer.send(eth::PONG, &[0xc0]);
+                    peer.answer(eth::PONG, &[0xc0]);
                 }
                 eth::HEADERS
                 | eth::BODIES
@@ -584,18 +806,17 @@ impl Network {
                     }
                 }
                 eth::RANGE => {
-                    let (_, newest) = eth::read_range(&payload).map_err(wrong)?;
-                    peer.newest.store(newest as usize, Ordering::SeqCst);
+                    *lock(&peer.range) = eth::read_range(&payload).map_err(wrong)?;
                 }
                 eth::GET_HEADERS => {
                     let (id, request) = HeaderRequest::decode(&payload).map_err(wrong)?;
                     let items = headers_for(shared, &request);
-                    peer.send(eth::HEADERS, &eth::answer(id, &items));
+                    peer.answer(eth::HEADERS, &eth::answer(id, &items));
                 }
                 eth::GET_BODIES => {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
                     let items = bodies_for(shared, &hashes);
-                    peer.send(eth::BODIES, &eth::answer(id, &items));
+                    peer.answer(eth::BODIES, &eth::answer(id, &items));
                 }
                 eth::GET_RECEIPTS => {
                     let version = peer.agreed.eth;
@@ -603,12 +824,12 @@ impl Network {
                     let (id, first, hashes) = asked.map_err(wrong)?;
                     let (is_partial, items) = receipts_for(shared, &hashes, first, version >= 70);
                     let answer = eth::answer_receipts(id, version, is_partial, &items);
-                    peer.send(eth::RECEIPTS, &answer);
+                    peer.answer(eth::RECEIPTS, &answer);
                 }
                 eth::GET_ACCESS_LISTS => {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
                     let items = access_lists_for(shared, &hashes, MOST_ANSWER);
-                    peer.send(eth::ACCESS_LISTS, &eth::answer(id, &items));
+                    peer.answer(eth::ACCESS_LISTS, &eth::answer(id, &items));
                 }
                 snap::GET_ACCOUNTS => {
                     let (id, request) = AccountRequest::decode(&payload).map_err(wrong)?;
@@ -616,14 +837,14 @@ impl Network {
                     let (accounts, proof) = serve::accounts(shared, &request).unwrap_or_default();
                     drop(turn);
                     let answer = snap::answer_accounts(id, &accounts, &proof);
-                    peer.send(snap::ACCOUNTS, &answer);
+                    peer.answer(snap::ACCOUNTS, &answer);
                 }
                 snap::GET_SLOTS => {
                     let (id, request) = SlotRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
                     let turn = lock(&self.serving);
                     let (slots, proof) = serve::slots(shared, &request).unwrap_or_default();
                     drop(turn);
-                    peer.send(snap::SLOTS, &snap::answer_slots(id, &slots, &proof));
+                    peer.answer(snap::SLOTS, &snap::answer_slots(id, &slots, &proof));
                 }
                 snap::GET_CODES => {
                     let (id, hashes, most) =
@@ -631,21 +852,21 @@ impl Network {
                     let turn = lock(&self.serving);
                     let codes = serve::codes(shared, &hashes, most);
                     drop(turn);
-                    peer.send(snap::CODES, &snap::answer_strings(id, &codes));
+                    peer.answer(snap::CODES, &snap::answer_strings(id, &codes));
                 }
                 snap::GET_NODES => {
                     let (id, request) = NodeRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
                     let turn = lock(&self.serving);
                     let nodes = serve::nodes(shared, &request);
                     drop(turn);
-                    peer.send(snap::NODES, &snap::answer_strings(id, &nodes));
+                    peer.answer(snap::NODES, &snap::answer_strings(id, &nodes));
                 }
                 snap::GET_LISTS => {
                     let (id, hashes, most) =
                         snap::read_by_hash(&payload, MOST_ITEMS).map_err(wrong)?;
                     let most = std::cmp::min(most, MOST_ANSWER as u64) as usize;
                     let items = access_lists_for(shared, &hashes, most);
-                    peer.send(snap::LISTS, &eth::answer(id, &items));
+                    peer.answer(snap::LISTS, &eth::answer(id, &items));
                 }
                 eth::NEW_TRANSACTIONS => {
                     let announced = eth::read_announcement(&payload).map_err(wrong)?;
@@ -654,7 +875,7 @@ impl Network {
                 eth::GET_TRANSACTIONS => {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
                     let items = transactions_for(shared, peer, &hashes);
-                    peer.send(eth::POOLED_TRANSACTIONS, &eth::answer(id, &items));
+                    peer.answer(eth::POOLED_TRANSACTIONS, &eth::answer(id, &items));
                 }
                 eth::TRANSACTIONS | eth::POOLED_TRANSACTIONS => {
                     let is_answer = kind == eth::POOLED_TRANSACTIONS;
@@ -806,10 +1027,10 @@ impl Network {
             .filter(|contact| contact.is_called || peers.iter().any(|peer| peer.key == contact.key))
             .count();
         for contact in contacts.iter_mut() {
-            if count >= MOST_CALLED {
-                break;
-            }
             if contact.is_called || contact.next > Instant::now() {
+                continue;
+            }
+            if count >= MOST_CALLED && !contact.is_fixed {
                 continue;
             }
             if !contact.is_new && old >= MOST_OLD {
@@ -876,13 +1097,16 @@ impl Network {
             };
             recent.retain(|(_, time)| time.elapsed().as_secs() < CALL_AGAIN);
             if !is_near(&address) {
-                if recent.iter().any(|(other, _)| *other == address) || recent.len() >= MOST_RECENT
-                {
+                // Whoever has a long address has many of them.
+                let is_same = |other: &IpAddr| {
+                    *other == address || other.is_ipv6() && net_of(other) == net_of(&address)
+                };
+                if recent.iter().any(|(other, _)| is_same(other)) || recent.len() >= MOST_RECENT {
                     continue;
                 }
                 recent.push((address, Instant::now()));
             }
-            if open.fetch_add(1, Ordering::SeqCst) >= 2 * MOST_PEERS {
+            if open.fetch_add(1, Ordering::SeqCst) >= MOST_OPEN {
                 open.fetch_sub(1, Ordering::SeqCst);
                 continue;
             }
@@ -901,6 +1125,8 @@ impl Network {
 
     /// Gets the blocks that the consensus client wants, for ever.
     pub fn catch_up(self: Arc<Network>, shared: Arc<Shared>) {
+        // Headers that have come before something went wrong.
+        let mut kept = Vec::new();
         loop {
             pause(200);
             let wanted = shared.node().wanted();
@@ -925,7 +1151,7 @@ impl Network {
             } else {
                 usize::MAX
             };
-            let mut headers = match self.headers_before(&shared, &target, &[], most) {
+            let mut headers = match self.headers_before(&shared, &target, &[], most, &mut kept) {
                 Some(headers) => headers,
                 None => {
                     pause(2000);
@@ -1004,57 +1230,161 @@ impl Network {
         able
     }
 
-    /// Any of the others, not always the same.
-    fn any_peer(&self, newest: u64) -> Option<Arc<Peer>> {
-        let peers = self.peers();
+    /// The node that would probably give headers or blocks up to this number first. If nobody
+    /// should be asked now, this waits a little.
+    fn choose(&self, what: What, number: u64) -> Option<Arc<Peer>> {
         let mut able = Vec::new();
-        for peer in &peers {
-            if peer.is_here() && peer.newest.load(Ordering::SeqCst) as u64 >= newest {
-                able.push(Arc::clone(peer));
+        let (mut has_good, mut is_trying) = (false, false);
+        for peer in self.peers() {
+            if peer.is_here() {
+                let Pace { asked, cost, .. } = peer.pace(what);
+                let is_lacking = peer.is_lacking(what, number);
+                has_good |= cost > 0 && !is_lacking;
+                is_trying |= cost == 0 && asked > 0;
+                able.push((peer, is_lacking, asked, cost));
             }
         }
-        // What they say of themselves may be old.
-        if able.is_empty() {
-            able = peers;
+        let mut best: Option<((bool, u64), Arc<Peer>)> = None;
+        let mut is_busy = false;
+        for (peer, is_lacking, asked, cost) in able {
+            // A new one has to show first how fast it is. While there is a good one, this
+            // goes for one after another, so that they can't hold everything up.
+            if cost == 0 && (asked > 0 || has_good && is_trying) {
+                is_busy |= !is_lacking;
+                continue;
+            }
+            let rank = (is_lacking, (asked + 1).saturating_mul(cost));
+            if best.as_ref().is_none_or(|(least, _)| rank < *least) {
+                best = Some((rank, peer));
+            }
         }
-        self.one_of(able)
+        match best {
+            // Those that probably don't have it are only for when there is nobody else.
+            Some(((is_lacking, _), peer)) if !(is_lacking && is_busy) => {
+                lock(&peer.paces)[what as usize].asked += 1;
+                Some(peer)
+            }
+            _ => {
+                pause(10);
+                None
+            }
+        }
     }
 
-    fn one_of(&self, mut able: Vec<Arc<Peer>>) -> Option<Arc<Peer>> {
-        if able.is_empty() {
-            return None;
+    /// Whether another node would give so many items sooner than this one, which hasn't
+    /// answered for so many milliseconds.
+    fn has_better(&self, than: &Peer, what: What, number: u64, count: u64, time: u64) -> bool {
+        if time < SLOW {
+            return false;
         }
-        let turn = self.next_request.fetch_add(1, Ordering::SeqCst);
-        let index = turn % able.len();
-        Some(able.swap_remove(index))
+        for peer in self.peers() {
+            if peer.key == than.key || !peer.is_here() || peer.is_lacking(what, number) {
+                continue;
+            }
+            let Pace { asked, cost, .. } = peer.pace(what);
+            let least = if cost > 0 {
+                let expected = (asked + 1).saturating_mul(cost).saturating_mul(count) / 1000;
+                expected.saturating_mul(4)
+            } else if asked == 0 {
+                SLOW_IF_NEW
+            } else {
+                continue;
+            };
+            if time >= least {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Asks the node that `choose` has given for so many items. Then comes `Peer::note`,
+    /// with the time and the number of its questions, which this returns too.
+    fn ask_for(
+        &self,
+        peer: &Peer,
+        what: What,
+        number: u64,
+        count: u64,
+        payload: impl Fn(u64) -> Vec<u8>,
+    ) -> (Option<Vec<Vec<u8>>>, Duration, u64) {
+        let kind = match what {
+            What::Headers => eth::GET_HEADERS,
+            What::Bodies => eth::GET_BODIES,
+        };
+        let ahead = std::cmp::max(peer.pace(what).asked, 1);
+        let start = Instant::now();
+        let answer = peer.ask_until(self, kind, payload, |time| {
+            self.has_better(peer, what, number, count, time)
+        });
+        let time = start.elapsed();
+        lock(&peer.paces)[what as usize].asked -= 1;
+        let is_silent = answer.is_none();
+        let items = answer.and_then(|answer| eth::read_answer(&answer).ok());
+        if items.is_none() && (!is_silent || time.as_millis() as u64 >= ANSWER_TIME) {
+            peer.blame();
+        }
+        (items, time, ahead)
     }
 
     /// The headers from the first unknown block up to the target, from the oldest on, or the
     /// last ones if there are more than `most`. `known` are headers that are here already,
-    /// from the oldest on.
+    /// from the oldest on. If others don't give all, `kept` has those that have come, from the
+    /// newest on, and the next call can use them.
     pub fn headers_before(
         &self,
         shared: &Shared,
         target: &Hash,
         known: &[Wanted],
         most: usize,
+        kept: &mut Vec<Wanted>,
     ) -> Option<Vec<Wanted>> {
         let mut out: Vec<Wanted> = Vec::new();
         let mut next = *target;
         let mut failures = 0;
         let mut told = Instant::now();
         loop {
-            let peer = self.any_peer(0)?;
+            if kept.first().is_some_and(|one| one.header.hash == next) {
+                let number = kept[0].header.number;
+                if !fits_before(&out, number, &next) {
+                    kept.clear();
+                    return None;
+                }
+                out.append(kept);
+                let last = &out[out.len() - 1].header;
+                next = last.parent_hash;
+                // Its parent may have come since.
+                let before = number_of(shared, known, &next, last.number);
+                if before.is_some() || out.len() >= most {
+                    out.truncate(most);
+                    out.reverse();
+                    return Some(out);
+                }
+            }
+            let peer = match self.choose(What::Headers, number_after(&out)) {
+                Some(peer) => peer,
+                None if self.peers().is_empty() => {
+                    keep(kept, out);
+                    return None;
+                }
+                None => continue,
+            };
             let request = HeaderRequest {
                 start: Start::Hash(next),
                 count: HEADERS_AT_ONCE,
                 skip: 0,
                 is_back: true,
             };
-            let answer = peer.ask(self, eth::GET_HEADERS, |id| request.encode(id));
-            let items = answer.and_then(|answer| eth::read_answer(&answer).ok());
+            let number = number_after(&out);
+            let (items, time, ahead) =
+                self.ask_for(&peer, What::Headers, number, HEADERS_AT_ONCE, |id| {
+                    request.encode(id)
+                });
+            let items = items.unwrap_or_default();
+            if items.first().is_some_and(|raw| keccak256(raw) != next) {
+                peer.blame();
+            }
             let before = out.len();
-            for raw in items.unwrap_or_default() {
+            for raw in items {
                 if keccak256(&raw) != next {
                     break;
                 }
@@ -1067,11 +1397,7 @@ impl Network {
                 };
                 let parent = header.parent_hash;
                 let number = header.number;
-                if out
-                    .last()
-                    .is_some_and(|one| one.header.number != number.wrapping_add(1))
-                {
-                    tell(&[format!("the block {} has a wrong number", to_hex(&next))]);
+                if !fits_before(&out, number, &next) {
                     return None;
                 }
                 out.push(Wanted { header, raw });
@@ -1082,19 +1408,7 @@ impl Network {
                         node.highest = number;
                     }
                 }
-                // Where this one's parent has to be among the known ones.
-                let place = known
-                    .first()
-                    .and_then(|one| number.checked_sub(one.header.number)?.checked_sub(1));
-                let mut before = place
-                    .and_then(|place| known.get(place as usize))
-                    .map(|one| &one.header)
-                    .filter(|header| header.hash == parent)
-                    .map(|header| header.number);
-                if before.is_none() {
-                    before = shared.node().block(&parent).map(|one| one.header.number);
-                }
-                if let Some(before) = before {
+                if let Some(before) = number_of(shared, known, &parent, number) {
                     if number.checked_sub(1) != Some(before) {
                         tell(&[String::from("a block has a wrong number")]);
                         return None;
@@ -1111,14 +1425,18 @@ impl Network {
                     return Some(out);
                 }
             }
-            if out.len() == before {
+            let got = (out.len() - before) as u64;
+            peer.note(What::Headers, number, time, ahead, got, HEADERS_AT_ONCE);
+            if got == 0 {
                 // A node that doesn't have the block may be behind itself.
                 failures += 1;
                 if failures > 10 {
+                    keep(kept, out);
                     return None;
                 }
                 pause(200);
             } else {
+                peer.praise();
                 failures = 0;
                 if told.elapsed().as_secs() >= 8 {
                     told = Instant::now();
@@ -1145,6 +1463,7 @@ impl Network {
             done: AtomicUsize::new(0),
             is_over: AtomicBool::new(false),
             ready: Mutex::new(BTreeMap::new()),
+            last: Mutex::new(Instant::now()),
         });
         let mut fetchers = 0;
         while fetchers < FETCHERS && fetchers < groups {
@@ -1162,7 +1481,9 @@ impl Network {
                 if let Some(payloads) = lock(&work.ready).remove(&group) {
                     break payloads;
                 }
-                if start.elapsed().as_secs() > 120 {
+                // Blocks may come slowly, as long as some do.
+                let idle = std::cmp::min(start.elapsed(), lock(&work.last).elapsed());
+                if idle.as_secs() > MOST_IDLE {
                     work.is_over.store(true, Ordering::SeqCst);
                     return valid;
                 }
@@ -1227,29 +1548,38 @@ impl Network {
                 if work.is_over.load(Ordering::SeqCst) {
                     return;
                 }
-                if !self.add_bodies(wanted, &mut payloads) {
-                    pause(500);
+                let number = wanted[wanted.len() - 1].header.number;
+                let peer = match self.choose(What::Bodies, number) {
+                    Some(peer) => peer,
+                    None => continue,
+                };
+                if self.add_bodies(&peer, wanted, &mut payloads) {
+                    *lock(&work.last) = Instant::now();
+                } else {
+                    pause(200);
                 }
             }
             lock(&work.ready).insert(group, payloads);
         }
     }
 
-    /// Asks one of the others for the next blocks of a group. Returns whether any came.
-    fn add_bodies(&self, wanted: &[Wanted], payloads: &mut Vec<Payload>) -> bool {
+    /// Asks a node for the next blocks of a group. Returns whether any came.
+    fn add_bodies(&self, peer: &Peer, wanted: &[Wanted], payloads: &mut Vec<Payload>) -> bool {
         let rest = &wanted[payloads.len()..];
         let mut hashes = Vec::with_capacity(rest.len());
         for one in rest {
             hashes.push(one.header.hash);
         }
-        let peer = match self.any_peer(rest[rest.len() - 1].header.number) {
-            Some(peer) => peer,
-            None => return false,
-        };
-        let answer = peer.ask(self, eth::GET_BODIES, |id| eth::ask_for(id, &hashes));
-        let items = answer.and_then(|answer| eth::read_answer(&answer).ok());
+        let first = rest[0].header.number;
+        let (last, count) = (first + rest.len() as u64 - 1, rest.len() as u64);
+        let (items, time, ahead) = self.ask_for(peer, What::Bodies, last, count, |id| {
+            eth::ask_for(id, &hashes)
+        });
+        let is_answer = items.is_some();
+        let items = items.unwrap_or_default();
+        let is_empty = items.is_empty();
         let before = payloads.len();
-        for (one, raw) in rest.iter().zip(items.unwrap_or_default()) {
+        for (one, raw) in rest.iter().zip(items) {
             let body = match Body::decode(&raw) {
                 Ok(body) => body,
                 Err(_) => break,
@@ -1269,12 +1599,18 @@ impl Network {
                 listed: Vec::new(),
             });
         }
-        if payloads.len() == before {
-            peer.blame();
-            return false;
+        let got = (payloads.len() - before) as u64;
+        peer.note(What::Bodies, first, time, ahead, got, count);
+        if got > 0 {
+            peer.praise();
+            return true;
         }
-        peer.praise();
-        true
+        // It may lack the block, but not if it has said that it has it.
+        let (oldest, newest) = *lock(&peer.range);
+        if is_answer && (!is_empty || oldest <= first && first <= newest) {
+            peer.blame();
+        }
+        false
     }
 }
 
@@ -1293,41 +1629,158 @@ struct Work {
     done: AtomicUsize,
     is_over: AtomicBool,
     ready: Mutex<BTreeMap<usize, Vec<Payload>>>,
+    /// When a block came last.
+    last: Mutex<Instant>,
+}
+
+/// Whether a header with this number and hash can be the parent of the last of these.
+fn fits_before(headers: &[Wanted], number: u64, hash: &Hash) -> bool {
+    let after = match headers.last() {
+        Some(one) => one.header.number,
+        None => return true,
+    };
+    let does_fit = number.checked_add(1) == Some(after);
+    if !does_fit {
+        tell(&[format!("the block {} has a wrong number", to_hex(hash))]);
+    }
+    does_fit
+}
+
+/// The number of the block before the last of these, as far as anybody knows.
+fn number_after(headers: &[Wanted]) -> u64 {
+    match headers.last() {
+        Some(one) => one.header.number.saturating_sub(1),
+        None => u64::MAX,
+    }
+}
+
+/// The number of the block with this hash, if it is here or at its place in `known`. The
+/// next one has the number `after`.
+fn number_of(shared: &Shared, known: &[Wanted], hash: &Hash, after: u64) -> Option<u64> {
+    let place = known
+        .first()
+        .and_then(|one| after.checked_sub(one.header.number)?.checked_sub(1));
+    let found = place
+        .and_then(|place| known.get(place as usize))
+        .filter(|one| one.header.hash == *hash);
+    if let Some(one) = found {
+        return Some(one.header.number);
+    }
+    shared.node().block(hash).map(|one| one.header.number)
+}
+
+/// Keeps the longer part of a chain of headers for the next try.
+fn keep(kept: &mut Vec<Wanted>, new: Vec<Wanted>) {
+    if new.len() >= kept.len() {
+        *kept = new;
+    }
+}
+
+/// Puts one among the nodes to call, if there is room for it.
+fn add_contact(contacts: &mut Vec<Contact>, new: Contact) {
+    for old in contacts.iter_mut() {
+        if old.key == new.key {
+            // The user may name one that was only found before.
+            if new.is_fixed {
+                old.is_fixed = true;
+                old.address = new.address;
+                old.next = new.next;
+            }
+            return;
+        }
+    }
+    if !new.is_fixed {
+        let ip = new.address.ip();
+        let is_beside = |other: &Contact| net_of(&other.address.ip()) == net_of(&ip);
+        if !is_near(&ip) && contacts.iter().filter(|other| is_beside(other)).count() >= MOST_BESIDE
+        {
+            return;
+        }
+        if contacts.len() >= MOST_CONTACTS {
+            // One that couldn't be reached makes room.
+            let place = contacts
+                .iter()
+                .position(|old| old.failures > 0 && !old.is_fixed && !old.is_called);
+            match place {
+                Some(place) => contacts.remove(place),
+                None => return,
+            };
+        }
+    }
+    contacts.push(new);
 }
 
 // Reading from a connection.
 
-fn prepare(stream: &TcpStream) -> std::io::Result<()> {
-    stream.set_read_timeout(Some(Duration::from_secs(PATIENCE)))?;
-    stream.set_write_timeout(Some(Duration::from_secs(PATIENCE)))?;
-    stream.set_nodelay(true)
+fn in_seconds(seconds: u64) -> Instant {
+    Instant::now() + Duration::from_secs(seconds)
+}
+
+/// How long it is until then. If there is nothing left, this is an error.
+fn time_until(end: Instant) -> std::io::Result<Duration> {
+    let left = end.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(std::io::Error::new(ErrorKind::TimedOut, "it is too slow"));
+    }
+    Ok(left)
+}
+
+/// Reads so many bytes, all of which have to come until `end`.
+fn read_in_time(stream: &mut TcpStream, out: &mut [u8], end: Instant) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < out.len() {
+        stream.set_read_timeout(Some(time_until(end)?))?;
+        match stream.read(&mut out[done..]) {
+            Ok(0) => return Err(broken("it has hung up")),
+            Ok(count) => done += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
+/// The same for writing.
+fn write_in_time(stream: &mut TcpStream, bytes: &[u8], end: Instant) -> std::io::Result<()> {
+    let mut done = 0;
+    while done < bytes.len() {
+        stream.set_write_timeout(Some(time_until(end)?))?;
+        match stream.write(&bytes[done..]) {
+            Ok(0) => return Err(broken("it has hung up")),
+            Ok(count) => done += count,
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 /// A message of the handshake with its size before it.
-fn read_handshake(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+fn read_handshake(stream: &mut TcpStream, end: Instant) -> std::io::Result<Vec<u8>> {
     let mut size = [0u8; 2];
-    stream.read_exact(&mut size)?;
+    read_in_time(stream, &mut size, end)?;
     let length = u16::from_be_bytes(size) as usize;
     if length > MOST_HANDSHAKE {
         return Err(broken("its handshake is too long"));
     }
     let mut out = vec![0; 2 + length];
     out[..2].copy_from_slice(&size);
-    stream.read_exact(&mut out[2..])?;
+    read_in_time(stream, &mut out[2..], end)?;
     Ok(out)
 }
 
 fn read_message(
     stream: &mut TcpStream,
     receiver: &mut p2p::Receiver,
+    end: Instant,
 ) -> std::io::Result<(u64, Vec<u8>)> {
     let mut start = [0u8; FRAME_START];
-    stream.read_exact(&mut start)?;
+    read_in_time(stream, &mut start, end)?;
     let (size, rest) = receiver
         .open_start(&start)
         .ok_or(broken("its frame is wrong"))?;
     let mut frame = vec![0; rest];
-    stream.read_exact(&mut frame)?;
+    read_in_time(stream, &mut frame, end)?;
     receiver
         .open_rest(size, &frame)
         .ok_or(broken("its message is wrong"))
@@ -1397,7 +1850,7 @@ fn items_for(
     let mut out = Vec::new();
     for hash in hashes {
         // Others get their turn in between.
-        match item(&mut shared.node(), hash) {
+        match item(&mut shared.node_after_others(), hash) {
             Some(bytes) => out.extend_from_slice(&bytes),
             None => break,
         }
@@ -1422,9 +1875,11 @@ fn bodies_for(shared: &Shared, hashes: &[Hash]) -> Vec<u8> {
 
 /// Blocks without a list get an empty string.
 fn access_lists_for(shared: &Shared, hashes: &[Hash], most: usize) -> Vec<u8> {
-    items_for(shared, hashes, most, |node, hash| match node.body(hash) {
-        Ok(Some(stored)) if !stored.access_list.is_empty() => Some(stored.access_list),
-        _ => Some(vec![0x80]),
+    items_for(shared, hashes, most, |node, hash| {
+        match node.access_list(hash) {
+            Ok(list) if !list.is_empty() => Some(list),
+            _ => Some(vec![0x80]),
+        }
     })
 }
 
@@ -1435,7 +1890,7 @@ fn receipts_for(shared: &Shared, hashes: &[Hash], first: u64, can_split: bool) -
     let mut out = Vec::new();
     let mut skipped = first as usize;
     for hash in hashes {
-        let receipts = match shared.node().receipts(hash) {
+        let receipts = match shared.node_after_others().receipts(hash) {
             Ok(Some(receipts)) => receipts,
             _ => break,
         };
@@ -1482,33 +1937,131 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
 /// Takes transactions into the pool. Returns whether the proofs of all blobs are
 /// right.
 fn take_transactions(shared: &Shared, peer: &Peer, transactions: Vec<Vec<u8>>) -> bool {
+    let mut names = BTreeSet::new();
     for raw in transactions {
-        let offered = {
-            let mut node = shared.node();
+        // Without blobs, this is also what others call it.
+        let name = keccak256(&raw);
+        if !names.insert(name) {
+            continue;
+        }
+        let fork = {
+            let node = shared.node_after_others();
             if node.is_behind {
                 return true;
             }
-            node.offer_transaction(&raw, false)
+            if node.has_payload(&name) {
+                peer.remember(&name);
+                continue;
+            }
+            node.fork()
         };
-        let mut node = shared.node();
+        // Finding out who has signed it takes most of the time, and needs no node.
+        let offer = match Offer::read(&raw, fork) {
+            Ok(offer) => offer,
+            Err(_) => continue,
+        };
+        let offered = shared.node_after_others().take_offer(&offer, false);
         // Many aren't valid here any more, or not yet.
         let taken = match offered {
             Ok(None) => {
-                // The node can do something else during this.
-                drop(node);
                 if !has_right_proofs(&raw) {
                     return false;
                 }
-                node = shared.node();
-                node.offer_transaction(&raw, true)
+                shared.node_after_others().take_offer(&offer, true)
             }
             offered => offered,
         };
         if let Ok(Some(hash)) = taken {
-            if let Some(name) = node.payload_hash(&hash) {
+            if let Some(name) = shared.node_after_others().payload_hash(&hash) {
                 peer.remember(&name);
             }
         }
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn contact(number: usize, ip: &str, is_fixed: bool) -> Contact {
+        let mut key = [0; 64];
+        key[..8].copy_from_slice(&number.to_be_bytes());
+        let address = SocketAddr::new(ip.parse().unwrap(), 30303);
+        Contact::new(key, address, is_fixed, true)
+    }
+
+    #[test]
+    fn few_contacts_from_one_network() {
+        let mut contacts = Vec::new();
+        let mut number = 0;
+        for (net, most) in [
+            ("8.8.8.", MOST_BESIDE),
+            ("8.8.9.", MOST_BESIDE),
+            ("::ffff:8.8.9.", 0),
+            ("2001:db8:0:1:", MOST_BESIDE),
+            ("2001:db8:0:2:5:", MOST_BESIDE),
+            ("10.1.2.", 50),
+            ("fd00::", 50),
+        ] {
+            let before = contacts.len();
+            for i in 1..=50 {
+                number += 1;
+                let ip = if net.starts_with("2001") {
+                    format!("{net}:{i}")
+                } else {
+                    format!("{net}{i}")
+                };
+                add_contact(&mut contacts, contact(number, &ip, false));
+            }
+            assert_eq!(contacts.len() - before, most, "{net}");
+        }
+        // The user can name as many as they want, also one that is there.
+        for i in 0..20 {
+            add_contact(&mut contacts, contact(1000 + i, "8.8.8.8", true));
+        }
+        let count = contacts.len();
+        add_contact(&mut contacts, contact(1, "9.9.9.9", true));
+        assert_eq!(contacts.len(), count);
+        assert!(contacts[0].is_fixed && contacts[0].address.ip().to_string() == "9.9.9.9");
+    }
+
+    #[test]
+    fn contacts_that_fail_make_room() {
+        let mut contacts = Vec::new();
+        for number in 0..MOST_CONTACTS + 5 {
+            add_contact(&mut contacts, contact(number, "10.0.0.1", false));
+        }
+        assert_eq!(contacts.len(), MOST_CONTACTS);
+        contacts[7].failures = 1;
+        add_contact(&mut contacts, contact(5000, "10.0.0.1", false));
+        add_contact(&mut contacts, contact(5001, "10.0.0.1", false));
+        assert_eq!(contacts.len(), MOST_CONTACTS);
+        assert!(contacts[MOST_CONTACTS - 1].key == contact(5000, "10.0.0.1", false).key);
+        add_contact(&mut contacts, contact(5002, "10.0.0.1", true));
+        assert_eq!(contacts.len(), MOST_CONTACTS + 1);
+    }
+
+    /// The time is for the whole message, also if the other side takes a little of it now and
+    /// then.
+    #[test]
+    fn a_message_has_one_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let mut stream = TcpStream::connect(address).unwrap();
+        let (mut other, _) = listener.accept().unwrap();
+        let reader = thread::spawn(move || {
+            let mut some = vec![0; 100_000];
+            while other.read(&mut some).unwrap_or(0) > 0 {
+                pause(20);
+            }
+        });
+        let start = Instant::now();
+        let end = start + Duration::from_millis(500);
+        let result = write_in_time(&mut stream, &vec![1; 64 << 20], end);
+        assert!(result.is_err());
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        drop(stream);
+        reader.join().unwrap();
+    }
 }

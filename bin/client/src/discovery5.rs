@@ -18,6 +18,7 @@ use crate::discovery::{
     ANSWER_TIME, ASKED_AT_ONCE, BUCKET_SIZE, CHECK_TIME, Common, MOST_FAILURES, MOST_NODES,
     MOST_TRIED, common_bits, distance, is_past, is_plausible,
 };
+use crate::network::{MOST_BESIDE, is_near, net_of};
 
 /// How long a challenge can be answered, in milliseconds.
 const CHALLENGE_TIME: u64 = 2000;
@@ -619,13 +620,17 @@ impl Table {
             return;
         }
         let bits = common_bits(&id, &self.own_id);
-        let (mut beside, mut tried) = (0, 0);
+        let (mut beside, mut tried, mut in_net) = (0, 0, 0);
         for (other, entry) in &self.nodes {
+            in_net += (net_of(&entry.place.ip) == net_of(&place.ip)) as usize;
             if entry.answered.is_none() {
                 tried += 1;
             } else if common_bits(other, &self.own_id) == bits {
                 beside += 1;
             }
+        }
+        if in_net >= MOST_BESIDE && !is_near(&place.ip) {
+            return;
         }
         if beside >= BUCKET_SIZE || tried >= MOST_TRIED {
             return;
@@ -640,5 +645,34 @@ impl Table {
                 failures: 0,
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whoever has one network can't fill the table.
+    #[test]
+    fn few_nodes_from_one_network() {
+        let mut table = Table::new(&[0; 64], Vec::new());
+        let mut number = 0;
+        for (net, most) in [
+            ("8.8.8.", MOST_BESIDE),
+            ("8.8.9.", MOST_BESIDE),
+            ("10.1.2.", 30),
+        ] {
+            let before = table.len();
+            for i in 1..=30 {
+                number += 1;
+                let place = Place {
+                    ip: format!("{net}{i}").parse().unwrap(),
+                    udp: 30303,
+                    tcp: 30303,
+                };
+                table.add(&[number; 64], &place, None);
+            }
+            assert_eq!(table.len() - before, most, "{net}");
+        }
     }
 }

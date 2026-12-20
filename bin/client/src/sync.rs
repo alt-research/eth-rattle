@@ -332,9 +332,9 @@ impl<'a> Task<'a> {
         if headers.iter().rev().any(|one| one.header.hash == target) {
             return;
         }
-        let new = self
-            .network
-            .headers_before(self.shared, &target, headers, usize::MAX);
+        let new =
+            self.network
+                .headers_before(self.shared, &target, headers, usize::MAX, &mut Vec::new());
         let new = match new {
             Some(new) => new,
             None => return,

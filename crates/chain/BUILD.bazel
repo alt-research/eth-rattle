@@ -9,6 +9,7 @@ rattle_library(
         "//crates/evm",
         "//crates/hashes",
         "//crates/rlp",
+        "//crates/threads",
         "//crates/trie",
         "//crates/u256",
     ],

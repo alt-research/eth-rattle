@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Error, Head, Rules, execute_block};
+use chain::{Config, Error, Extras, Head, Rules};
 use engine::read_payload;
 use evm::Hash;
 use json::Json;
@@ -48,7 +48,16 @@ fn take(
         return Err(format!("taken, but expected the error {code}"));
     }
     let result = match heads.get(&payload.parent_hash) {
-        Some(parent) => execute_block(config, parent, &payload.block),
+        Some(parent) => {
+            // As a client does, if the block is worth it.
+            let mut next = parent.clone();
+            let extras = Extras {
+                access_list: &payload.access_list,
+                threads: 2,
+                ..Extras::default()
+            };
+            next.advance(config, &payload.block, extras).map(|_| next)
+        }
         None => Err(Error::ParentHash),
     };
     match (result, reason) {

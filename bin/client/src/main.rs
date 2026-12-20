@@ -54,6 +54,13 @@ const MOST_SENDING_TIME: u64 = 60_000;
 const MOST_TRIES: usize = 10;
 /// For how many seconds a connection may stay silent.
 const PATIENCE: u64 = 120;
+/// The same for one to the consensus layer's address that hasn't shown the token yet.
+const FIRST_PATIENCE: u64 = 10;
+/// For how many milliseconds the consensus client waits for a block that is being made. Then
+/// it gets one without transactions, as it gives up after a second.
+const BUILD_TIME: u64 = 800;
+/// After how many seconds there is a new table if that has failed.
+const TIDY_AGAIN: u64 = 60;
 /// The longest body of a request: of the consensus layer, and of users.
 const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
 /// How long the answers to a list of requests can get before there are no more.
@@ -164,16 +171,47 @@ fn now() -> u64 {
 
 fn tell(lines: &[String]) {
     for line in lines {
-        println!("{} {line}", now());
+        // If the disk with the log is full, the node still has to go on.
+        let _ = writeln!(std::io::stdout(), "{} {line}", now());
+    }
+}
+
+/// One of the connections at an address, which makes room for another when it ends.
+struct Seat {
+    taken: Arc<AtomicUsize>,
+}
+
+impl Seat {
+    fn take(taken: &Arc<AtomicUsize>) -> Option<Seat> {
+        let seat = Seat {
+            taken: Arc::clone(taken),
+        };
+        if taken.fetch_add(1, Ordering::SeqCst) < MOST_CONNECTIONS {
+            Some(seat)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for Seat {
+    fn drop(&mut self) {
+        self.taken.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
 /// Answers the requests on a connection until it ends.
 fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result<()> {
     let patience = Some(Duration::from_secs(PATIENCE));
-    stream.set_read_timeout(patience)?;
+    // Whoever has no token shouldn't keep the consensus client's places.
+    let mut is_trusted = !is_engine;
+    stream.set_read_timeout(match is_trusted {
+        true => patience,
+        false => Some(Duration::from_secs(FIRST_PATIENCE)),
+    })?;
     stream.set_write_timeout(patience)?;
     stream.set_nodelay(true)?;
+    let settings = stream.try_clone()?;
     let mut connection = Connection::new(stream);
     while let Some(head) = connection.head()? {
         // Nobody can send a long body without the token.
@@ -184,6 +222,10 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             };
             if !is_valid {
                 return connection.answer("401 Unauthorized", "text/plain", b"no token", false);
+            }
+            if !is_trusted {
+                is_trusted = true;
+                settings.set_read_timeout(patience)?;
             }
         }
         if let (Some(host), false) = (&head.host, is_engine) {
@@ -289,6 +331,7 @@ fn respond(
 ) -> Json {
     let mut one = |request: &Json| {
         if is_engine {
+            wait_for_build(shared, request);
             return node::respond(&mut shared.urgent_node(), request, true, news);
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
@@ -325,6 +368,25 @@ fn respond(
             Json::List(out)
         }
         _ => one(request),
+    }
+}
+
+/// If a request is for a block that isn't ready, waits for that a little.
+fn wait_for_build(shared: &Shared, request: &Json) {
+    let method = request.get("method").and_then(Json::text).unwrap_or("");
+    if !method.starts_with("engine_getPayloadV") {
+        return;
+    }
+    let first = request
+        .get("params")
+        .and_then(|given| given.items().first().cloned());
+    let id = match first.as_ref().and_then(Json::bytes) {
+        Some(id) => id,
+        None => return,
+    };
+    let start = Instant::now();
+    while start.elapsed().as_millis() < BUILD_TIME as u128 && shared.node().is_building(&id) {
+        thread::sleep(Duration::from_millis(2));
     }
 }
 
@@ -400,17 +462,34 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
                 continue;
             }
         };
-        if connections.fetch_add(1, Ordering::SeqCst) >= MOST_CONNECTIONS {
-            connections.fetch_sub(1, Ordering::SeqCst);
-            continue;
-        }
+        let seat = match Seat::take(&connections) {
+            Some(seat) => seat,
+            None => continue,
+        };
         let shared = Arc::clone(&shared);
-        let connections = Arc::clone(&connections);
         thread::spawn(move || {
             // A client that leaves in the middle is no problem of the node.
             let _ = serve(&shared, stream, is_engine);
-            connections.fetch_sub(1, Ordering::SeqCst);
+            drop(seat);
         });
+    }
+}
+
+/// Makes the blocks that the consensus client wants, and better ones when there are new
+/// transactions, until it fetches them. This doesn't hold the node.
+fn make_blocks(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_millis(5));
+        let builder = shared.node_after_others().start_build();
+        if let Some(mut builder) = builder {
+            match builder.run() {
+                Ok(built) => shared.node().end_build(&builder, built),
+                Err(problem) => {
+                    shared.node().counts.failed_builds += 1;
+                    tell(&[problem]);
+                }
+            }
+        }
     }
 }
 
@@ -424,6 +503,7 @@ fn tidy(shared: &Shared) {
             let result = merge.run();
             if let Err(problem) = shared.node_after_others().end_merge(merge, result) {
                 tell(&[problem]);
+                thread::sleep(Duration::from_secs(TIDY_AGAIN));
             }
         }
     }
@@ -481,8 +561,8 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
     }
 }
 
-/// Runs blocks whose parents have come after them, makes those of this node's own that
-/// will be wanted soon, and saves the state now and then.
+/// Runs blocks whose parents have come after them, and saves the state now and
+/// then.
 fn work(shared: &Shared) {
     loop {
         let done = shared.node_after_others().step();
@@ -497,14 +577,12 @@ fn work(shared: &Shared) {
                 tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
             }
             None => {
-                // One at a time, so that others get their turn.
-                if shared.node_after_others().prepare() {
-                    continue;
-                }
                 let mut node = shared.node_after_others();
                 let start = Instant::now();
                 let saved = node.save();
+                let problems = node.take_problems();
                 drop(node);
+                tell(&problems);
                 match saved {
                     Ok(true) => {
                         let milliseconds = start.elapsed().as_millis();
@@ -701,6 +779,22 @@ fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     file.write_all(bytes)
 }
 
+/// Makes sure that no other client uses the folder, since each would destroy what the other
+/// writes. The computer gives the lock back when this one ends, however it does.
+fn lock(folder: &str) -> Result<std::fs::File, String> {
+    let path = format!("{folder}/lock");
+    let fail = |error: std::io::Error| format!("{path}: {error}");
+    std::fs::create_dir_all(folder).map_err(fail)?;
+    let file = std::fs::File::create(&path).map_err(fail)?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(format!("{folder}: another client uses this folder"))
+        }
+        Err(std::fs::TryLockError::Error(error)) => Err(fail(error)),
+    }
+}
+
 fn run(options: &Options) -> Result<(), String> {
     let path = &options.genesis;
     let text = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
@@ -713,6 +807,7 @@ fn run(options: &Options) -> Result<(), String> {
         to_hex(&first.header.hash)
     )]);
 
+    let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
@@ -759,6 +854,7 @@ fn run(options: &Options) -> Result<(), String> {
             names.push(name.trim().to_ascii_lowercase());
         }
     }
+    node.has_builder = true;
     let shared = Arc::new(Shared {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
@@ -767,13 +863,16 @@ fn run(options: &Options) -> Result<(), String> {
         secret,
         names,
     });
+    // First, so that whoever asks gets the name of this node.
+    connect(options, &shared)?;
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, engine, true));
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, rpc, false));
-    connect(options, &shared)?;
     let other = Arc::clone(&shared);
     thread::spawn(move || tidy(&other));
+    let other = Arc::clone(&shared);
+    thread::spawn(move || make_blocks(&other));
     let other = Arc::clone(&shared);
     thread::spawn(move || copy(&other));
     work(&shared);

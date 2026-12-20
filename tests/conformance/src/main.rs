@@ -7,9 +7,11 @@
 // the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
 // for Bogota are run with the rules of the test network hegota-devnet-1, or with
 // those of the one before it. The kind `witness` is for blockchain tests too, and runs
-// each valid block again from nothing but the parts of the state that it needs. The kind
-// `build` makes each valid block again from its transactions, as for a validator, and `own`
-// checks that a block with as many of them as fit is ready in time. The kind
+// each valid block again from nothing but the parts of the state that it needs. So is
+// `together`, which runs the transactions of each valid block at the same time, by its
+// access list, and then by lists with something wrong. `build` makes each valid block again
+// from its transactions, as for a validator, and `own` checks that a block with as many of
+// them as fit is ready in time. The kind
 // `guest` is for those that have such parts with them (the releases `tests-zkevm`).
 //
 //     conformance rpc FOLDER
@@ -29,6 +31,7 @@ mod reorg;
 mod report;
 mod requests;
 mod state;
+mod together;
 mod transaction;
 
 use std::path::{Path, PathBuf};
@@ -72,8 +75,8 @@ fn main() {
     if arguments.len() < 3 {
         eprintln!(
             "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
-             KIND: state, blockchain, witness, build, own, guest, engine, reorg, transaction,\n\
-             difficulty, opcodes or precompiles\n\
+             KIND: state, blockchain, witness, together, build, own, guest, engine, reorg,\n\
+             transaction, difficulty, opcodes or precompiles\n\
              or: conformance rpc FOLDER"
         );
         std::process::exit(2);
@@ -110,6 +113,7 @@ fn main() {
             "blockchain" => blockchain::run(&contents, bogota, Then::Nothing, &mut report),
             "build" => blockchain::run(&contents, bogota, Then::Build, &mut report),
             "own" => blockchain::run(&contents, bogota, Then::BuildInTime, &mut report),
+            "together" => blockchain::run(&contents, bogota, Then::Together, &mut report),
             "witness" => blockchain::run(&contents, bogota, Then::Witness, &mut report),
             "engine" => payloads::run(&contents, bogota, &mut report),
             "guest" => guest::run(&contents, bogota, &mut report),

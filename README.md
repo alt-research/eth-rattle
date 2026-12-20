@@ -147,9 +147,9 @@ consensus client and from other execution clients, and keeps the state on disk.
 | ✅ | Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
 | 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory, and gets rid of old states while it runs. The largest that it has had is Hoodi's, with 48 million accounts. It keeps no old states for an archive. |
-| 🟡 | Making blocks | Up to 60 million gas, and [ready in time](docs/TESTS.md#blocks-of-its-own) even if what waits for a block is slow. On a live test network it made 60 in a row, but nobody has proposed one. |
+| 🟡 | Making blocks | In advance, by a thread of its own, and [ready in time](docs/TESTS.md#blocks-of-its-own) even if what waits for a block is slow. On each of two live test networks it made 60 in a row, but nobody has proposed one. |
 | 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced in geth's way and in that of Parity's client. |
-| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5, and lists in the domain name system), connects to them, gets all blocks from them and runs each one. With `--sync snap` it gets a recent state from them instead (`snap/1`) and runs only the blocks after it. It gives its own states to others (`snap/1`, and `snap/2` without nodes of tries). It has got the states of [Hoodi](docs/TESTS.md#hoodi) and of hegota-devnet-0 from others, but no other client has got one from it yet. |
+| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5, and lists in the domain name system), connects to them, gets all blocks from them and runs each one. With `--sync snap` it gets a recent state from them instead (`snap/1`) and runs only the blocks after it. It gives its own states to others (`snap/1`, and `snap/2` without nodes of tries). It has got the states of [Hoodi](docs/TESTS.md#hoodi) and of hegota-devnet-0 from others, and [Geth has got one from it](docs/TESTS.md#geth-gets-a-state-from-this-client). |
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.
@@ -165,7 +165,7 @@ target/release/stateless --guest MESSAGE         # one in the form of EIP-8025
 target/release/import GENESIS.json CHAIN.rlp     # a chain from its first state
 target/release/conformance blockchain PATH...    # official tests
 
-# A client for a test network. See skills/run-client for the rest.
+# A client for a test network. See skills/run-client and docs/OPERATING.md for the rest.
 target/release/client --genesis GENESIS.json --data FOLDER
 ```
 
@@ -299,20 +299,23 @@ $C reorg fixtures/blockchain_tests_engine_reorg
 
 | Build | CPU time | Gas per second |
 |---|---|---|
-| Rattle, with proofs | 5.8 s | 108 million |
-| Stable rustc 1.98 | 6.8 s | 92 million |
+| Rattle, with proofs | 4.4 s | 142 million |
+| Stable rustc 1.98 | 5.1 s | 123 million |
 
-This is the fastest of seven runs of `stateless` on a shared 2.2 GHz Xeon, where the slowest
-took 6.0 s and 7.1 s. It includes reading the JSON files and checking every witness.
+This is the fastest of seven runs of `stateless` on a shared 2.25 GHz EPYC 7B12, where the slowest
+took 5.0 s and 5.2 s. It includes reading the JSON files and checking every witness.
 Both builds stop at an integer overflow, and rustc's has no link-time optimization. No
 other client was measured there.
 
-On Hoodi, the client takes 0.37 seconds for a block on average, with 105 million gas and the state on
-a network disk. That is [285 million gas per second](docs/TESTS.md#hoodi) with several threads.
+On Hoodi, the client takes 36 ms for a block on average, with 105 million gas and the state on a
+network disk. That is [2.9 billion gas per second](docs/TESTS.md#hoodi) with 32 processors. But blocks
+there change little: none of 300 changed more than 44 slots. So this says little about mainnet.
 
-**Some blocks are far slower.** Those full of operations on elliptic curves run at [6 to 40
-million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on that Xeon. The slowest
-one, with 150 million gas, took 27 seconds, and a slot has 12.
+**Some blocks are far slower.** Those full of operations on elliptic curves run at [7 to 55
+million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
+one, with 150 million gas, takes 22 seconds that way, and a slot has 12. Since Amsterdam, a block's
+access list lets the client run its transactions at the same time, and with 32 processors it takes
+2.6 seconds. With fewer processors, such blocks can still hold the client up.
 
 ## Design
 
@@ -342,6 +345,7 @@ standard library.
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
 | [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4 and v5, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
 | [`crates/disk`](crates/disk) | Files for the state: pieces of data that are found by their hash, safe against a crash at any moment |
+| [`crates/threads`](crates/threads) | Shares out work among threads |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
 | [`crates/sphincs`](crates/sphincs) | leanSPHINCS signatures, which quantum computers aren't known to break |
@@ -372,9 +376,12 @@ the consensus client. Never sign transactions with this code.
 
 ### Is it production-ready?
 
-No. It is no full node, nobody has audited it, and its results are tested and not proved.
-If you need an execution client, use one of the
-[established ones](https://ethereum.org/en/developers/docs/nodes-and-clients/).
+No, not for anything that has real money on it. It follows Hoodi beside Lighthouse, and it was
+tried with [full disks, sudden ends and hostile nodes](docs/TESTS.md#when-something-goes-wrong).
+But nobody outside has audited it, it has never followed mainnet, it has run for days and not for
+months, and its results are tested and not proved. For that, use one of the
+[established clients](https://ethereum.org/en/developers/docs/nodes-and-clients/).
+To run it on a test network, see [OPERATING.md](docs/OPERATING.md).
 
 ### What does "no undefined behavior" give me that safe Rust doesn't?
 
