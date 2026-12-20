@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use disk::Disk;
+use disk::{Disk, Saving};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes, TrieError};
@@ -346,6 +346,8 @@ pub struct State {
     part: u64,
     /// Whether something has asked for what isn't in the plan.
     is_off_plan: bool,
+    /// The hashes of the codes that are on their way to the disk.
+    saving: Vec<Hash>,
     /// What somebody has read of the state with this root already. Unlike a plan, it says
     /// nothing about what comes later.
     ahead: Option<(Hash, Arc<Plan>)>,
@@ -431,6 +433,7 @@ impl State {
             part: 0,
             is_off_plan: false,
             ahead: None,
+            saving: Vec::new(),
             loaded: Vec::new(),
         }
     }
@@ -797,32 +800,73 @@ impl State {
     /// Moves the state with this root to the disk, with a text that says what it is, and
     /// forgets what isn't committed.
     pub fn save(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
+        let commit = self.start_save(root, label)?;
+        let result = commit.run();
+        self.end_save(commit, result)
+    }
+
+    /// The same in two parts. Between them, somebody has to run what this returns, and others
+    /// can use the state.
+    pub fn start_save(&mut self, root: &Hash, label: &[u8]) -> Result<Saving, String> {
         self.go_to(self.root);
         let mut disk = match self.nodes.take_disk() {
             Some(disk) => disk,
             None => return Err(String::from("there is no disk for the state")),
         };
+        if disk.is_saving() {
+            self.nodes.set_disk(disk);
+            return Err(String::from("the state is being saved already"));
+        }
         let mut result = self.write(&mut disk, root);
         // All code goes there, also that of other states.
+        let mut codes = Vec::new();
         for held in &self.codes {
             if result.is_ok() && !held.is_saved && !held.code.is_missing {
                 result = write_code(&mut disk, &held.code.hash, &held.code.bytes);
+                codes.push(held.code.hash);
             }
         }
-        if result.is_ok() {
-            result = disk.commit(label);
-        } else {
-            disk.forget();
-        }
+        let commit = match result {
+            Ok(()) => disk.start_commit(label),
+            Err(problem) => {
+                disk.forget();
+                Err(problem)
+            }
+        };
         self.nodes.set_disk(disk);
+        match commit {
+            Ok(commit) => {
+                self.saving = codes;
+                Ok(commit)
+            }
+            Err(problem) => {
+                self.nodes.end_write(false);
+                Err(problem)
+            }
+        }
+    }
+
+    /// Ends what `start_save` has begun.
+    pub fn end_save(&mut self, commit: Saving, result: Result<(), String>) -> Result<(), String> {
+        let codes = std::mem::take(&mut self.saving);
+        let result = match self.nodes.disk() {
+            Some(disk) => disk.end_commit(commit, result),
+            None => Err(String::from("there is no disk for the state")),
+        };
         self.nodes.end_write(result.is_ok());
         result?;
+        for hash in &codes {
+            if let Some(place) = self.places.get(hash) {
+                self.codes[*place].is_saved = true;
+            }
+        }
         let mut size = 0;
-        for held in &mut self.codes {
-            held.is_saved = !held.code.is_missing;
+        for held in &self.codes {
             size += held.code.bytes.len();
         }
-        if size > MOST_CODE {
+        // Others may be in use.
+        if size > MOST_CODE && self.codes.iter().all(|held| held.is_saved) {
+            self.go_to(self.root);
             // It comes back from the disk when it is needed.
             self.codes.truncate(1);
             self.places.clear();

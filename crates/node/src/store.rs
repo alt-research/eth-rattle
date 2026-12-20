@@ -313,6 +313,14 @@ impl Store {
             .map_err(|error| format!("{}: {error}", self.folder))
     }
 
+    /// The files that `sync` waits for. Somebody can do that without the store.
+    pub fn paths(&self) -> [String; 2] {
+        [
+            format!("{}/blocks", self.folder),
+            format!("{}/index", self.folder),
+        ]
+    }
+
     /// Makes sure that all of it stays, even if the computer stops.
     pub fn sync(&self) -> Result<(), String> {
         self.blocks

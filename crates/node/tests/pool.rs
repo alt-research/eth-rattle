@@ -59,6 +59,7 @@ impl Account {
 
 struct Tester {
     node: Node,
+    genesis: Json,
     folder: String,
     accounts: Vec<Account>,
     random: Random,
@@ -96,10 +97,23 @@ impl Tester {
         let folder = String::from(folder.to_str().unwrap());
         Tester {
             node: Node::open(config, first, &folder).unwrap().0,
+            genesis,
             folder,
             accounts,
             random,
         }
+    }
+
+    /// Reads everything from the disk again, as after a crash. Returns how many blocks have to
+    /// run again.
+    fn restart(&mut self) -> usize {
+        let (config, first) = read(&self.genesis).unwrap();
+        let (node, order) = Node::open(config, first, &self.folder).unwrap();
+        self.node = node;
+        for hash in &order {
+            assert!(self.node.restore(hash).unwrap());
+        }
+        order.len()
     }
 
     fn send(&mut self, account: usize, nonce: u64, tip: u64) -> Result<(), String> {
@@ -136,10 +150,14 @@ impl Tester {
     }
 
     fn go_to(&mut self, head: Hash) {
+        self.finalize(head, [0; 32]);
+    }
+
+    fn finalize(&mut self, head: Hash, finalized: Hash) {
         let choice = Forkchoice {
             head,
-            safe: [0; 32],
-            finalized: [0; 32],
+            safe: finalized,
+            finalized,
         };
         assert!(self.node.choose(&choice) == Choice::Taken);
     }
@@ -327,4 +345,54 @@ fn forgets_what_is_stuck() {
     tester.add_block(3 * 3600 + 12);
     assert!(tester.nonces(0).is_empty());
     assert_eq!(tester.nonces(1), [0]);
+}
+
+/// Blocks come while the disk is slow with a state.
+#[test]
+fn goes_on_while_it_saves() {
+    let mut tester = Tester::start("saves", 2, 1_000_000_000);
+    tester.node.saves_apart = true;
+    let mut hashes = Vec::new();
+    for number in 0..70 {
+        tester.send(0, number, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (number + 1)), 1);
+        let head = tester.node.head;
+        hashes.push(head);
+        tester.go_to(head);
+    }
+    assert!(tester.node.start_save().unwrap().is_none());
+    tester.finalize(hashes[69], hashes[64]);
+    let save = tester.node.start_save().unwrap().unwrap();
+    assert!(tester.node.is_saving());
+    for number in 70..80 {
+        tester.send(0, number, GWEI).unwrap();
+        tester.send(1, number - 70, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (number + 1)), 2);
+        let head = tester.node.head;
+        hashes.push(head);
+        tester.finalize(head, hashes[64]);
+        assert!(tester.node.start_save().unwrap().is_none());
+    }
+    // Without the last part it is as if the computer had stopped before.
+    assert_eq!(tester.restart(), 80);
+    assert_eq!(tester.node.head, hashes[79]);
+    tester.node.saves_apart = true;
+    drop(save);
+
+    tester.finalize(hashes[79], hashes[64]);
+    let save = tester.node.start_save().unwrap().unwrap();
+    tester.send(0, 80, GWEI).unwrap();
+    assert_eq!(tester.add_block(12 * 81), 1);
+    let head = tester.node.head;
+    tester.finalize(head, hashes[64]);
+    let result = save.run();
+    tester.node.end_save(save, result).unwrap();
+    assert!(!tester.node.is_saving());
+    tester.send(1, 10, GWEI).unwrap();
+    assert_eq!(tester.add_block(12 * 82), 1);
+    let head = tester.node.head;
+    tester.finalize(head, hashes[64]);
+    // Those after the state on disk.
+    assert_eq!(tester.restart(), 82 - 65);
+    assert_eq!(tester.node.head, head);
 }
