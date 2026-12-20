@@ -1,7 +1,7 @@
 // BLS12-381, in the encoding of EIP-2537.
 
 use crate::InvalidInput;
-use crate::constants::G2_H_EFF;
+use crate::constants::BLS12381_GAMMA;
 use crate::field::{Arithmetic, Extension, FE_ZERO, Fe, Fe2, Field, Short, from_be_bytes};
 use crate::mapping;
 use crate::pairing::{Fe12, Tower, Twist};
@@ -59,6 +59,61 @@ pub(crate) const SCALARS: Field<4> = Field {
 };
 /// Minus the curve's parameter x.
 const X: u64 = 0xd201000000010000;
+
+/// A root w of unity of order three, for which (w x, y) is minus x^2 times the
+/// point (x, y) of G1.
+const BETA: Fe = [
+    0x30f1361b798a64e8,
+    0xf3b8ddab7ece5a2a,
+    0x16a8ca3ac61577f7,
+    0xc26a2ff874fd029b,
+    0x3636b76660701c6e,
+    0x051ba4ab241b6160,
+];
+/// The inverses of (1 + u)^((p - 1) / 3) and (1 + u)^((p - 1) / 2). With them, the
+/// map (x, y) -> (x^p, y^p) of the curve becomes a map of the twist.
+const PSI_X: Fe2 = [
+    FE_ZERO,
+    [
+        0x890dc9e4867545c3,
+        0x2af322533285a5d5,
+        0x50880866309b7e2c,
+        0xa20d1b8c7e881024,
+        0x14e4f04fe2db9068,
+        0x14e56d3f1564853a,
+    ],
+];
+const PSI_Y: Fe2 = [
+    [
+        0x3e2f585da55c9ad1,
+        0x4294213d86c18183,
+        0x382844c88b623732,
+        0x92ad2afd19103e18,
+        0x1d794e4fac7cf0b9,
+        0x0bd592fc7d825ec8,
+    ],
+    [
+        0x7bcfa7a25aa30fda,
+        0xdc17dec12a927e7c,
+        0x2f088dd86b4ebef1,
+        0xd1ca2087da74d4a7,
+        0x2da2596696cebc1d,
+        0x0e2b7eedbbfd87d2,
+    ],
+];
+
+/// Divides a number by `X`, and returns the rest.
+fn divide_by_x(number: &mut Short) -> u64 {
+    let mut rest = 0u128;
+    let mut i = 4;
+    while i > 0 {
+        i -= 1;
+        let current = rest << 64 | number[i] as u128;
+        number[i] = (current / X as u128) as u64;
+        rest = current % X as u128;
+    }
+    rest as u64
+}
 
 const G1_X: Fe = [
     0xfb3af00adb22c6bb,
@@ -295,12 +350,107 @@ impl Bls12381 {
         }
     }
 
+    /// The map of the twist that is (x, y) -> (x^p, y^p) on the curve. On G2 it
+    /// multiplies by p, which is the parameter x modulo the order.
+    fn psi(&self, p: &Jacobian<Fe2>) -> Jacobian<Fe2> {
+        let e = &self.ext;
+        Jacobian {
+            x: e.mul(&e.conjugate(&p.x), &PSI_X),
+            y: e.mul(&e.conjugate(&p.y), &PSI_Y),
+            z: e.conjugate(&p.z),
+        }
+    }
+
+    fn negative(&self, p: &Jacobian<Fe2>) -> Jacobian<Fe2> {
+        Jacobian {
+            x: p.x,
+            y: self.ext.neg(&p.y),
+            z: p.z,
+        }
+    }
+
+    /// Checks the order of a point of the twist: it is right exactly if the map
+    /// `psi` multiplies the point by x. See Scott, "A note on group membership
+    /// tests for G1, G2 and GT on BLS pairing-friendly curves".
     fn check_order_g2(&self, p: &Jacobian<Fe2>) -> Result<(), InvalidInput> {
         let curve = self.g2();
-        if curve.is_infinity(&curve.mul(p, &SCALARS.modulus)) {
+        if curve.is_infinity(p) {
+            return Ok(());
+        }
+        let left = self.psi(p);
+        let right = self.negative(&curve.mul(p, &[X]));
+        if curve.is_infinity(&right) {
+            return Err(InvalidInput);
+        }
+        // Both are compared without a division.
+        let e = &self.ext;
+        let (zz_left, zz_right) = (e.mul(&left.z, &left.z), e.mul(&right.z, &right.z));
+        let same_x = e.mul(&left.x, &zz_right) == e.mul(&right.x, &zz_left);
+        let same_y = e.mul(&left.y, &e.mul(&right.z, &zz_right))
+            == e.mul(&right.y, &e.mul(&left.z, &zz_left));
+        if same_x && same_y {
             Ok(())
         } else {
             Err(InvalidInput)
+        }
+    }
+
+    /// A point of G1 times a number, as a sum of two products with numbers of
+    /// half the length: the number is a + b X^2, and (BETA x, -y) is X^2 times
+    /// the point.
+    fn split_g1(&self, point: &Affine<Fe>, number: &Short, terms: &mut Vec<(Affine<Fe>, Short)>) {
+        let Some((x, y)) = point else {
+            return;
+        };
+        let mut high = *number;
+        let first = divide_by_x(&mut high);
+        let second = divide_by_x(&mut high);
+        let low = second as u128 * X as u128 + first as u128;
+        terms.push((Some((*x, *y)), [low as u64, (low >> 64) as u64, 0, 0]));
+        let f = &self.field;
+        terms.push((Some((f.mul(x, &BETA), f.neg(y))), high));
+    }
+
+    /// A sum of products of points of G1 and numbers.
+    pub(crate) fn sum_g1(&self, terms: &[(Affine<Fe>, Short)]) -> Jacobian<Fe> {
+        let curve = self.g1();
+        // With many terms, twice as many of half the length take as long.
+        if terms.len() > 64 {
+            return curve.sum_of_products(terms);
+        }
+        let mut halves = Vec::with_capacity(2 * terms.len());
+        let mut once = curve.infinity();
+        for (point, number) in terms {
+            // The numbers one and zero take no table.
+            match (point, number) {
+                (_, [0, 0, 0, 0]) => {}
+                (Some(point), [1, 0, 0, 0]) => {
+                    once = curve.add(&once, &curve.jacobian(&Some(*point)))
+                }
+                _ => self.split_g1(point, number, &mut halves),
+            }
+        }
+        curve.add(&once, &curve.sum_of_short_products(&halves, 132))
+    }
+
+    /// A point of G2 times a number, as a sum of five products with numbers
+    /// below 2^64: the digits of the number to the base X, with the point
+    /// after `psi` was used as often as the digit's place says. Each use
+    /// multiplies by minus X.
+    fn split_g2(&self, point: &Affine<Fe2>, number: &Short, terms: &mut Vec<(Affine<Fe2>, Short)>) {
+        let Some((x, y)) = point else {
+            return;
+        };
+        let e = &self.ext;
+        let (mut x, mut y) = (*x, *y);
+        let mut rest = *number;
+        let mut i = 0;
+        while i < 5 {
+            let digit = divide_by_x(&mut rest);
+            terms.push((Some((x, y)), [digit, 0, 0, 0]));
+            x = e.mul(&e.conjugate(&x), &PSI_X);
+            y = e.neg(&e.mul(&e.conjugate(&y), &PSI_Y));
+            i += 1;
         }
     }
 
@@ -326,31 +476,30 @@ impl Bls12381 {
     /// Adds products of points and numbers, in 160 bytes each.
     pub fn g1_msm(&self, input: &[u8]) -> Result<Vec<u8>, InvalidInput> {
         let curve = self.g1();
-        let mut sum = curve.infinity();
+        let mut terms = Vec::with_capacity(input.len() / 160);
         let mut at = 0;
         while at < input.len() {
-            let p = curve.jacobian(&self.read_g1(&input[at..at + 128])?);
-            self.check_order_g1(&p)?;
-            let scalar: Short = from_be_bytes(&input[at + 128..at + 160]);
-            sum = curve.add(&sum, &curve.mul(&p, &scalar));
+            let point = self.read_g1(&input[at..at + 128])?;
+            self.check_order_g1(&curve.jacobian(&point))?;
+            terms.push((point, from_be_bytes(&input[at + 128..at + 160])));
             at += 160;
         }
-        Ok(self.write_g1(&sum))
+        Ok(self.write_g1(&self.sum_g1(&terms)))
     }
 
     /// Adds products of points and numbers, in 288 bytes each.
     pub fn g2_msm(&self, input: &[u8]) -> Result<Vec<u8>, InvalidInput> {
         let curve = self.g2();
-        let mut sum = curve.infinity();
+        let mut terms = Vec::with_capacity(input.len() / 288 * 5);
         let mut at = 0;
         while at < input.len() {
-            let p = curve.jacobian(&self.read_g2(&input[at..at + 256])?);
-            self.check_order_g2(&p)?;
+            let point = self.read_g2(&input[at..at + 256])?;
+            self.check_order_g2(&curve.jacobian(&point))?;
             let scalar: Short = from_be_bytes(&input[at + 256..at + 288]);
-            sum = curve.add(&sum, &curve.mul(&p, &scalar));
+            self.split_g2(&point, &scalar, &mut terms);
             at += 288;
         }
-        Ok(self.write_g2(&sum))
+        Ok(self.write_g2(&curve.sum_of_short_products(&terms, 64)))
     }
 
     /// Whether the product of the pairings of all pairs is one. Each pair has
@@ -381,20 +530,37 @@ impl Bls12381 {
         let u = self.read_extension(&input[..128])?;
         let curve = self.g2();
         let point = curve.jacobian(&mapping::map_to_g2(&self.ext, &u));
-        Ok(self.write_g2(&curve.mul(&point, &G2_H_EFF)))
+        Ok(self.write_g2(&self.clear_cofactor_g2(&point)))
+    }
+
+    /// Multiplies a point of the twist by the number h_eff of RFC 9380, which
+    /// leads into G2. This is the way of the RFC's appendix G.3, by Budroni
+    /// and Pintore: with x for the curve's parameter, it is
+    /// (x^2 - x - 1) P + (x - 1) psi(P) + psi(psi(2 P)).
+    fn clear_cofactor_g2(&self, p: &Jacobian<Fe2>) -> Jacobian<Fe2> {
+        let curve = self.g2();
+        let times_x = |q: &Jacobian<Fe2>| self.negative(&curve.mul(q, &[X]));
+        let t1 = times_x(p);
+        let t2 = self.psi(p);
+        let t3 = self.psi(&self.psi(&curve.double(p)));
+        let t3 = curve.add(&t3, &self.negative(&t2));
+        let t2 = times_x(&curve.add(&t1, &t2));
+        let t3 = curve.add(&t3, &t2);
+        let t3 = curve.add(&t3, &self.negative(&t1));
+        curve.add(&t3, &self.negative(p))
     }
 
     /// Whether the product of the pairings is one, for points of the right
     /// order.
     pub(crate) fn product_is_one(&self, pairs: &[(Affine<Fe>, Affine<Fe2>)]) -> bool {
-        let tower = Tower::new(self.ext, Twist::Multiplied, self.ext.small(1, 1));
-        let mut product = tower.one();
+        let tower = Tower::new(self.ext, Twist::Multiplied, 1, BLS12381_GAMMA);
+        let mut both = Vec::with_capacity(pairs.len());
         for (p, q) in pairs {
             if let (Some(p), Some(q)) = (p, q) {
-                let (f, _) = tower.miller_loop(X as u128, q, p);
-                product = tower.mul(&product, &f);
+                both.push((*q, *p));
             }
         }
+        let (product, _) = tower.miller_loop(X as u128, &both);
         // The loop's count is minus x. That inverts each factor, which
         // doesn't matter for a comparison with one.
         hard_power(&tower, &tower.easy_power(&product)) == tower.one()
@@ -406,12 +572,154 @@ impl Bls12381 {
 /// r, so the result is one exactly if it is without the factor.
 fn hard_power(tower: &Tower<6>, f: &Fe12<6>) -> Fe12<6> {
     // On elements like these, conjugation inverts, and x is negative.
-    let to_x = |a: &Fe12<6>| tower.conjugate(&tower.pow(a, &[X]));
+    let to_x = |a: &Fe12<6>| tower.conjugate(&tower.pow_unitary(a, &[X]));
     let to_x_minus_one = |a: &Fe12<6>| tower.mul(&to_x(a), &tower.conjugate(a));
     let a = to_x_minus_one(&to_x_minus_one(f));
     let b = tower.mul(&to_x(&a), &tower.frobenius(&a));
     let squared = tower.frobenius(&tower.frobenius(&b));
     let c = tower.mul(&tower.mul(&to_x(&to_x(&b)), &squared), &tower.conjugate(&b));
-    let cube = tower.mul(&tower.mul(f, f), f);
+    let cube = tower.mul(&tower.square_unitary(f), f);
     tower.mul(&c, &cube)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::constants::G2_H_EFF;
+    use hashes::sha256;
+
+    fn field_bytes(seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; 64];
+        out[17..32].copy_from_slice(&sha256(&seed.to_be_bytes())[..15]);
+        out[32..].copy_from_slice(&sha256(&((seed + 1) << 32).to_be_bytes()));
+        out
+    }
+
+    fn number(seed: u64) -> Short {
+        match seed % 7 {
+            0 => [u64::MAX; 4],
+            5 => [1, 0, 0, 0],
+            6 => [0; 4],
+            1 => [seed, 0, 0, 0],
+            _ => from_be_bytes(&sha256(&seed.to_le_bytes())),
+        }
+    }
+
+    /// A point of the twist that is mostly not in G2.
+    fn twist_point(curves: &Bls12381, seed: u64) -> Affine<Fe2> {
+        let bytes = [field_bytes(seed), field_bytes(seed + 1000)].concat();
+        let u = curves.read_extension(&bytes).unwrap();
+        mapping::map_to_g2(&curves.ext, &u)
+    }
+
+    #[test]
+    fn has_the_constants_of_the_tower() {
+        let curves = Bls12381::new();
+        let e = &curves.ext;
+        let gamma = Tower::powers(e, 1);
+        assert!(gamma == BLS12381_GAMMA);
+        assert!(e.mul(&PSI_X, &gamma[2]) == e.one() && e.mul(&PSI_Y, &gamma[3]) == e.one());
+    }
+
+    #[test]
+    fn clears_the_cofactor_as_the_long_way() {
+        let curves = Bls12381::new();
+        let curve = curves.g2();
+        for seed in 0..20 {
+            let point = curve.jacobian(&twist_point(&curves, seed));
+            let slow = curve.mul(&point, &G2_H_EFF);
+            let fast = curves.clear_cofactor_g2(&point);
+            assert_eq!(curve.affine(&fast), curve.affine(&slow), "{seed}");
+            assert!(curve.affine(&fast).is_some());
+        }
+    }
+
+    #[test]
+    fn checks_the_order_in_g2_as_the_long_way() {
+        let curves = Bls12381::new();
+        let curve = curves.g2();
+        let (mut inside, mut outside) = (0, 0);
+        for seed in 0..40 {
+            let mut point = curve.jacobian(&twist_point(&curves, seed));
+            // Every second one is in G2, and some of the others have a small order
+            // or one that is a multiple of the right one.
+            match seed % 4 {
+                0 | 2 => point = curves.clear_cofactor_g2(&point),
+                1 => point = curve.mul(&point, &SCALARS.modulus),
+                _ => {}
+            }
+            let point = curve.jacobian(&curve.affine(&point));
+            let slow = curve.is_infinity(&curve.mul(&point, &SCALARS.modulus));
+            assert_eq!(curves.check_order_g2(&point).is_ok(), slow, "{seed}");
+            if slow {
+                inside += 1;
+            } else {
+                outside += 1;
+            }
+        }
+        assert!(inside >= 20 && outside >= 10, "{inside} {outside}");
+    }
+
+    #[test]
+    fn adds_products_in_g2_as_one_by_one() {
+        let curves = Bls12381::new();
+        let curve = curves.g2();
+        for count in [0u64, 1, 2, 3, 7, 8, 40] {
+            let mut input = Vec::new();
+            let mut sum = curve.infinity();
+            for i in 0..count {
+                let seed = 100 * count + i;
+                let point = curves.clear_cofactor_g2(&curve.jacobian(&twist_point(&curves, seed)));
+                // Some points come twice, and one is at infinity.
+                let point = if i == 5 { curve.infinity() } else { point };
+                let scalar = number(seed / 2);
+                sum = curve.add(&sum, &curve.mul(&point, &scalar));
+                input.extend(curves.write_g2(&point));
+                for limb in scalar.iter().rev() {
+                    input.extend(limb.to_be_bytes());
+                }
+                if i == 3 {
+                    input.extend(input.clone());
+                    sum = curve.double(&sum);
+                }
+            }
+            assert_eq!(
+                curves.g2_msm(&input).unwrap(),
+                curves.write_g2(&sum),
+                "{count}"
+            );
+        }
+    }
+
+    #[test]
+    fn adds_products_in_g1_as_one_by_one() {
+        let curves = Bls12381::new();
+        let curve = curves.g1();
+        for count in [0u64, 1, 2, 3, 7, 8, 17, 40] {
+            let mut input = Vec::new();
+            let mut sum = curve.infinity();
+            for i in 0..count {
+                let seed = 100 * count + i;
+                let u = curves.read_field(&field_bytes(seed)).unwrap();
+                let point = curve.jacobian(&mapping::map_to_g1(&curves.field, &u));
+                let point = curve.mul(&point, &[X + 1]);
+                let point = if i == 5 { curve.infinity() } else { point };
+                let scalar = number(seed / 2);
+                sum = curve.add(&sum, &curve.mul(&point, &scalar));
+                input.extend(curves.write_g1(&point));
+                for limb in scalar.iter().rev() {
+                    input.extend(limb.to_be_bytes());
+                }
+                if i == 3 {
+                    input.extend(input.clone());
+                    sum = curve.double(&sum);
+                }
+            }
+            assert_eq!(
+                curves.g1_msm(&input).unwrap(),
+                curves.write_g1(&sum),
+                "{count}"
+            );
+        }
+    }
 }
