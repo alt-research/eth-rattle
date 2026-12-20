@@ -1644,6 +1644,13 @@ impl Network {
                     node.follow(&hash);
                     status
                 };
+                if let BlockStatus::Invalid { .. } = status {
+                    let mut later = Vec::new();
+                    for one in &work.headers[valid + 1..] {
+                        later.push(one.header.hash);
+                    }
+                    shared.node_after_others().refuse_after(&hash, &later);
+                }
                 let problem = match status {
                     BlockStatus::Valid => None,
                     BlockStatus::Waiting => Some(String::from("has no known parent")),

@@ -1132,11 +1132,33 @@ impl Node {
         Some(last_valid)
     }
 
+    /// Notes an invalid block, and with it those that wait for it.
     fn add_invalid(&mut self, hash: Hash, last_valid: Hash) {
         if self.invalid.len() >= MOST_INVALID {
             self.invalid.clear();
         }
         self.invalid.insert(hash, last_valid);
+        let mut found = vec![hash];
+        while let Some(parent) = found.pop() {
+            for payload in self.waiting.remove(&parent).unwrap_or_default() {
+                self.waiting_size -= payload.block.len() + payload.access_list.len();
+                self.invalid.insert(payload.hash, last_valid);
+                found.push(payload.hash);
+            }
+        }
+    }
+
+    /// Notes blocks that come one after another, the first of them after an invalid one. So the
+    /// consensus layer hears of it when it asks for the last one again, which is all that it
+    /// knows of them.
+    pub fn refuse_after(&mut self, hash: &Hash, later: &[Hash]) {
+        let last_valid = match self.invalid.get(hash) {
+            Some(last_valid) => *last_valid,
+            None => return,
+        };
+        for hash in later {
+            self.add_invalid(*hash, last_valid);
+        }
     }
 
     fn wait(&mut self, payload: Payload) {

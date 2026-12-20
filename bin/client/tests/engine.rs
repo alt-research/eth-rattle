@@ -640,6 +640,55 @@ fn waits_for_missing_blocks() {
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
 }
 
+/// The consensus layer may only know the last of some blocks when an earlier one turns out to
+/// be invalid, so this has to go for those after it too.
+#[test]
+fn refuses_what_comes_after_an_invalid_block() {
+    let maker = Client::start("lastvalid");
+    let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let other_root = format!("0x{}", "ab".repeat(32));
+    let (mut parent, mut bad_parent) = (first.clone(), first.clone());
+    let mut blocks = Vec::new();
+    for slot in 1..=4 {
+        let made = maker.make(&parent, slot);
+        maker.insert(&made);
+        let hash = hash_of(&made);
+        maker.choose(&hash, "null");
+        // The first one gets another state root, and so all of them another hash.
+        let root = at(&made, &["executionPayload", "stateRoot"]).text();
+        let (name, old, new) = match slot {
+            1 => ("stateRoot", root.unwrap(), other_root.as_str()),
+            _ => ("parentHash", parent.as_str(), bad_parent.as_str()),
+        };
+        let header = maker.text("debug_getRawHeader", "[\"latest\"]");
+        let header = header.replace(&old[2..], &new[2..]);
+        let bad = to_hex(&keccak256(&hex(&header).unwrap()));
+        // The hash of the parent is in the list of what the block changes too.
+        let member = |value: &str| format!("\"{name}\":\"{value}\"");
+        let text = write(&made).replace(&member(old), &member(new));
+        let text = text.replace(&hash, &bad);
+        blocks.push(parse(text.as_bytes()).unwrap());
+        (parent, bad_parent) = (hash, bad);
+    }
+
+    let client = Client::start("refuses");
+    for block in blocks[1..].iter().rev() {
+        assert_eq!(status(&client.insert(block)), "SYNCING");
+    }
+    let chosen = client.choose(&bad_parent, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "SYNCING");
+    assert_eq!(status(&client.insert(&blocks[0])), "INVALID");
+    let chosen = client.choose(&bad_parent, "null");
+    let refused = at(&chosen, &["result", "payloadStatus"]);
+    assert_eq!(status(refused), "INVALID");
+    assert_eq!(
+        at(refused, &["latestValidHash"]).text(),
+        Some(first.as_str())
+    );
+    assert_eq!(status(&client.insert(&blocks[3])), "INVALID");
+}
+
 fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
     let start = Instant::now();
     while !is_done() {
