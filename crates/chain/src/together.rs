@@ -25,7 +25,7 @@ const MOST_THREADS: usize = 32;
 const MOST_READERS: usize = 64;
 /// How much there has to be for each thread, so that starting it is worth it.
 const GAS_PER_THREAD: u64 = 1 << 20;
-const READS_PER_THREAD: usize = 32;
+const READS_PER_THREAD: usize = 4;
 /// How many slots a thread reads at a time.
 const SLOTS_AT_ONCE: usize = 16;
 
@@ -55,20 +55,16 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
     std::cmp::min(transactions, std::cmp::min(most as u64, worth) as usize)
 }
 
-/// Runs the transactions. Returns whether it has, and `false` if they have to run one after
-/// another. `run` and `state` are as they would be then.
+/// Runs the transactions by a plan. `run` and `state` are as they would be if they ran one
+/// after another.
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
     transactions: &[Result<Transaction, TransactionError>],
     list: &Accesses,
+    plan: &Arc<Plan>,
     threads: usize,
-) -> Result<bool, Error> {
-    let plan = match make_plan(state, list)? {
-        Some(plan) => Arc::new(plan),
-        None => return Ok(false),
-    };
-
+) -> Result<(), Error> {
     // Once something is wrong with one, those after it don't matter. The same goes for all
     // once they have taken more gas than a block has.
     let last = AtomicUsize::new(usize::MAX);
@@ -78,7 +74,7 @@ pub(crate) fn run_together(
     let results = share_out(
         transactions.len(),
         threads,
-        || state.follow(&plan),
+        || state.follow(plan),
         |own, index| {
             if is_over.load(Ordering::Relaxed) || index > last.load(Ordering::Relaxed) {
                 return Outcome::Nothing;
@@ -137,7 +133,7 @@ pub(crate) fn run_together(
                     (Ok(()), Outcome::Unknown(problem)) => Err(Error::Unknown(problem)),
                     (Ok(()), Outcome::OffPlan) if state.agrees_with(list) => {
                         // The list is wrong, but maybe the transaction is too.
-                        state.change_accounts(&plan);
+                        state.change_accounts(plan);
                         match run.add(state, transaction) {
                             Ok(()) => Err(Error::AccessListHash),
                             Err(error) => return Err(Error::Transaction(index, error)),
@@ -161,12 +157,12 @@ pub(crate) fn run_together(
     if !state.agrees_with(list) {
         return Err(Error::AccessListHash);
     }
-    state.change_accounts(&plan);
-    Ok(true)
+    state.change_accounts(plan);
+    Ok(())
 }
 
 /// Looks up all that the list names. Returns nothing if the block can't go by a plan.
-fn make_plan(state: &State, list: &Accesses) -> Result<Option<Plan>, Error> {
+pub(crate) fn make_plan(state: &State, list: &Accesses) -> Result<Option<Plan>, Error> {
     let unknown = |error: TrieError| Error::Unknown(Unknown::Trie(error));
     let mut plan = Plan::new(list);
 

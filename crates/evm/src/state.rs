@@ -346,6 +346,9 @@ pub struct State {
     part: u64,
     /// Whether something has asked for what isn't in the plan.
     is_off_plan: bool,
+    /// What somebody has read of the state with this root already. Unlike a plan, it says
+    /// nothing about what comes later.
+    ahead: Option<(Hash, Arc<Plan>)>,
     /// The codes that have come from the disk since somebody asked.
     loaded: Vec<Arc<Code>>,
 }
@@ -427,6 +430,7 @@ impl State {
             plan: None,
             part: 0,
             is_off_plan: false,
+            ahead: None,
             loaded: Vec::new(),
         }
     }
@@ -482,7 +486,10 @@ impl State {
             Some(found) => found,
             None => {
                 self.is_off_plan |= self.plan.is_some();
-                read_account(&mut self.nodes, &self.root, address)?
+                match self.ahead().and_then(|ahead| ahead.read_account(address)) {
+                    Some(found) => found,
+                    None => read_account(&mut self.nodes, &self.root, address)?,
+                }
             }
         };
         Ok(found.map(|encoded| Account {
@@ -509,7 +516,28 @@ impl State {
                 };
             }
         }
+        if let Some(value) = self
+            .ahead()
+            .and_then(|ahead| ahead.read_slot(address, &root, key))
+        {
+            return Ok(value);
+        }
         read_slot(&mut self.nodes, &root, key)
+    }
+
+    /// What has been read of this state already.
+    fn ahead(&self) -> Option<&Plan> {
+        match &self.ahead {
+            // A witness needs the nodes too.
+            Some((root, plan)) if *root == self.root && self.read.is_none() => Some(plan.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Takes what a plan has read of the state as of the last commit, so that nobody has to
+    /// read it once more.
+    pub fn use_ahead(&mut self, plan: &Arc<Plan>) {
+        self.ahead = Some((self.root, Arc::clone(plan)));
     }
 
     /// Remembers that something isn't known.
@@ -1716,6 +1744,11 @@ impl State {
     /// Whether the next block can go by a plan.
     pub fn takes_plan(&self) -> bool {
         self.trace.is_none() && self.read.is_none() && self.uses.is_none()
+    }
+
+    /// Whether reading the state can take long.
+    pub fn has_disk(&self) -> bool {
+        self.nodes.has_disk()
     }
 
     /// The state as of the last commit, for a thread that looks things up.

@@ -22,8 +22,9 @@ pub(crate) const PLANNED_ROOT: Hash = [0xff; 32];
 /// An account in a plan.
 #[derive(Clone, Debug, Default)]
 struct Planned {
-    /// As it is in the state before the block.
+    /// As it is in the state before the block, once somebody has read that.
     before: Option<Encoded>,
+    is_read: bool,
     slots: BTreeMap<U256, U256>,
     changes: Touched,
     /// The hash of each new code.
@@ -97,6 +98,7 @@ impl Plan {
         };
         if let Some(planned) = self.accounts.get_mut(address) {
             planned.before = before;
+            planned.is_read = true;
         }
         is_usual
     }
@@ -124,6 +126,25 @@ impl Plan {
     /// The account as it was before the block.
     pub(crate) fn first(&self, address: &Address) -> Option<&Encoded> {
         self.accounts.get(address)?.before.as_ref()
+    }
+
+    /// The account as it was before the block, or nothing if nobody has read that.
+    pub(crate) fn read_account(&self, address: &Address) -> Option<Option<Encoded>> {
+        let planned = self.accounts.get(address)?;
+        if planned.is_read {
+            Some(planned.before.clone())
+        } else {
+            None
+        }
+    }
+
+    /// The same for a slot in the storage with this root.
+    pub(crate) fn read_slot(&self, address: &Address, root: &Hash, key: &U256) -> Option<U256> {
+        let planned = self.accounts.get(address)?;
+        match &planned.before {
+            Some(before) if before.storage_root == *root => planned.slots.get(key).copied(),
+            _ => None,
+        }
     }
 
     /// The account before a part, or nothing if it isn't in the plan. It can also be there
