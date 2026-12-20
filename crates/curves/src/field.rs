@@ -99,7 +99,6 @@ pub fn is_at_least<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
     true
 }
 
-#[inline(always)]
 pub fn raw_add<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
     let mut out = [0; N];
     let mut carry = false;
@@ -111,7 +110,6 @@ pub fn raw_add<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
     (out, carry)
 }
 
-#[inline(always)]
 pub fn raw_sub<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
     let mut out = [0; N];
     let mut borrow = false;
@@ -126,16 +124,14 @@ pub fn raw_sub<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
 impl<const N: usize> Field<N> {
     /// Takes the modulus away from a number below twice the modulus, if it isn't
     /// below the modulus. `is_over` says that 2^(64 N) is missing from it.
-    #[inline(always)]
     fn reduce(&self, a: &[u64; N], is_over: bool) -> [u64; N] {
         let (less, borrow) = raw_sub(a, &self.modulus);
-        // Which one it is can't be predicted, so this shouldn't be a jump: the
-        // mask has all bits or none.
-        let mask = ((borrow && !is_over) as u64).wrapping_neg();
+        let is_below = borrow && !is_over;
         let mut out = [0; N];
         let mut i = 0;
         while i < N {
-            out[i] = (a[i] & mask) | (less[i] & !mask);
+            // Which one it is can't be predicted, so this shouldn't be a jump.
+            out[i] = if is_below { a[i] } else { less[i] };
             i += 1;
         }
         out
@@ -224,20 +220,17 @@ impl<const N: usize> Arithmetic for Field<N> {
         self.one
     }
 
-    #[inline(always)]
     fn add(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let (sum, is_over) = raw_add(a, b);
         self.reduce(&sum, is_over)
     }
 
-    #[inline(always)]
     fn sub(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let (difference, borrow) = raw_sub(a, b);
-        let mask = (borrow as u64).wrapping_neg();
         let mut missing = [0; N];
         let mut i = 0;
         while i < N {
-            missing[i] = self.modulus[i] & mask;
+            missing[i] = if borrow { self.modulus[i] } else { 0 };
             i += 1;
         }
         raw_add(&difference, &missing).0
@@ -251,10 +244,6 @@ impl<const N: usize> Arithmetic for Field<N> {
     /// (a b + R p) / R, and so below 2 p.
     fn mul(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let p = &self.modulus;
-        // Before each step the sum is below a + p. Whether that is below R for
-        // sure: then the two carries of a step are the sum's last limb, and so
-        // below 2^64 together.
-        let is_short = p[N - 1] < u64::MAX && a[N - 1] <= u64::MAX - 1 - p[N - 1];
         let mut sum = [0u64; N];
         let mut is_over = false;
         let mut i = 0;
@@ -269,12 +258,8 @@ impl<const N: usize> Arithmetic for Field<N> {
                 (sum[j - 1], other_carry) = scale.carrying_mul_add(p[j], limb, other_carry);
                 j += 1;
             }
-            if is_short {
-                sum[N - 1] = carry + other_carry;
-            } else {
-                // One more bit holds the sum.
-                (sum[N - 1], is_over) = carry.carrying_add(other_carry, is_over);
-            }
+            // Before each step the sum is below a + p, so one more bit holds it.
+            (sum[N - 1], is_over) = carry.carrying_add(other_carry, is_over);
             i += 1;
         }
         self.reduce(&sum, is_over)
@@ -357,12 +342,10 @@ impl<const N: usize> Arithmetic for Extension<N> {
         [self.base.one, [0; N]]
     }
 
-    #[inline(always)]
     fn add(&self, a: &Pair<N>, b: &Pair<N>) -> Pair<N> {
         [self.base.add(&a[0], &b[0]), self.base.add(&a[1], &b[1])]
     }
 
-    #[inline(always)]
     fn sub(&self, a: &Pair<N>, b: &Pair<N>) -> Pair<N> {
         [self.base.sub(&a[0], &b[0]), self.base.sub(&a[1], &b[1])]
     }
