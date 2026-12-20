@@ -347,7 +347,7 @@ impl Node {
             each_time: Duration::from_millis(EACH_TIME),
             has_stopped: false,
             highest: 0,
-            counts: Counts::default(),
+            counts: Counts::new(),
             pool: Pool::new(),
             jobs: Vec::new(),
             has_builder: false,
@@ -1211,9 +1211,8 @@ impl Node {
         let traces = match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
-                self.counts.valid += 1;
-                self.counts.gas += self.runner.header.gas_used;
-                self.counts.time += start.elapsed();
+                let gas = self.runner.header.gas_used;
+                self.counts.add(gas, start.elapsed());
                 traces
             }
             Err(Error::Unknown(problem)) => {
@@ -1633,6 +1632,9 @@ impl Node {
             added.push(at);
             at = known.header.parent_hash;
         }
+        if !removed.is_empty() {
+            self.counts.reorgs += 1;
+        }
         for block in removed {
             self.events.add(Event::Removed(block));
         }
@@ -1900,6 +1902,11 @@ impl Node {
     /// A blob by its hash, as its place in the blobs of a transaction.
     pub fn blob(&self, hash: &Hash) -> Option<(&Sidecar, usize)> {
         self.pool.blob(hash, self.has_cells())
+    }
+
+    /// How many bytes the files have.
+    pub fn disk_size(&self) -> u64 {
+        self.store.size()
     }
 
     pub fn pooled(&self) -> usize {

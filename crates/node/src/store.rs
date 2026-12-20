@@ -146,6 +146,21 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     })
 }
 
+/// How many bytes the files in a folder have, without those in folders below.
+fn size_of_files(folder: &str) -> u64 {
+    let mut size = 0;
+    if let Ok(entries) = std::fs::read_dir(folder) {
+        for entry in entries.flatten() {
+            if let Ok(about) = entry.metadata() {
+                if about.is_file() {
+                    size += about.len();
+                }
+            }
+        }
+    }
+    size
+}
+
 /// The names of the blocks in the folder `bad`, by their numbers.
 fn bad_names(folder: &str) -> Vec<String> {
     let mut names = Vec::new();
@@ -163,6 +178,10 @@ fn bad_names(folder: &str) -> Vec<String> {
 }
 
 impl Store {
+    pub fn size(&self) -> u64 {
+        size_of_files(&self.folder) + size_of_files(&format!("{}/tries", self.folder))
+    }
+
     /// Opens the files in a folder, which it makes if there is none, and returns
     /// what the index has.
     pub fn open(folder: &str) -> Result<(Store, Vec<Record>), String> {

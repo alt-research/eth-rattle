@@ -1295,6 +1295,16 @@ fn gives_numbers_to_programs_that_watch_it() {
             "{answer}"
         );
         assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
+        for line in [
+            "build_info{version=\"0.1.0\"} 1",
+            "block_seconds_bucket{le=\"8.000\"} 1",
+            "block_seconds_bucket{le=\"+Inf\"} 1",
+            "block_seconds_count 1",
+            "reorgs_total 0",
+        ] {
+            assert!(answer.contains(&format!("eth_rattle_{line}\n")), "{answer}");
+        }
+        assert!(!answer.contains("\neth_rattle_disk_bytes 0\n"), "{answer}");
     }
     // A page could have given this name the address of this machine.
     assert!(ask(&client.rpc, "evil.example:8545").starts_with("HTTP/1.1 403 "));
