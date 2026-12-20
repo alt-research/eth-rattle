@@ -26,7 +26,7 @@ use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
-use crate::together::{run_together, threads_for};
+use crate::together::{make_plan, run_together, threads_for};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
@@ -569,7 +569,6 @@ fn run_block(
     if rules.fork >= Fork::Bogota1 {
         most_items += ACCESS_LIST_SYSTEM_ITEMS;
     }
-    let mut run = Run::start(config, &header, rules, hashes, state);
     let transactions = decode_all(&parts.transactions, rules.fork, header.gas_limit);
     let mut threads = threads_for(transactions.len(), header.gas_used);
     if threads < extras.threads {
@@ -578,16 +577,24 @@ fn run_block(
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
         && keccak256(extras.access_list) == header.access_list_hash;
-    let mut is_done = false;
-    if is_known && threads > 1 && state.takes_plan() {
+    let mut planned = None;
+    if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
-        is_done = run_together(&mut run, state, &transactions, &list, threads)?;
+        if let Some(plan) = make_plan(state, &list)? {
+            let plan = Arc::new(plan);
+            // What comes before and after the transactions reads some of it too.
+            state.use_ahead(&plan);
+            planned = Some((list, plan));
+        }
     }
-    if !is_done {
+    let mut run = Run::start(config, &header, rules, hashes, state);
+    if let (Some((list, plan)), true) = (&planned, threads > 1) {
+        run_together(&mut run, state, &transactions, list, plan, threads)?;
+    } else {
         for (index, transaction) in transactions.into_iter().enumerate() {
             let fail = |error: TransactionError| Error::Transaction(index, error);
             let transaction = transaction.map_err(fail)?;

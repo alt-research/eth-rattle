@@ -163,6 +163,18 @@ impl Shared {
         self.take()
     }
 
+    /// The node for a thread that needs the state's files for itself.
+    fn node_when_saved(&self) -> MutexGuard<'_, Node> {
+        loop {
+            let node = self.node_after_others();
+            if !node.is_saving() {
+                return node;
+            }
+            drop(node);
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
     fn take(&self) -> MutexGuard<'_, Node> {
         match self.node.lock() {
             Ok(node) => node,
@@ -511,7 +523,8 @@ fn tidy(shared: &Shared) {
         let merge = shared.node_after_others().start_merge();
         if let Some(merge) = merge {
             let result = merge.run();
-            if let Err(problem) = shared.node_after_others().end_merge(merge, result) {
+            let ended = shared.node_when_saved().end_merge(merge, result);
+            if let Err(problem) = ended {
                 tell(&[problem]);
                 thread::sleep(Duration::from_secs(TIDY_AGAIN));
             }
@@ -547,9 +560,7 @@ fn copy(shared: &Shared) {
 fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
     loop {
         let start = Instant::now();
-        let round = shared
-            .node_after_others()
-            .next_round(copier, COPY_THREADS)?;
+        let round = shared.node_when_saved().next_round(copier, COPY_THREADS)?;
         match round {
             Round::Copy(views) => {
                 thread::scope(|scope| {
@@ -571,8 +582,7 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
     }
 }
 
-/// Runs blocks whose parents have come after them, and saves the state now and
-/// then.
+/// Runs blocks whose parents have come after them.
 fn work(shared: &Shared) {
     loop {
         let (done, head) = {
@@ -593,24 +603,34 @@ fn work(shared: &Shared) {
                 let hash = to_hex(if is_short { &hash[..4] } else { &hash });
                 tell(&[format!("block {number} {hash} {line}")]);
             }
-            None => {
-                let mut node = shared.node_after_others();
-                let start = Instant::now();
-                let saved = node.save();
-                let problems = node.take_problems();
-                drop(node);
-                tell(&problems);
-                match saved {
-                    Ok(true) => {
-                        let milliseconds = start.elapsed().as_millis();
-                        tell(&[format!("saved the state in {milliseconds} ms")]);
-                    }
-                    Ok(false) => (),
-                    Err(problem) => tell(&[problem]),
-                }
-                thread::sleep(Duration::from_millis(100));
-            }
+            None => thread::sleep(Duration::from_millis(100)),
         }
+    }
+}
+
+/// Saves the state now and then. Others can use the node while the disk works.
+fn save(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        let (started, problems) = {
+            let mut node = shared.node_after_others();
+            (node.start_save(), node.take_problems())
+        };
+        tell(&problems);
+        let ended = match started {
+            Ok(None) => continue,
+            Ok(Some(save)) => {
+                let result = save.run();
+                shared.node_after_others().end_save(save, result)
+            }
+            Err(problem) => Err(problem),
+        };
+        let milliseconds = start.elapsed().as_millis();
+        tell(&[match ended {
+            Ok(()) => format!("saved the state in {milliseconds} ms"),
+            Err(problem) => problem,
+        }]);
     }
 }
 
@@ -936,6 +956,9 @@ fn run(options: &Options) -> Result<(), String> {
     thread::spawn(move || listen(other, rpc, false));
     let other = Arc::clone(&shared);
     thread::spawn(move || tidy(&other));
+    shared.node().saves_apart = true;
+    let other = Arc::clone(&shared);
+    thread::spawn(move || save(&other));
     let other = Arc::clone(&shared);
     thread::spawn(move || make_blocks(&other));
     let other = Arc::clone(&shared);

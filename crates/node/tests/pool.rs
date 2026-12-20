@@ -1,10 +1,11 @@
 // Which transactions the pool takes, and which go when there is no room.
 
-use evm::Fork;
+use engine::Forkchoice;
+use evm::{Fork, Hash};
 use genesis::read;
 use hashes::keccak256;
 use json::{Json, parse};
-use node::Node;
+use node::{Choice, Node};
 use p2p::{Key, Random};
 use rlp::{put_bytes, put_list, put_u64};
 
@@ -58,6 +59,7 @@ impl Account {
 
 struct Tester {
     node: Node,
+    genesis: Json,
     folder: String,
     accounts: Vec<Account>,
     random: Random,
@@ -95,10 +97,23 @@ impl Tester {
         let folder = String::from(folder.to_str().unwrap());
         Tester {
             node: Node::open(config, first, &folder).unwrap().0,
+            genesis,
             folder,
             accounts,
             random,
         }
+    }
+
+    /// Reads everything from the disk again, as after a crash. Returns how many blocks have to
+    /// run again.
+    fn restart(&mut self) -> usize {
+        let (config, first) = read(&self.genesis).unwrap();
+        let (node, order) = Node::open(config, first, &self.folder).unwrap();
+        self.node = node;
+        for hash in &order {
+            assert!(self.node.restore(hash).unwrap());
+        }
+        order.len()
     }
 
     fn send(&mut self, account: usize, nonce: u64, tip: u64) -> Result<(), String> {
@@ -132,6 +147,19 @@ impl Tester {
             }
         }
         out
+    }
+
+    fn go_to(&mut self, head: Hash) {
+        self.finalize(head, [0; 32]);
+    }
+
+    fn finalize(&mut self, head: Hash, finalized: Hash) {
+        let choice = Forkchoice {
+            head,
+            safe: finalized,
+            finalized,
+        };
+        assert!(self.node.choose(&choice) == Choice::Taken);
     }
 
     /// Adds a block so many seconds after the first one, with the best transactions. Returns
@@ -238,7 +266,6 @@ fn makes_room_for_those_that_offer_more() {
     assert!(tester.nonces(64).is_empty() && tester.nonces(65).is_empty());
 }
 
-/// What can't be in a block doesn't stay for ever.
 /// One account can have as many as fit if none is missing between them, but only until
 /// others want the room.
 #[test]
@@ -277,6 +304,36 @@ fn older_ones_go_first_for_the_same_tip() {
     assert!(tester.fill_block(12) == sent);
 }
 
+/// The pool remembers what senders have. A block changes that, and so does another one in
+/// its place.
+#[test]
+fn knows_what_blocks_have_changed() {
+    let mut tester = Tester::start("changed", 3, 1_000_000_000);
+    let first = tester.node.head;
+    tester.send(0, 0, GWEI).unwrap();
+    tester.send(1, 1, GWEI).unwrap();
+    // Only the first block has one of this account.
+    tester.send(2, 0, GWEI).unwrap();
+    assert_eq!(tester.add_block(12), 2);
+    assert!(tester.nonces(0).is_empty() && tester.nonces(2).is_empty());
+    for nonce in 1..4 {
+        tester.send(0, nonce, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (nonce + 1)), 1);
+        assert!(tester.nonces(0).is_empty());
+        assert_eq!(tester.nonces(1), [1]);
+    }
+    // None of them has happened in the other chain.
+    let longest = tester.node.head;
+    tester.go_to(first);
+    assert_eq!(tester.nonces(0), [0, 1, 2, 3]);
+    assert_eq!(tester.nonces(2), [0]);
+    // This is several blocks at once, and the last one hasn't changed all that the others have.
+    tester.go_to(longest);
+    assert!(tester.nonces(0).is_empty() && tester.nonces(2).is_empty());
+    assert_eq!(tester.nonces(1), [1]);
+}
+
+/// What can't be in a block doesn't stay for ever.
 #[test]
 fn forgets_what_is_stuck() {
     let mut tester = Tester::start("stuck", 2, 1_000_000_000);
@@ -288,4 +345,54 @@ fn forgets_what_is_stuck() {
     tester.add_block(3 * 3600 + 12);
     assert!(tester.nonces(0).is_empty());
     assert_eq!(tester.nonces(1), [0]);
+}
+
+/// Blocks come while the disk is slow with a state.
+#[test]
+fn goes_on_while_it_saves() {
+    let mut tester = Tester::start("saves", 2, 1_000_000_000);
+    tester.node.saves_apart = true;
+    let mut hashes = Vec::new();
+    for number in 0..70 {
+        tester.send(0, number, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (number + 1)), 1);
+        let head = tester.node.head;
+        hashes.push(head);
+        tester.go_to(head);
+    }
+    assert!(tester.node.start_save().unwrap().is_none());
+    tester.finalize(hashes[69], hashes[64]);
+    let save = tester.node.start_save().unwrap().unwrap();
+    assert!(tester.node.is_saving());
+    for number in 70..80 {
+        tester.send(0, number, GWEI).unwrap();
+        tester.send(1, number - 70, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (number + 1)), 2);
+        let head = tester.node.head;
+        hashes.push(head);
+        tester.finalize(head, hashes[64]);
+        assert!(tester.node.start_save().unwrap().is_none());
+    }
+    // Without the last part it is as if the computer had stopped before.
+    assert_eq!(tester.restart(), 80);
+    assert_eq!(tester.node.head, hashes[79]);
+    tester.node.saves_apart = true;
+    drop(save);
+
+    tester.finalize(hashes[79], hashes[64]);
+    let save = tester.node.start_save().unwrap().unwrap();
+    tester.send(0, 80, GWEI).unwrap();
+    assert_eq!(tester.add_block(12 * 81), 1);
+    let head = tester.node.head;
+    tester.finalize(head, hashes[64]);
+    let result = save.run();
+    tester.node.end_save(save, result).unwrap();
+    assert!(!tester.node.is_saving());
+    tester.send(1, 10, GWEI).unwrap();
+    assert_eq!(tester.add_block(12 * 82), 1);
+    let head = tester.node.head;
+    tester.finalize(head, hashes[64]);
+    // Those after the state on disk.
+    assert_eq!(tester.restart(), 82 - 65);
+    assert_eq!(tester.node.head, head);
 }

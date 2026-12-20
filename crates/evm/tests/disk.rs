@@ -1,9 +1,10 @@
 // States on disk, next to the same ones in memory.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use disk::Disk;
-use evm::{Address, Copier, EMPTY_CODE, Fork, Hash, State, has_code};
+use evm::{Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Plan, State, has_code};
 use trie::{EMPTY_ROOT, Nodes};
 use u256::U256;
 
@@ -322,4 +323,57 @@ fn code_that_is_also_a_node() {
         }
     }
     std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// What somebody has read ahead is the same as on the disk, and only for the state that they
+/// have read. A witness needs the nodes nevertheless.
+#[test]
+fn reads_ahead() {
+    let place = std::env::temp_dir().join(format!("state-ahead-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let (key, value) = (U256::from_u64(5), U256::from_u64(77));
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    for number in 1..100 {
+        let slots = BTreeMap::from([(key, value)]);
+        state.insert_account([number; 20], 1, U256::from_u64(1000), vec![number], slots);
+    }
+    let root = state.commit().unwrap();
+    state.save(&root, b"1").unwrap();
+
+    // The values aren't those on the disk, so it shows where they are from.
+    let mut list = Accesses::default();
+    for number in [7, 8] {
+        let touched = list.accounts.entry([number; 20]).or_default();
+        touched.slots.insert(key, Vec::new());
+    }
+    let mut plan = Plan::new(&list);
+    let mut lookup = state.lookup().unwrap();
+    let mut account = lookup.account(&[7; 20]).unwrap().unwrap();
+    account.balance = U256::from_u64(2000);
+    plan.add_account(&[7; 20], Some(account));
+    plan.add_slots(&[7; 20], &[key], vec![U256::from_u64(78)]);
+    state.use_ahead(&Arc::new(plan));
+    assert_eq!(state.balance(&[7; 20]), U256::from_u64(2000));
+    assert_eq!(state.slot(&[7; 20], &key), U256::from_u64(78));
+    // Nobody has read this one, although the list has it.
+    assert_eq!(state.balance(&[8; 20]), U256::from_u64(1000));
+    assert_eq!(state.slot(&[8; 20], &key), value);
+
+    state.go_to(root);
+    state.start_trial();
+    state.start_witness();
+    assert_eq!(state.balance(&[7; 20]), U256::from_u64(1000));
+    assert_eq!(state.slot(&[7; 20], &key), value);
+    assert!(state.take_witness().unwrap().nodes.len() > 2);
+    state.end_trial(root);
+
+    // The state after another block.
+    assert_eq!(state.balance(&[7; 20]), U256::from_u64(2000));
+    state.go_to(root);
+    state.set_balance(&[9; 20], U256::from_u64(5));
+    state.commit().unwrap();
+    assert_eq!(state.balance(&[7; 20]), U256::from_u64(1000));
+    assert_eq!(state.slot(&[7; 20], &key), value);
+    let _ = std::fs::remove_dir_all(&place);
 }

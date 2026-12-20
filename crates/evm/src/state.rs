@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use disk::Disk;
+use disk::{Disk, Saving};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes, TrieError};
@@ -265,11 +265,22 @@ pub struct Snapshot {
     refund: i64,
 }
 
+/// What a commit has done.
+#[derive(Clone, Debug)]
+pub struct Commit {
+    /// The roots of the state before and after it.
+    pub before: Hash,
+    pub after: Hash,
+    /// All accounts that it has changed, and maybe others.
+    pub accounts: Vec<Address>,
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     nodes: Nodes,
     /// Where the accounts are that nothing has asked for since the last commit.
     root: Hash,
+    last_commit: Option<Commit>,
     /// The others, with nothing for those that don't exist.
     accounts: BTreeMap<Address, Option<Account>>,
     /// The first thing that was needed and isn't known.
@@ -335,6 +346,11 @@ pub struct State {
     part: u64,
     /// Whether something has asked for what isn't in the plan.
     is_off_plan: bool,
+    /// The hashes of the codes that are on their way to the disk.
+    saving: Vec<Hash>,
+    /// What somebody has read of the state with this root already. Unlike a plan, it says
+    /// nothing about what comes later.
+    ahead: Option<(Hash, Arc<Plan>)>,
     /// The codes that have come from the disk since somebody asked.
     loaded: Vec<Arc<Code>>,
 }
@@ -383,6 +399,7 @@ impl State {
         State {
             nodes: Nodes::new(),
             root: EMPTY_ROOT,
+            last_commit: None,
             accounts: BTreeMap::new(),
             problem: None,
             codes: vec![Held::new(Code::new(Vec::new(), EMPTY_CODE_HASH))],
@@ -415,6 +432,8 @@ impl State {
             plan: None,
             part: 0,
             is_off_plan: false,
+            ahead: None,
+            saving: Vec::new(),
             loaded: Vec::new(),
         }
     }
@@ -470,7 +489,10 @@ impl State {
             Some(found) => found,
             None => {
                 self.is_off_plan |= self.plan.is_some();
-                read_account(&mut self.nodes, &self.root, address)?
+                match self.ahead().and_then(|ahead| ahead.read_account(address)) {
+                    Some(found) => found,
+                    None => read_account(&mut self.nodes, &self.root, address)?,
+                }
             }
         };
         Ok(found.map(|encoded| Account {
@@ -497,7 +519,28 @@ impl State {
                 };
             }
         }
+        if let Some(value) = self
+            .ahead()
+            .and_then(|ahead| ahead.read_slot(address, &root, key))
+        {
+            return Ok(value);
+        }
         read_slot(&mut self.nodes, &root, key)
+    }
+
+    /// What has been read of this state already.
+    fn ahead(&self) -> Option<&Plan> {
+        match &self.ahead {
+            // A witness needs the nodes too.
+            Some((root, plan)) if *root == self.root && self.read.is_none() => Some(plan.as_ref()),
+            _ => None,
+        }
+    }
+
+    /// Takes what a plan has read of the state as of the last commit, so that nobody has to
+    /// read it once more.
+    pub fn use_ahead(&mut self, plan: &Arc<Plan>) {
+        self.ahead = Some((self.root, Arc::clone(plan)));
     }
 
     /// Remembers that something isn't known.
@@ -570,9 +613,15 @@ impl State {
             }
             changes.push((keccak256(address).to_vec(), encoded));
         }
+        let before = self.root;
         for root in self.nodes.update_all(vec![(self.root, changes)])? {
             self.root = root;
         }
+        self.last_commit = Some(Commit {
+            before,
+            after: self.root,
+            accounts: self.accounts.keys().copied().collect(),
+        });
         self.accounts.clear();
         self.kept_codes = self.codes.len();
         Ok(self.root)
@@ -580,6 +629,11 @@ impl State {
 
     pub fn root(&self) -> Hash {
         self.root
+    }
+
+    /// The last commit that has worked.
+    pub fn last_commit(&self) -> Option<&Commit> {
+        self.last_commit.as_ref()
     }
 
     /// Goes to the state with another root, and forgets what isn't committed.
@@ -746,32 +800,73 @@ impl State {
     /// Moves the state with this root to the disk, with a text that says what it is, and
     /// forgets what isn't committed.
     pub fn save(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
+        let commit = self.start_save(root, label)?;
+        let result = commit.run();
+        self.end_save(commit, result)
+    }
+
+    /// The same in two parts. Between them, somebody has to run what this returns, and others
+    /// can use the state.
+    pub fn start_save(&mut self, root: &Hash, label: &[u8]) -> Result<Saving, String> {
         self.go_to(self.root);
         let mut disk = match self.nodes.take_disk() {
             Some(disk) => disk,
             None => return Err(String::from("there is no disk for the state")),
         };
+        if disk.is_saving() {
+            self.nodes.set_disk(disk);
+            return Err(String::from("the state is being saved already"));
+        }
         let mut result = self.write(&mut disk, root);
         // All code goes there, also that of other states.
+        let mut codes = Vec::new();
         for held in &self.codes {
             if result.is_ok() && !held.is_saved && !held.code.is_missing {
                 result = write_code(&mut disk, &held.code.hash, &held.code.bytes);
+                codes.push(held.code.hash);
             }
         }
-        if result.is_ok() {
-            result = disk.commit(label);
-        } else {
-            disk.forget();
-        }
+        let commit = match result {
+            Ok(()) => disk.start_commit(label),
+            Err(problem) => {
+                disk.forget();
+                Err(problem)
+            }
+        };
         self.nodes.set_disk(disk);
+        match commit {
+            Ok(commit) => {
+                self.saving = codes;
+                Ok(commit)
+            }
+            Err(problem) => {
+                self.nodes.end_write(false);
+                Err(problem)
+            }
+        }
+    }
+
+    /// Ends what `start_save` has begun.
+    pub fn end_save(&mut self, commit: Saving, result: Result<(), String>) -> Result<(), String> {
+        let codes = std::mem::take(&mut self.saving);
+        let result = match self.nodes.disk() {
+            Some(disk) => disk.end_commit(commit, result),
+            None => Err(String::from("there is no disk for the state")),
+        };
         self.nodes.end_write(result.is_ok());
         result?;
+        for hash in &codes {
+            if let Some(place) = self.places.get(hash) {
+                self.codes[*place].is_saved = true;
+            }
+        }
         let mut size = 0;
-        for held in &mut self.codes {
-            held.is_saved = !held.code.is_missing;
+        for held in &self.codes {
             size += held.code.bytes.len();
         }
-        if size > MOST_CODE {
+        // Others may be in use.
+        if size > MOST_CODE && self.codes.iter().all(|held| held.is_saved) {
+            self.go_to(self.root);
             // It comes back from the disk when it is needed.
             self.codes.truncate(1);
             self.places.clear();
@@ -1698,6 +1793,11 @@ impl State {
     /// Whether the next block can go by a plan.
     pub fn takes_plan(&self) -> bool {
         self.trace.is_none() && self.read.is_none() && self.uses.is_none()
+    }
+
+    /// Whether reading the state can take long.
+    pub fn has_disk(&self) -> bool {
+        self.nodes.has_disk()
     }
 
     /// The state as of the last commit, for a thread that looks things up.

@@ -1,6 +1,7 @@
 // The blocks that a node knows, and what it does with them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::thread::Thread;
@@ -10,7 +11,7 @@ use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{BLOB_GAS, Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
 use chain::{MAX_AGE, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers};
-use disk::Disk;
+use disk::{Disk, Saving};
 use engine::{Forkchoice, Payload};
 use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
 use hashes::{keccak256, sha256};
@@ -259,6 +260,9 @@ pub struct Node {
     pub(crate) saves: Vec<(u64, Hash)>,
     /// When the last try to save a state began, if it has failed.
     failed: Option<Instant>,
+    is_saving: bool,
+    /// Whether another thread saves the states, so that no block has to wait for the disk.
+    pub saves_apart: bool,
     /// What has gone wrong without harm to a block.
     problems: Vec<String>,
     /// The blocks whose states go to new files just now, if any do.
@@ -296,6 +300,27 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
         all.extend_from_slice(raw);
     }
     sha256(&all)
+}
+
+/// What somebody has to do between `Node::start_save` and `Node::end_save`.
+pub struct Save {
+    blocks: [String; 2],
+    state: Saving,
+    number: u64,
+    hash: Hash,
+}
+
+impl Save {
+    /// Waits for the disk, without the node.
+    pub fn run(&self) -> Result<(), String> {
+        // After a power cut the state on disk has to be one after a block that is there.
+        for path in &self.blocks {
+            File::open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| format!("{path}: {error}"))?;
+        }
+        self.state.run()
+    }
 }
 
 impl Node {
@@ -357,6 +382,8 @@ impl Node {
             saved: 0,
             saves: Vec::new(),
             failed: None,
+            is_saving: false,
+            saves_apart: false,
             problems: Vec::new(),
             copied: None,
             wants_copy: false,
@@ -1335,7 +1362,11 @@ impl Node {
     /// old blocks if there are many nodes in memory.
     fn clean(&mut self) -> Result<(), String> {
         let is_full = self.runner.state.size() >= 2 * self.kept_nodes + SPARE_NODES;
-        let is_saved = match self.save() {
+        let is_saved = match self.saves_apart {
+            true => Ok(false),
+            false => self.save(),
+        };
+        let is_saved = match is_saved {
             Ok(is_saved) => is_saved,
             Err(problem) => {
                 // The block is fine, even if the disk is full.
@@ -1447,32 +1478,67 @@ impl Node {
     /// Moves the state after a finalized block to the disk, if the last time is long
     /// ago.
     pub fn save(&mut self) -> Result<bool, String> {
+        match self.start_save()? {
+            Some(save) => {
+                let result = save.run();
+                self.end_save(save, result)?;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    /// The same in two parts, since the disk can take long. Between them, somebody has to run
+    /// what this returns, and others can use the node.
+    pub fn start_save(&mut self) -> Result<Option<Save>, String> {
+        if self.is_saving {
+            return Ok(None);
+        }
         let hash = match self.sure() {
             Some(hash) => hash,
-            None => return Ok(false),
+            None => return Ok(None),
         };
         let header = match self.blocks.get(&hash) {
             Some(known) if known.has_state => known.header.clone(),
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         if header.number < self.saved + SAVE_EVERY {
-            return Ok(false);
+            return Ok(None);
         }
         if self
             .failed
             .is_some_and(|last| last.elapsed().as_secs() < SAVE_AGAIN)
         {
-            return Ok(false);
+            return Ok(None);
         }
         self.failed = Some(Instant::now());
-        // After a power cut the state on disk has to be one after a block that is there.
-        self.store.sync()?;
-        self.runner.state.save(&header.state_root, &header.hash)?;
-        self.saved = header.number;
-        self.saves.push((header.number, header.hash));
+        let state = self
+            .runner
+            .state
+            .start_save(&header.state_root, &header.hash)?;
+        self.is_saving = true;
+        Ok(Some(Save {
+            blocks: self.store.paths(),
+            state,
+            number: header.number,
+            hash: header.hash,
+        }))
+    }
+
+    /// Ends what `start_save` has begun.
+    pub fn end_save(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
+        self.is_saving = false;
+        self.runner.state.end_save(save.state, result)?;
+        self.saved = save.number;
+        self.saves.push((save.number, save.hash));
         self.failed = None;
-        self.forget_old()?;
-        Ok(true)
+        self.forget_old()
+    }
+
+    /// Whether somebody is between `start_save` and `end_save`. New tables and copies have to
+    /// wait for that.
+    pub fn is_saving(&self) -> bool {
+        self.is_saving
     }
 
     // The head.

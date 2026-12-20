@@ -92,6 +92,9 @@ Old states are removed by copying what is still needed to new files while blocks
 has to be room for one more state. If there isn't, the new files are removed, and it tries again
 an hour later. `admin_prune` starts this now. On Hoodi it took 42 minutes.
 
+That is with enough memory for the files. The copy reads the state in the order of its tries, so on
+a disk with slow random reads and little memory it can take more than a day. Use an SSD.
+
 ## Copies, moves and upgrades
 
 - **Copying the folder.** Stop the client first. A copy of files that change is worthless.
@@ -109,7 +112,7 @@ an hour later. `admin_prune` starts this now. On Hoodi it took 42 minutes.
 ## After a crash
 
 [These](TESTS.md#when-something-goes-wrong) were tried: a kill, a full disk, a machine that went away
-in the middle of its shutdown, and files as a power cut may leave them. At the start, the client
+in the middle of its shutdown, and what is on a disk after its power is cut. At the start, the client
 checks the newest blocks and drops those that never got to the disk as a whole. It then gets them again from
 the consensus client or from other nodes. If the state itself is damaged, which a broken disk
 could do, nothing finds that before it is read. Then remove the folder, but keep `jwt.hex` and

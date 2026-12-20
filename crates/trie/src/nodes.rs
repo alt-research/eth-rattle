@@ -410,6 +410,10 @@ impl Nodes {
         Arc::try_unwrap(self.encoded).unwrap_or_else(|encoded| (*encoded).clone())
     }
 
+    pub fn has_disk(&self) -> bool {
+        self.disk.is_some()
+    }
+
     /// The disk itself.
     pub fn disk(&mut self) -> Option<&mut Disk> {
         self.disk.as_mut()
