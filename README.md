@@ -145,9 +145,9 @@ consensus client and from other execution clients, and keeps the state on disk.
 | ✅ | Engine API | `engine_newPayload` to version 6, also with a witness, `engine_forkchoiceUpdated` to 5, `engine_getPayload` to 6, `engine_getBlobs` to 4, `engine_getInclusionList` |
 | ✅ | Amsterdam | [All of it](docs/EIPS.md#amsterdam-and-bogota) |
 | ✅ | Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
-| 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
+| 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet. [Reth, ethrex and Nethermind agree](docs/TESTS.md#judged-by-other-clients) on random blocks. |
 | 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory, and gets rid of old states while it runs. The largest that it has had is Hoodi's, with 48 million accounts. It keeps no old states for an archive. |
-| 🟡 | Making blocks | In advance, by a thread of its own, and [ready in time](docs/TESTS.md#blocks-of-its-own) even if what waits for a block is slow. On each of two live test networks it made 60 in a row, but nobody has proposed one. |
+| 🟡 | Making blocks | In advance, by a thread of its own, and [ready in time](docs/TESTS.md#blocks-of-its-own) even if what waits for a block is slow. On each of two live test networks it made 60 in a row. In [a private network](docs/NETWORKS.md#a-private-network), validators proposed 95 of its blocks, which Geth, Reth, Besu and Nethermind accepted. |
 | 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced in geth's way and in that of Parity's client. |
 | 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5, and lists in the domain name system), connects to them, gets all blocks from them and runs each one. With `--sync snap` it gets a recent state from them instead (`snap/1`) and runs only the blocks after it. It gives its own states to others (`snap/1`, and `snap/2` without nodes of tries). It has got the states of [Hoodi](docs/TESTS.md#hoodi) and of hegota-devnet-0 from others, and [Geth has got one from it](docs/TESTS.md#geth-gets-a-state-from-this-client). |
 | ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
@@ -291,6 +291,8 @@ $C reorg fixtures/blockchain_tests_engine_reorg
 
 - [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few
   samples that don't pass, and the controls with altered tests and blocks.
+- [docs/NETWORKS.md](docs/NETWORKS.md): hive, a private network with other clients, what happens when
+  nodes there stop or can't reach each other, and random blocks that other clients judge.
 - [docs/EIPS.md](docs/EIPS.md): each EIP, with its code and its tests.
 
 ## Benchmarks
@@ -353,7 +355,7 @@ standard library.
 | [`crates/json`](crates/json), [`crates/genesis`](crates/genesis) | JSON, and genesis files in geth's format |
 | [`bin/`](bin) | `stateless`, `import` and `client` |
 | [`tests/conformance`](tests/conformance) | Runs the test vectors that clients share |
-| [`tools/`](tools) | Scripts that fetch, compare and alter blocks, feed them to the client, count tests, made the curves' constants, and build without proofs |
+| [`tools/`](tools) | Scripts that fetch, compare and alter blocks, feed them to the client, count tests, made the curves' constants, and build without proofs. Also what hive, ethereum-package and Prometheus need for this client, and a program that makes [random blocks](docs/NETWORKS.md#random-blocks-for-other-clients) for other clients to judge. |
 | [`skills/`](skills) | Instructions for coding agents |
 
 ## Security

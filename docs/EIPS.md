@@ -86,7 +86,8 @@ creates them later can name its version in the genesis file, as `"hegotaDevnet":
   [valid here too](TESTS.md#blocks-of-a-test-network).
 - **hegota-devnet-1**, [below](#hegota-devnet-1). **On 20 December 2026 it had no blocks, no
   official tests and no final rules yet.** Only
-  [tests of this repository](TESTS.md#hegota-devnet-1) have checked it.
+  [tests of this repository](TESTS.md#hegota-devnet-1) and
+  [other clients](TESTS.md#judged-by-other-clients) have checked it.
 
 | Fork | EIP | What it adds | Code | State tests | Blockchain tests |
 |---|---|---|---|---|---|

@@ -143,7 +143,10 @@ seconds after its `timestamp`. The first number is the seed. The accounts of the
 of all kinds: with and without code, delegated, or with a key in their storage. The contracts use
 what is new, such as APPROVE, HASCLAIM, VOUCH and SETSELFDELEGATE, in any order and often wrongly.
 The transactions have frames, or are of type 2 or 4. With `--alone`, those that this client
-leaves out go to all clients as well, so that it also shows if it refuses too much.
+leaves out go to all clients as well, so that it also shows if it refuses too much. That uses
+`testing_buildBlockV1`, which is less strict than the check of a block: ethrex and Nethermind don't
+look at the chain's number there, and Nethermind corrects a wrong parity of a signature. So a
+difference there only counts if it is also one for a block with that transaction.
 
 [TESTS.md](TESTS.md#hegota-devnet-1) has what came out for hegota-devnet-1.
 

@@ -6,19 +6,19 @@ is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
 The programs are from the sources with these SHA-256 hashes. They ran all official tests, the
-tests with witnesses, the blocks that take the most time, the 600 blocks of mainnet in a row, the
-blocks of Sepolia, the recorded requests of JSON-RPC, and the first six sets of vectors from other
-clients. The rest ran with earlier builds.
+tests with witnesses, the blocks that take the most time, the blocks of mainnet, the first six
+sets of vectors from other clients, and hive. The rest ran with earlier builds, also the private
+networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 28a4719d664172cdb3f54e3397bcb4d13a8e7effa3d05a9b4b4a43564a265b7f
+# 6a63df6e879147c42c1f469eee13f2645a1a058a5a6e99e9254620f5b651a1a7
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# b9559c2d4cefb34a41571ed563da63ed6510040f6e77047f3f58cecea3f3562c
-# 6fea3068638e5a71f645401ab13c13af2cf072aa5432f62c72ea768c0471f0e1
-# 103986d57f22b71df0eeaaa052d6d74d10a3a32015c76479597a331a0fae5ed2
+# d42a591b3f4d283b45785361a9df060ade5fd0be3c2c42916c17852fdf98e7bd
+# f71e687c27d5649806686ead8cbc68f7bbae47c6eea5a9ca8db434c1b013b26e
+# 561e0f54ce7af216360b6c0c40a57ee872fa30c611dd0da999118efc0b6db16d
 sha256sum bazel-bin/bin/client/client
-# 9b7adaae0a258ec72fa365a42e7b1c2dcb408305e5467188775fa42492f6f32a
+# 12a320d3d8b94db4bc4e2e390b81990d0ce14efa40b80881a2121a06652b63d3
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -259,7 +259,8 @@ with proofs. On hegota-devnet-0, Cargo had built it, from slightly older sources
 | hegota-devnet-0 | 60 | 60 | 8 ms | 12 ms | 462 million | 405 million |
 
 The block is mostly there already when it is fetched, so this isn't the time that it takes to make
-one. Nobody proposed these blocks, so no other client has checked them.
+one. Nobody proposed these blocks, so no other client has checked them. Blocks that validators did
+propose are in [a private network](NETWORKS.md#a-private-network).
 
 The network's blocks may have been made earlier or later in the slot, with other transactions to
 choose from. In 44 more slots on Hoodi, a script noted when each transaction came. Where the own
@@ -427,7 +428,8 @@ Earlier runs found two faults that the tests above didn't:
 - geth's nodes for this network hang up when they get a frame transaction with blobs, which
   EIP-8141 allows. A node that leaves for that reason isn't sent any more of them.
 
-This says nothing about a validator: see [Blocks of its own](#blocks-of-its-own) for that.
+This says nothing about a validator: see [Blocks of its own](#blocks-of-its-own) for that, and
+[a private network](NETWORKS.md#a-private-network).
 
 ### Hoodi
 
@@ -471,26 +473,71 @@ hadn't started, and its official tests weren't out. Until then, these stand in f
 cargo test --release -p chain -p node -p client
 ```
 
-Blocks of random frame transactions were built and then run again: 3.9 million blocks with
+The client's own blocks of random frame transactions were run again: 3.9 million blocks with
 14 million frames that were valid, and before the last change of the rules 8.3 million blocks
-with 30 million frames. Both ways gave the same block each time, and nothing panicked. That finds crashes and contradictions, but not a rule that is misread.
+with 30 million frames. Both ways gave the same block each time, and nothing panicked. That finds
+crashes and contradictions, but not a rule that is misread.
 
-Against that, the code was read side by side with the EIPs, and with what others had by
+### Judged by other clients
+
+Others can find such a rule. So the client [made blocks for them](NETWORKS.md#random-blocks-for-other-clients),
+and the images for this network that ethPandaOps had on 20 December 2026 said whether these are
+valid: Reth 15a6707, ethrex 2acc860 and Nethermind 51381a6. A block counts as valid only if its
+gas, its receipts, its access list, its requests and the state after it are all the same.
+
+| Blocks | Judges | Result |
+|---|---|---|
+| 200,000 blocks with 158,239 frame transactions (630,829 frames) and 205,458 others | Reth, ethrex and Nethermind | All valid |
+| 200,000 blocks with 227,672 frame transactions (957,235 frames) and 217,812 others, also with signatures by the accounts' own keys | Nethermind | All valid |
+| 60,000 transactions that had no place in a block, each alone | The same for each half, and this client | All said the same of each, but for one |
+
+- That one has a wrong parity in its signature. Nethermind's method for tests corrects it, and makes a
+  block with the right one. But it refuses a block with the wrong one, as the others do.
+- Signatures for a frame transaction are for a hash that EIP-8141 changed
+  [late on 19 December](https://github.com/ethereum/EIPs/pull/12882). The images of Reth and ethrex
+  have the form before that, so they refuse every block with such a signature. Nethermind's has
+  the new one.
+- Besu's image 284fa97 still looks for the contracts of hegota-devnet-0. So it refuses the first
+  block of Bogota, also in the private network below.
+
+Would a misread rule show? To see that, 23 copies of this client got one wrong rule each, and
+made blocks for Nethermind. It refused some of each copy's blocks: for 19 of them among 3,000
+blocks, and for the other four among 10,000. These are the wrong rules:
+
+- **Prices**: one gas more for VOUCH or for a frame. SETSELFDELEGATE costs as much if nothing
+  changes, or costs a write for a new account too. The account that a frame calls is cold
+  when it should be warm, and the other way round. A delegation by the default code adds nothing to
+  the state's gas. A proof leaves its verifier warm.
+- **What is undone**: VOUCH stays after a revert, or ends with its frame. A failed batch keeps its
+  changes, or goes on. Transient storage stays for the next frame.
+- **What is allowed**: VOUCH or SETSELFDELEGATE in a static call, a delegation to the default code's
+  address by the frame meant for that, an approval by the default code although the frame has data,
+  a new key for the storage that hasn't signed.
+- **What is seen**: a vouched signature counts as not vouched, or only if the value is 2. HASCLAIM
+  ignores the size, or the longer hash of a key. TXPARAM gives one gas too much, and FRAMEPARAM
+  the sum of both limits.
+
+A private network with the rules of hegota-devnet-1 ran for 38 minutes, with two nodes of this
+client beside Reth, ethrex, Nethermind and Besu. Besu stopped at the first block of Bogota. The others
+had the same 165 blocks. This client made 46 of these, with 15,889 transactions. From the third
+epoch on, it used all of its 28 turns to make one. The program that fills such networks doesn't make
+frame transactions for hegota-devnet-1 yet, so there were none.
+
+### Read against other clients
+
+The code was also read side by side with the EIPs, and with what others had by
 19 December 2026: the open pull requests of the
 [execution specs](https://github.com/ethereum/execution-specs/issues/4191) (4183, 4199, 4209
 and 4214), and the branches for this network of nethermind (c262f1553), nimbus (f95dd33c8) and
 reth (15a6707b3, with its EVM in
-[a fork of evm2](https://github.com/Rimeeeeee/evm2/tree/cd5f00b1) at cd5f00b1). Only reth's had
-all of these rules, and no difference from it was found that could matter to a block. The others
-were older than the EIPs in some places:
+[a fork of evm2](https://github.com/Rimeeeeee/evm2/tree/cd5f00b1) at cd5f00b1). No difference
+from reth's was found that could matter to a block. The others were older than the EIPs in some
+places:
 
 - In the execution specs' pull request, HASCLAIM takes a message of zeros as it is. In the EIP
   it stands for the signature hash.
 - Some have the earlier base price of 12,000 gas, the earlier transaction hash, or the
   smaller leanSPHINCS signatures of hegota-devnet-0.
-
-Later that day, [another form of the signature hash](https://github.com/ethereum/EIPs/pull/12882)
-was merged into EIP-8141. It is in here, but wasn't in any of these.
 
 ## The client
 

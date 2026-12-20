@@ -52,7 +52,8 @@ WantedBy=multi-user.target
 - `Restart` is needed. If one thread stops in the middle of a change, the whole program ends
   rather than go on with what is half done.
 - The consensus client needs the same secret, which is in `/var/lib/eth-rattle/jwt.hex`. Give it
-  read access to that file only, or name another file with `--jwt`.
+  read access to that file only, or name another file with `--jwt`. If the file is ever empty, the
+  client makes a new secret and says so. Then start the consensus client again too.
 - The log goes to the journal. If it can't be written, the client goes on without it.
 
 Open the port of `--listen` to everybody, for TCP and UDP. Keep the two others, 8551 and 8545, on
