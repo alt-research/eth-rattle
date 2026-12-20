@@ -161,7 +161,8 @@ fn size_of_files(folder: &str) -> u64 {
     size
 }
 
-/// The names of the blocks in the folder `bad`, by their numbers.
+/// The names of the blocks in the folder `bad`, the newest at the end. Each begins with a
+/// number that counts them.
 fn bad_names(folder: &str) -> Vec<String> {
     let mut names = Vec::new();
     if let Ok(entries) = std::fs::read_dir(folder) {
@@ -259,11 +260,19 @@ impl Store {
     /// Keeps a block that isn't valid.
     pub fn add_bad(&self, payload: &Payload, reason: &str) -> Result<(), String> {
         let folder = format!("{}/bad", self.folder);
-        let name = format!("{folder}/{:010}-{}", payload.number, to_hex(&payload.hash));
+        let hash = to_hex(&payload.hash);
+        let names = bad_names(&folder);
+        if names.iter().any(|name| name.ends_with(&hash)) {
+            return Ok(());
+        }
+        let last = names.last().and_then(|name| name.split('-').next());
+        let last = last.and_then(|count| count.parse::<u32>().ok());
+        let count = last.unwrap_or(0).saturating_add(1);
+        let name = format!("{folder}/{count:010}-{}-{hash}", payload.number);
         let text = format!(
             "block {} {}\nafter {}\n{reason}\n{}\n",
             payload.number,
-            to_hex(&payload.hash),
+            hash,
             to_hex(&payload.parent_hash),
             crate::client_name()
         );
@@ -487,6 +496,34 @@ mod tests {
         store
             .add(&header, Fork::Osaka, &block, &[7; 5], Some(&receipts))
             .unwrap();
+    }
+
+    /// The newest blocks that weren't valid stay, whatever their numbers are, and each is
+    /// there once.
+    #[test]
+    fn keeps_the_newest_bad_blocks() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-bad-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (store, _) = Store::open(folder).unwrap();
+        let bad = |index: u8| Payload {
+            hash: [index; 32],
+            parent_hash: [0; 32],
+            number: 1000 - index as u64,
+            block: vec![index],
+            access_list: Vec::new(),
+            listed: Vec::new(),
+        };
+        let most = MOST_BAD as u8;
+        for index in 0..most + 5 {
+            store.add_bad(&bad(index), "a reason").unwrap();
+            store.add_bad(&bad(index), "a reason").unwrap();
+        }
+        let (store, _) = Store::open(folder).unwrap();
+        let kept = store.bad(1000);
+        assert_eq!(kept, (5..most + 5).map(|i| vec![i]).collect::<Vec<_>>());
+        assert_eq!(store.bad(2), [[most + 3], [most + 4]]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// When a disk is full, the last line may be there only in part. What comes once there

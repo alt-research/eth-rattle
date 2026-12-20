@@ -1123,7 +1123,7 @@ fn shows_lists_and_bad_blocks() {
     assert_eq!(shown, Some(other_root.as_str()));
 
     // It stays on the disk, with the reason.
-    let name = client.folder.join(format!("bad/0000000001-{bad}.txt"));
+    let name = client.folder.join(format!("bad/0000000001-1-{bad}.txt"));
     let reason = std::fs::read_to_string(name).unwrap();
     assert!(reason.starts_with(&format!("block 1 {bad}\nafter {first}\n")));
     client.stop();
