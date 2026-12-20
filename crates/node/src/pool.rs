@@ -224,6 +224,9 @@ pub struct Pool {
     /// Where each one is, by its hash, and by what other nodes call it.
     places: BTreeMap<Hash, (Address, u64)>,
     names: BTreeMap<Hash, (Address, u64)>,
+    /// The nonces and balances of senders in the state with this root.
+    senders: BTreeMap<Address, (u64, U256)>,
+    senders_at: Option<Hash>,
 }
 
 impl Pool {
@@ -237,6 +240,8 @@ impl Pool {
             blobs: Blobs::default(),
             places: BTreeMap::new(),
             names: BTreeMap::new(),
+            senders: BTreeMap::new(),
+            senders_at: None,
         }
     }
 
@@ -476,9 +481,52 @@ impl Pool {
         Some(all)
     }
 
+    /// Finds out what all senders have. A block changes only a few accounts, so the others
+    /// stay as they are if this is the state after the next one.
+    fn look_up_senders(&mut self, state: &mut State) {
+        let root = state.root();
+        if self.senders_at != Some(root) {
+            match state.last_commit() {
+                Some(last) if self.senders_at == Some(last.before) && last.after == root => {
+                    for address in &last.accounts {
+                        self.senders.remove(address);
+                    }
+                }
+                _ => self.senders.clear(),
+            }
+        }
+        let mut senders = BTreeMap::new();
+        let mut last = None;
+        for (sender, _) in self.waiting.keys() {
+            if last == Some(*sender) {
+                continue;
+            }
+            last = Some(*sender);
+            let has = match self.senders.get(sender) {
+                Some(has) => *has,
+                None => (state.nonce(sender), state.balance(sender)),
+            };
+            senders.insert(*sender, has);
+        }
+        self.senders = senders;
+        self.senders_at = match state.problem() {
+            Some(_) => None,
+            None => Some(root),
+        };
+    }
+
+    /// The nonce and the balance of a sender, after `look_up_senders`.
+    fn sender(&self, address: &Address) -> (u64, U256) {
+        match self.senders.get(address) {
+            Some(has) => *has,
+            None => (0, u256::ZERO),
+        }
+    }
+
     /// The ranks of all. One can't be in a block before those of its sender that come
     /// first, so it has no better rank than they.
-    fn ranks(&self, prices: &Prices, state: &mut State) -> Vec<(Rank, (Address, u64))> {
+    fn ranks(&mut self, prices: &Prices, state: &mut State) -> Vec<(Rank, (Address, u64))> {
+        self.look_up_senders(state);
         let mut out = Vec::with_capacity(self.waiting.len());
         let mut sender = None;
         let (mut first, mut next, mut left) = (0, 0, u256::ZERO);
@@ -486,9 +534,8 @@ impl Pool {
         for (key, waiting) in &self.waiting {
             if sender != Some(key.0) {
                 sender = Some(key.0);
-                first = state.nonce(&key.0);
+                (first, left) = self.sender(&key.0);
                 next = first;
-                left = state.balance(&key.0);
                 lowest = Rank::Good(u256::MAX);
             }
             let mut rank = prices.rank(waiting);
@@ -539,7 +586,7 @@ impl Pool {
     /// Those of other senders that have a lower rank, from the lowest on. Of each sender,
     /// the last one comes first.
     fn worse(
-        &self,
+        &mut self,
         key: &(Address, u64),
         rank: Rank,
         prices: &Prices,
@@ -681,12 +728,13 @@ impl Pool {
             }
         }
         self.least = None;
+        self.look_up_senders(state);
         for (key, waiting) in &self.waiting {
             let is_usable = match self.blobs.of(&waiting.hash) {
                 Some(blobs) => blobs.has_cells() == wants_cells(fork),
                 None => waiting.max_blob_fee.is_none(),
             };
-            if key.1 < state.nonce(&key.0) || !is_usable {
+            if key.1 < self.sender(&key.0).0 || !is_usable {
                 old.push(*key);
             }
         }

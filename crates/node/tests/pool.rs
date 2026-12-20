@@ -1,10 +1,11 @@
 // Which transactions the pool takes, and which go when there is no room.
 
-use evm::Fork;
+use engine::Forkchoice;
+use evm::{Fork, Hash};
 use genesis::read;
 use hashes::keccak256;
 use json::{Json, parse};
-use node::Node;
+use node::{Choice, Node};
 use p2p::{Key, Random};
 use rlp::{put_bytes, put_list, put_u64};
 
@@ -134,6 +135,15 @@ impl Tester {
         out
     }
 
+    fn go_to(&mut self, head: Hash) {
+        let choice = Forkchoice {
+            head,
+            safe: [0; 32],
+            finalized: [0; 32],
+        };
+        assert!(self.node.choose(&choice) == Choice::Taken);
+    }
+
     /// Adds a block so many seconds after the first one, with the best transactions. Returns
     /// how many it has.
     fn add_block(&mut self, seconds: u64) -> usize {
@@ -238,7 +248,6 @@ fn makes_room_for_those_that_offer_more() {
     assert!(tester.nonces(64).is_empty() && tester.nonces(65).is_empty());
 }
 
-/// What can't be in a block doesn't stay for ever.
 /// One account can have as many as fit if none is missing between them, but only until
 /// others want the room.
 #[test]
@@ -277,6 +286,36 @@ fn older_ones_go_first_for_the_same_tip() {
     assert!(tester.fill_block(12) == sent);
 }
 
+/// The pool remembers what senders have. A block changes that, and so does another one in
+/// its place.
+#[test]
+fn knows_what_blocks_have_changed() {
+    let mut tester = Tester::start("changed", 3, 1_000_000_000);
+    let first = tester.node.head;
+    tester.send(0, 0, GWEI).unwrap();
+    tester.send(1, 1, GWEI).unwrap();
+    // Only the first block has one of this account.
+    tester.send(2, 0, GWEI).unwrap();
+    assert_eq!(tester.add_block(12), 2);
+    assert!(tester.nonces(0).is_empty() && tester.nonces(2).is_empty());
+    for nonce in 1..4 {
+        tester.send(0, nonce, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (nonce + 1)), 1);
+        assert!(tester.nonces(0).is_empty());
+        assert_eq!(tester.nonces(1), [1]);
+    }
+    // None of them has happened in the other chain.
+    let longest = tester.node.head;
+    tester.go_to(first);
+    assert_eq!(tester.nonces(0), [0, 1, 2, 3]);
+    assert_eq!(tester.nonces(2), [0]);
+    // This is several blocks at once, and the last one hasn't changed all that the others have.
+    tester.go_to(longest);
+    assert!(tester.nonces(0).is_empty() && tester.nonces(2).is_empty());
+    assert_eq!(tester.nonces(1), [1]);
+}
+
+/// What can't be in a block doesn't stay for ever.
 #[test]
 fn forgets_what_is_stuck() {
     let mut tester = Tester::start("stuck", 2, 1_000_000_000);

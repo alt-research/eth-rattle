@@ -265,11 +265,22 @@ pub struct Snapshot {
     refund: i64,
 }
 
+/// What a commit has done.
+#[derive(Clone, Debug)]
+pub struct Commit {
+    /// The roots of the state before and after it.
+    pub before: Hash,
+    pub after: Hash,
+    /// All accounts that it has changed, and maybe others.
+    pub accounts: Vec<Address>,
+}
+
 #[derive(Clone, Debug)]
 pub struct State {
     nodes: Nodes,
     /// Where the accounts are that nothing has asked for since the last commit.
     root: Hash,
+    last_commit: Option<Commit>,
     /// The others, with nothing for those that don't exist.
     accounts: BTreeMap<Address, Option<Account>>,
     /// The first thing that was needed and isn't known.
@@ -383,6 +394,7 @@ impl State {
         State {
             nodes: Nodes::new(),
             root: EMPTY_ROOT,
+            last_commit: None,
             accounts: BTreeMap::new(),
             problem: None,
             codes: vec![Held::new(Code::new(Vec::new(), EMPTY_CODE_HASH))],
@@ -570,9 +582,15 @@ impl State {
             }
             changes.push((keccak256(address).to_vec(), encoded));
         }
+        let before = self.root;
         for root in self.nodes.update_all(vec![(self.root, changes)])? {
             self.root = root;
         }
+        self.last_commit = Some(Commit {
+            before,
+            after: self.root,
+            accounts: self.accounts.keys().copied().collect(),
+        });
         self.accounts.clear();
         self.kept_codes = self.codes.len();
         Ok(self.root)
@@ -580,6 +598,11 @@ impl State {
 
     pub fn root(&self) -> Hash {
         self.root
+    }
+
+    /// The last commit that has worked.
+    pub fn last_commit(&self) -> Option<&Commit> {
+        self.last_commit.as_ref()
     }
 
     /// Goes to the state with another root, and forgets what isn't committed.
