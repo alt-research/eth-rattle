@@ -308,9 +308,15 @@ This is the fastest of seven runs on a shared 2.25 GHz EPYC 7B12, where the slow
 It includes reading the JSON files and checking every witness, and a few threads share some of the
 work. The program stops at an integer overflow. No other client was measured there.
 
-On Hoodi, the client takes 36 ms for a block on average, with 105 million gas and the state on a
-network disk. That is [2.9 billion gas per second](docs/TESTS.md#hoodi) with 32 processors. But blocks
-there change little: none of 300 changed more than 44 slots. So this says little about mainnet.
+On Hoodi, the client takes 20 ms for a block on average, with 104 million gas and the state on a
+network disk. That is 5.3 billion gas per second with 32 processors. Reth and Nethermind take 11 to
+12 ms for the same blocks, Erigon 18 ms and Besu 57 ms: [the table](docs/TESTS.md#beside-other-clients)
+also has the processor time and the memory.
+
+**This says little about mainnet.** Full blocks of Hoodi mostly repeat one loop and change few slots,
+and their access lists let the client read the state ahead and run transactions at the same time.
+Blocks of mainnet have no such lists before Amsterdam, so the client runs their transactions one
+after another. It was not measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
