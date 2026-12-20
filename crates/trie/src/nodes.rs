@@ -290,6 +290,18 @@ impl Nodes {
         Ok(nodes)
     }
 
+    /// What this thread has added to the nodes of another one.
+    pub fn into_own(self) -> BTreeMap<Hash, Vec<u8>> {
+        self.own.unwrap_or_default()
+    }
+
+    /// Adds what another thread has made of these nodes.
+    pub fn add_own(&mut self, own: BTreeMap<Hash, Vec<u8>>) {
+        for (hash, raw) in own {
+            self.insert(hash, raw);
+        }
+    }
+
     /// Lets nodes go to a disk, and come from there.
     pub fn set_disk(&mut self, disk: Disk) {
         self.disk = Some(disk);
@@ -732,9 +744,7 @@ impl Nodes {
             let mut changed = 0;
             while let Some((part, result)) = done.next_if(|(part, _)| part.0 == index) {
                 let (new, added) = result?;
-                for (hash, raw) in added.unwrap_or_default() {
-                    self.insert(hash, raw);
-                }
+                self.add_own(added.unwrap_or_default());
                 match &mut links {
                     Some(links) => {
                         if links[part.1] != new {

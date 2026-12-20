@@ -9,7 +9,9 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use evm::{Accesses, Address, Code, Encoded, Fork, Hash, Lookup, Plan, State, Unknown};
+use evm::{
+    Accesses, Address, Code, EMPTY_CODE_HASH, Encoded, Fork, Hash, Lookup, Plan, State, Unknown,
+};
 use threads::{processors, share_out};
 use trie::{EMPTY_ROOT, TrieError};
 use u256::U256;
@@ -29,6 +31,11 @@ const GAS_PER_THREAD: u64 = 1 << 20;
 const READS_PER_THREAD: usize = 4;
 /// How many slots a thread reads at a time.
 const SLOTS_AT_ONCE: usize = 16;
+/// How many bytes of code are read ahead. A list can name far more than its block can run.
+const MOST_CODE_AHEAD: usize = 16 << 20;
+/// How many changes one thread can make to the state while others run the block. For more
+/// than that, it is better to wait and to use them all.
+const MOST_EARLY: usize = 512;
 
 /// What has come of a transaction.
 enum Outcome {
@@ -165,8 +172,11 @@ pub(crate) fn run_together(
 /// A piece of the work before a block.
 enum Piece {
     Transaction(Box<Decoded>),
-    /// An account, and the first of its slots.
-    Account(Result<(Option<Encoded>, Vec<U256>), TrieError>),
+    /// An account, the first of its slots, and its code if that wasn't in memory.
+    Account(
+        Result<(Option<Encoded>, Vec<U256>), TrieError>,
+        Option<Arc<Code>>,
+    ),
 }
 
 /// Reads the transactions of a block, and looks up all that its list names. Returns no plan if
@@ -175,7 +185,7 @@ pub(crate) fn prepare(
     raw: &[&[u8]],
     fork: Fork,
     most_gas: u64,
-    state: &State,
+    state: &mut State,
     list: &Accesses,
 ) -> Result<(Vec<Decoded>, Option<Plan>), Error> {
     let unknown = |error: TrieError| Error::Unknown(Unknown::Trie(error));
@@ -186,21 +196,38 @@ pub(crate) fn prepare(
         wanted.push((address, touched.slots.keys().copied().collect()));
     }
     let spent = AtomicU64::new(0);
+    let loaded = AtomicUsize::new(0);
+    let known = &*state;
     // Each transaction has a signature, which takes as long as some reads.
     let threads = std::cmp::max(readers_for(count), threads_to_decode(raw.len()));
     let mut found = share_out(
         raw.len() + wanted.len(),
         threads,
-        || state.lookup(),
+        || known.lookup(),
         |own: &mut Result<Lookup, String>, index| {
             if index < raw.len() {
                 return Piece::Transaction(Box::new(decode(raw[index], fork, most_gas, &spent)));
             }
             let (address, keys) = &wanted[index - raw.len()];
-            Piece::Account(match own {
-                Ok(own) => read(own, address, keys),
-                Err(_) => Err(TrieError::Disk),
-            })
+            let own = match own {
+                Ok(own) => own,
+                Err(_) => return Piece::Account(Err(TrieError::Disk), None),
+            };
+            let found = read(own, address, keys);
+            let mut code = None;
+            if let Ok((Some(account), _)) = &found {
+                let hash = &account.code_hash;
+                if *hash != EMPTY_CODE_HASH
+                    && known.held_code(hash).is_none()
+                    && loaded.load(Ordering::Relaxed) < MOST_CODE_AHEAD
+                {
+                    code = own.code(hash);
+                }
+                if let Some(code) = &code {
+                    loaded.fetch_add(code.bytes.len(), Ordering::Relaxed);
+                }
+            }
+            Piece::Account(found, code)
         },
     );
     let accounts = found.split_off(raw.len());
@@ -216,7 +243,12 @@ pub(crate) fn prepare(
     let mut count = 0;
     for ((address, keys), piece) in wanted.iter().zip(accounts) {
         let (account, values) = match piece {
-            Piece::Account(found) => found.map_err(unknown)?,
+            Piece::Account(found, code) => {
+                if let Some(code) = code {
+                    state.keep_loaded(code);
+                }
+                found.map_err(unknown)?
+            }
             Piece::Transaction(_) => continue,
         };
         let root = match &account {
@@ -262,6 +294,19 @@ fn read(
     };
     let values = own.slots(&root, &keys[..std::cmp::min(keys.len(), SLOTS_AT_ONCE)])?;
     Ok((account, values))
+}
+
+/// Whether the changes are few enough to make them while the block runs.
+pub(crate) fn is_early(list: &Accesses) -> bool {
+    let mut changes = list.accounts.len();
+    for touched in list.accounts.values() {
+        for slot in touched.slots.values() {
+            if !slot.is_empty() {
+                changes += 1;
+            }
+        }
+    }
+    changes <= MOST_EARLY
 }
 
 fn readers_for(reads: usize) -> usize {
