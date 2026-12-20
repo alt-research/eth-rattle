@@ -12,13 +12,13 @@ networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 1e790fb5597581794744cfa4888c366f8c099087fb18dfc10427a2712edb3993
+# 2ad3195136d0947e4dd333eed00dbc820ebc65253013884ede3813c10e327f7a
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# d42a591b3f4d283b45785361a9df060ade5fd0be3c2c42916c17852fdf98e7bd
-# f71e687c27d5649806686ead8cbc68f7bbae47c6eea5a9ca8db434c1b013b26e
-# 561e0f54ce7af216360b6c0c40a57ee872fa30c611dd0da999118efc0b6db16d
+# a1c0232dc6913315c677150d6533262bff9cb3a29b6abb03614f3accffadfa4c
+# 080cbfa6d95a327d7e56819e07e4d4823b2d8efbf5ecd2ef418eeaff7187b73b
+# 61ada9ca26a46c0063a29a70445d9e7360fa6c71dc472671f7da294d60faa70c
 sha256sum bazel-bin/bin/client/client
-# df5a4d3f88811adf1e543a46101d018fd256ed0bb90fc6768b75e48d00b900ac
+# 7725f7fd60a73e44bb1db141c3f9334a709505377270866fdf0212ba24129a34
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -172,37 +172,50 @@ sha256sum fixtures_benchmark.tar.gz  # 7ed826b7e6fe9bbf66c027b417cde359ae50fcb35
 bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
 ```
 
-These are the slowest of the blocks with 30 million gas, on one thread of a shared 2.25 GHz
-EPYC 7B12, with the time for starting the program and reading the file. No other client ran there to compare.
+These are the slowest of the blocks with 30 million gas, each on one thread of a shared 2.25 GHz
+EPYC 7B12 with twelve of them at once, with the time for starting the program and reading the
+file. No other client ran there to compare.
 
 | What the block does | Million gas per second |
 |---|---|
-| Sums of many multiples of points of BLS12-381, in G2 | 7 to 13 |
-| Numbers mapped to points of G2 | 10 |
-| KZG proofs of single points of a blob | 10 to 11 |
-| Pairings of BN254 | 13 to 30 |
-| Pairings of BLS12-381 | 17 to 19 |
-| Sums of many multiples of points of BLS12-381, in G1 | 20 to 38 |
-| Multiples of points of BN254 | 33 to 55 |
-| Signatures, with ECRECOVER or P-256 | 37 to 43 |
-| BLAKE2b and Keccak-256 | 49 and more |
+| KZG proofs of single points of a blob | 15 to 16 |
+| Multiples of points of BN254 | 26 and more |
+| Signatures, with ECRECOVER or P-256 | 28 and more |
+| Pairings of BLS12-381 | 32 to 52 |
+| Sums of many multiples of points of BLS12-381, in G2 | 33 to 49 |
+| Numbers mapped to points of G2 | 38 |
+| BLAKE2b | 39 and more |
+| Pairings of BN254 | 41 and more |
+| Sums of many multiples of points of BLS12-381, in G1 | 42 to 54 |
+| Numbers mapped to points of G1 | 43 to 48 |
+
+The operations on BLS12-381 and the pairings were 2 to 7 times slower before they took the
+shorter ways that are usual: numbers split by a map of the curve, tables shared among the points
+of a sum, one loop for all pairs of a pairing, and a last power with fewer steps. The fields are
+still plain code without assembly, which a proof couldn't cover, so clients with hand-written
+fields are faster at these.
 
 From Amsterdam on, a block comes with a list of what each of its transactions changes (EIP-7928).
 By this list, the client runs the transactions at the same time, each from the state that those
 before it leave. Then it makes the list again from what they really did, and the two have to be
-the same. These are the slowest of the blocks with 150 million gas, on the same machine with 32
-processors. Each has nine transactions, so more than nine processors don't help.
+the same. These are the slowest of the blocks with 150 million gas, one transaction after another,
+on the same machine. Each has nine transactions.
 
-| What the block does | One after another | By the list |
-|---|---|---|
-| Sums of 128 multiples of points in G2 | 22.5 s | 2.6 s |
-| KZG proofs of single points of a blob | 14.5 s | 1.7 s |
-| Pairings of BN254, of zeros | 11.4 s | 1.4 s |
-| Sums of 128 multiples of points in G1 | 7.5 s | 0.9 s |
+| What the block does | One after another |
+|---|---|
+| KZG proofs of single points of a blob | 6.5 s |
+| Sums of 128 multiples of points in G2 | 3.0 s |
+| Sums of 128 multiples of points in G1 | 2.7 s |
+| Pairings of BN254, of zeros | 1.9 s |
 
-A slot has 12 seconds. On a machine with fewer processors, anybody who pays for such blocks can
-still make this client fall behind for a while. So can a block before Amsterdam, which has no list.
-A transaction can use 16.8 million gas at most (EIP-7825), so one alone takes about 2.5 seconds at most.
+By the list, with nine processors or more, such a block takes about as long as its slowest
+transaction. That was measured before these operations became faster: the sums in G2 took 22.5
+seconds then, and 2.6 seconds by the list with 32 processors.
+
+A slot has 12 seconds, and a client should be done with a block in a few of them. On a machine
+with few processors, anybody who pays for such blocks can still slow this client down for a
+while. So can a block before Amsterdam, which has no list. A transaction can use 16.8 million gas
+at most (EIP-7825), so one alone takes about 1.1 seconds at most.
 
 | What | Result |
 |---|---|
@@ -231,7 +244,7 @@ target/release/conformance own fixtures/blockchain_tests/for_amsterdam_at_0150M
 
 These are the times for the blocks with 150 million gas, with a program that rustc built, on a
 shared 2.2 GHz Xeon with eight tests at once. To run such a block as a whole, one transaction after
-another, takes up to 27 seconds there.
+another, took up to 27 seconds there, before the operations on curves became faster.
 
 | Blocks | Middle | 99% | Longest |
 |---|---|---|---|

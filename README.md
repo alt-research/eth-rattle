@@ -297,27 +297,28 @@ $C reorg fixtures/blockchain_tests_engine_reorg
 
 ## Benchmarks
 
-20 blocks of mainnet (26664172 to 26664191, with 621 million gas), on one thread:
+20 blocks of mainnet (26664172 to 26664191, with 621 million gas), with the program that is built
+with the proofs:
 
-| Build | CPU time | Gas per second |
-|---|---|---|
-| Rattle, with proofs | 4.4 s | 142 million |
-| Stable rustc 1.98 | 5.1 s | 123 million |
+| | Processor time | Gas per second of it | Time that passes |
+|---|---|---|---|
+| `stateless` | 4.0 s | 155 million | 2.9 s |
 
-This is the fastest of seven runs of `stateless` on a shared 2.25 GHz EPYC 7B12, where the slowest
-took 5.0 s and 5.2 s. It includes reading the JSON files and checking every witness.
-Both builds stop at an integer overflow, and rustc's has no link-time optimization. No
-other client was measured there.
+This is the fastest of seven runs on a shared 2.25 GHz EPYC 7B12, where the slowest took 4.3 s.
+It includes reading the JSON files and checking every witness, and a few threads share some of the
+work. The program stops at an integer overflow. No other client was measured there.
 
 On Hoodi, the client takes 36 ms for a block on average, with 105 million gas and the state on a
 network disk. That is [2.9 billion gas per second](docs/TESTS.md#hoodi) with 32 processors. But blocks
 there change little: none of 300 changed more than 44 slots. So this says little about mainnet.
 
-**Some blocks are far slower.** Those full of operations on elliptic curves run at [7 to 55
+**Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
-one, with 150 million gas, takes 22 seconds that way, and a slot has 12. Since Amsterdam, a block's
-access list lets the client run its transactions at the same time, and with 32 processors it takes
-2.6 seconds. With fewer processors, such blocks can still hold the client up.
+one, with 150 million gas, takes 6.5 seconds that way, and a slot has 12. Since Amsterdam, a
+block's access list lets the client run its transactions at the same time, and with nine
+processors or more such a block takes about as long as its slowest transaction. With fewer
+processors, such blocks can still hold the client up. Clients with fields in hand-written assembly
+are faster at these.
 
 ## Design
 
