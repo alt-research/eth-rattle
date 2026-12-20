@@ -2,15 +2,16 @@
 //
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
-//            [--listen ADDRESS:PORT] [--peers ENODE,...] [--import CHAIN.rlp]
-//            [--sync full|snap] [--history BLOCKS]
+//            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
+//            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
 //
 // With `--listen` or `--peers` it also connects to other execution clients, and
 // gets the blocks from them that the consensus client wants and it doesn't have.
-// With both, it starts from those peers to find more.
+// With both, it starts from those peers to find more. If others reach it at another
+// address than the one where it listens, `--public` tells them.
 //
 // With `--sync snap`, a new node gets the state after a recent block from them, and runs
 // only the blocks after it. It also gets all blocks before that one, or with `--history`
@@ -28,7 +29,7 @@ mod sync;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -83,6 +84,8 @@ struct Options {
     import: String,
     /// Where other nodes can connect to this one, or nothing.
     listen: String,
+    /// Where others can reach it, if that is somewhere else.
+    public: String,
     /// The names of other nodes.
     peers: String,
     /// The names of this machine that users may ask for, besides its addresses.
@@ -610,6 +613,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         rpc: String::from("127.0.0.1:8545"),
         import: String::new(),
         listen: String::new(),
+        public: String::new(),
         peers: String::new(),
         hosts: String::new(),
         is_snap: false,
@@ -626,6 +630,7 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--rpc" => options.rpc = value,
             "--import" => options.import = value,
             "--listen" => options.listen = value,
+            "--public" => options.public = value,
             "--peers" => options.peers = value,
             "--hosts" => options.hosts = value,
             "--sync" => {
@@ -670,6 +675,19 @@ fn secret(path: &str) -> Result<Vec<u8>, String> {
     }
 }
 
+/// Where others reach what listens here. The user can name an address, also with another
+/// port, such as if a router passes on what comes for this computer.
+fn public_address(text: &str, local: &SocketAddr) -> Result<SocketAddr, String> {
+    if text.is_empty() {
+        return Ok(*local);
+    }
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, local.port()));
+    }
+    text.parse()
+        .map_err(|_| format!("{text}: not an address, such as 203.0.113.5 or 203.0.113.5:30303"))
+}
+
 /// Starts the connections to other nodes.
 fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     if options.listen.is_empty() && options.peers.is_empty() {
@@ -691,12 +709,11 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         let address = &options.listen;
         let bound =
             TcpListener::bind(address.as_str()).map_err(|error| format!("{address}: {error}"))?;
-        own = Some(
-            bound
-                .local_addr()
-                .map_err(|error| format!("{address}: {error}"))?,
-        );
-        listener = Some(bound);
+        let local = bound
+            .local_addr()
+            .map_err(|error| format!("{address}: {error}"))?;
+        own = Some(public_address(&options.public, &local)?);
+        listener = Some((bound, local));
     }
     let port = own.map_or(0, |own| own.port() as u64);
     let network = Arc::new(Network::new(
@@ -742,12 +759,12 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
             }
         }
     }
-    if let Some(own) = own {
+    if let (Some(own), Some((_, local))) = (own, &listener) {
         let name = network.enode(&own);
         tell(&[format!("other nodes can connect to {name}")]);
         shared.node().enode = Some(name);
         // Discovery has the same port, but for UDP.
-        let socket = UdpSocket::bind(own).map_err(|error| format!("{own}: {error}"))?;
+        let socket = UdpSocket::bind(local).map_err(|error| format!("{local}: {error}"))?;
         let place = Place {
             ip: own.ip(),
             udp: own.port(),
@@ -758,7 +775,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         let other = Arc::clone(shared);
         thread::spawn(move || discovery.run(other));
     }
-    if let Some(listener) = listener {
+    if let Some((listener, _)) = listener {
         let (network, shared) = (Arc::clone(&network), Arc::clone(shared));
         thread::spawn(move || network.listen(shared, listener));
     }
@@ -893,9 +910,9 @@ fn main() {
                 "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
-                 \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]\n\
-                 \x20             [--import CHAIN.rlp] [--sync full|snap]\n\
-                 \x20             [--history BLOCKS]"
+                 \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
+                 \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
+                 \x20             [--sync full|snap] [--history BLOCKS]"
             );
             std::process::exit(2);
         }

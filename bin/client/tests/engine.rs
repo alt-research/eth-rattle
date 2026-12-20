@@ -672,6 +672,23 @@ fn finds_other_nodes() {
         );
     }
 
+    // What others are told may be another address than the one where it listens.
+    let listen = next_address();
+    let port = listen.split(':').nth(1).unwrap();
+    for (public, wanted) in [
+        ("203.0.113.5", format!("203.0.113.5:{port}")),
+        ("203.0.113.5:9", String::from("203.0.113.5:9")),
+    ] {
+        let options = ["--listen", &listen, "--public", public];
+        let hidden = Client::start_with(folder("hidden"), GENESIS, &options);
+        assert!(enode(&hidden).ends_with(&format!("@{wanted}")));
+        let info = hidden.user("admin_nodeInfo", "[]");
+        let info = at(&info, &["result"]);
+        assert_eq!(at(info, &["listenAddr"]).text(), Some(wanted.as_str()));
+        assert_eq!(at(info, &["ip"]).text(), Some("203.0.113.5"));
+        assert_eq!(write(at(info, &["protocols", "eth", "network"])), "1337");
+    }
+
     // A fourth has nobody to call until a user names one.
     let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");

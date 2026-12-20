@@ -59,6 +59,10 @@ Open the port of `--listen` to everybody, for TCP and UDP. Keep the two others, 
 the machine itself: the first lets whoever has the secret choose the chain, and the second needs
 no secret at all.
 
+With `--listen 0.0.0.0:30303`, the client learns its address from other nodes. Behind a router, or
+in a container, tell it the one that others can reach: `--public 203.0.113.5`, or with another port
+`--public 203.0.113.5:30304`.
+
 ## What to watch
 
 `http://127.0.0.1:8545/metrics` has numbers for Prometheus. Their names begin with `eth_rattle_`.
