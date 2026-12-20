@@ -3,15 +3,29 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Head, Header, MAINNET_DEPOSIT_CONTRACT, NO_OMMERS, Rules};
+use chain::{Config, FIRST_BASE_FEE, Head, Header, MAINNET_DEPOSIT_CONTRACT, NO_OMMERS, Rules};
 use evm::{Address, Fork, Hash, State};
 use hashes::{keccak256, sha256};
 use json::Json;
 use trie::EMPTY_ROOT;
 use u256::U256;
 
-/// The base fee of a first block that doesn't give one, from EIP-1559.
-const FIRST_BASE_FEE: u64 = 1_000_000_000;
+/// The forks from before the merge, by the names of their first blocks. Those that
+/// only put off the growth of the difficulty change nothing else.
+const OLD_FORKS: [(&str, Rules); 12] = [
+    ("homesteadBlock", Rules::HOMESTEAD),
+    ("eip150Block", Rules::TANGERINE),
+    ("eip158Block", Rules::SPURIOUS),
+    ("byzantiumBlock", Rules::BYZANTIUM),
+    ("constantinopleBlock", Rules::CONSTANTINOPLE),
+    ("petersburgBlock", Rules::PETERSBURG),
+    ("istanbulBlock", Rules::ISTANBUL),
+    ("muirGlacierBlock", Rules::MUIR_GLACIER),
+    ("berlinBlock", Rules::BERLIN),
+    ("londonBlock", Rules::LONDON),
+    ("arrowGlacierBlock", Rules::ARROW_GLACIER),
+    ("grayGlacierBlock", Rules::GRAY_GLACIER),
+];
 
 /// The forks in a configuration, by the names of their times and of their
 /// entries in the blob schedule.
@@ -23,7 +37,7 @@ const FORKS: [(&str, &str, Rules); 8] = [
     ("bpo1Time", "bpo1", Rules::BPO1),
     ("bpo2Time", "bpo2", Rules::BPO2),
     ("amsterdamTime", "amsterdam", Rules::AMSTERDAM),
-    ("bogotaTime", "bogota", Rules::BOGOTA),
+    ("bogotaTime", "bogota", Rules::BOGOTA1),
 ];
 /// Forks that aren't supported, so that the chain ends where one starts.
 const LATER_FORKS: [&str; 3] = ["bpo3Time", "bpo4Time", "bpo5Time"];
@@ -95,6 +109,37 @@ fn to_address(text: &str) -> Result<Address, String> {
     Ok(out)
 }
 
+/// Reads the forks of a network that had to wait for its merge.
+fn old_forks(fields: &Json) -> Result<Vec<(u64, Rules)>, String> {
+    let mut forks = vec![(0, Rules::FRONTIER)];
+    let mut last = 0;
+    let mut bomb_delay = 0;
+    for (name, mut rules) in OLD_FORKS {
+        if member(fields, name).is_none() {
+            continue;
+        }
+        let start = small(fields, name, 0)?;
+        if start < last {
+            return Err(format!("{name} is before an earlier fork"));
+        }
+        last = start;
+        // A fork that leaves out the one before it doesn't put off more than that.
+        if rules.fork == Fork::Berlin {
+            rules.bomb_delay = bomb_delay;
+        }
+        bomb_delay = rules.bomb_delay;
+        forks.push((start, rules));
+    }
+    let spurious = small(fields, "eip158Block", 0)?;
+    if small(fields, "eip155Block", spurious)? != spurious {
+        return Err("eip155Block and eip158Block differ, which isn't supported".to_string());
+    }
+    match forks.last() {
+        Some((_, rules)) if rules.fork >= Fork::London => Ok(forks),
+        _ => Err("a merge without londonBlock isn't supported".to_string()),
+    }
+}
+
 fn config(fields: &Json) -> Result<Config, String> {
     let mut end: Option<u64> = None;
     for name in LATER_FORKS {
@@ -122,9 +167,28 @@ fn config(fields: &Json) -> Result<Config, String> {
         None => MAINNET_DEPOSIT_CONTRACT,
         Some(value) => to_address(value.text().ok_or("a bad deposit contract")?)?,
     };
+    let mut other_blocks = Vec::new();
+    for name in ["daoForkBlock", "mergeNetsplitBlock"] {
+        if member(fields, name).is_some() {
+            other_blocks.push(small(fields, name, 0)?);
+        }
+    }
+    let terminal_difficulty = number(fields, "terminalTotalDifficulty", u256::ZERO)?;
+    let mut before_merge = Vec::new();
+    let mut dao_block = None;
+    if !terminal_difficulty.is_zero() {
+        before_merge = old_forks(fields)?;
+        if matches!(member(fields, "daoForkSupport"), Some(Json::Bool(true))) {
+            dao_block = Some(small(fields, "daoForkBlock", 0)?);
+        }
+    }
     Ok(Config {
         chain_id: small(fields, "chainId", 1)?,
         deposit_contract,
+        before_merge,
+        terminal_difficulty,
+        dao_block,
+        other_blocks,
         forks,
         end,
     })
@@ -156,10 +220,20 @@ fn state(accounts: &Json) -> Result<State, String> {
 
 /// Reads a parsed genesis file.
 pub fn read(file: &Json) -> Result<(Config, Head), String> {
-    let config = config(file.get("config").ok_or("no config")?)?;
+    let mut config = config(file.get("config").ok_or("no config")?)?;
     let mut state = state(file.get("alloc").ok_or("no alloc")?)?;
+    let bogota = Rules::bogota_in(&mut state).fork;
+    for (_, rules) in &mut config.forks {
+        if rules.fork == Fork::Bogota1 {
+            rules.fork = bogota;
+        }
+    }
     let timestamp = small(file, "timestamp", 0)?;
-    let rules = config.rules_at(timestamp).ok_or("no fork at the start")?;
+    let difficulty = number(file, "difficulty", u256::ZERO)?;
+    let first_number = small(file, "number", 0)?;
+    let rules = config
+        .rules_of(first_number, timestamp, &difficulty)
+        .ok_or("no fork at the start")?;
     let coinbase = number(file, "coinbase", u256::ZERO)?.to_address();
     let nonce = small(file, "nonce", 0)?;
     let state_root = state
@@ -174,15 +248,15 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
         transactions_root: EMPTY_ROOT,
         receipts_root: EMPTY_ROOT,
         logs_bloom: vec![0; 256],
-        difficulty: number(file, "difficulty", u256::ZERO)?,
-        number: small(file, "number", 0)?,
+        difficulty,
+        number: first_number,
         gas_limit: small(file, "gasLimit", 0)?,
         gas_used: small(file, "gasUsed", 0)?,
         timestamp,
         extra_data: bytes(file, "extraData")?,
         prev_randao: hash(file, "mixHash")?,
         nonce: nonce.to_be_bytes().to_vec(),
-        base_fee: number(file, "baseFeePerGas", U256::from_u64(FIRST_BASE_FEE))?,
+        base_fee: u256::ZERO,
         withdrawals_root: [0; 32],
         blob_gas_used: 0,
         excess_blob_gas: 0,
@@ -191,6 +265,9 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
         access_list_hash: [0; 32],
         slot_number: 0,
     };
+    if rules.fork >= Fork::London {
+        header.base_fee = number(file, "baseFeePerGas", U256::from_u64(FIRST_BASE_FEE))?;
+    }
     if rules.fork >= Fork::Shanghai {
         header.withdrawals_root = EMPTY_ROOT;
     }

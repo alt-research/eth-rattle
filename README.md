@@ -13,8 +13,8 @@
   <a href="#security"><img src="https://img.shields.io/badge/status-research%2C_unaudited-orange.svg" alt="Status: research, unaudited"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0-blue.svg" alt="License: GPL-3.0"></a>
   <br>
-  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Paris_to_BPO2-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Paris to BPO2"></a>
-  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-357%2C951_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 357,951 passed"></a>
+  <a href="docs/EIPS.md"><img src="https://img.shields.io/badge/forks-Frontier_to_Amsterdam-627eea.svg?logo=ethereum&logoColor=white" alt="Forks: Frontier to Amsterdam"></a>
+  <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-1.2_million_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 1.2 million passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
   <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
@@ -35,10 +35,10 @@
 ---
 
 eth-rattle runs Ethereum blocks and checks them against their headers, under the
-rules of every fork from the merge (Paris) to Osaka with BPO1 and BPO2. For test networks of
-the Hegotá upgrade, it also has Amsterdam and Bogota, and a client with the Engine API. It
-is written in the Rust dialect of [Rattle][Rattle], a language whose compiler can prove the
-programs that it builds.
+rules of every fork from Frontier to Amsterdam, which Sepolia and Hoodi have and mainnet gets
+on 26 January 2027. For test networks of the Hegotá upgrade, it also has Bogota. It comes
+with a client that runs beside a consensus client. It is written in the Rust dialect of
+[Rattle][Rattle], a language whose compiler can prove the programs that it builds.
 
 > [!WARNING]
 > This is a research project that nobody has audited, and Rattle is a research preview
@@ -47,7 +47,7 @@ programs that it builds.
 | Claim | Basis |
 |---|---|
 | No run has undefined behavior, whatever its input | **Proved** by Rattle, for whole programs |
-| It follows Ethereum's rules | **Tested** with the official suite and 620 blocks of mainnet. Not proved. |
+| It follows Ethereum's rules | **Tested** with all official tests, 620 blocks of mainnet and whole test networks. Not proved. |
 | It never crashes on a bad block | **Tested** by fuzzing. Not proved. |
 
 ## Features
@@ -56,9 +56,12 @@ programs that it builds.
   0 to 4.
 - 📦 **Whole blocks**: headers, fees, receipts, withdrawals, requests and state roots.
 - 🔍 **Single blocks of mainnet**, with only the part of the state that each one needs.
-  Every piece is checked by its hash.
+  Every piece is checked by its hash. It also takes blocks in the form of EIP-8025, which is
+  for proofs that a block is valid. Nobody has made such a proof with it yet.
 - 🧪 **A client for test networks**: a consensus client can drive it through the Engine API.
-  It checks blocks, makes them, and follows the chain that it is told to.
+  It checks blocks, makes them, follows the chain that it is told to, finds other nodes, and
+  gets blocks or a whole state from them. It has followed Hoodi and hegota-devnet-0.
+- 💬 **JSON-RPC** over HTTP and WebSocket, with traces as from geth and from Parity's client.
 - 🔐 **Its own cryptography**: secp256k1, P-256, BN254, BLS12-381 with pairings, KZG
   proofs, leanSPHINCS, and all hashes.
 - 🛡️ **No dependencies, `unsafe`, axioms or foreign code**: the proofs rest on Rattle
@@ -130,8 +133,8 @@ flowchart LR
 ```
 
 This is `stateless`, which checks one block at a time. `import` does the same for a
-chain of blocks, and keeps the whole state in memory. So does `client`, which gets its
-blocks from a consensus client and from other execution clients.
+chain of blocks, and keeps the whole state in memory. `client` gets its blocks from a
+consensus client and from other execution clients, and keeps the state on disk.
 
 ### What is in the core
 
@@ -139,22 +142,26 @@ blocks from a consensus client and from other execution clients.
 |---|---|---|
 | ✅ | EVM, gas, precompiled contracts | All of it |
 | ✅ | Blocks: headers, transactions, receipts, withdrawals, requests | All of it |
-| ✅ | Engine API | `engine_newPayload` to version 5, `engine_forkchoiceUpdated` to 4, `engine_getPayload` to 6 |
-| ✅ | Amsterdam and Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota), and later test networks may differ |
-| 🟡 | State | In memory, from a genesis file or a witness. `client` keeps a copy on disk, but mainnet's state is too large for it. |
-| 🟡 | Making blocks | Without blobs, and up to 60 million gas |
-| 🟡 | Transaction pool and JSON-RPC | Only transactions that users send here. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), but there are no filters, subscriptions or traces. |
-| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4), connects to them, gets all blocks from them and runs each one. It has no discovery v5 and no snap sync. |
-| ❌ | Forks before the merge | |
+| ✅ | Engine API | `engine_newPayload` to version 6, also with a witness, `engine_forkchoiceUpdated` to 5, `engine_getPayload` to 6, `engine_getBlobs` to 4, `engine_getInclusionList` |
+| ✅ | Amsterdam | [All of it](docs/EIPS.md#amsterdam-and-bogota) |
+| ✅ | Bogota | [As on hegota-devnet-0](docs/EIPS.md#amsterdam-and-bogota) |
+| 🟡 | Bogota's next version | As [planned for hegota-devnet-1](docs/EIPS.md#hegota-devnet-1), which has no official tests yet |
+| 🟡 | State | From a genesis file or a witness. `client` keeps it on disk, with what is new in the last blocks in memory, and gets rid of old states while it runs. The largest that it has had is Hoodi's, with 48 million accounts. It keeps no old states for an archive. |
+| 🟡 | Making blocks | Up to 60 million gas |
+| 🟡 | Transaction pool and JSON-RPC | Transactions from users and from other nodes, also with blobs. Blocks, receipts, logs, calls, fees and proofs [can be asked for](skills/run-client/SKILL.md#what-users-can-ask), also over WebSocket, with filters and subscriptions, and transactions can be traced in geth's way and in that of Parity's client. |
+| 🟡 | Networking and sync between execution clients | `client` finds other nodes (discovery v4 and v5, and lists in the domain name system), connects to them, gets all blocks from them and runs each one. With `--sync snap` it gets a recent state from them instead (`snap/1`) and runs only the blocks after it. It gives its own states to others (`snap/1`, and `snap/2` without nodes of tries). It has got the states of [Hoodi](docs/TESTS.md#hoodi) and of hegota-devnet-0 from others, but no other client has got one from it yet. |
+| ✅ | Forks before the merge | [All of them](docs/EIPS.md#before-the-merge), but without a check of the proofs of work |
 
 A consensus client has to say which blocks are in the chain, as for every execution client.
-eth-rattle hasn't run beside a real one yet: so far [a script](tools/feed_payloads.py) has
-taken that place.
+[Lighthouse has done that](docs/TESTS.md#beside-a-consensus-client) on hegota-devnet-0 and on
+[Hoodi](docs/TESTS.md#hoodi).
+[A script](tools/feed_payloads.py) can take its place for tests.
 
 ## Usage
 
 ```sh
 target/release/stateless BLOCK.json...           # single blocks with a witness
+target/release/stateless --guest MESSAGE         # one in the form of EIP-8025
 target/release/import GENESIS.json CHAIN.rlp     # a chain from its first state
 target/release/conformance blockchain PATH...    # official tests
 
@@ -251,34 +258,40 @@ cmp bazel-bin/bin/stateless/stateless bazel-bin/bin/stateless/stateless.verdict
 
 ## Tests
 
-All of these were run with the programs built with proofs:
+All of these were run with programs built with proofs:
 
 | | Tests | Forks | Passed |
 |---|---|---|---|
-| ✅ | Official state tests[^EEST] | Paris to Bogota | 99,686 of 99,686 |
-| ✅ | Official blockchain tests | Paris to Bogota | 128,516 of 128,516 |
-| ✅ | Official tests of the Engine API, mostly the blockchain tests again | Paris to Bogota | 128,675 of 128,675 |
-| ✅ | Official tests of how the client follows a chain that changes | Paris to Bogota | 502 of 502 |
+| ✅ | Official state tests | Frontier to Bogota | 418,163 of 418,163 |
+| ✅ | Official blockchain tests | Frontier to Bogota | 482,667 of 482,667 |
+| ✅ | Official tests of the Engine API, mostly the blockchain tests again | Paris to Bogota | 276,307 of 276,307 |
+| ✅ | Official tests of how the client follows a chain that changes | Paris to Bogota | 918 of 918 |
+| ✅ | Official tests of single transactions, and of the difficulty | Frontier to Bogota | 23,342 of 23,342 |
+| ✅ | [Official blocks for proofs](docs/TESTS.md#blocks-as-a-proof-gets-them) (EIP-8025), in one message with the state that they need | Amsterdam | 26,804 of 26,804 |
+| ✅ | [Official blocks that take the most time](docs/TESTS.md#blocks-that-take-the-most-time), with up to 150 million gas | Amsterdam | 8,521 of 8,521 |
 | ✅ | [600 blocks of mainnet](docs/mainnet-blocks.csv) in a row, from December 2026 | BPO2 | 600 of 600 |
 | ✅ | 20 older blocks of mainnet. One more [couldn't be checked](docs/TESTS.md#blocks-of-mainnet). | Paris to BPO2 | 20 of 20 |
+| ✅ | [64 blocks of Sepolia](docs/TESTS.md#blocks-of-sepolia). Three more couldn't be checked. | Amsterdam | 64 of 64 |
 | ✅ | [A chain of geth's](docs/TESTS.md#vectors-from-other-clients-repositories), with 600 blocks | Shanghai to Amsterdam | 600 of 600 |
 | ✅ | [All 37,047 blocks of hegota-devnet-0](docs/TESTS.md#blocks-of-a-test-network) up to slot 37,200, through the Engine API | Amsterdam and Bogota | 37,047 of 37,047 |
-| ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,682 of 5,682 |
+| ✅ | Opcodes and precompiled contracts, from geth and nimbus | Mostly Osaka | 5,764 of 5,764 |
 
-The official tests are `fixtures_hegota-devnet.tar.gz` of release tests-hegota-devnet
-v0.1.0, without those for forks before the merge. All 186,450 tests of the last release for
-mainnet, v5.4.0, pass too.
+The first five rows are 1,201,397 tests in five collections: the newest release for mainnet
+(tests v21.0.3)[^EEST], the one for Hegotá (tests-hegota-devnet v0.1.0), an older one (v5.4.0),
+and the still older `tests` and `legacytests`. Many are in more than one of them. These commands
+run the first:
 
 ```sh
-bazel-bin/tests/conformance/conformance state fixtures/state_tests
-bazel-bin/tests/conformance/conformance blockchain fixtures/blockchain_tests
-bazel-bin/tests/conformance/conformance engine fixtures/blockchain_tests_engine
-bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_reorg
+C=bazel-bin/tests/conformance/conformance
+$C state fixtures/state_tests
+$C blockchain fixtures/blockchain_tests
+$C engine fixtures/blockchain_tests_engine
+$C reorg fixtures/blockchain_tests_engine_reorg
 ```
 
 - [docs/TESTS.md](docs/TESTS.md): all commands and versions, what was skipped, the few
   samples that don't pass, and the controls with altered tests and blocks.
-- [docs/EIPS.md](docs/EIPS.md): each EIP since the merge, with its code and its tests.
+- [docs/EIPS.md](docs/EIPS.md): each EIP, with its code and its tests.
 
 ## Benchmarks
 
@@ -286,14 +299,20 @@ bazel-bin/tests/conformance/conformance reorg fixtures/blockchain_tests_engine_r
 
 | Build | CPU time | Gas per second |
 |---|---|---|
-| Rattle, with proofs | 7.0 s | 89 million |
-| Stable rustc 1.98 | 8.1 s | 77 million |
+| Rattle, with proofs | 5.8 s | 108 million |
+| Stable rustc 1.98 | 6.8 s | 92 million |
 
-This is the fastest of five runs of `stateless` on a shared 2.2 GHz Xeon, where the slowest
-took 7.6 s and 8.1 s. It includes reading the JSON files and checking every witness.
-Both builds stop at an integer overflow, and rustc's has no link-time optimization. The
-numbers say nothing about a full node, which also has a database, and weren't compared
-with other clients.
+This is the fastest of seven runs of `stateless` on a shared 2.2 GHz Xeon, where the slowest
+took 6.0 s and 7.1 s. It includes reading the JSON files and checking every witness.
+Both builds stop at an integer overflow, and rustc's has no link-time optimization. No
+other client was measured there.
+
+On Hoodi, the client takes 0.37 seconds for a block on average, with 105 million gas and the state on
+a network disk. That is [285 million gas per second](docs/TESTS.md#hoodi) with several threads.
+
+**Some blocks are far slower.** Those full of operations on elliptic curves run at [6 to 40
+million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on that Xeon. The slowest
+one, with 150 million gas, took 27 seconds, and a slot has 12.
 
 ## Design
 
@@ -321,7 +340,8 @@ standard library.
 | [`crates/chain`](crates/chain) | Transactions, headers, fees, receipts, withdrawals, requests, and whole blocks |
 | [`crates/engine`](crates/engine) | What `engine_newPayload` checks, and the other parts of the Engine API's calls |
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
-| [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
+| [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4 and v5, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
+| [`crates/disk`](crates/disk) | Files for the state: pieces of data that are found by their hash, safe against a crash at any moment |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
 | [`crates/sphincs`](crates/sphincs) | leanSPHINCS signatures, which quantum computers aren't known to break |
@@ -407,7 +427,7 @@ Copyright (C) 2026 the eth-rattle authors. This is free software under the
 [threat]: https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md
 [building]: https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/README.md#building-from-source
 
-[^EEST]: Ethereum Foundation: Ethereum Execution Spec Tests, release v5.4.0, <https://github.com/ethereum/execution-spec-tests/releases/tag/v5.4.0>
+[^EEST]: Ethereum Foundation: Execution Spec Tests, release v21.0.3, <https://github.com/ethereum/execution-specs/releases/tag/tests%40v21.0.3>
 [^EELS]: Ethereum Foundation: Ethereum Execution Layer Specification, <https://github.com/ethereum/execution-specs>
 [^RFC9380]: Faz-Hernandez, Scott, Sullivan, Wahby, Wood: RFC 9380, Hashing to Elliptic Curves, <https://www.rfc-editor.org/rfc/rfc9380>
 [^KZG]: Ethereum Foundation: KZG Ceremony, <https://github.com/ethereum/kzg-ceremony>

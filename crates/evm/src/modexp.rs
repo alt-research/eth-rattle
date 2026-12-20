@@ -1,6 +1,6 @@
 // The precompiled contract for modular exponentiation.
 
-use u256::{U256, bit_len, div_rem, mul_limbs};
+use u256::{U256, bit_len, pow_mod};
 
 use crate::env::Fork;
 use crate::{Halt, precompiles::padded};
@@ -19,10 +19,28 @@ fn iterations(length: u64, head: &U256, per_byte: u128) -> u128 {
     if count == 0 { 1 } else { count }
 }
 
+/// How much work a product of numbers of this many bytes is, in EIP-198.
+fn old_complexity(size: u128) -> u128 {
+    if size <= 64 {
+        size * size
+    } else if size <= 1024 {
+        size * size / 4 + 96 * size - 3072
+    } else {
+        // A size may have 64 bits.
+        (size * size / 16)
+            .saturating_add(480 * size)
+            .saturating_sub(199_680)
+    }
+}
+
 fn price(fork: Fork, base: u64, exponent: u64, modulus: u64, head: &U256) -> u64 {
     let longest = if base > modulus { base } else { modulus };
     let words = (longest as u128).div_ceil(8);
-    let cost = if fork < Fork::Osaka {
+    let cost = if fork < Fork::Berlin {
+        // EIP-198.
+        let steps = iterations(exponent, head, 8);
+        old_complexity(longest as u128).saturating_mul(steps) / 20
+    } else if fork < Fork::Osaka {
         // EIP-2565.
         let steps = iterations(exponent, head, 8);
         let cost = words.saturating_mul(words).saturating_mul(steps) / 3;
@@ -50,20 +68,6 @@ fn to_limbs(bytes: &[u8]) -> Vec<u64> {
         i += 1;
     }
     limbs
-}
-
-fn power(base: &[u64], exponent: &[u64], modulus: &[u64]) -> Vec<u64> {
-    let base = div_rem(base, modulus).1;
-    let mut result = div_rem(&[1], modulus).1;
-    let mut i = bit_len(exponent);
-    while i > 0 {
-        i -= 1;
-        result = div_rem(&mul_limbs(&result, &result), modulus).1;
-        if (exponent[i / 64] >> (i % 64)) & 1 == 1 {
-            result = div_rem(&mul_limbs(&result, &base), modulus).1;
-        }
-    }
-    result
 }
 
 pub fn modexp(fork: Fork, input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt> {
@@ -103,7 +107,7 @@ pub fn modexp(fork: Fork, input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt
     if bit_len(&modulus) == 0 {
         return Ok((gas, out));
     }
-    let result = power(&base, &exponent, &modulus);
+    let result = pow_mod(&base, &exponent, &modulus);
     let mut i = 0;
     while i < out.len() && i / 8 < result.len() {
         let at = out.len() - 1 - i;

@@ -1,0 +1,325 @@
+// States on disk, next to the same ones in memory.
+
+use std::collections::BTreeMap;
+
+use disk::Disk;
+use evm::{Address, Copier, EMPTY_CODE, Fork, Hash, State, has_code};
+use trie::{EMPTY_ROOT, Nodes};
+use u256::U256;
+
+struct Random(u64);
+
+impl Random {
+    fn below(&mut self, limit: u64) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0 % limit
+    }
+}
+
+fn address(number: u64) -> Address {
+    let mut out = [7; 20];
+    out[12..].copy_from_slice(&number.to_be_bytes());
+    out
+}
+
+/// Changes some accounts, as a block does.
+fn change(state: &mut State, random: &mut Random) -> Hash {
+    for _ in 0..12 {
+        let address = address(random.below(300));
+        match random.below(6) {
+            0 => {
+                let code = vec![random.below(50) as u8; 1 + random.below(40) as usize];
+                state.set_code(&address, code);
+            }
+            1 => {
+                // An account with nothing goes away.
+                state.set_balance(&address, u256::ZERO);
+                state.set_nonce(&address, 0);
+                state.set_code(&address, Vec::new());
+                state.clear_storage(&address);
+            }
+            2 => state.set_balance(&address, U256::from_u64(random.below(1 << 40))),
+            _ => {
+                state.set_nonce(&address, 1 + random.below(1000));
+                let value = U256::from_u64(random.below(3) * random.below(1 << 50));
+                state.set_slot(&address, U256::from_u64(random.below(40)), value);
+            }
+        }
+    }
+    state.finish_transaction(Fork::Osaka);
+    state.commit().unwrap()
+}
+
+/// Everything that can be read is the same.
+fn compare(one: &mut State, other: &mut State) {
+    for number in 0..300 {
+        let address = address(number);
+        assert_eq!(one.balance(&address), other.balance(&address));
+        assert_eq!(one.nonce(&address), other.nonce(&address));
+        let (place, code) = (one.code_of(&address), other.code_of(&address));
+        assert_eq!(one.code(place).bytes, other.code(code).bytes);
+        for slot in 0..40 {
+            let slot = U256::from_u64(slot);
+            assert_eq!(one.slot(&address, &slot), other.slot(&address, &slot));
+        }
+    }
+    assert_eq!(one.problem(), None);
+    assert_eq!(other.problem(), None);
+}
+
+/// Copies a state to new files, with some threads.
+fn copy(state: &mut State, copier: &Copier, root: &Hash) {
+    copier.add(root);
+    let views = state.views(3).unwrap();
+    std::thread::scope(|scope| {
+        for view in &views {
+            scope.spawn(move || copier.work(view));
+        }
+    });
+    assert!(copier.end_round().unwrap() > 0);
+}
+
+#[test]
+fn disk_and_memory_agree() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-states-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let folder = place.to_str().unwrap();
+    let (mut memory, mut on_disk) = (State::new(), State::new());
+    let (disk, label) = Disk::open(folder).unwrap();
+    assert_eq!(label, None);
+    on_disk.set_disk(disk);
+
+    let mut roots = vec![EMPTY_ROOT];
+    let mut random = Random(0x1234_5678_9abc_def1);
+    for round in 1..=600u64 {
+        // Sometimes a block comes after an older one.
+        let parent = roots.len() - 1 - random.below(4).min(roots.len() as u64 - 1) as usize;
+        memory.go_to(roots[parent]);
+        on_disk.go_to(roots[parent]);
+        let seed = random.below(u64::MAX) | 1;
+        let root = change(&mut memory, &mut Random(seed));
+        assert_eq!(change(&mut on_disk, &mut Random(seed)), root);
+        roots.push(root);
+
+        let recent = roots[roots.len().saturating_sub(20)..].to_vec();
+        if round % 16 == 0 {
+            let saved = recent[recent.len() / 2];
+            on_disk.save(&saved, &saved).unwrap();
+            on_disk.keep(&recent).unwrap();
+            for root in [saved, recent[0], recent[recent.len() - 1]] {
+                memory.go_to(root);
+                on_disk.go_to(root);
+                compare(&mut memory, &mut on_disk);
+            }
+        }
+        if round % 100 == 0 {
+            // Starts again with only what is on disk.
+            drop(std::mem::take(&mut on_disk));
+            let (disk, label) = Disk::open(folder).unwrap();
+            let mut saved = [0; 32];
+            saved.copy_from_slice(&label.unwrap());
+            on_disk = State::at_root(saved, Nodes::on(disk), Vec::new());
+            if round % 200 == 0 {
+                let copier = on_disk.start_copy().unwrap();
+                copy(&mut on_disk, &copier, &saved);
+                on_disk.use_copy(&copier, &saved).unwrap().remove();
+            }
+            memory.go_to(saved);
+            compare(&mut memory, &mut on_disk);
+            roots = vec![saved];
+        }
+    }
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// States, each with the place of the one before it.
+type States = Vec<(Hash, usize)>;
+
+fn comes_after(states: &States, mut at: usize, first: usize) -> bool {
+    while at > first {
+        at = states[at].1;
+    }
+    at == first
+}
+
+/// Those that come after the one at a place, which is the first one then. Also returns
+/// where another one is after that.
+fn after(states: &States, first: usize, other: usize) -> (States, usize) {
+    let mut places = BTreeMap::from([(first, 0)]);
+    let mut out = vec![(states[first].0, 0)];
+    for (i, (root, parent)) in states.iter().enumerate().skip(first + 1) {
+        if let Some(parent) = places.get(parent).copied() {
+            places.insert(i, out.len());
+            out.push((*root, parent));
+        }
+    }
+    (out, places[&other])
+}
+
+/// Blocks go on while the states after some of them are copied to new files. Then all that
+/// come after the first of these are still here.
+#[test]
+fn copies_while_there_are_new_states() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-copies-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let folder = place.to_str().unwrap();
+    let (mut memory, mut on_disk) = (State::new(), State::new());
+    on_disk.set_disk(Disk::open(folder).unwrap().0);
+    let mut random = Random(0x9876_5432_1fed_cba1);
+    let mut states = vec![(EMPTY_ROOT, 0)];
+    let mut last_saved = 0;
+    let mut copier = None;
+    let mut sizes = Vec::new();
+    for round in 1..=1280u64 {
+        let mut parent = states.len() - 1;
+        let other = parent.saturating_sub(random.below(3) as usize);
+        // Nobody goes back behind a state that was saved.
+        if comes_after(&states, other, last_saved) {
+            parent = other;
+        }
+        let seed = random.below(u64::MAX) | 1;
+        memory.go_to(states[parent].0);
+        on_disk.go_to(states[parent].0);
+        let root = change(&mut memory, &mut Random(seed));
+        assert_eq!(change(&mut on_disk, &mut Random(seed)), root);
+        states.push((root, parent));
+        if round % 16 != 0 {
+            continue;
+        }
+
+        let newest = states.len() - 1;
+        let mut saved = newest;
+        for _ in 0..6 {
+            saved = states[saved].1;
+        }
+        let root = states[saved].0;
+        on_disk.save(&root, &root).unwrap();
+        (states, last_saved) = after(&states, last_saved, saved);
+        let roots: Vec<Hash> = states.iter().map(|(root, _)| *root).collect();
+        on_disk.keep(&roots).unwrap();
+
+        if round % 64 == 16 {
+            copier = Some(on_disk.start_copy().unwrap());
+        }
+        if let Some(copier) = &copier {
+            copy(&mut on_disk, copier, &root);
+        }
+        if round % 64 == 0 {
+            let before = on_disk.nodes().disk().unwrap().len();
+            let copier = copier.take().unwrap();
+            on_disk.use_copy(&copier, &root).unwrap().remove();
+            let disk = on_disk.nodes().disk().unwrap();
+            assert!(disk.len() < before);
+            sizes.push(disk.len());
+            assert_eq!(std::fs::read_dir(&place).unwrap().count(), 3);
+        }
+        for at in [0, last_saved, states.len() / 2, states.len() - 1] {
+            memory.go_to(states[at].0);
+            on_disk.go_to(states[at].0);
+            compare(&mut memory, &mut on_disk);
+        }
+        // All code goes to the disk with the first state after it.
+        for number in 0..300 {
+            let place = on_disk.code_of(&address(number));
+            let hash = on_disk.code(place).hash;
+            let disk = on_disk.nodes().disk().unwrap();
+            assert!(place == EMPTY_CODE || has_code(disk, &hash).unwrap());
+        }
+        if round % 128 == 0 {
+            drop(std::mem::take(&mut on_disk));
+            let (disk, label) = Disk::open(folder).unwrap();
+            assert_eq!(label.unwrap(), root);
+            on_disk = State::at_root(root, Nodes::on(disk), Vec::new());
+            memory.go_to(root);
+            compare(&mut memory, &mut on_disk);
+            (states, last_saved) = (vec![(root, 0)], 0);
+        }
+    }
+    // It doesn't grow for ever.
+    assert!(sizes[19] < 2 * sizes[3], "{sizes:?}");
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// A copy that fails leaves everything as it was.
+#[test]
+fn copies_that_fail() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-failed-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    let mut random = Random(0x1111_2222_3333_4445);
+    let first = change(&mut state, &mut random);
+    state.save(&first, b"one").unwrap();
+    let second = change(&mut state, &mut random);
+    let copier = state.start_copy().unwrap();
+    // This one isn't on disk.
+    copier.add(&second);
+    copier.work(&state.views(1).unwrap()[0]);
+    assert!(copier.end_round().is_err());
+    copier.remove();
+    assert!(state.use_copy(&copier, b"two").is_err());
+    assert_eq!(std::fs::read_dir(&place).unwrap().count(), 3);
+    state.save(&second, b"two").unwrap();
+    let copier = state.start_copy().unwrap();
+    copy(&mut state, &copier, &second);
+    state.use_copy(&copier, b"three").unwrap().remove();
+    state.go_to(second);
+    assert_eq!(change(&mut state, &mut Random(1)).len(), 32);
+    assert_eq!(state.problem(), None);
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// Anyone can make a contract whose code is a node of a trie. The disk must not take the
+/// code for that node, with all that is below it.
+#[test]
+fn code_that_is_also_a_node() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-twins-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let folder = place.to_str().unwrap();
+    let slots = |state: &mut State| {
+        state.set_nonce(&address(1), 1);
+        for slot in 1..40 {
+            state.set_slot(
+                &address(1),
+                U256::from_u64(slot),
+                U256::from_u64(slot << 40),
+            );
+        }
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap()
+    };
+    // Somebody works out the root of some storage first.
+    let mut other = State::new();
+    slots(&mut other);
+    let (root, _) = other.prove_account(&address(1)).unwrap();
+    let twin = other.prove_slot(&root, &u256::ZERO).unwrap()[0].clone();
+
+    let mut state = State::new();
+    state.set_disk(Disk::open(folder).unwrap().0);
+    state.set_code(&address(2), twin.clone());
+    state.finish_transaction(Fork::Osaka);
+    let first = state.commit().unwrap();
+    state.save(&first, b"one").unwrap();
+    let second = slots(&mut state);
+    state.save(&second, b"two").unwrap();
+    for round in 0..2 {
+        drop(std::mem::take(&mut state));
+        let (disk, _) = Disk::open(folder).unwrap();
+        state = State::at_root(second, Nodes::on(disk), Vec::new());
+        for slot in 1..40 {
+            let found = state.slot(&address(1), &U256::from_u64(slot));
+            assert_eq!(found, U256::from_u64(slot << 40));
+        }
+        let code = state.code_of(&address(2));
+        assert_eq!(state.code(code).bytes, twin);
+        assert_eq!(state.problem(), None);
+        if round == 0 {
+            let copier = state.start_copy().unwrap();
+            copy(&mut state, &copier, &second);
+            state.use_copy(&copier, b"three").unwrap().remove();
+        }
+    }
+    std::fs::remove_dir_all(&place).unwrap();
+}

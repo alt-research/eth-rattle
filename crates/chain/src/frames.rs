@@ -1,8 +1,9 @@
 // Running a transaction of EIP-8141, with its fees.
 
 use evm::{
-    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, CLAIM_SIZE, FrameReceipt,
-    FrameTransaction, PROOF, SENDER, State, VERIFY, run_frames,
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, Fork, FrameReceipt,
+    FrameTransaction, PROOF, SENDER, State, TracedGas, VERIFY, claim_size, is_signature_verifier,
+    run_frames,
 };
 use u256::U256;
 
@@ -13,11 +14,15 @@ use crate::execute::{
     count_tokens, times,
 };
 use crate::receipt::Receipt;
+use crate::trace::{end_trace, start_trace};
 use crate::transaction::{Transaction, frame_size};
 
 const MAX_FRAMES: usize = 64;
 const FRAME_GAS: u64 = 475;
 const FRAME_BYTE_FLOOR_GAS: u64 = 64;
+/// For the bytes of a signature that the protocol itself checks, since
+/// hegota-devnet-1.
+const SIGNATURE_BYTE_FLOOR_GAS: u64 = 48;
 
 /// A contract that fails once some time has passed. A frame that calls it has
 /// to have a fixed form, so that everybody can see when the transaction ends.
@@ -47,8 +52,17 @@ impl Limits {
     }
 }
 
+/// The gas of any transaction with frames.
+fn base_gas(fork: Fork) -> u64 {
+    if fork >= Fork::Bogota1 {
+        9000
+    } else {
+        BASE_GAS_SINCE_AMSTERDAM
+    }
+}
+
 /// Checks what takes neither the block nor the state.
-pub fn check_frames(transaction: &Transaction) -> Result<Limits, TransactionError> {
+pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, TransactionError> {
     let sender = transaction.sender;
     let frames = match &transaction.frames {
         Some(inner) => &inner.frames,
@@ -70,8 +84,9 @@ pub fn check_frames(transaction: &Transaction) -> Result<Limits, TransactionErro
         return wrong("their number");
     }
 
-    let mut intrinsic = BASE_GAS_SINCE_AMSTERDAM + FRAME_GAS * frames.len() as u64;
+    let mut intrinsic = base_gas(fork) + FRAME_GAS * frames.len() as u64;
     let mut size = 0;
+    let mut signatures = 0;
     let mut gas = 0u64;
     let mut state_gas = 0u64;
     let mut has_expiry = false;
@@ -89,6 +104,7 @@ pub fn check_frames(transaction: &Transaction) -> Result<Limits, TransactionErro
         if frame.mode != SENDER && !frame.value.is_zero() {
             return wrong("value");
         }
+        let mut proof_size = 0;
         if frame.mode == PROOF {
             if i > 0 && frames[i - 1].mode != PROOF {
                 return wrong("a proof after another frame");
@@ -96,9 +112,10 @@ pub fn check_frames(transaction: &Transaction) -> Result<Limits, TransactionErro
             if frame.flags != 0 || frame.state_gas != 0 {
                 return wrong("flags or state gas of a proof");
             }
-            if frame.data.len() < CLAIM_SIZE || frame.data[..32] == [0u8; 32] {
-                return wrong("the claim of a proof");
-            }
+            proof_size = match claim_size(fork, &frame.data) {
+                Some(size) => frame.data.len() - size,
+                None => return wrong("the claim of a proof"),
+            };
         }
         let is_for_other = match frame.to {
             Some(to) => to != sender,
@@ -128,20 +145,23 @@ pub fn check_frames(transaction: &Transaction) -> Result<Limits, TransactionErro
             has_expiry = true;
         }
 
-        let tokens = if frame.mode == PROOF {
-            // Its signature hash has only the length of a proof.
-            count_tokens(&frame.data[..CLAIM_SIZE]) + 4 * (frame.data.len() - CLAIM_SIZE) as u64
-        } else {
-            count_tokens(&frame.data)
-        };
-        intrinsic += TOKEN_GAS * tokens;
+        // The signature hash has only the length of a proof.
+        let claim = &frame.data[..frame.data.len() - proof_size];
+        intrinsic += TOKEN_GAS * (count_tokens(claim) + 4 * proof_size as u64);
+        if let Some(to) = &frame.to {
+            if is_signature_verifier(to) && fork >= Fork::Bogota1 {
+                signatures += proof_size as u64;
+            }
+        }
         if !frame.value.is_zero() && is_for_other {
             intrinsic += VALUE_GAS;
         }
         size += frame_size(frame) as u64;
         i += 1;
     }
-    let floor = BASE_GAS_SINCE_AMSTERDAM + FRAME_BYTE_FLOOR_GAS * size;
+    let floor = base_gas(fork)
+        + FRAME_BYTE_FLOOR_GAS * (size - signatures)
+        + SIGNATURE_BYTE_FLOOR_GAS * signatures;
     if gas > GAS_CAP || intrinsic + gas > GAS_CAP || floor > GAS_CAP {
         return Err(TransactionError::GasOverCap);
     }
@@ -233,19 +253,20 @@ impl<'a> Budget<'a> {
 }
 
 /// The most gas that a transaction of frames can use.
-pub fn most_frame_gas(transaction: &Transaction) -> Option<u64> {
-    Some(check_frames(transaction).ok()?.most())
+pub fn most_frame_gas(fork: Fork, transaction: &Transaction) -> Option<u64> {
+    Some(check_frames(fork, transaction).ok()?.most())
 }
 
 /// What a transaction of frames pays for each unit of gas if it uses so much.
 pub fn frame_gas_price(
+    fork: Fork,
     transaction: &Transaction,
     gas_used: u64,
     base_fee: &U256,
     blob_base_fee: &U256,
 ) -> Option<U256> {
     let frames = transaction.frames.as_ref()?;
-    let most = most_frame_gas(transaction)?;
+    let most = most_frame_gas(fork, transaction)?;
     if gas_used == 0 {
         return None;
     }
@@ -265,7 +286,7 @@ pub fn execute_frames(
     frames: &FrameTransaction,
     used: &mut Usage,
 ) -> Result<Receipt, TransactionError> {
-    let limits = check_frames(transaction)?;
+    let limits = check_frames(rules.fork, transaction)?;
     if transaction.chain_id != Some(block.chain_id) {
         return Err(TransactionError::ChainId);
     }
@@ -300,6 +321,9 @@ pub fn execute_frames(
         return Err(TransactionError::NonceTooHigh);
     }
 
+    if state.trace.is_some() {
+        start_trace(state, block, rules, transaction, most);
+    }
     let common = evm::Transaction {
         origin: transaction.sender,
         gas_price,
@@ -340,10 +364,23 @@ pub fn execute_frames(
     used.paid_gas += gas_used;
     used.fees = used.fees.wrapping_add(&tip);
     used.blob_gas += blob_gas;
+    if state.trace.is_some() {
+        let gas = TracedGas {
+            paid: gas_used,
+            gas,
+            state_gas,
+            refund,
+        };
+        end_trace(state, transaction, true, &[], gas);
+    }
+    if let Some(trace) = &mut state.trace {
+        trace.touch(&payer);
+    }
     state.finish_transaction(rules.fork);
     Ok(Receipt {
         kind: transaction.kind,
         success: all_succeeded(&receipts),
+        state_root: None,
         cumulative_gas: used.paid_gas,
         logs,
         frames: Some((payer, receipts)),

@@ -6,8 +6,9 @@ use u256::U256;
 use crate::calls::{Call, Create, Evm};
 use crate::env::Fork;
 use crate::frame::{Frame, Region, copy_padded, cost_of_words};
+use crate::gas::Meter;
 use crate::state::Log;
-use crate::{Halt, gas};
+use crate::{Address, Halt, gas};
 
 /// What a frame leaves to its caller.
 #[derive(Debug)]
@@ -29,21 +30,47 @@ impl<'a> Evm<'a> {
     /// Runs until the frame ends or makes a call. `depth` is the number of
     /// frames that wait for this one.
     pub fn run_frame(&mut self, frame: &mut Frame, depth: usize) -> Action {
+        if self.must_stop() {
+            return Action::Halt;
+        }
+        if self.state.trace.is_some() {
+            return self.trace_frame(frame, depth);
+        }
+        self.run_code(frame, depth, false).unwrap_or(Action::Halt)
+    }
+
+    /// The same without a trace. With `only_one` this stops after one instruction,
+    /// and gives nothing if the frame goes on. Both are in one loop, since the
+    /// compiler makes that faster than a `step` with two callers.
+    pub fn run_code(&mut self, frame: &mut Frame, depth: usize, only_one: bool) -> Option<Action> {
         let is_pure = self.is_pure();
+        let is_old = self.fork < Fork::London;
+        // Most of the time, this is the only check before an instruction.
+        let is_special = is_pure || is_old || only_one;
+        let mut is_first = true;
         loop {
             let code = &self.state.code(frame.code).bytes;
             if frame.pc >= code.len() {
-                return Action::Return(Vec::new());
+                if only_one && !is_first {
+                    return None;
+                }
+                return Some(Action::Return(Vec::new()));
             }
             let op = code[frame.pc];
-            frame.pc += 1;
-            if is_pure && !is_pure_instruction(op) {
-                return Action::Halt;
+            if is_special {
+                if only_one && !is_first {
+                    return None;
+                }
+                is_first = false;
+                if (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op)) {
+                    return Some(Action::Halt);
+                }
             }
+            frame.pc += 1;
             match self.step(frame, op, depth) {
                 Ok(Flow::Next) => {}
-                Ok(Flow::Leave(action)) => return action,
-                Err(Halt) => return Action::Halt,
+                Ok(Flow::Leave(action)) => return Some(action),
+                Err(Halt) => return Some(Action::Halt),
             }
         }
     }
@@ -76,6 +103,10 @@ impl<'a> Evm<'a> {
                 if op == 0xa7 && self.fork >= Fork::Bogota {
                     self.set_self_delegate(frame)?;
                     return Ok(Flow::Leave(Action::Return(Vec::new())));
+                }
+                if op == 0xa5 && self.fork >= Fork::Bogota1 {
+                    self.vouch(frame)?;
+                    return Ok(Flow::Next);
                 }
                 self.log(frame, op as usize - 0xa0)?;
             }
@@ -133,7 +164,7 @@ impl<'a> Evm<'a> {
             0x07 => a.signed_rem(&b),
             0x0a => {
                 let bytes = (b.bits() as u64).div_ceil(8);
-                frame.charge(gas::EXP_BYTE * bytes)?;
+                frame.charge(gas::exp_byte(self.fork) * bytes)?;
                 a.wrapping_pow(&b)
             }
             0x0b => b.sign_extend(&a),
@@ -158,7 +189,7 @@ impl<'a> Evm<'a> {
         match op {
             0x31 | 0x3b | 0x3f => {
                 let address = frame.pop()?.to_address();
-                let mut cost = self.access_cost(&address);
+                let mut cost = self.account_cost(op, &address);
                 if op == 0x3b {
                     cost += self.code_cost();
                 }
@@ -169,7 +200,7 @@ impl<'a> Evm<'a> {
                     let code = self.state.code_of(&address);
                     U256::from_u64(self.state.code(code).bytes.len() as u64)
                 } else if self.state.is_alive(&address) {
-                    U256::from_be_slice(&self.state.code_hash(&address))
+                    U256::from_be_bytes(&self.state.code_hash(&address))
                 } else {
                     u256::ZERO
                 };
@@ -180,8 +211,8 @@ impl<'a> Evm<'a> {
                 let offset = frame.pop()?;
                 let mut word = [0u8; 32];
                 let whole = Region { start: 0, size: 32 };
-                copy_padded(&mut word, whole, &frame.input, &offset);
-                frame.push(U256::from_be_slice(&word))
+                copy_padded(&mut word, whole, frame.input.bytes(), &offset);
+                frame.push(U256::from_be_bytes(&word))
             }
             0x37 | 0x39 | 0x3c | 0x3e => self.copy(frame, op),
             _ => {
@@ -191,7 +222,7 @@ impl<'a> Evm<'a> {
                     0x32 => U256::from_be_slice(&self.transaction.origin),
                     0x33 => U256::from_be_slice(&frame.caller),
                     0x34 => frame.value,
-                    0x36 => U256::from_u64(frame.input.len() as u64),
+                    0x36 => U256::from_u64(frame.input.region.size as u64),
                     0x38 => U256::from_u64(self.state.code(frame.code).bytes.len() as u64),
                     0x3a => self.transaction.gas_price,
                     _ => U256::from_u64(frame.returned.len() as u64),
@@ -217,7 +248,7 @@ impl<'a> Evm<'a> {
         let mut other = None;
         if op == 0x3c {
             let address = frame.pop()?.to_address();
-            cost = self.access_cost(&address) + self.code_cost();
+            cost = self.account_cost(op, &address) + self.code_cost();
             other = Some(address);
         }
         let to = frame.pop()?;
@@ -226,7 +257,7 @@ impl<'a> Evm<'a> {
         cost += cost_of_words(&size, gas::COPY_WORD)?;
         let region = frame.region(&to, &size, cost)?;
         if op == 0x37 {
-            copy_padded(&mut frame.memory, region, &frame.input, &from);
+            copy_padded(&mut frame.memory, region, frame.input.bytes(), &from);
         } else if op == 0x3e {
             // Unlike the others, this can't read past the end.
             let end = from.checked_add(&size).ok_or(Halt)?;
@@ -248,6 +279,9 @@ impl<'a> Evm<'a> {
         if op == 0x40 {
             frame.charge(gas::BLOCK_HASH)?;
             let number = frame.pop()?;
+            if let Some(number) = self.block.in_reach(&number) {
+                self.state.use_block(number);
+            }
             let hash = match self.block.hash_of(&number) {
                 Ok(hash) => hash,
                 Err(unknown) => {
@@ -262,7 +296,7 @@ impl<'a> Evm<'a> {
             let index = frame.pop()?.saturating_u64();
             let hashes = &self.transaction.blob_hashes;
             return frame.push(if index < hashes.len() as u64 {
-                U256::from_be_slice(&hashes[index as usize])
+                U256::from_be_bytes(&hashes[index as usize])
             } else {
                 u256::ZERO
             });
@@ -271,7 +305,7 @@ impl<'a> Evm<'a> {
             0x41 => U256::from_be_slice(&self.block.coinbase),
             0x42 => U256::from_u64(self.block.timestamp),
             0x43 => U256::from_u64(self.block.number),
-            0x44 => U256::from_be_slice(&self.block.prev_randao),
+            0x44 => U256::from_be_bytes(&self.block.prev_randao),
             0x45 => U256::from_u64(self.block.gas_limit),
             0x46 => U256::from_u64(self.block.chain_id),
             0x47 => {
@@ -371,7 +405,18 @@ impl<'a> Evm<'a> {
         }
     }
 
-    fn jump(&self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {
+    /// Whether a brake ends this call. Nothing runs for long without a jump or a call.
+    fn must_stop(&mut self) -> bool {
+        match &mut self.state.brake {
+            Some(brake) => brake.is_on(),
+            None => false,
+        }
+    }
+
+    fn jump(&mut self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {
+        if self.must_stop() {
+            return Err(Halt);
+        }
         let to = to.to_u64().ok_or(Halt)? as usize;
         if !self.state.code(frame.code).is_destination(to) {
             return Err(Halt);
@@ -385,12 +430,14 @@ impl<'a> Evm<'a> {
         let address = frame.address;
         let key = frame.pop()?;
         if op == 0x54 {
-            let is_warm = self.state.warm_slot(&address, &key);
-            frame.charge(if is_warm {
+            let cost = if self.fork < Fork::Berlin {
+                gas::before_berlin(self.fork, op)
+            } else if self.state.warm_slot(&address, &key) {
                 gas::WARM_ACCESS
             } else {
                 gas::COLD_SLOT
-            })?;
+            };
+            frame.charge(cost)?;
             return frame.push(self.state.slot(&address, &key));
         }
         if op == 0x55 {
@@ -412,17 +459,47 @@ impl<'a> Evm<'a> {
         Ok(())
     }
 
-    /// SSTORE, with the prices and refunds of EIP-2200, 2929 and 3529.
+    /// VOUCH, from EIP-8565: the account lets ecRecover return its address for
+    /// one signature, until the transaction ends.
+    fn vouch(&mut self, frame: &mut Frame) -> Result<(), Halt> {
+        let key = frame.pop()?;
+        let value = frame.pop()?;
+        frame.charge(gas::WARM_ACCESS)?;
+        if frame.is_static {
+            return Err(Halt);
+        }
+        self.state.set_vouch(&frame.address, key, value);
+        Ok(())
+    }
+
+    /// SSTORE, except since Amsterdam.
     fn store(&mut self, frame: &mut Frame, key: U256, value: U256) -> Result<(), Halt> {
-        if frame.is_static || frame.gas.left <= gas::CALL_STIPEND {
+        if frame.is_static {
             return Err(Halt);
         }
         if self.fork >= Fork::Amsterdam {
-            return self.store_since_amsterdam(frame, key, value);
+            return self.store_since_amsterdam(&frame.address, &mut frame.gas, key, value);
         }
         let address = frame.address;
+        let costs = gas::store_costs(self.fork);
+        if self.fork < Fork::Constantinople || self.fork == Fork::Petersburg {
+            let current = self.state.slot(&address, &key);
+            if current.is_zero() && !value.is_zero() {
+                frame.charge(gas::SLOT_SET)?;
+            } else {
+                frame.charge(costs.reset)?;
+            }
+            if !current.is_zero() && value.is_zero() {
+                self.state.add_refund(costs.clear_refund);
+            }
+            self.state.set_slot(&address, key, value);
+            return Ok(());
+        }
+        if self.fork >= Fork::Istanbul && frame.gas.left <= gas::CALL_STIPEND {
+            return Err(Halt);
+        }
         let mut cost = 0;
-        if !self.state.warm_slot(&address, &key) {
+        if self.fork >= Fork::Berlin && !self.state.warm_slot(&address, &key) {
             cost = gas::COLD_SLOT;
         }
         let original = self.state.original_slot(&address, &key);
@@ -430,24 +507,24 @@ impl<'a> Evm<'a> {
         let undo = if original.is_zero() {
             gas::SLOT_SET
         } else {
-            gas::SLOT_RESET
+            costs.reset
         };
         if original == current && current != value {
             cost += undo;
         } else {
-            cost += gas::WARM_ACCESS;
+            cost += costs.again;
         }
         frame.charge(cost)?;
         if current != value {
             if !original.is_zero() {
                 if current.is_zero() {
-                    self.state.add_refund(-gas::SLOT_CLEAR_REFUND);
+                    self.state.add_refund(-costs.clear_refund);
                 } else if value.is_zero() {
-                    self.state.add_refund(gas::SLOT_CLEAR_REFUND);
+                    self.state.add_refund(costs.clear_refund);
                 }
             }
             if original == value {
-                self.state.add_refund((undo - gas::WARM_ACCESS) as i64);
+                self.state.add_refund((undo - costs.again) as i64);
             }
         }
         self.state.set_slot(&address, key, value);
@@ -456,20 +533,23 @@ impl<'a> Evm<'a> {
 
     /// The same with the prices of EIP-8037 and 8038, where a new slot costs
     /// state gas.
-    fn store_since_amsterdam(
+    pub fn store_since_amsterdam(
         &mut self,
-        frame: &mut Frame,
+        address: &Address,
+        meter: &mut Meter,
         key: U256,
         value: U256,
     ) -> Result<(), Halt> {
-        let address = frame.address;
-        let mut cost = if self.state.warm_slot(&address, &key) {
+        if meter.left <= gas::CALL_STIPEND {
+            return Err(Halt);
+        }
+        let mut cost = if self.state.warm_slot(address, &key) {
             gas::WARM_ACCESS
         } else {
             gas::COLD_SLOT
         };
-        let original = self.state.original_slot(&address, &key);
-        let current = self.state.slot(&address, &key);
+        let original = self.state.original_slot(address, &key);
+        let current = self.state.slot(address, &key);
         let mut is_new = false;
         if original == current && current != value {
             cost += gas::SLOT_WRITE;
@@ -488,34 +568,34 @@ impl<'a> Evm<'a> {
             if original == value {
                 self.state.add_refund(gas::SLOT_WRITE as i64);
                 if original.is_zero() {
-                    self.refund_slot(frame, &key);
+                    self.refund_slot(address, meter, &key);
                 }
             }
         }
-        frame.charge(cost)?;
+        meter.charge(cost)?;
         if is_new {
-            self.charge_state(&mut frame.gas, gas::NEW_SLOT_STATE)?;
+            self.charge_state(meter, gas::NEW_SLOT_STATE)?;
             if let Some(run) = &self.frames {
                 let payer = Some(run.current);
-                self.state.set_slot_payer(&address, &key, payer);
+                self.state.set_slot_payer(address, &key, payer);
             }
         }
-        self.state.set_slot(&address, key, value);
+        self.state.set_slot(address, key, value);
         Ok(())
     }
 
     /// Gives back what was paid for a slot that is zero again, if need be to an
     /// earlier frame of the transaction.
-    fn refund_slot(&mut self, frame: &mut Frame, key: &U256) {
+    fn refund_slot(&mut self, address: &Address, meter: &mut Meter, key: &U256) {
         let current = match &self.frames {
             Some(run) => run.current,
-            None => return frame.gas.refund_state(gas::NEW_SLOT_STATE),
+            None => return meter.refund_state(gas::NEW_SLOT_STATE),
         };
-        let payer = match self.state.slot_payer(&frame.address, key) {
+        let payer = match self.state.slot_payer(address, key) {
             Some(payer) => payer,
             None => return,
         };
-        self.state.set_slot_payer(&frame.address, key, None);
+        self.state.set_slot_payer(address, key, None);
         if payer == current {
             self.state.set_pool(self.state.pool() + gas::NEW_SLOT_STATE);
         } else {
@@ -632,6 +712,10 @@ impl<'a> Evm<'a> {
                     Action::Revert(output)
                 }))
             }
+            // EIP-8141 doesn't let frames destroy anything.
+            0xff if self.frames.is_some() && self.fork >= Fork::Bogota1 => {
+                Ok(Flow::Leave(Action::Revert(Vec::new())))
+            }
             0xff => {
                 self.self_destruct(frame)?;
                 Ok(Flow::Leave(Action::Return(Vec::new())))
@@ -643,9 +727,27 @@ impl<'a> Evm<'a> {
 
 /// Whether the result of an instruction depends on nothing but the call's input
 /// and gas. Those that write halt in a static call anyway.
-fn is_pure_instruction(op: u8) -> bool {
+pub fn is_pure_instruction(op: u8) -> bool {
     matches!(op, 0x00..=0x0b | 0x10..=0x1e | 0x20 | 0x34..=0x39 | 0x3d | 0x3e | 0x50..=0x53
         | 0x56..=0x5b | 0x5e..=0x9f | 0xe6..=0xe8 | 0xf3 | 0xfa | 0xfd)
+}
+
+/// The fork that an instruction came with, as far as London. Later ones are
+/// checked where they run.
+pub fn added_in(op: u8) -> Fork {
+    match op {
+        // DELEGATECALL
+        0xf4 => Fork::Homestead,
+        // RETURNDATASIZE, RETURNDATACOPY, STATICCALL and REVERT
+        0x3d | 0x3e | 0xfa | 0xfd => Fork::Byzantium,
+        // SHL, SHR, SAR, EXTCODEHASH and CREATE2
+        0x1b..=0x1d | 0x3f | 0xf5 => Fork::Constantinople,
+        // CHAINID and SELFBALANCE
+        0x46 | 0x47 => Fork::Istanbul,
+        // BASEFEE
+        0x48 => Fork::London,
+        _ => Fork::Frontier,
+    }
 }
 
 /// A number of bits to shift by, where any from 256 on are the same.
@@ -666,7 +768,7 @@ fn hash(frame: &mut Frame, op: u8) -> Result<(), Halt> {
     let cost = gas::KECCAK + cost_of_words(&size, gas::KECCAK_WORD)?;
     let region = frame.region(&offset, &size, cost)?;
     let digest = keccak256(frame.read(region));
-    frame.push(U256::from_be_slice(&digest))
+    frame.push(U256::from_be_bytes(&digest))
 }
 
 fn duplicate(frame: &mut Frame, from_top: usize) -> Result<(), Halt> {

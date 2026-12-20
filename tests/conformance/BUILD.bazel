@@ -9,6 +9,7 @@ rattle_binary(
         "//crates/chain",
         "//crates/engine",
         "//crates/evm",
+        "//crates/genesis",
         "//crates/hashes",
         "//crates/json",
         "//crates/node",

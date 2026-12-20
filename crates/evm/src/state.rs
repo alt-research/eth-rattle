@@ -9,12 +9,17 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use disk::Disk;
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
+use crate::brake::Brake;
+use crate::jumps::destinations;
+use crate::precompiles::is_precompile;
+use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
 
 #[derive(Clone, Debug)]
@@ -40,7 +45,7 @@ impl Account {
         }
     }
 
-    /// Whether EIP-161 calls for its removal.
+    /// Whether EIP-161 calls for its removal, if something touches it.
     fn is_empty(&self) -> bool {
         self.nonce == 0 && self.balance.is_zero() && self.code == EMPTY_CODE
     }
@@ -54,27 +59,17 @@ pub struct Code {
     destinations: Vec<u64>,
     /// Whether there are just no bytes because they aren't known.
     is_missing: bool,
+    is_saved: bool,
 }
 
 impl Code {
     fn new(bytes: Vec<u8>, hash: Hash) -> Code {
-        let mut destinations = vec![0u64; bytes.len() / 64 + 1];
-        let mut at = 0;
-        while at < bytes.len() {
-            let op = bytes[at];
-            if op == 0x5b {
-                destinations[at / 64] |= 1 << (at % 64);
-            } else if op >= 0x60 && op <= 0x7f {
-                // Skip what a PUSH pushes.
-                at += op as usize - 0x5f;
-            }
-            at += 1;
-        }
         Code {
+            destinations: destinations(&bytes),
             bytes,
             hash,
-            destinations,
             is_missing: false,
+            is_saved: false,
         }
     }
 
@@ -89,6 +84,47 @@ impl Code {
     }
 }
 
+/// How many bytes of code stay in memory when all of it is on disk.
+const MOST_CODE: usize = 64 << 20;
+
+/// The root of an encoded account's storage, and the hash of its code.
+pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
+    let mut reader = Reader::of_list(account)?;
+    reader.u64()?;
+    reader.u256()?;
+    Ok((reader.hash()?, reader.hash()?))
+}
+
+/// The name on disk for code that could also be a node of a trie. Anyone can make such
+/// code. Under its hash it would count as that node, with all that is below it.
+pub(crate) fn other_name(hash: &Hash) -> Hash {
+    let mut name = *hash;
+    for byte in &mut name {
+        *byte = !*byte;
+    }
+    name
+}
+
+/// Puts some code on a disk, if it isn't there yet.
+pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
+    let name = if trie::is_node(bytes) {
+        other_name(hash)
+    } else {
+        *hash
+    };
+    if disk.has(&name)? {
+        Ok(())
+    } else {
+        disk.add(&name, bytes)
+    }
+}
+
+/// Whether some code is on a disk.
+pub fn has_code(disk: &Disk, hash: &Hash) -> Result<bool, String> {
+    // A node with the same hash has the same bytes.
+    Ok(disk.has(hash)? || disk.has(&other_name(hash))?)
+}
+
 /// The place of the code with no bytes.
 pub const EMPTY_CODE: usize = 0;
 
@@ -96,6 +132,10 @@ pub const EMPTY_CODE_HASH: Hash = [
     0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0,
     0xe5, 0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70,
 ];
+
+/// The contract for RIPEMD-160. On mainnet, block 2675119 removed its empty
+/// account after the only call to it had failed, so that this is a rule now.
+const RIPEMD160: Address = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
 
 #[derive(Clone, Debug)]
 pub struct Log {
@@ -114,6 +154,7 @@ enum Change {
     Code(Address, usize),
     Slot(Address, U256, U256),
     Transient(Address, U256, U256),
+    Vouch(Address, U256, U256),
     WarmAddress(Address),
     WarmSlot(Address, U256),
     Created(Address),
@@ -181,8 +222,14 @@ pub struct State {
     warm_slots: BTreeSet<(Address, U256)>,
     created: BTreeSet<Address>,
     destroyed: BTreeSet<Address>,
+    /// Whether something has touched the account of RIPEMD-160's contract, even
+    /// in a call that failed.
+    touched_ripemd: bool,
     /// What accounts will delegate to when the call ends, from EIP-7851.
     delegations: BTreeMap<Address, Address>,
+    /// The signatures that accounts vouch for, from EIP-8565. Unlike transient
+    /// storage, these last for all frames of a transaction.
+    vouches: BTreeMap<(Address, U256), U256>,
 
     // For the frames of EIP-8141.
     approval: Approval,
@@ -195,6 +242,55 @@ pub struct State {
 
     /// What the block does, if somebody wants to know.
     accesses: Option<Accesses>,
+    /// Where to write down what the transaction does, if somebody wants to see it.
+    pub trace: Option<Box<Trace>>,
+    /// What can stop calls, if they aren't part of a block.
+    pub brake: Option<Box<Brake>>,
+
+    /// How much of `codes` belongs to accounts in the tries.
+    kept_codes: usize,
+    /// The same from before the trial under way.
+    codes_before: Option<usize>,
+    /// Which precompiled contract runs at an address, or that none does. Only a
+    /// call that isn't a transaction can want that.
+    moved: BTreeMap<Address, Option<Address>>,
+    /// Whether ether that moves leaves a log before Amsterdam too.
+    shows_ether: bool,
+    /// What the instructions name of the state, if somebody wants to know.
+    uses: Option<Uses>,
+    /// What was read, if somebody wants a witness of that.
+    read: Option<Reads>,
+}
+
+/// The places of contracts' code that was read, and the lowest number of a block whose
+/// hash was.
+#[derive(Clone, Debug, Default)]
+struct Reads {
+    codes: BTreeSet<usize>,
+    /// How many accounts have got each code since then. Nobody has to look such a code up.
+    written: BTreeMap<usize, usize>,
+    oldest: Option<u64>,
+}
+
+/// Those parts of a state that something needs. Whoever has the state's root can check
+/// them, since all go by their hashes.
+#[derive(Clone, Debug, Default)]
+pub struct Witness {
+    /// Nodes of the tries.
+    pub nodes: Vec<Vec<u8>>,
+    pub codes: Vec<Vec<u8>>,
+    /// The lowest number of a block whose hash something has asked for.
+    pub oldest: Option<u64>,
+    /// The headers of the parent and of the blocks before it down to that one, encoded.
+    /// Only whoever knows the chain can add them.
+    pub headers: Vec<Vec<u8>>,
+}
+
+/// Accounts and slots that a call has used.
+#[derive(Clone, Debug, Default)]
+pub struct Uses {
+    pub addresses: BTreeSet<Address>,
+    pub slots: BTreeSet<(Address, U256)>,
 }
 
 impl Default for State {
@@ -223,12 +319,22 @@ impl State {
             warm_slots: BTreeSet::new(),
             created: BTreeSet::new(),
             destroyed: BTreeSet::new(),
+            touched_ripemd: false,
             delegations: BTreeMap::new(),
+            vouches: BTreeMap::new(),
             approval: Approval::default(),
             pool: 0,
             state_gas: Vec::new(),
             slot_payers: BTreeMap::new(),
             accesses: None,
+            trace: None,
+            brake: None,
+            kept_codes: 1,
+            codes_before: None,
+            moved: BTreeMap::new(),
+            shows_ether: false,
+            uses: None,
+            read: None,
         }
     }
 
@@ -240,6 +346,7 @@ impl State {
         for code in codes {
             state.add_code(code);
         }
+        state.kept_codes = state.codes.len();
         state
     }
 
@@ -293,7 +400,7 @@ impl State {
         }))
     }
 
-    fn read_slot(&self, root: &Hash, key: &U256) -> Result<U256, TrieError> {
+    fn read_slot(&mut self, root: &Hash, key: &U256) -> Result<U256, TrieError> {
         match self.nodes.get(root, &keccak256(&key.to_be_bytes()))? {
             Some(raw) => Ok(Reader::new(&raw).u256()?),
             None => Ok(u256::ZERO),
@@ -362,6 +469,7 @@ impl State {
         }
         self.root = self.nodes.update(&self.root, changes)?;
         self.accounts.clear();
+        self.kept_codes = self.codes.len();
         Ok(self.root)
     }
 
@@ -375,7 +483,131 @@ impl State {
         self.accesses = None;
         self.problem = None;
         self.accounts.clear();
+        self.moved.clear();
+        self.shows_ether = false;
+        self.uses = None;
+        self.read = None;
+        while self.codes.len() > self.kept_codes {
+            if let Some(code) = self.codes.pop() {
+                self.places.remove(&code.hash);
+            }
+        }
         self.root = root;
+    }
+
+    /// After this, `end_trial` can forget all that gets committed.
+    pub fn start_trial(&mut self) {
+        self.nodes.start_trial();
+        self.codes_before = Some(self.kept_codes);
+    }
+
+    /// Goes back to the state with this root, from before the trial.
+    pub fn end_trial(&mut self, root: Hash) {
+        self.nodes.end_trial();
+        if let Some(count) = self.codes_before.take() {
+            self.kept_codes = count;
+        }
+        self.go_to(root);
+    }
+
+    /// Starts to note what is read of the state. It has to be in a trial, and nothing may
+    /// have been read yet since the last commit.
+    pub fn start_witness(&mut self) {
+        self.nodes.start_uses();
+        self.read = Some(Reads::default());
+    }
+
+    /// What was read since then and was there before the trial.
+    pub fn take_witness(&mut self) -> Result<Witness, TrieError> {
+        let nodes = self.nodes.take_uses()?;
+        let read = self.read.take().unwrap_or_default();
+        let mut codes = Vec::new();
+        for place in read.codes {
+            if place != EMPTY_CODE {
+                codes.push(self.codes[place].bytes.clone());
+            }
+        }
+        Ok(Witness {
+            nodes,
+            codes,
+            oldest: read.oldest,
+            headers: Vec::new(),
+        })
+    }
+
+    /// Notes that something asks for the hash of a block.
+    pub fn use_block(&mut self, number: u64) {
+        if let Some(read) = &mut self.read {
+            if read.oldest.is_none() || read.oldest > Some(number) {
+                read.oldest = Some(number);
+            }
+        }
+    }
+
+    // Changes that a call wants which isn't a transaction.
+
+    /// Lets ether that moves leave a log before Amsterdam too.
+    pub fn show_ether(&mut self) {
+        self.shows_ether = true;
+    }
+
+    pub fn shows_ether(&self) -> bool {
+        self.shows_ether
+    }
+
+    /// Starts to note which accounts and slots the instructions name.
+    pub fn start_uses(&mut self) {
+        self.uses = Some(Uses::default());
+    }
+
+    /// Drops what was noted so far, if anything is.
+    pub fn restart_uses(&mut self) {
+        if self.uses.is_some() {
+            self.uses = Some(Uses::default());
+        }
+    }
+
+    pub fn take_uses(&mut self) -> Uses {
+        self.uses.take().unwrap_or_default()
+    }
+
+    /// Notes that an instruction names an account.
+    pub fn use_address(&mut self, address: &Address) {
+        if let Some(uses) = &mut self.uses {
+            uses.addresses.insert(*address);
+        }
+    }
+
+    /// Gives an account these slots and no others.
+    pub fn set_storage(&mut self, address: &Address, slots: &[(U256, U256)]) {
+        self.clear_storage(address);
+        for (key, value) in slots {
+            self.set_slot(address, *key, *value);
+        }
+    }
+
+    /// Lets a precompiled contract run at an address, or none.
+    pub fn move_precompile(&mut self, address: &Address, code: Option<Address>) {
+        self.moved.insert(*address, code);
+    }
+
+    /// Puts them all back.
+    pub fn restore_precompiles(&mut self) {
+        self.moved.clear();
+    }
+
+    /// The precompiled contract that runs at an address, if one does.
+    pub fn precompile_at(&self, fork: Fork, address: &Address) -> Option<Address> {
+        if !self.moved.is_empty() {
+            if let Some(moved) = self.moved.get(address) {
+                return *moved;
+            }
+        }
+        if is_precompile(fork, address) {
+            Some(*address)
+        } else {
+            None
+        }
     }
 
     /// How many nodes the tries have, over all roots.
@@ -383,41 +615,131 @@ impl State {
         self.nodes.len()
     }
 
-    /// The nodes of the tries of the states with these roots.
-    fn nodes_of(&self, roots: &[Hash]) -> Result<Nodes, TrieError> {
+    /// Forgets all states but those with these roots, and those on disk.
+    pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
         let mut kept = Nodes::new();
         for root in roots {
-            for account in self.nodes.copy_to(&mut kept, root)? {
-                let mut reader = Reader::of_list(&account)?;
-                reader.u64()?;
-                reader.u256()?;
-                let storage_root = reader.hash()?;
-                self.nodes.copy_to(&mut kept, &storage_root)?;
+            let accounts = self.nodes.move_to(&mut kept, root).map_err(Unknown::Trie)?;
+            for account in accounts {
+                let (storage_root, _) = parts_of(&account).map_err(Unknown::Trie)?;
+                self.nodes
+                    .move_to(&mut kept, &storage_root)
+                    .map_err(Unknown::Trie)?;
             }
         }
-        Ok(kept)
-    }
-
-    /// Forgets all states but those with these roots.
-    pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
-        self.nodes = self.nodes_of(roots).map_err(Unknown::Trie)?;
+        self.nodes.keep_only(kept);
         Ok(())
     }
 
-    /// All of the state with this root, as `at_root` takes it, and maybe more
-    /// code.
-    pub fn export(&self, root: &Hash) -> Result<(Nodes, Vec<Vec<u8>>), Unknown> {
-        let nodes = self.nodes_of(&[*root]).map_err(Unknown::Trie)?;
-        let mut codes = Vec::new();
-        for code in &self.codes {
-            if !code.is_missing {
-                codes.push(code.bytes.clone());
+    // The disk.
+
+    /// Takes a disk, from which and to which states can go.
+    pub fn set_disk(&mut self, disk: Disk) {
+        self.nodes.set_disk(disk);
+    }
+
+    /// Moves the state with this root to the disk, with a text that says what it is, and
+    /// forgets what isn't committed.
+    pub fn save(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
+        self.go_to(self.root);
+        let mut disk = match self.nodes.take_disk() {
+            Some(disk) => disk,
+            None => return Err(String::from("there is no disk for the state")),
+        };
+        let mut result = self.write(&mut disk, root);
+        // All code goes there, also that of other states.
+        for code in &mut self.codes {
+            if result.is_ok() && !code.is_saved && !code.is_missing {
+                result = write_code(&mut disk, &code.hash, &code.bytes);
             }
         }
-        Ok((nodes, codes))
+        if result.is_ok() {
+            result = disk.commit(label);
+        } else {
+            disk.forget();
+        }
+        self.nodes.set_disk(disk);
+        self.nodes.end_write(result.is_ok());
+        result?;
+        let mut size = 0;
+        for code in &mut self.codes {
+            code.is_saved = !code.is_missing;
+            size += code.bytes.len();
+        }
+        if size > MOST_CODE {
+            // It comes back from the disk when it is needed.
+            self.codes.truncate(1);
+            self.places.clear();
+            self.places.insert(EMPTY_CODE_HASH, EMPTY_CODE);
+            self.kept_codes = 1;
+        }
+        Ok(())
+    }
+
+    /// The nodes of all tries.
+    pub fn nodes(&mut self) -> &mut Nodes {
+        &mut self.nodes
+    }
+
+    /// Puts what a state needs on a disk, without its code.
+    fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<(), String> {
+        for account in self.nodes.write(disk, root)? {
+            let (storage_root, _) = match parts_of(&account) {
+                Ok(parts) => parts,
+                Err(error) => return Err(format!("the state is damaged: {error:?}")),
+            };
+            self.nodes.write(disk, &storage_root)?;
+        }
+        Ok(())
+    }
+
+    /// Whether the files on disk have become much larger than one state.
+    pub fn is_large(&self, spare: u64) -> bool {
+        self.nodes.is_large(spare)
+    }
+
+    /// Puts a copy of the disk in its place, and returns the old one.
+    pub(crate) fn replace_disk(&mut self, copy: Disk, label: &[u8]) -> Result<Disk, String> {
+        let mut disk = match self.nodes.take_disk() {
+            Some(disk) => disk,
+            None => return Err(String::from("there is no disk for the state")),
+        };
+        let result = disk.replace(copy, label);
+        self.nodes.set_disk(disk);
+        if result.is_ok() {
+            // The copy may lack some that no state needs now. One can need it again.
+            for code in &mut self.codes {
+                code.is_saved = false;
+            }
+        }
+        result
     }
 
     // Code.
+
+    /// Code from the disk. If a node with its hash is there, that has the same bytes.
+    fn read_code(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        match self.nodes.read(hash) {
+            Err(TrieError::Missing(_)) => match self.nodes.read(&other_name(hash)) {
+                Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
+                found => found,
+            },
+            found => found,
+        }
+    }
+
+    /// The code with this hash, if it is known. The nodes of tries don't count.
+    pub fn find_code(&self, hash: &Hash) -> Option<Vec<u8>> {
+        if let Some(place) = self.places.get(hash) {
+            if !self.codes[*place].is_missing {
+                return Some(self.codes[*place].bytes.clone());
+            }
+        }
+        match self.nodes.read(hash) {
+            Ok(bytes) if !trie::is_node(&bytes) => Some(bytes),
+            _ => self.nodes.read(&other_name(hash)).ok(),
+        }
+    }
 
     pub fn code(&self, place: usize) -> &Code {
         &self.codes[place]
@@ -431,6 +753,22 @@ impl State {
             self.codes[place] = Code::new(bytes, hash);
         }
         place
+    }
+
+    /// Stores what creates a contract, until `drop_code`. Nobody can look it up, so it
+    /// needs no hash.
+    pub fn hold_code(&mut self, bytes: Vec<u8>) -> usize {
+        self.codes.push(Code::new(bytes, [0; 32]));
+        self.codes.len() - 1
+    }
+
+    /// Forgets what `hold_code` has stored. All others keep their places.
+    pub fn drop_code(&mut self, place: usize) {
+        if place + 1 == self.codes.len() {
+            self.codes.pop();
+        } else {
+            self.codes[place] = Code::missing([0; 32]);
+        }
     }
 
     /// The place of the code with this hash, which may not be known yet.
@@ -490,8 +828,28 @@ impl State {
             None => EMPTY_CODE,
         };
         if self.codes[place].is_missing {
-            self.note(Unknown::Trie(TrieError::Missing(self.codes[place].hash)));
+            let hash = self.codes[place].hash;
+            match self.read_code(&hash) {
+                Ok(bytes) => {
+                    self.codes[place] = Code::new(bytes, hash);
+                    self.codes[place].is_saved = true;
+                }
+                Err(problem) => self.note(Unknown::Trie(problem)),
+            }
         }
+        if let Some(read) = &mut self.read {
+            if read.written.get(&place).copied().unwrap_or(0) == 0 {
+                read.codes.insert(place);
+            }
+        }
+        place
+    }
+
+    /// The same for somebody who only watches, so that the block doesn't see it.
+    pub fn watch_code(&mut self, address: &Address) -> usize {
+        let accesses = self.accesses.take();
+        let place = self.code_of(address);
+        self.accesses = accesses;
         place
     }
 
@@ -528,7 +886,7 @@ impl State {
     }
 
     /// The nodes that prove what a slot holds in the storage with this root.
-    pub fn prove_slot(&self, root: &Hash, key: &U256) -> Result<Vec<Vec<u8>>, TrieError> {
+    pub fn prove_slot(&mut self, root: &Hash, key: &U256) -> Result<Vec<Vec<u8>>, TrieError> {
         self.nodes.proof(root, &keccak256(&key.to_be_bytes()))
     }
 
@@ -579,6 +937,21 @@ impl State {
         self.existing(address)
     }
 
+    /// Adds the account if there is none. Since EIP-161 the transaction's end
+    /// removes it if it is empty, also if it was there before.
+    pub fn touch(&mut self, address: &Address) {
+        let balance = self.balance(address);
+        self.set_balance(address, balance);
+        if *address == RIPEMD160 {
+            self.touched_ripemd = true;
+        }
+    }
+
+    /// Once the whole transaction has failed, it has touched nothing.
+    pub fn forget_touch(&mut self) {
+        self.touched_ripemd = false;
+    }
+
     pub fn set_balance(&mut self, address: &Address, balance: U256) {
         let account = self.account_mut(address);
         let old = account.balance;
@@ -624,6 +997,9 @@ impl State {
         let old = account.code;
         account.code = place;
         self.journal.push(Change::Code(*address, old));
+        if let Some(read) = &mut self.read {
+            *read.written.entry(place).or_insert(0) += 1;
+        }
     }
 
     pub fn set_slot(&mut self, address: &Address, key: U256, value: U256) {
@@ -666,6 +1042,20 @@ impl State {
         self.journal.push(Change::Transient(*address, key, old));
     }
 
+    /// What VOUCH has last stored for the account under this key.
+    pub fn vouch(&self, address: &Address, key: &U256) -> U256 {
+        match self.vouches.get(&(*address, *key)) {
+            Some(value) => *value,
+            None => u256::ZERO,
+        }
+    }
+
+    pub fn set_vouch(&mut self, address: &Address, key: U256, value: U256) {
+        let old = self.vouch(address, &key);
+        self.vouches.insert((*address, key), value);
+        self.journal.push(Change::Vouch(*address, key, old));
+    }
+
     // What the transaction has seen and done.
 
     /// Marks the address as accessed, and returns whether it was before.
@@ -680,6 +1070,9 @@ impl State {
 
     /// Marks the slot as accessed, and returns whether it was before.
     pub fn warm_slot(&mut self, address: &Address, key: &U256) -> bool {
+        if let Some(uses) = &mut self.uses {
+            uses.slots.insert((*address, *key));
+        }
         let slot = (*address, *key);
         if self.warm_slots.contains(&slot) {
             return true;
@@ -708,6 +1101,10 @@ impl State {
         }
     }
 
+    pub fn is_destroyed(&self, address: &Address) -> bool {
+        self.destroyed.contains(address)
+    }
+
     // EIP-7851: the delegations that wait for the end of the call.
 
     pub fn next_delegation(&self, address: &Address) -> Option<Address> {
@@ -717,6 +1114,13 @@ impl State {
     pub fn set_next_delegation(&mut self, address: &Address, target: &Address) {
         let old = self.delegations.insert(*address, *target);
         self.journal.push(Change::Delegation(*address, old));
+    }
+
+    /// The same, but the account delegates to nothing new after all.
+    pub fn take_next_delegation(&mut self, address: &Address) -> Option<Address> {
+        let old = self.delegations.remove(address);
+        self.journal.push(Change::Delegation(*address, old));
+        old
     }
 
     /// Sets the code of the accounts that have asked for it.
@@ -804,11 +1208,17 @@ impl State {
     }
 
     pub fn add_log(&mut self, log: Log) {
+        if let Some(trace) = &mut self.trace {
+            trace.add_log(&log, self.logs.len());
+        }
         self.logs.push(log);
     }
 
     /// Takes the logs so far. Nothing from before can be undone after this.
     pub fn take_logs(&mut self) -> Vec<Log> {
+        if let Some(trace) = &mut self.trace {
+            trace.skip_logs(self.logs.len());
+        }
         std::mem::take(&mut self.logs)
     }
 
@@ -840,12 +1250,22 @@ impl State {
             }
             Change::Balance(address, old) => self.existing(&address).balance = old,
             Change::Nonce(address, old) => self.existing(&address).nonce = old,
-            Change::Code(address, old) => self.existing(&address).code = old,
+            Change::Code(address, old) => {
+                let new = std::mem::replace(&mut self.existing(&address).code, old);
+                if let Some(read) = &mut self.read {
+                    if let Some(count) = read.written.get_mut(&new) {
+                        *count -= 1;
+                    }
+                }
+            }
             Change::Slot(address, key, old) => {
                 self.existing(&address).storage.insert(key, old);
             }
             Change::Transient(address, key, old) => {
                 self.transient.insert((address, key), old);
+            }
+            Change::Vouch(address, key, old) => {
+                self.vouches.insert((address, key), old);
             }
             Change::WarmAddress(address) => {
                 self.warm_addresses.remove(&address);
@@ -891,10 +1311,100 @@ impl State {
         self.accounts.get_mut(address).unwrap().as_mut().unwrap()
     }
 
-    /// Ends the transaction: removes the accounts that it destroyed and those
-    /// that it left empty, and returns its logs. Since Amsterdam a destroyed
-    /// account keeps its balance.
+    /// Ends the transaction, and returns its logs.
     pub fn finish_transaction(&mut self, fork: Fork) -> Vec<Log> {
+        let mut trace = self.trace.take();
+        if let Some(trace) = &mut trace {
+            trace.accounts.before = self.traced_accounts(trace, true);
+            trace.accounts.destroyed = self.destroyed.clone();
+        }
+        let logs = self.clean_up(fork);
+        if let Some(trace) = &mut trace {
+            trace.accounts.after = self.traced_accounts(trace, false);
+        }
+        self.trace = trace;
+        logs
+    }
+
+    /// The accounts that a trace asks for, as they were before the transaction or as
+    /// they are.
+    fn traced_accounts(
+        &mut self,
+        trace: &mut Trace,
+        is_before: bool,
+    ) -> BTreeMap<Address, TracedAccount> {
+        let mut out = BTreeMap::new();
+        let mut codes = BTreeMap::new();
+        // This isn't something that the block does.
+        let accesses = self.accesses.take();
+        for (address, keys) in trace.touched() {
+            let mut account = TracedAccount {
+                balance: self.balance(address),
+                nonce: self.nonce(address),
+                ..TracedAccount::default()
+            };
+            for key in keys {
+                account.slots.insert(*key, self.slot(address, key));
+            }
+            codes.insert(*address, self.code_of(address));
+            out.insert(*address, account);
+        }
+        self.accesses = accesses;
+        if is_before {
+            self.look_back(&mut out, &mut codes);
+        }
+        for (address, account) in &mut out {
+            let code = match codes.get(address) {
+                Some(place) => &self.codes[*place].bytes,
+                None => continue,
+            };
+            if trace.takes(code.len()) {
+                account.code = code.clone();
+            }
+        }
+        out
+    }
+
+    /// Takes accounts back to what they were before the transaction, with the
+    /// places of their codes.
+    fn look_back(
+        &self,
+        accounts: &mut BTreeMap<Address, TracedAccount>,
+        codes: &mut BTreeMap<Address, usize>,
+    ) {
+        for change in self.journal.iter().rev() {
+            match change {
+                Change::Balance(address, old) => {
+                    if let Some(account) = accounts.get_mut(address) {
+                        account.balance = *old;
+                    }
+                }
+                Change::Nonce(address, old) => {
+                    if let Some(account) = accounts.get_mut(address) {
+                        account.nonce = *old;
+                    }
+                }
+                Change::Code(address, old) => {
+                    if let Some(code) = codes.get_mut(address) {
+                        *code = *old;
+                    }
+                }
+                Change::Slot(address, key, old) => {
+                    if let Some(account) = accounts.get_mut(address) {
+                        if let Some(value) = account.slots.get_mut(key) {
+                            *value = *old;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Removes the accounts that the transaction destroyed and, since EIP-161,
+    /// those that it left empty. Since Amsterdam a destroyed account keeps its
+    /// balance.
+    fn clean_up(&mut self, fork: Fork) -> Vec<Log> {
         for address in std::mem::take(&mut self.destroyed) {
             if fork < Fork::Amsterdam {
                 self.accounts.insert(address, None);
@@ -905,6 +1415,13 @@ impl State {
             }
         }
         self.note_changes();
+        if fork < Fork::Spurious {
+            self.clear_transaction();
+            return std::mem::take(&mut self.logs);
+        }
+        if self.touched_ripemd && self.exists(&RIPEMD160) && !self.is_alive(&RIPEMD160) {
+            self.accounts.insert(RIPEMD160, None);
+        }
         for change in &self.journal {
             let address = match change {
                 Change::Account(address) => address,
@@ -948,7 +1465,9 @@ impl State {
         self.warm_slots.clear();
         self.created.clear();
         self.destroyed.clear();
+        self.touched_ripemd = false;
         self.delegations.clear();
+        self.vouches.clear();
         self.approval = Approval::default();
         self.pool = 0;
         self.state_gas.clear();

@@ -1,47 +1,69 @@
 // Verification of ECDSA signatures on secp256r1, which is also called P-256.
 
-use crate::field::{Arithmetic, FE_ZERO, Fe, Field, from_be_bytes};
+use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
 use crate::point::Curve;
 
-const P: Fe = [
-    0xffffffffffffffff,
-    0x00000000ffffffff,
-    0x0000000000000000,
-    0xffffffff00000001,
-    0,
-    0,
-];
-const N: Fe = [
-    0xf3b9cac2fc632551,
-    0xbce6faada7179e84,
-    0xffffffffffffffff,
-    0xffffffff00000000,
-    0,
-    0,
-];
-const B: Fe = [
+/// The field of the coordinates.
+pub(crate) const FIELD: Field<4> = Field {
+    modulus: [
+        0xffffffffffffffff,
+        0x00000000ffffffff,
+        0x0000000000000000,
+        0xffffffff00000001,
+    ],
+    factor: 0x0000000000000001,
+    one: [
+        0x0000000000000001,
+        0xffffffff00000000,
+        0xffffffffffffffff,
+        0x00000000fffffffe,
+    ],
+    radix_squared: [
+        0x0000000000000003,
+        0xfffffffbffffffff,
+        0xfffffffffffffffe,
+        0x00000004fffffffd,
+    ],
+};
+/// The numbers modulo the group's order.
+pub(crate) const SCALARS: Field<4> = Field {
+    modulus: [
+        0xf3b9cac2fc632551,
+        0xbce6faada7179e84,
+        0xffffffffffffffff,
+        0xffffffff00000000,
+    ],
+    factor: 0xccd1c8aaee00bc4f,
+    one: [
+        0x0c46353d039cdaaf,
+        0x4319055258e8617b,
+        0x0000000000000000,
+        0x00000000ffffffff,
+    ],
+    radix_squared: [
+        0x83244c95be79eea2,
+        0x4699799c49bd6fa6,
+        0x2845b2392b6bec59,
+        0x66e12d94f3d95620,
+    ],
+};
+const B: Short = [
     0x3bce3c3e27d2604b,
     0x651d06b0cc53b0f6,
     0xb3ebbd55769886bc,
     0x5ac635d8aa3a93e7,
-    0,
-    0,
 ];
-const G_X: Fe = [
+const G_X: Short = [
     0xf4a13945d898c296,
     0x77037d812deb33a0,
     0xf8bce6e563a440f2,
     0x6b17d1f2e12c4247,
-    0,
-    0,
 ];
-const G_Y: Fe = [
+const G_Y: Short = [
     0xcbb6406837bf51f5,
     0x2bce33576b315ece,
     0x8ee7eb4a7c0f9e16,
     0x4fe342e2fe1a7f9b,
-    0,
-    0,
 ];
 
 /// Whether `r` and `s` are a signature of `hash` by the key at `x` and `y`.
@@ -51,11 +73,11 @@ pub fn verify(hash: &[u8], r: &[u8], s: &[u8], x: &[u8], y: &[u8]) -> bool {
 }
 
 fn check(hash: &[u8], r: &[u8], s: &[u8], x: &[u8], y: &[u8]) -> Option<bool> {
-    let scalars = Field::new(4, N);
-    let field = Field::new(4, P);
+    let scalars = &SCALARS;
+    let field = FIELD;
     let r_scalar = scalars.read(r)?;
     let s_scalar = scalars.read(s)?;
-    if r_scalar == FE_ZERO || s_scalar == FE_ZERO {
+    if r_scalar == SHORT_ZERO || s_scalar == SHORT_ZERO {
         return None;
     }
     let curve = Curve {

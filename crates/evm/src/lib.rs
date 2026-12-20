@@ -1,29 +1,39 @@
-// The Ethereum Virtual Machine, and the state that it works on, for the forks
-// since the merge.
+// The Ethereum Virtual Machine, and the state that it works on, for all forks.
 
 mod accesses;
+mod brake;
 mod calls;
+mod copy;
 mod env;
 mod frame;
 mod frames;
 mod gas;
 mod interpreter;
+mod jumps;
 mod modexp;
 mod precompiles;
 mod state;
+mod trace;
 
-pub use calls::{Evm, Outcome, create_address, delegated_to, delegation_to};
+pub use brake::{Brake, Stop};
+pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
+pub use copy::Copier;
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
-    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, CLAIM_SIZE, FrameError, FrameReceipt,
-    FrameTransaction, PROOF, SENDER, TransactionFrame, VERIFY, run_frames,
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
+    PROOF, SENDER, TransactionFrame, VERIFY, claim_size, is_signature_verifier, run_frames,
 };
 pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
-pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown};
+pub use state::{Code, EMPTY_CODE, EMPTY_CODE_HASH, Log, State, Unknown, Uses, Witness};
+pub use state::{has_code, parts_of, write_code};
+pub use trace::{
+    Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
+    TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,
+};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];

@@ -8,7 +8,7 @@ pub const LOW: u64 = 5;
 pub const MID: u64 = 8;
 pub const HIGH: u64 = 10;
 pub const JUMPDEST: u64 = 1;
-pub const EXP_BYTE: u64 = 50;
+const EXP_BYTE: u64 = 50;
 pub const KECCAK: u64 = 30;
 pub const KECCAK_WORD: u64 = 6;
 pub const COPY_WORD: u64 = 3;
@@ -21,9 +21,8 @@ pub const WARM_ACCESS: u64 = 100;
 pub const COLD_ACCOUNT: u64 = 2600;
 pub const COLD_SLOT: u64 = 2100;
 pub const SLOT_SET: u64 = 20000;
-/// A change to a slot that isn't zero, without its cold access.
-pub const SLOT_RESET: u64 = 5000 - COLD_SLOT;
-pub const SLOT_CLEAR_REFUND: i64 = 4800;
+/// A change to a slot that isn't zero.
+pub const SLOT_RESET: u64 = 5000;
 
 pub const CREATE: u64 = 32000;
 pub const CODE_BYTE: u64 = 200;
@@ -32,6 +31,8 @@ pub const CALL_VALUE: u64 = 9000;
 pub const CALL_STIPEND: u64 = 2300;
 pub const NEW_ACCOUNT: u64 = 25000;
 pub const SELF_DESTRUCT: u64 = 5000;
+/// Until London.
+pub const SELF_DESTRUCT_REFUND: i64 = 24000;
 
 /// The number of 32-byte words that hold `size` bytes.
 pub fn words(size: u64) -> u64 {
@@ -45,6 +46,65 @@ pub fn memory(words: u64) -> u64 {
 
 pub fn init_code_cost(size: usize) -> u64 {
     INIT_CODE_WORD * words(size as u64)
+}
+
+pub fn exp_byte(fork: Fork) -> u64 {
+    if fork < Fork::Spurious { 10 } else { EXP_BYTE }
+}
+
+/// What an instruction paid for an account or a slot before Berlin, whether it
+/// was the first access or not.
+pub fn before_berlin(fork: Fork, op: u8) -> u64 {
+    let costs = match op {
+        // BALANCE
+        0x31 => [20, 400, 700],
+        // EXTCODESIZE and EXTCODECOPY
+        0x3b | 0x3c => [20, 700, 700],
+        // EXTCODEHASH
+        0x3f => [400, 400, 700],
+        // SLOAD
+        0x54 => [50, 200, 800],
+        // Calls
+        _ => [40, 700, 700],
+    };
+    if fork < Fork::Tangerine {
+        costs[0]
+    } else if fork < Fork::Istanbul {
+        costs[1]
+    } else {
+        costs[2]
+    }
+}
+
+/// What SSTORE costs.
+pub struct StoreCosts {
+    /// If the slot stays as it is, or has been changed before.
+    pub again: u64,
+    /// The first change of a slot that isn't zero.
+    pub reset: u64,
+    /// What setting a slot to zero earns.
+    pub clear_refund: i64,
+}
+
+/// The prices of EIP-1283, 2200, 2929 and 3529. These EIPs all count what a
+/// transaction changes in the end.
+pub fn store_costs(fork: Fork) -> StoreCosts {
+    StoreCosts {
+        again: if fork < Fork::Istanbul {
+            200
+        } else if fork < Fork::Berlin {
+            800
+        } else {
+            WARM_ACCESS
+        },
+        // The cold access is a part of this since Berlin.
+        reset: if fork < Fork::Berlin {
+            SLOT_RESET
+        } else {
+            SLOT_RESET - COLD_SLOT
+        },
+        clear_refund: if fork < Fork::London { 15000 } else { 4800 },
+    }
 }
 
 /// The cost of the first access to an account.

@@ -1,27 +1,37 @@
 // The methods of JSON-RPC for users.
 
-use chain::{Access, Body, Error, Header, Receipt, Rules, Transaction, decode_block};
-use chain::{next_base_fee, transaction_hash};
-use evm::{Address, Fork, Hash};
+use chain::{Body, Built, Header, Receipt, Rules, decode_block};
+use chain::{encode_unsigned, next_base_fee, transaction_hash};
+use evm::{Address, Fork, Hash, Witness};
 use hashes::keccak256;
 use json::Json;
+use rlp::{put_bytes, put_list};
 use u256::U256;
 
 use crate::answer::{
-    Answer, Failure, broken, client_name, fail, parameter, to_hash, to_number, wrong,
+    Answer, Failure, broken, client_name, fail, parameter, to_address, to_bytes, to_hash,
+    to_number, to_wide, wrong,
 };
-use crate::node::Node;
+use crate::blobs::Sidecar;
+use crate::calls::{call, create_access_list, estimate, read_request};
+use crate::events::answer_filters;
+use crate::forks::{capabilities, show_config};
+use crate::node::{Known, Node};
+use crate::parity::answer_traces;
 use crate::show;
-use crate::show::{LogPlace, Prices, data, object, quantity, text, wide};
+use crate::show::{LogPlace, View, data, object, quantity, text, wide};
+use crate::simulate::simulate;
+use crate::trace::{trace_call, trace_transaction, trace_whole_block};
 
-/// How much gas a call can use that isn't a transaction.
-const MOST_CALL_GAS: u64 = 50_000_000;
 /// How many logs one answer can have, and how many blocks can be read for it.
 const MOST_LOGS: usize = 10_000;
 const MOST_SEARCHED: usize = 20_000;
+/// How many names of nodes wait at most until they are called.
+const MOST_TO_CALL: usize = 100;
 const MOST_FEE_BLOCKS: u64 = 1024;
 const MOST_PERCENTILES: usize = 100;
 const MOST_PROOFS: usize = 1024;
+const MOST_VALUES: usize = 1024;
 /// How many of the newest blocks show which tip is enough, and how many of the
 /// lowest tips of each.
 const TIP_BLOCKS: u64 = 20;
@@ -68,23 +78,35 @@ fn find_block(node: &Node, value: Option<&Json>) -> Result<Option<Hash>, Failure
 }
 
 /// The same for a question that has no answer without the block.
-fn need_block(node: &Node, value: Option<&Json>) -> Result<Hash, Failure> {
+pub fn need_block(node: &Node, value: Option<&Json>) -> Result<Hash, Failure> {
     match find_block(node, value)? {
         Some(hash) => Ok(hash),
         None => Err(fail(-32000, "this block isn't known")),
     }
 }
 
-fn no_state() -> Failure {
+pub fn no_state() -> Failure {
     fail(-32000, "the state after this block isn't kept")
 }
 
-fn no_receipts() -> Failure {
+fn no_access_list() -> Failure {
+    fail(-32001, "this block isn't known or has no access list")
+}
+
+pub fn no_receipts() -> Failure {
     fail(-32000, "the receipts of this block weren't kept")
 }
 
+/// Nobody gets to see this, since whoever asks then says why.
+fn stopped() -> Failure {
+    fail(-32000, "stopped")
+}
+
 /// What is in a block, and its encoding.
-fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
+pub fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)>, Failure> {
+    if node.must_stop() {
+        return Err(stopped());
+    }
     let stored = node.body(hash).map_err(broken)?;
     let known = match node.block(hash) {
         Some(known) => known,
@@ -117,34 +139,33 @@ fn show_block(node: &mut Node, hash: Option<Hash>, parameters: &[Json]) -> Answe
         None => return Ok(Json::Null),
     };
     match node.block(&hash) {
-        Some(known) => {
-            let rules = rules(node, &known.header)?;
-            let size = bytes.len();
-            Ok(show::block(known, &body, size, with_transactions, &rules))
-        }
+        Some(known) => Ok(show::block(
+            view(node, known)?,
+            &body,
+            bytes.len(),
+            with_transactions,
+        )),
         None => Ok(Json::Null),
     }
 }
 
+/// One of a block's uncles, if it has so many.
+fn show_ommer(node: &mut Node, hash: &Hash, index: usize) -> Answer {
+    let (body, _) = match read_block(node, hash)? {
+        Some(found) => found,
+        None => return Ok(Json::Null),
+    };
+    let raw = match body.ommers.get(index) {
+        Some(raw) => raw,
+        None => return Ok(Json::Null),
+    };
+    match Header::decode(raw, &node.config) {
+        Ok((header, rules)) => Ok(show::ommer(View::of(&header, &rules))),
+        Err(_) => Err(broken(String::from("a block on disk is damaged"))),
+    }
+}
+
 // Accounts.
-
-fn to_address(value: &Json) -> Result<Address, Failure> {
-    match value.bytes() {
-        Some(bytes) if bytes.len() == 20 => {
-            let mut address = [0u8; 20];
-            address.copy_from_slice(&bytes);
-            Ok(address)
-        }
-        _ => Err(wrong("the address")),
-    }
-}
-
-fn to_wide(value: &Json, name: &str) -> Result<U256, Failure> {
-    match value.bytes() {
-        Some(bytes) if bytes.len() <= 32 => Ok(U256::from_be_slice(&bytes)),
-        _ => Err(wrong(name)),
-    }
-}
 
 /// Reads something of an account after a block.
 fn account(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
@@ -172,6 +193,31 @@ fn account(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
     })
 }
 
+/// Reads many slots of many accounts at once.
+fn storage_values(node: &mut Node, parameters: &[Json]) -> Answer {
+    let wanted = parameter(parameters, 0, "the slots")?.members();
+    let mut count = 0;
+    for (_, slots) in wanted {
+        count += slots.items().len();
+    }
+    if count == 0 || count > MOST_VALUES {
+        return Err(wrong("from one to 1024 slots"));
+    }
+    let hash = need_block(node, parameters.get(1))?;
+    let state = node.state(&hash).ok_or(no_state())?;
+    let mut out = Vec::with_capacity(wanted.len());
+    for (address, slots) in wanted {
+        let address = to_address(&text(address))?;
+        let mut values = Vec::with_capacity(slots.items().len());
+        for slot in slots.items() {
+            let value = state.slot(&address, &to_wide(slot, "a slot")?);
+            values.push(data(&value.to_be_bytes()));
+        }
+        out.push((json::to_hex(&address), Json::List(values)));
+    }
+    Ok(Json::Object(out))
+}
+
 fn damaged(problem: trie::TrieError) -> Failure {
     broken(format!("the state is damaged: {problem:?}"))
 }
@@ -194,7 +240,7 @@ fn proof(node: &mut Node, parameters: &[Json]) -> Answer {
         let key = to_wide(slot, "a slot")?;
         let value = state.slot(&address, &key);
         // The key comes back in the form in which it was asked for.
-        let is_whole = slot.text().unwrap_or("").len() == 66;
+        let is_whole = slot.text().unwrap_or("").len() > 34;
         shown.push(object(vec![
             (
                 "key",
@@ -211,13 +257,22 @@ fn proof(node: &mut Node, parameters: &[Json]) -> Answer {
             ),
         ]));
     }
+    // Zeros tell an account that isn't there from an empty one.
+    let is_there = state.exists(&address);
     Ok(object(vec![
         ("address", data(&address)),
         ("accountProof", show::list_of_data(&nodes)),
         ("balance", wide(&state.balance(&address))),
-        ("codeHash", data(&state.code_hash(&address))),
+        (
+            "codeHash",
+            if is_there {
+                data(&state.code_hash(&address))
+            } else {
+                data(&[0; 32])
+            },
+        ),
         ("nonce", quantity(state.nonce(&address))),
-        ("storageHash", data(&root)),
+        ("storageHash", data(if is_there { &root } else { &[0; 32] })),
         ("storageProof", Json::List(shown)),
     ]))
 }
@@ -231,8 +286,8 @@ fn show_transaction(node: &mut Node, block: &Hash, index: usize) -> Answer {
     };
     match (body.transactions.get(index), node.block(block)) {
         (Some(raw), Some(known)) => {
-            let prices = Prices::of(&known.header, &rules(node, &known.header)?);
-            Ok(show::transaction(raw, Some((known, index, &prices))).unwrap_or(Json::Null))
+            let place = Some((view(node, known)?, index));
+            Ok(show::transaction(raw, known.fork, place).unwrap_or(Json::Null))
         }
         _ => Ok(Json::Null),
     }
@@ -249,8 +304,98 @@ fn raw_transaction(node: &mut Node, hash: &Hash) -> Result<Option<Vec<u8>>, Fail
     }
 }
 
+/// What a block has read and changed, encoded, or nothing if there was no such
+/// list yet.
+fn access_list_of(node: &mut Node, hash: &Hash) -> Result<Option<Vec<u8>>, Failure> {
+    let stored = node.body(hash).map_err(broken)?;
+    Ok(match node.block(hash) {
+        Some(known) if known.fork >= Fork::Amsterdam => Some(match stored {
+            Some(stored) => stored.access_list,
+            // The first block has run nothing.
+            None => vec![0xc0],
+        }),
+        _ => None,
+    })
+}
+
+/// A block's witness, in the form that geth gives it and `stateless` takes.
+fn witness(node: &mut Node, hash: &Hash) -> Answer {
+    let witness = find_witness(node, hash)?;
+    Ok(object(vec![
+        ("headers", show::list_of_data(&witness.headers)),
+        ("codes", show::list_of_data(&witness.codes)),
+        ("state", show::list_of_data(&witness.nodes)),
+        ("keys", Json::List(Vec::new())),
+    ]))
+}
+
+/// The same encoded, as geth gives it to the consensus layer.
+pub fn encoded_witness(node: &mut Node, hash: &Hash) -> Result<Vec<u8>, Failure> {
+    let mut witness = find_witness(node, hash)?;
+    witness.codes.sort();
+    witness.nodes.sort();
+    let mut fields = Vec::new();
+    put_list(&mut fields, &witness.headers.concat());
+    for part in [witness.codes, witness.nodes, Vec::new()] {
+        let mut items = Vec::new();
+        for bytes in &part {
+            put_bytes(&mut items, bytes);
+        }
+        put_list(&mut fields, &items);
+    }
+    let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    Ok(out)
+}
+
+fn find_witness(node: &mut Node, hash: &Hash) -> Result<Witness, Failure> {
+    let parent = match node.block(hash) {
+        Some(known) => known.header.parent_hash,
+        None => return Err(no_state()),
+    };
+    let (_, bytes) = read_block(node, hash)?.ok_or(no_state())?;
+    if *hash == node.first {
+        return Err(fail(-32000, "the first block has no witness"));
+    }
+    match node.witness(&parent, &bytes) {
+        Ok(Some(witness)) => Ok(witness),
+        Ok(None) => Err(no_state()),
+        Err(error) => Err(broken(format!("the block can't run again: {error:?}"))),
+    }
+}
+
+/// How far a node is that is behind.
+pub fn progress(node: &Node) -> Json {
+    object(vec![
+        ("startingBlock", quantity(0)),
+        ("currentBlock", quantity(node.head_header().number)),
+        ("highestBlock", quantity(node.highest)),
+    ])
+}
+
+/// The last blocks that this node found invalid, the newest first.
+fn bad_blocks(node: &Node) -> Answer {
+    let mut out = Vec::new();
+    for bytes in node.bad_blocks.iter().rev() {
+        let body = match decode_block(bytes) {
+            Ok(body) => body,
+            Err(_) => continue,
+        };
+        // One with a header that can't be read has nothing to show.
+        if let Ok((header, rules)) = Header::decode(&body.header, &node.config) {
+            let block = show::block(View::of(&header, &rules), &body, bytes.len(), true);
+            out.push(object(vec![
+                ("block", block),
+                ("hash", data(&header.hash)),
+                ("rlp", data(bytes)),
+            ]));
+        }
+    }
+    Ok(Json::List(out))
+}
+
 /// The receipts of a block, or the one at a place in there.
-fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Json>, Failure> {
+pub fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Json>, Failure> {
     let all = node.receipts(block).map_err(broken)?.ok_or(no_receipts())?;
     let (body, _) = match read_block(node, block)? {
         Some(found) => found,
@@ -260,18 +405,17 @@ fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Js
         Some(known) => known,
         None => return Ok(Vec::new()),
     };
-    let rules = rules(node, &known.header)?;
     let mut out = Vec::new();
     let (mut gas, mut logs) = (0, 0);
     for (index, (raw, receipt)) in body.transactions.iter().zip(&all).enumerate() {
         if only.is_none() || only == Some(index) {
             let place = LogPlace {
-                block: known,
-                transaction: transaction_hash(raw),
+                block: view(node, known)?,
+                transaction: transaction_hash(raw, known.fork),
                 index,
                 before: logs,
             };
-            let shown = show::receipt(raw, receipt, &place, gas, &rules);
+            let shown = show::receipt(raw, receipt, &place, gas);
             out.push(shown.ok_or(broken(String::from("a receipt on disk is damaged")))?);
         }
         gas = receipt.cumulative_gas;
@@ -280,17 +424,23 @@ fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Vec<Js
     Ok(out)
 }
 
-fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
-    match node.config.rules_at(header.timestamp) {
+pub fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
+    let config = &node.config;
+    match config.rules_of(header.number, header.timestamp, &header.difficulty) {
         Some(rules) => Ok(rules),
         None => Err(fail(-32000, "no fork is known for this block")),
     }
 }
 
+/// A block that this node knows, with what show.rs needs of it.
+fn view<'a>(node: &Node, known: &'a Known) -> Result<View<'a>, Failure> {
+    Ok(View::of(&known.header, &rules(node, &known.header)?))
+}
+
 // Logs.
 
 /// Which logs somebody wants.
-struct Filter {
+pub struct LogFilter {
     /// Any of these, or all if there are none.
     addresses: Vec<Address>,
     /// For each place, any of these, or all if there are none.
@@ -306,8 +456,8 @@ fn one_or_more(value: &Json) -> Vec<&Json> {
     }
 }
 
-fn read_filter(value: &Json) -> Result<Filter, Failure> {
-    let mut filter = Filter {
+pub fn read_log_filter(value: &Json) -> Result<LogFilter, Failure> {
+    let mut filter = LogFilter {
         addresses: Vec::new(),
         topics: Vec::new(),
     };
@@ -331,7 +481,7 @@ fn read_filter(value: &Json) -> Result<Filter, Failure> {
     Ok(filter)
 }
 
-impl Filter {
+impl LogFilter {
     fn fits(&self, log: &evm::Log) -> bool {
         if !self.addresses.is_empty() && !self.addresses.contains(&log.address) {
             return false;
@@ -348,7 +498,7 @@ impl Filter {
     }
 
     /// Whether a block with this bloom filter may have such logs.
-    fn may_be_in(&self, bloom: &[u8]) -> bool {
+    pub fn may_be_in(&self, bloom: &[u8]) -> bool {
         let has = |item: &[u8]| {
             let mut own = vec![0u8; 256];
             chain::add_to_bloom(&mut own, item);
@@ -375,7 +525,7 @@ impl Filter {
 
 /// The blocks that a search is about, as their first and last numbers or one
 /// hash.
-fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
+fn range(node: &mut Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     if let Some(hash) = value.get("blockHash") {
         if value.get("fromBlock").is_some() || value.get("toBlock").is_some() {
             return Err(wrong("either a block or a range"));
@@ -404,9 +554,15 @@ fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     if from > to {
         return Err(wrong("the range ends before it starts"));
     }
+    if to > last {
+        return Err(wrong("the range goes past the newest block"));
+    }
     let mut out = Vec::new();
     let mut at = from;
-    while at <= to && at <= last {
+    while at <= to {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         if let Some(hash) = node.at_number(at) {
             out.push(hash);
         }
@@ -415,11 +571,14 @@ fn range(node: &Node, value: &Json) -> Result<Vec<Hash>, Failure> {
     Ok(out)
 }
 
-fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
-    let filter = read_filter(value)?;
+pub fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
+    let filter = read_log_filter(value)?;
     let mut out = Vec::new();
     let mut searched = 0;
     for hash in range(node, value)? {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         match node.block(&hash) {
             Some(known) if filter.may_be_in(&known.header.logs_bloom) => {}
             _ => continue,
@@ -441,7 +600,7 @@ fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
         {
             continue;
         }
-        add_logs(node, &hash, &filter, &receipts, &mut out)?;
+        add_logs(node, &hash, &filter, &receipts, false, &mut out)?;
         if out.len() > MOST_LOGS {
             return Err(fail(-32005, "more than 10000 logs"));
         }
@@ -449,11 +608,12 @@ fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
     Ok(out)
 }
 
-fn add_logs(
+pub fn add_logs(
     node: &mut Node,
     hash: &Hash,
-    filter: &Filter,
+    filter: &LogFilter,
     receipts: &[Receipt],
+    is_removed: bool,
     out: &mut Vec<Json>,
 ) -> Result<(), Failure> {
     let (body, _) = match read_block(node, hash)? {
@@ -468,14 +628,14 @@ fn add_logs(
     for (index, (raw, receipt)) in body.transactions.iter().zip(receipts).enumerate() {
         if receipt.logs.iter().any(|log| filter.fits(log)) {
             let place = LogPlace {
-                block: known,
-                transaction: transaction_hash(raw),
+                block: view(node, known)?,
+                transaction: transaction_hash(raw, known.fork),
                 index,
                 before,
             };
             for (i, log) in receipt.logs.iter().enumerate() {
                 if filter.fits(log) {
-                    out.push(show::log(log, &place, i));
+                    out.push(show::log(log, &place, i, is_removed));
                 }
             }
         }
@@ -484,230 +644,14 @@ fn add_logs(
     Ok(())
 }
 
-// Calls.
-
-fn access_list(value: &Json) -> Result<Vec<Access>, Failure> {
-    let mut out = Vec::new();
-    for item in value.items() {
-        let address = item.get("address").ok_or(wrong("the access list"))?;
-        let mut slots = Vec::new();
-        if let Some(keys) = item.get("storageKeys") {
-            for key in keys.items() {
-                slots.push(to_wide(key, "a slot")?);
-            }
-        }
-        out.push(Access {
-            address: to_address(address)?,
-            slots,
-        });
-    }
-    Ok(out)
-}
-
-/// Reads what a call is to do. It is like a transaction without a signature.
-fn read_call(node: &Node, value: &Json) -> Result<Transaction, Failure> {
-    if value.members().is_empty() {
-        return Err(wrong("the call"));
-    }
-    for name in ["blobVersionedHashes", "authorizationList", "frames"] {
-        if value.get(name).is_some_and(|list| !list.items().is_empty()) {
-            return Err(wrong(&format!("calls can't have {name} here")));
-        }
-    }
-    let given = |name: &str| match value.get(name) {
-        None | Some(Json::Null) => None,
-        Some(value) => Some(value),
-    };
-    let amount = |name: &str| match given(name) {
-        Some(value) => to_wide(value, name),
-        None => Ok(u256::ZERO),
-    };
-    let address = |name: &str| -> Result<Option<Address>, Failure> {
-        match given(name) {
-            Some(value) => Ok(Some(to_address(value)?)),
-            None => Ok(None),
-        }
-    };
-    let data = match (given("input"), given("data")) {
-        (Some(input), Some(data)) if input.bytes() != data.bytes() => {
-            return Err(wrong("input and data differ"));
-        }
-        (Some(data), _) | (None, Some(data)) => data.bytes().ok_or(wrong("the data"))?,
-        (None, None) => Vec::new(),
-    };
-    let mut gas = MOST_CALL_GAS;
-    if let Some(value) = given("gas") {
-        let wanted = to_number(value)?;
-        if wanted < gas {
-            gas = wanted;
-        }
-    }
-    let (max_fee, max_priority_fee) = if given("gasPrice").is_some() {
-        if given("maxFeePerGas").is_some() || given("maxPriorityFeePerGas").is_some() {
-            return Err(wrong("both gasPrice and maxFeePerGas"));
-        }
-        (amount("gasPrice")?, amount("gasPrice")?)
-    } else {
-        (amount("maxFeePerGas")?, amount("maxPriorityFeePerGas")?)
-    };
-    Ok(Transaction {
-        kind: 2,
-        chain_id: Some(node.config.chain_id),
-        nonce: 0,
-        max_priority_fee,
-        max_fee,
-        gas,
-        to: address("to")?,
-        value: amount("value")?,
-        data,
-        access_list: match given("accessList") {
-            Some(list) => access_list(list)?,
-            None => Vec::new(),
-        },
-        max_blob_fee: u256::ZERO,
-        blob_hashes: Vec::new(),
-        authorizations: Vec::new(),
-        sender: address("from")?.unwrap_or([0u8; 20]),
-        frames: None,
-    })
-}
-
-/// The text of a failure that a contract has written with `require`.
-fn reason(output: &[u8]) -> Option<&str> {
-    if output.len() < 68 || output[..4] != [0x08, 0xc3, 0x79, 0xa0] {
-        return None;
-    }
-    let size = U256::from_be_slice(&output[36..68]).to_u64()? as usize;
-    let rest = &output[68..];
-    if size > rest.len() {
-        return None;
-    }
-    std::str::from_utf8(&rest[..size]).ok()
-}
-
-fn attempt(node: &mut Node, at: &Hash, call: &Transaction) -> Result<chain::Trial, Failure> {
-    match node.attempt(at, call) {
-        Some(Ok(trial)) => Ok(trial),
-        Some(Err(Error::Unknown(problem))) => {
-            Err(broken(format!("the state is damaged: {problem:?}")))
-        }
-        Some(Err(Error::Transaction(_, error))) => {
-            Err(fail(-32000, &format!("the call can't run: {error:?}")))
-        }
-        Some(Err(error)) => Err(fail(-32000, &format!("{error:?}"))),
-        None => Err(no_state()),
-    }
-}
-
-/// What to say of a call that has failed.
-fn failure(call: &Transaction, trial: &chain::Trial) -> Failure {
-    if trial.output.is_empty() && trial.gas_used >= call.gas {
-        return fail(-32000, "the call failed or ran out of gas");
-    }
-    let message = match reason(&trial.output) {
-        Some(reason) => format!("execution reverted: {reason}"),
-        None => String::from("execution reverted"),
-    };
-    Failure {
-        code: 3,
-        message,
-        data: Some(trial.output.clone()),
-    }
-}
-
-/// Changes to the state or the block before a call aren't supported. To leave
-/// them out would give a wrong answer.
-fn refuse_changes(parameters: &[Json], from: usize) -> Result<(), Failure> {
-    for value in parameters.iter().skip(from) {
-        if !value.members().is_empty() {
-            return Err(wrong("the state can't be changed before a call here"));
-        }
-    }
-    Ok(())
-}
-
-fn call(node: &mut Node, parameters: &[Json]) -> Answer {
-    let call = read_call(node, parameter(parameters, 0, "the call")?)?;
-    refuse_changes(parameters, 2)?;
-    let at = need_block(node, parameters.get(1))?;
-    let trial = attempt(node, &at, &call)?;
-    if trial.success {
-        Ok(data(&trial.output))
-    } else {
-        Err(failure(&call, &trial))
-    }
-}
-
-/// Finds a gas limit that is enough for a call, and at most about 1.5% more than
-/// that.
-fn estimate(node: &mut Node, parameters: &[Json]) -> Answer {
-    let mut call = read_call(node, parameter(parameters, 0, "the call")?)?;
-    refuse_changes(parameters, 2)?;
-    let at = need_block(node, parameters.get(1))?;
-    let header = match node.block(&at) {
-        Some(known) => known.header.clone(),
-        None => return Err(no_state()),
-    };
-    let fork = rules(node, &header)?.fork;
-    let mut most = header.gas_limit;
-    if fork == Fork::Osaka && most > chain::GAS_CAP {
-        most = chain::GAS_CAP;
-    }
-    if call.gas < most {
-        most = call.gas;
-    }
-    // Nobody can use more gas than they can pay for.
-    if !call.max_fee.is_zero() {
-        let sender = call.sender;
-        let balance = node.state(&at).ok_or(no_state())?.balance(&sender);
-        let left = match balance.checked_sub(&call.value) {
-            Some(left) => left,
-            None => return Err(fail(-32000, "insufficient funds for transfer")),
-        };
-        let affordable = left.div(&call.max_fee).saturating_u64();
-        if affordable < most {
-            most = affordable;
-        }
-    }
-    call.gas = most;
-    let trial = attempt(node, &at, &call)?;
-    if !trial.success {
-        return Err(failure(&call, &trial));
-    }
-    // What was used is the least that it can be. Refunds come only at the end, and
-    // each call keeps a 64th for its caller, so it often takes some more.
-    let mut too_little = trial.gas_used - 1;
-    let mut enough = most;
-    let mut next = (trial.gas_used + 2300) / 63 * 64 + 64;
-    while too_little + 1 < enough && (enough - too_little) > enough / 64 {
-        if next <= too_little || next >= enough {
-            next = too_little + (enough - too_little) / 2;
-        }
-        call.gas = next;
-        let works = match node.attempt(&at, &call) {
-            Some(Ok(trial)) => trial.success,
-            _ => false,
-        };
-        if works {
-            enough = next;
-        } else {
-            too_little = next;
-        }
-        // Most calls need little more than they use.
-        next = if too_little > u64::MAX / 2 {
-            0
-        } else {
-            2 * too_little
-        };
-    }
-    Ok(quantity(enough))
-}
-
 // Fees.
 
 /// What the sender of each transaction has paid to the coinbase for a unit of
 /// gas, with how much gas it has used, from the lowest on.
 fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
+    if node.must_stop() {
+        return Err(stopped());
+    }
     let receipts = node.receipts(hash).map_err(broken)?.ok_or(no_receipts())?;
     if receipts.is_empty() {
         return Ok(Vec::new());
@@ -716,15 +660,15 @@ fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
         Some(found) => found,
         None => return Ok(Vec::new()),
     };
-    let prices = match node.block(hash) {
-        Some(known) => Prices::of(&known.header, &rules(node, &known.header)?),
+    let (fork, prices) = match node.block(hash) {
+        Some(known) => (known.fork, view(node, known)?.prices),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(receipts.len());
     let mut before = 0;
     for (raw, receipt) in body.transactions.iter().zip(&receipts) {
         let gas_used = receipt.cumulative_gas - before;
-        if let Some(price) = show::price_of(raw, &prices, gas_used) {
+        if let Some(price) = show::price_of(raw, fork, &prices, gas_used) {
             let tip = price.checked_sub(&prices.base_fee).unwrap_or(u256::ZERO);
             out.push((tip, gas_used));
         }
@@ -762,6 +706,53 @@ fn gas_price(node: &mut Node) -> Answer {
     Ok(wide(&base_fee.wrapping_add(&tip)))
 }
 
+/// A transaction to sign, with everything that its sender has left out.
+fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
+    let wanted = parameter(parameters, 0, "the transaction")?;
+    let (call, at, _, fork) = read_request(node, &parameters[..1])?;
+    let mut transaction = call.transaction;
+    let sender = transaction.sender;
+    transaction.nonce = match call.nonce {
+        Some(nonce) => nonce,
+        None => match node.next_nonce(&sender) {
+            Some(nonce) => nonce,
+            None => node.state(&at).ok_or(no_state())?.nonce(&sender),
+        },
+    };
+    if transaction.kind == 3 && wanted.get("maxFeePerBlobGas").is_none() {
+        let price = next_blob_base_fee(node, &node.head_header().clone())?;
+        transaction.max_blob_fee = price.wrapping_add(&price);
+    }
+    let has_price = wanted.get("gasPrice").is_some();
+    if !has_price {
+        let tip = match wanted.get("maxPriorityFeePerGas") {
+            Some(tip) => to_wide(tip, "maxPriorityFeePerGas")?,
+            None => good_tip(node)?,
+        };
+        transaction.max_priority_fee = tip;
+        if wanted.get("maxFeePerGas").is_none() {
+            let base_fee = next_base_fee(node.head_header()).unwrap_or(u256::ZERO);
+            let twice = base_fee.wrapping_add(&base_fee);
+            transaction.max_fee = twice.wrapping_add(&tip);
+        } else if transaction.max_fee < tip {
+            return Err(fail(
+                -32000,
+                "maxFeePerGas is less than maxPriorityFeePerGas",
+            ));
+        }
+    }
+    if call.gas.is_none() {
+        transaction.gas = to_number(&estimate(node, &parameters[..1])?)?;
+    }
+    let raw = encode_unsigned(&transaction);
+    let hash = transaction_hash(&raw, fork);
+    let shown = show::transaction_parts(fork, &transaction, &hash, &[u256::ZERO; 3], None);
+    Ok(object(vec![
+        ("raw", data(&raw)),
+        ("tx", shown.unwrap_or(Json::Null)),
+    ]))
+}
+
 /// The price of blob gas in the block after this one, if that has the same
 /// rules.
 fn next_blob_base_fee(node: &Node, header: &Header) -> Result<U256, Failure> {
@@ -782,11 +773,15 @@ fn ratio(part: u64, whole: u64) -> Json {
     if part >= whole {
         return Json::Number(String::from("1"));
     }
-    let digits = part as u128 * 1_000_000_000_000_000_000 / whole as u128;
-    let text = format!("0.{digits:018}");
-    Json::Number(String::from(
-        text.trim_end_matches('0').trim_end_matches('.'),
-    ))
+    // Enough of them for the nearest floating-point number to be the right one.
+    let mut text = String::from("0.");
+    let mut left = part as u128;
+    for _ in 0..30 {
+        left *= 10;
+        text.push_str(&format!("{}", left / whole as u128));
+        left %= whole as u128;
+    }
+    Json::Number(String::from(text.trim_end_matches('0')))
 }
 
 /// A number from 0 to 100, in millionths of a percent.
@@ -916,6 +911,165 @@ fn fee_history(node: &mut Node, parameters: &[Json]) -> Answer {
     Ok(object(out))
 }
 
+// Transactions that wait.
+
+/// The waiting transactions of one account or of all, in two groups: those that
+/// can go into a block, and those that miss one before them. As in other clients,
+/// those of type 3 aren't shown, since they have a pool of their own there.
+fn pool_content(node: &mut Node, only: Option<Address>) -> Answer {
+    let fork = rules(node, node.head_header())?.fork;
+    // By the sender, with the transactions by their nonces.
+    let mut groups = [Vec::new(), Vec::new()];
+    for (sender, nonce, is_blocked, raw) in node.pool_content() {
+        if only.is_some_and(|only| only != sender) || raw[0] == 3 {
+            continue;
+        }
+        let shown = show::transaction(&raw, fork, None).unwrap_or(Json::Null);
+        let member = (format!("{nonce}"), shown);
+        let group: &mut Vec<(Address, Vec<(String, Json)>)> = &mut groups[is_blocked as usize];
+        match group.last_mut() {
+            Some((last, members)) if *last == sender => members.push(member),
+            _ => group.push((sender, vec![member])),
+        }
+    }
+    let mut out = Vec::with_capacity(2);
+    for (name, group) in ["pending", "queued"].into_iter().zip(groups) {
+        let mut members = Vec::with_capacity(group.len());
+        for (sender, transactions) in group {
+            if only.is_some() {
+                members = transactions;
+            } else {
+                members.push((show::address(&sender), Json::Object(transactions)));
+            }
+        }
+        out.push((name, Json::Object(members)));
+    }
+    Ok(object(out))
+}
+
+/// A number in base 10.
+fn decimal(mut value: U256) -> String {
+    let ten = U256::from_u64(10);
+    let mut digits = Vec::new();
+    loop {
+        let (rest, digit) = value.div_rem(&ten);
+        digits.push(b'0' + digit.saturating_u64() as u8);
+        value = rest;
+        if value.is_zero() {
+            break;
+        }
+    }
+    digits.iter().rev().map(|digit| *digit as char).collect()
+}
+
+/// The waiting transactions of all accounts as short lines for people.
+fn inspect_pool(node: &mut Node) -> Answer {
+    let content = pool_content(node, None)?;
+    let mut out = Vec::new();
+    for (name, group) in content.members() {
+        let mut accounts = Vec::new();
+        for (sender, transactions) in group.members() {
+            let mut lines = Vec::new();
+            for (nonce, shown) in transactions.members() {
+                let number = |name: &str| -> Result<U256, Failure> {
+                    match shown.get(name) {
+                        Some(value) => to_wide(value, name),
+                        None => Ok(u256::ZERO),
+                    }
+                };
+                let line = format!(
+                    "{}: {} wei + {} gas × {} wei",
+                    match shown.get("to").and_then(Json::text) {
+                        Some(to) => show::address(&to_address(&text(to))?),
+                        None => String::from("contract creation"),
+                    },
+                    decimal(number("value")?),
+                    decimal(number("gas")?),
+                    decimal(number("gasPrice")?),
+                );
+                lines.push((nonce.clone(), Json::Text(line)));
+            }
+            accounts.push((sender.clone(), Json::Object(lines)));
+        }
+        out.push((name.clone(), Json::Object(accounts)));
+    }
+    Ok(Json::Object(out))
+}
+
+fn pool_status(node: &mut Node) -> Answer {
+    let mut counts = [0, 0];
+    for (_, _, is_blocked, _) in node.pool_content() {
+        counts[is_blocked as usize] += 1;
+    }
+    Ok(object(vec![
+        ("pending", quantity(counts[0])),
+        ("queued", quantity(counts[1])),
+    ]))
+}
+
+// Blocks for tests.
+
+/// Makes a block as somebody says, from a list of transactions, or else from those
+/// that wait.
+fn build_for_tests(
+    node: &mut Node,
+    parent: &Hash,
+    parameters: &[Json],
+) -> Result<(Built, Sidecar), Failure> {
+    let value = parameter(parameters, 0, "the attributes")?;
+    let header = match node.block(parent) {
+        Some(known) => &known.header,
+        None => return Err(fail(-32000, "this block isn't known")),
+    };
+    // Which version it is shows in its fields.
+    let version = if value.get("slotNumber").is_some() {
+        4
+    } else if value.get("parentBeaconBlockRoot").is_some() {
+        3
+    } else if value.get("withdrawals").is_some() {
+        2
+    } else {
+        1
+    };
+    let wanted = engine::read_attributes(&node.config, version, value, header)?;
+    let transactions = match parameters.get(1) {
+        None | Some(Json::Null) => None,
+        Some(list) => {
+            let mut all = Vec::with_capacity(list.items().len());
+            for raw in list.items() {
+                all.push(to_bytes(raw, "a transaction")?);
+            }
+            Some(all)
+        }
+    };
+    let extra_data = match parameters.get(2) {
+        None | Some(Json::Null) => Vec::new(),
+        Some(extra_data) => to_bytes(extra_data, "the extra data")?,
+    };
+    if extra_data.len() > 32 {
+        return Err(wrong("the extra data is too long"));
+    }
+    node.build_on(parent, &wanted, transactions.as_deref(), extra_data)
+        .map_err(broken)
+}
+
+/// Methods that let somebody make any block, which only a node for tests should
+/// have.
+fn for_tests(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
+    match method {
+        "testing_buildBlockV1" => {
+            let parent = to_hash(parameter(parameters, 0, "the parent")?)?;
+            let (built, blobs) = build_for_tests(node, &parent, &parameters[1..])?;
+            Ok(show::payload(6, &built, &blobs))
+        }
+        _ => {
+            let parent = node.head;
+            let (built, _) = build_for_tests(node, &parent, parameters)?;
+            Ok(data(&node.commit(&built).map_err(broken)?))
+        }
+    }
+}
+
 // All methods.
 
 /// The block that the first parameter names, by its hash or its number.
@@ -929,16 +1083,40 @@ fn named(node: &Node, method: &str, parameters: &[Json]) -> Result<Option<Hash>,
     }
 }
 
+/// The header of a block that the node knows.
+pub fn show_header(node: &Node, hash: &Hash) -> Result<Option<Json>, Failure> {
+    Ok(match node.block(hash) {
+        Some(known) => Some(object(show::header(view(node, known)?))),
+        None => None,
+    })
+}
+
+/// A transaction that waits for a block.
+pub fn show_waiting(node: &Node, hash: &Hash) -> Result<Option<Json>, Failure> {
+    let fork = rules(node, node.head_header())?.fork;
+    Ok(node
+        .waiting_transaction(hash)
+        .and_then(|raw| show::transaction(raw, fork, None)))
+}
+
 pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
     match method {
         "web3_clientVersion" => Ok(Json::Text(client_name())),
         "web3_sha3" => {
-            let bytes = parameter(parameters, 0, "the data")?.bytes();
-            Ok(data(&keccak256(&bytes.ok_or(wrong("the data"))?)))
+            let bytes = to_bytes(parameter(parameters, 0, "the data")?, "the data")?;
+            Ok(data(&keccak256(&bytes)))
+        }
+        "rpc_modules" => {
+            let mut out = Vec::new();
+            for name in [
+                "admin", "debug", "engine", "eth", "net", "rpc", "trace", "txpool", "web3",
+            ] {
+                out.push((name, text("1.0")));
+            }
+            Ok(object(out))
         }
         "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
-        // It finds no others, and none can find it.
-        "net_listening" => Ok(Json::Bool(false)),
+        "net_listening" => Ok(Json::Bool(node.enode.is_some())),
         "admin_nodeInfo" => Ok(object(vec![
             (
                 "enode",
@@ -949,21 +1127,41 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             ),
             ("name", Json::Text(client_name())),
         ])),
-        "net_peerCount" => Ok(quantity(node.peers as u64)),
+        "admin_peers" => Ok(Json::List(node.peers.iter().map(show::neighbor).collect())),
+        "admin_addPeer" => {
+            let name = match parameter(parameters, 0, "the name of the node")? {
+                Json::Text(name) if p2p::eth::read_enode(name).is_some() => name.clone(),
+                _ => return Err(wrong("the name of the node")),
+            };
+            match &mut node.to_call {
+                None => Err(fail(-32000, "started without --listen or --peers")),
+                Some(names) if names.len() >= MOST_TO_CALL => {
+                    Err(fail(-32000, "too many nodes to call"))
+                }
+                Some(names) => {
+                    names.push(name);
+                    Ok(Json::Bool(true))
+                }
+            }
+        }
+        // Nethermind has this too, with the same answers.
+        "admin_prune" => Ok(text(if node.is_new() {
+            "Disabled"
+        } else if node.want_copy() {
+            "Starting"
+        } else {
+            "InProgress"
+        })),
+        "net_peerCount" => Ok(quantity(node.peers.len() as u64)),
         // It has no keys.
         "eth_accounts" => Ok(Json::List(Vec::new())),
         "eth_chainId" => Ok(quantity(node.config.chain_id)),
         "eth_blockNumber" => Ok(quantity(node.head_header().number)),
-        "eth_syncing" => {
-            if !node.is_behind {
-                return Ok(Json::Bool(false));
-            }
-            Ok(object(vec![
-                ("startingBlock", quantity(0)),
-                ("currentBlock", quantity(node.head_header().number)),
-                ("highestBlock", quantity(node.highest)),
-            ]))
-        }
+        "eth_syncing" => Ok(if node.is_behind {
+            progress(node)
+        } else {
+            Json::Bool(false)
+        }),
         "eth_getBlockByNumber" | "eth_getBlockByHash" => {
             let hash = named(node, method, parameters)?;
             show_block(node, hash, parameters)
@@ -977,14 +1175,30 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 None => Ok(Json::Null),
             }
         }
+        "eth_getHeaderByNumber" | "eth_getHeaderByHash" => {
+            let hash = named(node, method, parameters)?;
+            Ok(match hash {
+                Some(hash) => show_header(node, &hash)?.unwrap_or(Json::Null),
+                None => Json::Null,
+            })
+        }
         // There are none since the merge.
         "eth_getUncleCountByBlockNumber" | "eth_getUncleCountByBlockHash" => {
             match named(node, method, parameters)? {
-                Some(_) => Ok(quantity(0)),
+                Some(hash) => match read_block(node, &hash)? {
+                    Some((body, _)) => Ok(quantity(body.ommers.len() as u64)),
+                    None => Ok(Json::Null),
+                },
                 None => Ok(Json::Null),
             }
         }
-        "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => Ok(Json::Null),
+        "eth_getUncleByBlockNumberAndIndex" | "eth_getUncleByBlockHashAndIndex" => {
+            let index = to_number(parameter(parameters, 1, "the index")?)?;
+            match named(node, method, parameters)? {
+                Some(hash) => show_ommer(node, &hash, index as usize),
+                None => Ok(Json::Null),
+            }
+        }
         "eth_getTransactionByBlockNumberAndIndex" | "eth_getTransactionByBlockHashAndIndex" => {
             let index = to_number(parameter(parameters, 1, "the index")?)?;
             match named(node, method, parameters)? {
@@ -992,15 +1206,22 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 None => Ok(Json::Null),
             }
         }
+        "eth_getRawTransactionByBlockNumberAndIndex"
+        | "eth_getRawTransactionByBlockHashAndIndex" => {
+            let index = to_number(parameter(parameters, 1, "the index")?)?;
+            let found = match named(node, method, parameters)? {
+                Some(hash) => read_block(node, &hash)?,
+                None => None,
+            };
+            let raw = found.and_then(|(body, _)| body.transactions.get(index as usize).cloned());
+            Ok(raw.map_or(Json::Null, |raw| data(&raw)))
+        }
         "eth_getTransactionByHash" => {
             let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
             if let Some((block, index)) = node.find_transaction(&hash) {
                 return show_transaction(node, &block, index);
             }
-            Ok(match node.waiting_transaction(&hash) {
-                Some(raw) => show::transaction(raw, None).unwrap_or(Json::Null),
-                None => Json::Null,
-            })
+            Ok(show_waiting(node, &hash)?.unwrap_or(Json::Null))
         }
         "eth_getTransactionReceipt" => {
             let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
@@ -1020,19 +1241,76 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             node,
             parameter(parameters, 0, "the filter")?,
         )?)),
+        "eth_newFilter"
+        | "eth_newBlockFilter"
+        | "eth_newPendingTransactionFilter"
+        | "eth_getFilterChanges"
+        | "eth_getFilterLogs"
+        | "eth_uninstallFilter" => answer_filters(node, method, parameters),
+        "eth_subscribe" | "eth_unsubscribe" => {
+            Err(fail(-32601, "only a WebSocket can have subscriptions"))
+        }
         "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
             account(node, method, parameters)
         }
+        "eth_getStorageValues" => storage_values(node, parameters),
         "eth_getProof" => proof(node, parameters),
         "eth_call" => call(node, parameters),
         "eth_estimateGas" => estimate(node, parameters),
+        "eth_createAccessList" => create_access_list(node, parameters),
+        "eth_simulateV1" => simulate(node, parameters),
+        "eth_fillTransaction" => fill(node, parameters),
+        "eth_getBlockAccessList" => {
+            // The pending block's isn't known yet.
+            let name = parameter(parameters, 0, "the block")?;
+            let hash = match find_block(node, Some(name))? {
+                Some(hash) if name.text() != Some("pending") => hash,
+                _ => return Ok(Json::Null),
+            };
+            let list = access_list_of(node, &hash)?.ok_or(no_access_list())?;
+            show::block_access_list(&list)
+                .map_err(|_| broken(String::from("a block on disk is damaged")))
+        }
+        "debug_getRawBlockAccessList" => {
+            let name = parameter(parameters, 0, "the block")?;
+            let hash = find_block(node, Some(name))?.ok_or(no_access_list())?;
+            let list = access_list_of(node, &hash)?.ok_or(no_access_list())?;
+            Ok(data(&list))
+        }
+        "debug_getBadBlocks" => bad_blocks(node),
+        "debug_executionWitness" => {
+            let hash = need_block(node, Some(parameter(parameters, 0, "the block")?))?;
+            witness(node, &hash)
+        }
+        "debug_executionWitnessByBlockHash" => {
+            let hash = to_hash(parameter(parameters, 0, "the hash")?)?;
+            witness(node, &hash)
+        }
         "eth_gasPrice" => gas_price(node),
+        "eth_baseFee" => {
+            let next = next_base_fee(node.head_header());
+            Ok(next.map_or(Json::Null, |price| wide(&price)))
+        }
         "eth_maxPriorityFeePerGas" => Ok(wide(&good_tip(node)?)),
         "eth_blobBaseFee" => Ok(wide(&next_blob_base_fee(node, node.head_header())?)),
         "eth_feeHistory" => fee_history(node, parameters),
+        "eth_config" => show_config(node),
+        "eth_capabilities" => capabilities(node),
+        "txpool_status" => pool_status(node),
+        "txpool_inspect" => inspect_pool(node),
+        "txpool_content" => pool_content(node, None),
+        "txpool_contentFrom" => {
+            let sender = to_address(parameter(parameters, 0, "the address")?)?;
+            pool_content(node, Some(sender))
+        }
+        "testing_buildBlockV1" | "testing_commitBlockV1" if node.is_for_tests => {
+            for_tests(node, method, parameters)
+        }
         "eth_sendRawTransaction" => {
-            let raw = parameter(parameters, 0, "the transaction")?.bytes();
-            let raw = raw.ok_or(wrong("the transaction"))?;
+            let raw = to_bytes(
+                parameter(parameters, 0, "the transaction")?,
+                "the transaction",
+            )?;
             match node.add_transaction(raw) {
                 Ok(hash) => Ok(data(&hash)),
                 Err(problem) => Err(broken(problem)),
@@ -1045,6 +1323,20 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 None => Json::Null,
             })
         }
+        "debug_traceCall" => trace_call(node, parameters),
+        "debug_traceTransaction" => trace_transaction(node, parameters),
+        "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
+            trace_whole_block(node, method, parameters)
+        }
+        "trace_block"
+        | "trace_transaction"
+        | "trace_get"
+        | "trace_filter"
+        | "trace_call"
+        | "trace_callMany"
+        | "trace_rawTransaction"
+        | "trace_replayTransaction"
+        | "trace_replayBlockTransactions" => answer_traces(node, method, parameters),
         "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {
             let hash = need_block(node, parameters.first())?;
             match method {

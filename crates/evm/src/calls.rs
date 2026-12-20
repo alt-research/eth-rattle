@@ -8,16 +8,17 @@ use rlp::{put_bytes, put_list, put_u64};
 use u256::U256;
 
 use crate::env::{Block, Fork, Transaction};
-use crate::frame::{Frame, Purpose, cost_of_words};
+use crate::frame::{Frame, Input, Purpose, cost_of_words};
 use crate::frames::{FrameRun, is_protocol_verifier};
 use crate::gas::Meter;
 use crate::interpreter::Action;
 use crate::precompiles::{is_precompile, run_precompile};
 use crate::state::{EMPTY_CODE, Log, State};
+use crate::trace::{TracedCall, refused_call, refused_code};
 use crate::{Address, Halt, Hash, gas, max_code_size, max_init_code_size};
 
 /// How many calls may wait for another one.
-const DEPTH_LIMIT: usize = 1024;
+pub const DEPTH_LIMIT: usize = 1024;
 
 const CREATE2: u8 = 0xf5;
 const CALL: u8 = 0xf1;
@@ -31,6 +32,9 @@ const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xfe,
 ];
 /// The hash of `Transfer(address,address,uint256)`.
+/// What other clients name as the contract of ether, in the logs that they show
+/// for it.
+pub const ETHER: Address = [0xee; 20];
 const TRANSFER: Hash = [
     0xdd, 0xf2, 0x52, 0xad, 0x1b, 0xe2, 0xc8, 0x9b, 0x69, 0xc2, 0xb0, 0x68, 0xfc, 0x37, 0x8d, 0xaa,
     0x95, 0x2b, 0xa7, 0xf1, 0x63, 0xc4, 0xa1, 0x16, 0x28, 0xf5, 0x5a, 0x4d, 0xf5, 0x23, 0xb3, 0xef,
@@ -51,7 +55,7 @@ pub struct Call {
     /// Whether the value moves, or is only what the code sees.
     pub transfers: bool,
     pub is_static: bool,
-    pub input: Vec<u8>,
+    pub input: Input,
     pub purpose: Purpose,
 }
 
@@ -73,6 +77,8 @@ pub struct Outcome {
     /// What is left of the gas.
     pub gas: Meter,
     pub output: Vec<u8>,
+    /// Whether it has failed without a revert, such as with too little gas.
+    pub halted: bool,
 }
 
 enum Started {
@@ -139,7 +145,7 @@ impl<'a> Evm<'a> {
             // The access list has the code's account even if nothing runs.
             self.state.code_of(&code_address);
         }
-        let started = self.start_call(Call {
+        let mut call = Call {
             gas,
             code_address,
             is_delegated,
@@ -148,13 +154,14 @@ impl<'a> Evm<'a> {
             value,
             transfers: true,
             is_static,
-            input,
+            input: Input::new(input),
             purpose: Purpose::Call {
                 offset: 0,
                 size: 0,
                 adds_account: false,
             },
-        });
+        };
+        let started = self.start_call(&mut call);
         Ok(self.run_to_end(started))
     }
 
@@ -169,6 +176,7 @@ impl<'a> Evm<'a> {
         mut gas: Meter,
     ) -> Result<Outcome, Halt> {
         if !self.state.is_free(self.fork, &address) {
+            self.trace_failure("contract address collision");
             return Err(Halt);
         }
         if self.is_amsterdam() && !self.state.is_alive(&address) {
@@ -187,10 +195,19 @@ impl<'a> Evm<'a> {
         Ok(self.run_to_end(started))
     }
 
+    /// Says why a call fails, if somebody wants to know.
+    fn trace_failure(&mut self, reason: &str) {
+        if let Some(trace) = &mut self.state.trace {
+            trace.fail(reason);
+        }
+    }
+
     fn run_to_end(&mut self, started: Started) -> Outcome {
         let outcome = self.run(started);
         if outcome.success {
             self.state.commit_delegations();
+        } else {
+            self.state.forget_touch();
         }
         outcome
     }
@@ -203,9 +220,13 @@ impl<'a> Evm<'a> {
         let mut waiting: Vec<Frame> = Vec::new();
         loop {
             let started = match self.run_frame(&mut current, waiting.len()) {
-                Action::Call(call) => {
+                Action::Call(mut call) => {
                     let purpose = call.purpose;
-                    (self.start_call(call), purpose, None)
+                    let started = self.start_call(&mut call);
+                    if let Started::Ended(_) = started {
+                        current.memory = call.input.memory;
+                    }
+                    (started, purpose, None)
                 }
                 Action::Create(create) => {
                     let address = create.address;
@@ -215,11 +236,15 @@ impl<'a> Evm<'a> {
                 ended => {
                     let purpose = current.purpose;
                     let address = current.address;
+                    let borrowed = std::mem::take(&mut current.input.memory);
                     let outcome = self.finish(current, ended);
                     match waiting.pop() {
                         None => return outcome,
                         Some(parent) => {
                             current = parent;
+                            if let Purpose::Call { .. } = purpose {
+                                current.memory = borrowed;
+                            }
                             self.resume(&mut current, outcome, purpose, &address);
                             continue;
                         }
@@ -238,32 +263,29 @@ impl<'a> Evm<'a> {
         }
     }
 
-    /// Moves ether, and since Amsterdam logs that.
     fn transfer(&mut self, from: &Address, to: &Address, value: &U256) -> bool {
-        if !self.state.transfer(from, to, value) {
-            return false;
-        }
-        if self.is_amsterdam() && !value.is_zero() && from != to {
-            self.state.add_log(Log {
-                address: SYSTEM_ADDRESS,
-                topics: vec![TRANSFER, to_word(from), to_word(to)],
-                data: value.to_be_bytes().to_vec(),
-            });
-        }
-        true
+        transfer(self.state, self.fork, from, to, value)
     }
 
-    fn start_call(&mut self, call: Call) -> Started {
+    /// Starts a call. If it runs, it takes the input along.
+    fn start_call(&mut self, call: &mut Call) -> Started {
         let snapshot = self.state.snapshot();
+        if self.fork < Fork::Paris {
+            self.state.touch(&call.address);
+        }
         if call.transfers && !self.transfer(&call.caller, &call.address, &call.value) {
             return Started::Ended(Outcome {
                 success: false,
                 gas: call.gas,
                 output: Vec::new(),
+                halted: true,
             });
         }
         if !call.is_delegated && self.is_builtin(&call.code_address) {
-            return Started::Ended(match self.run_builtin(&call) {
+            if let Some(trace) = &mut self.state.trace {
+                trace.show_builtin();
+            }
+            return Started::Ended(match self.run_builtin(call) {
                 Ok((gas_left, output)) => {
                     let mut gas = call.gas;
                     gas.left = gas_left;
@@ -271,14 +293,17 @@ impl<'a> Evm<'a> {
                         success: true,
                         gas,
                         output,
+                        halted: false,
                     }
                 }
                 Err(Halt) => {
                     self.state.revert(&snapshot);
+                    self.trace_failure("the precompiled contract has failed");
                     Outcome {
                         success: false,
                         gas: call.gas.after_failure(false),
                         output: Vec::new(),
+                        halted: true,
                     }
                 }
             });
@@ -289,15 +314,21 @@ impl<'a> Evm<'a> {
                 success: true,
                 gas: call.gas,
                 output: Vec::new(),
+                halted: false,
             });
+        }
+        if let Some(mut trace) = self.state.trace.take() {
+            trace.show_code(&self.state.code(code).bytes);
+            self.state.trace = Some(trace);
         }
         Started::Running(Frame {
             code,
             pc: 0,
+            unpaid: 0,
             gas: call.gas,
             stack: Vec::new(),
             memory: Vec::new(),
-            input: call.input,
+            input: std::mem::take(&mut call.input),
             returned: Vec::new(),
             address: call.address,
             caller: call.caller,
@@ -314,23 +345,29 @@ impl<'a> Evm<'a> {
             self.state.clear_storage(&create.address);
         }
         self.state.mark_created(&create.address);
-        self.state.set_nonce(&create.address, 1);
+        if self.fork < Fork::Spurious {
+            self.state.touch(&create.address);
+        } else {
+            self.state.set_nonce(&create.address, 1);
+        }
         if !self.transfer(&create.caller, &create.address, &create.value) {
             self.state.revert(&snapshot);
             return Started::Ended(Outcome {
                 success: false,
                 gas: create.gas,
                 output: Vec::new(),
+                halted: true,
             });
         }
-        let code = self.state.add_code(create.code);
+        let code = self.state.hold_code(create.code);
         Started::Running(Frame {
             code,
             pc: 0,
+            unpaid: 0,
             gas: create.gas,
             stack: Vec::new(),
             memory: Vec::new(),
-            input: Vec::new(),
+            input: Input::default(),
             returned: Vec::new(),
             address: create.address,
             caller: create.caller,
@@ -343,6 +380,9 @@ impl<'a> Evm<'a> {
 
     /// Ends a frame, and undoes what it did if it failed.
     fn finish(&mut self, mut frame: Frame, how: Action) -> Outcome {
+        if let Purpose::Create { .. } = frame.purpose {
+            self.state.drop_code(frame.code);
+        }
         let mut is_revert = false;
         let mut output = Vec::new();
         match how {
@@ -352,16 +392,20 @@ impl<'a> Evm<'a> {
                         success: true,
                         gas: frame.gas,
                         output: returned,
+                        halted: false,
                     };
                 }
                 Purpose::Create { .. } => {
+                    let reason = refused_code(self.fork, &returned);
                     if self.deposit(&mut frame, returned).is_ok() {
                         return Outcome {
                             success: true,
                             gas: frame.gas,
                             output: Vec::new(),
+                            halted: false,
                         };
                     }
+                    self.trace_failure(reason);
                 }
             },
             Action::Revert(returned) => {
@@ -375,14 +419,25 @@ impl<'a> Evm<'a> {
             success: false,
             gas: frame.gas.after_failure(is_revert),
             output,
+            halted: !is_revert,
         }
     }
 
     /// Stores the code of a new contract.
-    fn deposit(&mut self, frame: &mut Frame, code: Vec<u8>) -> Result<(), Halt> {
+    fn deposit(&mut self, frame: &mut Frame, returned: Vec<u8>) -> Result<(), Halt> {
         // EIP-3541 reserves this first byte.
-        if !code.is_empty() && code[0] == 0xef {
+        if self.fork >= Fork::London && !returned.is_empty() && returned[0] == 0xef {
             return Err(Halt);
+        }
+        let mut code = returned;
+        if self.state.next_delegation(&frame.address).is_some() {
+            // It has asked to delegate instead, by EIP-7851.
+            if !code.is_empty() {
+                return Err(Halt);
+            }
+            if let Some(target) = self.state.take_next_delegation(&frame.address) {
+                code = keyless_delegation_to(&target);
+            }
         }
         let size = code.len() as u64;
         if self.is_amsterdam() {
@@ -392,8 +447,13 @@ impl<'a> Evm<'a> {
             frame.charge(gas::KECCAK_WORD * gas::words(size))?;
             self.charge_state(&mut frame.gas, gas::STATE_BYTE * size)?;
         } else {
-            frame.charge(gas::CODE_BYTE * size)?;
-            if code.len() > max_code_size(self.fork) {
+            let paid = frame.charge(gas::CODE_BYTE * size);
+            if paid.is_err() && self.fork == Fork::Frontier {
+                // The contract is there, but without its code.
+                return Ok(());
+            }
+            paid?;
+            if self.fork >= Fork::Spurious && code.len() > max_code_size(self.fork) {
                 return Err(Halt);
             }
         }
@@ -403,7 +463,8 @@ impl<'a> Evm<'a> {
 
     /// Whether the protocol itself has what runs at this address.
     fn is_builtin(&self, address: &Address) -> bool {
-        is_precompile(self.fork, address) || is_protocol_verifier(self.fork, address)
+        self.state.precompile_at(self.fork, address).is_some()
+            || is_protocol_verifier(self.fork, address)
     }
 
     /// Runs a precompiled contract.
@@ -413,9 +474,11 @@ impl<'a> Evm<'a> {
             return Err(Halt);
         }
         let gas = call.gas.left;
-        let (left, output) = run_precompile(self.fork, &call.code_address, &call.input, gas)?;
-        if self.fork >= Fork::Bogota && is_ecrecover(&call.code_address) && !output.is_empty() {
-            return self.check_recovered(&call.input, left, output);
+        let moved = self.state.precompile_at(self.fork, &call.code_address);
+        let address = moved.ok_or(Halt)?;
+        let (left, output) = run_precompile(self.fork, &address, call.input.bytes(), gas)?;
+        if self.fork >= Fork::Bogota && is_ecrecover(&address) && !output.is_empty() {
+            return self.check_recovered(call.input.bytes(), left, output);
         }
         Ok((left, output))
     }
@@ -436,15 +499,23 @@ impl<'a> Evm<'a> {
         let code = self.state.code_of(&address);
         let bytes = &self.state.code(code).bytes;
         let is_open = bytes.is_empty() || (bytes.len() == 23 && bytes[..3] == [0xef, 0x01, 0x00]);
-        if !is_open {
-            let mut message = keccak256(b"EIP-8151 vouch").to_vec();
-            message.extend_from_slice(&crate::precompiles::padded(input, 0, 128));
-            let key = U256::from_be_slice(&keccak256(&message));
-            if self.state.transient(&address, &key).is_zero() {
-                return Ok((left, Vec::new()));
-            }
+        if !is_open && !self.is_vouched(&address, &crate::precompiles::padded(input, 0, 128)) {
+            return Ok((left, Vec::new()));
         }
         Ok((left, output))
+    }
+
+    /// Whether an account that can't be recovered vouches for a signature. That
+    /// has instructions of its own since EIP-8565.
+    fn is_vouched(&self, address: &Address, signature: &[u8]) -> bool {
+        if self.fork >= Fork::Bogota1 {
+            let key = U256::from_be_slice(&keccak256(signature));
+            return !self.state.vouch(address, &key).is_zero();
+        }
+        let mut message = keccak256(b"EIP-8151 vouch").to_vec();
+        message.extend_from_slice(signature);
+        let key = U256::from_be_slice(&keccak256(&message));
+        !self.state.transient(address, &key).is_zero()
     }
 
     /// Where the account's code points to, by EIP-7702.
@@ -454,6 +525,15 @@ impl<'a> Evm<'a> {
         }
         let code = self.state.code_of(address);
         delegated_to(self.fork, &self.state.code(code).bytes)
+    }
+
+    /// What an instruction pays to use an account.
+    pub fn account_cost(&mut self, op: u8, address: &Address) -> u64 {
+        if self.fork < Fork::Berlin {
+            return gas::before_berlin(self.fork, op);
+        }
+        self.state.use_address(address);
+        self.access_cost(address)
     }
 
     pub fn access_cost(&mut self, address: &Address) -> u64 {
@@ -492,7 +572,7 @@ impl<'a> Evm<'a> {
         }
         // What doesn't depend on the account is charged before it is read, so
         // that a call that can't pay for it needs less of the state.
-        let mut cost = self.access_cost(&to);
+        let mut cost = self.account_cost(op, &to);
         if !value.is_zero() {
             cost += if self.is_amsterdam() {
                 gas::CALL_VALUE_SINCE_AMSTERDAM
@@ -502,7 +582,11 @@ impl<'a> Evm<'a> {
         }
         frame.charge(cost)?;
         let may_add = op == CALL && !value.is_zero();
-        if may_add && !self.is_amsterdam() && !self.state.is_alive(&to) {
+        if self.fork < Fork::Spurious {
+            if op == CALL && !self.state.exists(&to) {
+                frame.charge(gas::NEW_ACCOUNT)?;
+            }
+        } else if may_add && !self.is_amsterdam() && !self.state.is_alive(&to) {
             frame.charge(gas::NEW_ACCOUNT)?;
         }
         let mut code_address = to;
@@ -524,10 +608,9 @@ impl<'a> Evm<'a> {
             }
         }
 
-        // At least a 64th of the gas stays here.
-        let available = frame.gas.left - frame.gas.left / 64;
+        let available = self.most_to_send(frame);
         let wanted = wanted.saturating_u64();
-        let mut sent = if wanted < available {
+        let mut sent = if wanted < available || self.fork < Fork::Tangerine {
             wanted
         } else {
             available
@@ -537,7 +620,22 @@ impl<'a> Evm<'a> {
             sent += gas::CALL_STIPEND;
         }
         frame.returned = Vec::new();
+        if let Some(trace) = &mut self.state.trace {
+            let shown = if op == DELEGATECALL {
+                frame.value
+            } else {
+                value
+            };
+            let input = frame.read(input);
+            trace.touch(&to);
+            trace.touch(&code_address);
+            let call = TracedCall::new(op, frame.address, Some(to), shown, sent);
+            trace.enter(call, input);
+        }
         if depth >= DEPTH_LIMIT || self.state.balance(&frame.address) < value {
+            if let Some(trace) = &mut self.state.trace {
+                trace.refuse(refused_call(depth), sent, sent);
+            }
             frame.gas.left += sent;
             if adds_account {
                 self.refund_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE);
@@ -562,13 +660,27 @@ impl<'a> Evm<'a> {
             value: seen_value,
             transfers: op == CALL,
             is_static: frame.is_static || op == STATICCALL,
-            input: frame.read(input).to_vec(),
+            input: Input {
+                memory: std::mem::take(&mut frame.memory),
+                region: input,
+            },
             purpose: Purpose::Call {
                 offset: output.start,
                 size: output.size,
                 adds_account,
             },
         }))
+    }
+
+    /// How much gas a call from here can get. Since EIP-150 at least a 64th
+    /// stays.
+    fn most_to_send(&self, frame: &Frame) -> u64 {
+        let left = frame.gas.left;
+        if self.fork < Fork::Tangerine {
+            left
+        } else {
+            left - left / 64
+        }
     }
 
     /// CREATE and CREATE2. Returns nothing if the creation fails before it
@@ -608,6 +720,11 @@ impl<'a> Evm<'a> {
         let caller = frame.address;
         let nonce = self.state.nonce(&caller);
         if self.state.balance(&caller) < value || nonce == u64::MAX || depth >= DEPTH_LIMIT {
+            // Other clients show this only before Amsterdam too.
+            if self.state.trace.is_some() && !self.is_amsterdam() {
+                let sent = self.most_to_send(frame);
+                self.trace_refused_creation(op, caller, value, sent, &code, depth);
+            }
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
@@ -620,10 +737,19 @@ impl<'a> Evm<'a> {
         if adds_account {
             self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
         }
-        let sent = frame.gas.left - frame.gas.left / 64;
+        let sent = self.most_to_send(frame);
         frame.charge(sent)?;
         self.state.set_nonce(&caller, nonce + 1);
+        if let Some(trace) = &mut self.state.trace {
+            trace.touch(&address);
+            let call = TracedCall::new(op, caller, Some(address), value, sent);
+            trace.enter(call, &code);
+        }
         if !self.state.is_free(self.fork, &address) {
+            if let Some(trace) = &mut self.state.trace {
+                // The gas is gone, but not for the instruction itself.
+                trace.refuse("contract address collision", 0, sent.wrapping_neg());
+            }
             frame.push(u256::ZERO)?;
             return Ok(None);
         }
@@ -644,13 +770,25 @@ impl<'a> Evm<'a> {
         if frame.is_static {
             return Err(Halt);
         }
-        let mut cost = gas::SELF_DESTRUCT;
-        if !self.state.warm_address(&heir) {
+        let mut cost = if self.fork < Fork::Tangerine {
+            0
+        } else {
+            gas::SELF_DESTRUCT
+        };
+        self.state.use_address(&heir);
+        if self.fork >= Fork::Berlin && !self.state.warm_address(&heir) {
             cost += gas::cold_account(self.fork);
         }
         frame.charge(cost)?;
+        if self.fork < Fork::London && !self.state.is_destroyed(&own) {
+            self.state.add_refund(gas::SELF_DESTRUCT_REFUND);
+        }
         let balance = self.state.balance(&own);
-        if !self.state.is_alive(&heir) && !balance.is_zero() {
+        if self.fork < Fork::Spurious {
+            if self.fork == Fork::Tangerine && !self.state.exists(&heir) {
+                frame.charge(gas::NEW_ACCOUNT)?;
+            }
+        } else if !self.state.is_alive(&heir) && !balance.is_zero() {
             if self.is_amsterdam() {
                 frame.charge(gas::ACCOUNT_WRITE)?;
                 self.charge_state(&mut frame.gas, gas::NEW_ACCOUNT_STATE)?;
@@ -658,7 +796,13 @@ impl<'a> Evm<'a> {
                 frame.charge(gas::NEW_ACCOUNT)?;
             }
         }
+        if self.fork < Fork::Paris {
+            self.state.touch(&heir);
+        }
         self.transfer(&own, &heir, &balance);
+        if let Some(trace) = &mut self.state.trace {
+            trace.destroy(own, heir, balance);
+        }
         // Since EIP-6780 only a contract that is as young as the transaction
         // goes away.
         if self.fork < Fork::Cancun || self.state.was_created(&own) {
@@ -673,6 +817,9 @@ impl<'a> Evm<'a> {
 
     /// Gives the result of a call to the frame that made it.
     fn resume(&mut self, frame: &mut Frame, outcome: Outcome, purpose: Purpose, address: &Address) {
+        if self.state.trace.is_some() {
+            self.trace_end(outcome.success, outcome.gas.left, &outcome.output, address);
+        }
         frame.gas.absorb(&outcome.gas, outcome.success);
         let (result, added_account) = match purpose {
             Purpose::Call {
@@ -703,6 +850,22 @@ impl<'a> Evm<'a> {
         // The arguments of the call have left room for it.
         frame.stack.push(result);
     }
+}
+
+/// Moves ether, and since Amsterdam logs that.
+pub fn transfer(state: &mut State, fork: Fork, from: &Address, to: &Address, value: &U256) -> bool {
+    if !state.transfer(from, to, value) {
+        return false;
+    }
+    let is_shown = fork < Fork::Amsterdam && state.shows_ether();
+    if !value.is_zero() && (is_shown || fork >= Fork::Amsterdam && from != to) {
+        state.add_log(Log {
+            address: if is_shown { ETHER } else { SYSTEM_ADDRESS },
+            topics: vec![TRANSFER, to_word(from), to_word(to)],
+            data: value.to_be_bytes().to_vec(),
+        });
+    }
+    true
 }
 
 fn is_ecrecover(address: &Address) -> bool {

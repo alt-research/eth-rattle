@@ -72,6 +72,7 @@ fn run_one(op: u8, test: &Json) -> Result<(), String> {
         blob_base_fee: u256::ONE,
         slot_number: 0,
         hashes: Vec::new(),
+        has_all_hashes: false,
     };
     let transaction = Transaction {
         origin: [0x22; 20],

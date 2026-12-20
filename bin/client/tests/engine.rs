@@ -3,16 +3,23 @@
 // another build of it, such as the one by Rattle.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::{hmac_sha256, keccak256};
-use json::{Json, hex, parse, write};
+use json::{Json, hex, parse, to_hex, write};
+use p2p::discovery5::{Kind, Message, Packet, log_in, opening, ordinary};
+use p2p::{Key, Random, Record};
+use rlp::{put_bytes, put_list, put_u64};
+
+mod snap;
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
+/// The same with the contracts of hegota-devnet-1, and so with its rules.
+const GENESIS_1: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis-1.json");
 const GENESIS_TIME: u64 = 1_800_000_000;
 const NO_BLOCK: &str = "0x0000000000000000000000000000000000000000000000000000000000000000";
 
@@ -25,6 +32,26 @@ const TRANSFERS: [&str; 2] = [
      82303980c080a052ccd6344eeac6a14b6422de558e90050fe388ae66f2c64311ccc04f2afe2097a036211f7f\
      c53aee79402c13ccc1e34db1315381a764393f6b096ba396ed77d7bf",
 ];
+// Frames that prove the private key 1, agree to pay, and ask for a validator's
+// keys to be joined with another one's, with the transaction's hash.
+const KEY_REQUEST: &str = "0x06f90187820539c080947e5f4552091a69125d5dfcb7b8c2659029395bdff9015bf8a203809400000000\
+     000000000000000000000000000081a1c48275308080b88320200000000000000000000000007e5f455209\
+     1a69125d5dfcb7b8c2659029395bdf00000000000000000000000000000000000000000000000000000000\
+     000000000179be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f8179821470bcd2419\
+     a17f7ac89f1c4aec3455371ee933c3cb49018417274b36b0df35ca010380c4822710808080f8aa02809488\
+     74c93c00294137fc7f76089058d1cdf40a8483c883030d40831e84808701c6bf52634000b880b1b1b1b1b1\
+     b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1b1\
+     0000000000000000000000000000000000000000000000000000000000000000b2b2b2b2b2b2b2b2b2b2b2\
+     b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2cd872386f26f\
+     c10000843b9aca00c0";
+const KEY_REQUEST_HASH: &str = "0x64fa8db3e209a2d42f96fe4de68cc0a280f3f6d7bdaf2e60e1c8b5e6828d4a74";
+// The fields of a transaction with one blob, which has only zeros. This one is of the
+// account of the private key 1, for the second first block.
+const BLOB_FIELDS: &str = "0xf89582053980843b9aca0085012a05f200830186a094aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\
+     0780c0843b9aca00e1a0010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c44401401a0\
+     79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798a070872a008a7e61a11915c0\
+     59d7dacbf9a4aa11534368e779091d304e918fec8a";
+const BLOB_HASH: &str = "0x010657f37554c781402a22917dee2f75def7ab966d7b770905398eba3c444014";
 const SENDER: &str = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f";
 const RECEIVER: &str = "0x00000000000000000000000000000000c0ffee00";
 
@@ -102,24 +129,31 @@ fn request(method: &str, parameters: &str) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"{method}\",\"params\":{parameters}}}")
 }
 
+/// A new folder for a client.
+fn folder(name: &str) -> PathBuf {
+    let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    folder
+}
+
 impl Client {
     /// Starts in a new folder.
     fn start(name: &str) -> Client {
-        Client::start_in(new_folder(name))
+        Client::start_in(folder(name), GENESIS)
     }
 
-    fn start_in(folder: PathBuf) -> Client {
-        Client::start_with(folder, &[])
+    fn start_in(folder: PathBuf, genesis: &str) -> Client {
+        Client::start_with(folder, genesis, &[])
     }
 
-    fn start_with(folder: PathBuf, options: &[&str]) -> Client {
+    fn start_with(folder: PathBuf, genesis: &str, options: &[&str]) -> Client {
         let built = String::from(env!("CARGO_BIN_EXE_client"));
         let program = std::env::var("CLIENT").unwrap_or(built);
         let start = Instant::now();
         let (process, engine, rpc) = 'started: loop {
             let (engine, rpc) = (next_address(), next_address());
             let mut process = Command::new(&program)
-                .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
+                .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
                 .args(["--engine", &engine, "--rpc", &rpc])
                 .args(options)
                 .stdout(Stdio::null())
@@ -346,7 +380,7 @@ fn makes_blocks_and_takes_them() {
     // All of it is still there after a crash.
     client.stop();
     let folder = client.folder.clone();
-    let again = Client::start_in(folder);
+    let again = Client::start_in(folder, GENESIS);
     assert_eq!(again.text("eth_blockNumber", "[]"), "0x3");
     assert_eq!(again.text("eth_getBalance", &of_receiver), "0x6072");
     let four = again.make(&hash_of(&three), 4);
@@ -365,6 +399,39 @@ fn hash_of_transaction(client: &Client, block: &str) -> String {
         &format!("[\"{block}\",\"0x0\"]"),
     );
     String::from(at(&shown, &["result", "hash"]).text().unwrap())
+}
+
+#[test]
+fn makes_blocks_with_the_rules_of_devnet_1() {
+    let client = Client::start_in(folder("frames"), GENESIS_1);
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    for slot in 1..=3 {
+        let made = client.make(&parent, slot);
+        assert_eq!(status(&client.insert(&made)), "VALID");
+        parent = hash_of(&made);
+    }
+    client.choose(&parent, "null");
+    let name = client.text("eth_sendRawTransaction", &format!("[\"{KEY_REQUEST}\"]"));
+    assert_eq!(name, KEY_REQUEST_HASH);
+    let made = client.make(&parent, 4);
+    let transactions = at(&made, &["executionPayload", "transactions"]);
+    assert_eq!(transactions.items().len(), 1);
+    // Who has asked, the two keys, and no threshold.
+    let expected = format!(
+        "0x057e5f4552091a69125d5dfcb7b8c2659029395bdf{}{}{}0000",
+        "b1".repeat(48),
+        "00".repeat(32),
+        "b2".repeat(48),
+    );
+    let requests = at(&made, &["executionRequests"]).items();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].text(), Some(expected.as_str()));
+    assert_eq!(status(&client.insert(&made)), "VALID");
+    client.choose(&hash_of(&made), "null");
+    let latest = client.user("eth_getBlockByNumber", "[\"latest\",false]");
+    let names = at(&latest, &["result", "transactions"]).items();
+    assert_eq!(names[0].text(), Some(KEY_REQUEST_HASH));
 }
 
 #[test]
@@ -414,6 +481,111 @@ fn switches_between_forks() {
     assert_eq!(client.text("eth_blockNumber", "[]"), "0x3");
 }
 
+/// The consensus layer lists transactions that a block has to have if it can (EIP-7805).
+#[test]
+fn takes_lists_of_transactions() {
+    let client = Client::start("wanted");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let insert = |made: &Json, listed: &[&str]| {
+        let payload = write(at(made, &["executionPayload"]));
+        let requests = write(at(made, &["executionRequests"]));
+        let (root, listed) = (beacon_root(), listed.join("\",\""));
+        let parameters = format!("[{payload},[],\"{root}\",{requests},[\"{listed}\"]]");
+        let answer = client.engine("engine_newPayloadV6", &parameters);
+        let result = at(&answer, &["result"]);
+        let has_listed = at(result, &["inclusionListSatisfied"]).clone();
+        (String::from(status(result)), has_listed)
+    };
+    let choose = |head: &str, attributes: &str| {
+        let choice = format!(
+            "[{{\"headBlockHash\":\"{head}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},{attributes}]"
+        );
+        let answer = client.engine("engine_forkchoiceUpdatedV5", &choice);
+        at(&answer, &["result"]).clone()
+    };
+    let make = |parent: &str, slot: u64, listed: &[&str]| {
+        let mut wanted = attributes(slot);
+        wanted.pop();
+        let listed = listed.join("\",\"");
+        wanted.push_str(&format!(",\"inclusionListTransactions\":[\"{listed}\"]}}"));
+        let chosen = choose(parent, &wanted);
+        let id = String::from(at(&chosen, &["payloadId"]).text().unwrap());
+        let made = client.engine("engine_getPayloadV6", &format!("[\"{id}\"]"));
+        at(&made, &["result"]).clone()
+    };
+    let transactions = |made: &Json| {
+        let all = at(made, &["executionPayload", "transactions"]).items();
+        let texts: Vec<String> = all.iter().map(write).collect();
+        texts.join(",")
+    };
+    let valid = |has_listed: bool| (String::from("VALID"), Json::Bool(has_listed));
+    let [one, two] = TRANSFERS;
+    // Not even a transaction, one with a wrong signature, and one with frames.
+    let mut wrong = String::from(one);
+    wrong.replace_range(one.len() - 2.., "c7");
+    let rest = ["0x00", "0xc0", "0x", wrong.as_str(), KEY_REQUEST];
+
+    // The fork with lists starts at slot 3. The second transfer can only come after the first.
+    let empty = make(&first, 3, &rest);
+    assert_eq!(transactions(&empty), "");
+    let hash = hash_of(&empty);
+    let taken = |chosen: &Json| at(chosen, &["payloadStatus", "inclusionListSatisfied"]).clone();
+    assert_eq!(taken(&choose(&hash, "null")), Json::Null);
+    assert_eq!(insert(&empty, &rest), valid(true));
+    assert_eq!(insert(&empty, &[two]), valid(true));
+    assert_eq!(insert(&empty, &[two, "0x00", one]), valid(false));
+    let chosen = choose(&hash, "null");
+    assert_eq!(status(at(&chosen, &["payloadStatus"])), "VALID");
+    assert_eq!(taken(&chosen), Json::Bool(false));
+    assert_eq!(insert(&empty, &[two]), valid(true));
+    assert_eq!(taken(&choose(&hash, "null")), Json::Bool(true));
+
+    let full = make(&first, 4, &[two, "0x00", one, &wrong]);
+    assert_eq!(transactions(&full), format!("\"{one}\",\"{two}\""));
+    assert_eq!(insert(&full, &[two, one, one]), valid(true));
+    let half = make(&first, 5, &[one]);
+    assert_eq!(insert(&half, &[one]), valid(true));
+    assert_eq!(insert(&half, &[two, one]), valid(false));
+
+    // A block that waits keeps its list, and a wrong one has none.
+    let last = make(&hash_of(&half), 6, &[]);
+    let other = write(&last).replace("\"blockNumber\":\"0x2\"", "\"blockNumber\":\"0x3\"");
+    let invalid = insert(&parse(other.as_bytes()).unwrap(), &[one]);
+    assert_eq!(invalid, (String::from("INVALID"), Json::Null));
+    assert_eq!(insert(&last, &[one]), valid(true));
+    assert_eq!(insert(&last, &[two]), valid(false));
+
+    // What the pool has, except for frames.
+    assert_eq!(
+        write(at(
+            &client.engine("engine_getInclusionListV1", "[]"),
+            &["result"]
+        )),
+        "[]"
+    );
+    choose(&first, "null");
+    for raw in [one, two, KEY_REQUEST] {
+        client.user("eth_sendRawTransaction", &format!("[\"{raw}\"]"));
+    }
+    let listed = client.engine("engine_getInclusionListV1", "[]");
+    assert_eq!(
+        write(at(&listed, &["result"])),
+        format!("[\"{one}\",\"{two}\"]")
+    );
+
+    // Newer versions need the lists, and older ones don't have them.
+    let refused = client.engine("engine_forkchoiceUpdatedV5", &{
+        let choice = format!(
+            "{{\"headBlockHash\":\"{first}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}}"
+        );
+        format!("[{choice},{}]", attributes(9))
+    });
+    assert_eq!(write(at(&refused, &["error", "code"])), "-38003");
+}
+
 #[test]
 fn waits_for_missing_blocks() {
     let maker = Client::start("maker");
@@ -449,13 +621,6 @@ fn waits_for_missing_blocks() {
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
 }
 
-/// An empty folder that no other test has.
-fn new_folder(name: &str) -> PathBuf {
-    let folder = std::env::temp_dir().join(format!("eth-rattle-{name}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&folder);
-    folder
-}
-
 fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
     let start = Instant::now();
     while !is_done() {
@@ -473,10 +638,10 @@ fn enode(client: &Client) -> String {
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
-    let first = Client::start_with(new_folder("first"), &["--listen", &next_address()]);
+    let first = Client::start_with(folder("first"), GENESIS, &["--listen", &next_address()]);
     let start = |name: &str, peer: &Client| {
         let options = ["--listen", &next_address(), "--peers", &enode(peer)];
-        Client::start_with(new_folder(name), &options)
+        Client::start_with(folder(name), GENESIS, &options)
     };
     let second = start("second", &first);
     let third = start("third", &second);
@@ -485,26 +650,158 @@ fn finds_other_nodes() {
             .iter()
             .all(|client| client.text("net_peerCount", "[]") == "0x2")
     });
+    let others = second.user("admin_peers", "[]");
+    let others = at(&others, &["result"]).items();
+    assert_eq!(others.len(), 2);
+    for other in others {
+        assert!(
+            at(other, &["name"])
+                .text()
+                .unwrap()
+                .starts_with("eth-rattle/")
+        );
+    }
+
+    // A fourth has nobody to call until a user names one.
+    let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
+    assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
+    let wrong = fourth.user("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
+    assert!(wrong.get("error").is_some());
+    fourth.user("admin_addPeer", &format!("[\"{}\"]", enode(&first)));
+    wait_until("it doesn't call the node", &|| {
+        fourth.text("net_peerCount", "[]") != "0x0"
+    });
+
+    // It calls the node again after a restart.
+    let path = fourth.folder.join("nodes");
+    let name = enode(&first);
+    wait_until("it doesn't note the node", &|| {
+        std::fs::read_to_string(&path).is_ok_and(|names| names.contains(&name))
+    });
+    fourth.stop();
+    let options = ["--listen", &next_address()];
+    let again = Client::start_with(fourth.folder.clone(), GENESIS, &options);
+    wait_until("it has forgotten the node", &|| {
+        again.text("net_peerCount", "[]") != "0x0"
+    });
+}
+
+/// Takes the part of a node that the client doesn't know yet, and asks for its record.
+#[test]
+fn speaks_the_newer_discovery() {
+    let client = Client::start_with(folder("newer"), GENESIS, &["--listen", &next_address()]);
+    let name = enode(&client);
+    let (key, address) = name["enode://".len()..].split_once('@').unwrap();
+    let key: [u8; 64] = hex(&format!("0x{key}")).unwrap().try_into().unwrap();
+    let address: SocketAddr = address.parse().unwrap();
+
+    let mut random = Random::new([7; 32]);
+    let own = Key::fresh(&mut random);
+    let (id, to) = (keccak256(&own.public), keccak256(&key));
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .unwrap();
+    let take = || {
+        let mut buffer = [0; 2000];
+        let (size, from) = socket.recv_from(&mut buffer).unwrap();
+        assert_eq!(from, address);
+        Packet::open(&buffer[..size], &id).unwrap()
+    };
+
+    let first = opening(&id, &to, &[1; 12], &mut random);
+    socket.send_to(&first, address).unwrap();
+    let challenge = take();
+    assert_eq!(challenge.nonce, [1; 12]);
+    assert!(matches!(challenge.kind, Kind::Challenge { number: 0 }));
+    // It doesn't make another one as long as this can be answered.
+    socket.send_to(&first, address).unwrap();
+    assert_eq!(take().head, challenge.head);
+
+    let place = p2p::discovery::Place {
+        ip: "0.0.0.0".parse().unwrap(),
+        udp: 0,
+        tcp: 0,
+    };
+    let fork = p2p::eth::ForkId {
+        sum: [0; 4],
+        next: 0,
+    };
+    let record = p2p::make_record(&own, &place, &fork, 1, &mut random);
+    let ping = Message::Ping(1).encode(b"ping");
+    let head = &challenge.head;
+    let (login, session) = log_in(&own, &key, head, &record, &[2; 12], &ping, &mut random).unwrap();
+    socket.send_to(&login, address).unwrap();
+    let answer = Message::decode(&take().read(&session).unwrap()).unwrap();
+    let seen = socket.local_addr().unwrap();
+    let number = match answer {
+        (Message::Pong { number, seen: at }, name) => {
+            assert_eq!((at, &name[..]), ((seen.ip(), seen.port()), &b"ping"[..]));
+            number
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // It has one node at the distance 0, which is itself, and none at 1.
+    for (distance, count) in [(0, 1), (1, 0)] {
+        let find = Message::Find(vec![distance]).encode(b"find");
+        let packet = ordinary(&id, &to, &session, &[3; 12], &find, &mut random);
+        socket.send_to(&packet, address).unwrap();
+        match Message::decode(&take().read(&session).unwrap()).unwrap() {
+            (Message::Nodes { total, records }, name) => {
+                assert_eq!((total, records.len(), &name[..]), (1, count, &b"find"[..]));
+                for bytes in &records {
+                    let record = Record::read(bytes).unwrap();
+                    assert_eq!((record.key, record.number), (key, number));
+                    assert_eq!((record.tcp, record.udp), (address.port(), address.port()));
+                    assert!(record.fork.is_some());
+                }
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    // What it can't read gets another challenge.
+    let unknown = opening(&id, &to, &[5; 12], &mut random);
+    socket.send_to(&unknown, address).unwrap();
+    let challenge = take();
+    assert_eq!(challenge.nonce, [5; 12]);
+    assert!(matches!(challenge.kind, Kind::Challenge { number: 0 }));
 }
 
 /// One client has the blocks, and the other is only told of the last one.
 #[test]
 fn gets_blocks_and_transactions_from_others() {
-    let maker = Client::start_with(new_folder("server"), &["--listen", &next_address()]);
+    let maker = Client::start_with(folder("server"), GENESIS, &["--listen", &next_address()]);
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let mut last = Json::Null;
     for slot in 1..=200 {
-        if slot == 150 {
-            maker.user("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
-        }
-        last = maker.make(&parent, slot);
-        maker.insert(&last);
-        parent = hash_of(&last);
+        std::thread::scope(|scope| {
+            let sent = format!("[\"{}\",9000]", TRANSFERS[0]);
+            let maker = &maker;
+            let waiting = (slot == 150)
+                .then(|| scope.spawn(move || maker.user("eth_sendRawTransactionSync", &sent)));
+            if waiting.is_some() {
+                wait_until("the transaction isn't there", &|| {
+                    let pool = maker.user("txpool_status", "[]");
+                    at(&pool, &["result", "pending"]).text() == Some("0x1")
+                });
+            }
+            last = maker.make(&parent, slot);
+            maker.insert(&last);
+            parent = hash_of(&last);
+            if let Some(waiting) = waiting {
+                maker.choose(&parent, "null");
+                let receipt = waiting.join().unwrap();
+                let number = at(&receipt, &["result", "blockNumber"]).text();
+                assert_eq!(number, Some("0x96"));
+            }
+        });
     }
     maker.choose(&parent, "null");
 
-    let client = Client::start_with(new_folder("follower"), &["--peers", &enode(&maker)]);
+    let client = Client::start_with(folder("follower"), GENESIS, &["--peers", &enode(&maker)]);
     assert_eq!(status(&client.insert(&last)), "SYNCING");
     wait_until("it doesn't catch up", &|| {
         let chosen = client.choose(&parent, "null");
@@ -519,11 +816,56 @@ fn gets_blocks_and_transactions_from_others() {
     let receipts = |client: &Client| write(&client.user("eth_getBlockReceipts", "[\"0x96\"]"));
     assert_eq!(receipts(&maker), receipts(&client));
 
-    let sent = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
+    // No block comes that could have it.
+    let sent = format!("[\"{}\",300]", TRANSFERS[1]);
+    let sent = client.user("eth_sendRawTransactionSync", &sent);
+    let sent = at(&sent, &["error", "data"]).text().unwrap();
     wait_until("the transaction doesn't arrive", &|| {
         let answer = maker.user("eth_getTransactionByHash", &format!("[\"{sent}\"]"));
         at(&answer, &["result"]) != &Json::Null
     });
+}
+
+/// Blobs go from one client to the other, and from there to its consensus client.
+#[test]
+fn gets_blobs_from_others() {
+    let options = ["--listen", &next_address()];
+    let client = Client::start_with(folder("blobs"), GENESIS_1, &options);
+    let info = client.user("admin_nodeInfo", "[]");
+    let name = at(&info, &["result", "enode"]).text().unwrap();
+    let sender = Client::start_with(folder("sender"), GENESIS_1, &["--peers", name]);
+    wait_until("they don't connect", &|| {
+        sender.text("net_peerCount", "[]") == "0x1"
+    });
+
+    // The commitment to zeros is the point at infinity, and so are the proofs.
+    let mut infinity = vec![0; 48];
+    infinity[0] = 0xc0;
+    let mut parts = hex(BLOB_FIELDS).unwrap();
+    put_u64(&mut parts, 1);
+    for (item, count) in [(&vec![0; 131_072], 1), (&infinity, 1), (&infinity, 128)] {
+        let mut list = Vec::new();
+        for _ in 0..count {
+            put_bytes(&mut list, item);
+        }
+        put_list(&mut parts, &list);
+    }
+    let mut raw = vec![3];
+    put_list(&mut raw, &parts);
+    let sent = sender.text("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(&raw)));
+
+    let hashes = format!("[[\"{BLOB_HASH}\"]]");
+    wait_until("the blob doesn't arrive", &|| {
+        let answer = client.engine("engine_getBlobsV2", &hashes);
+        at(&answer, &["result"]) != &Json::Null
+    });
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    let made = client.make(first, 1);
+    let transactions = at(&made, &["executionPayload", "transactions"]).items();
+    let raw = hex(transactions[0].text().unwrap()).unwrap();
+    assert_eq!(to_hex(&keccak256(&raw)), sent);
+    assert_eq!(at(&made, &["blobsBundle", "proofs"]).items().len(), 128);
 }
 
 #[test]
@@ -567,6 +909,126 @@ fn refuses_what_is_wrong() {
     );
     let (_, body) = post(&client.rpc, None, &many);
     assert_eq!(parse(body.as_bytes()).unwrap().items().len(), 2);
+}
+
+/// What else users ask about blocks and waiting transactions.
+#[test]
+fn shows_lists_and_bad_blocks() {
+    let client = Client::start("lists");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let empty = client.user("eth_getBlockAccessList", "[\"0x0\"]");
+    assert_eq!(at(&empty, &["result"]).items().len(), 0);
+
+    // A transaction with only its value and receiver, for its sender to sign.
+    let wanted = format!("[{{\"from\":\"{SENDER}\",\"to\":\"{RECEIVER}\",\"value\":\"0x3039\"}}]");
+    let filled = client.user("eth_fillTransaction", &wanted);
+    let filled = at(&filled, &["result"]);
+    let raw = hex(at(filled, &["raw"]).text().unwrap()).unwrap();
+    assert_eq!(raw[0], 2);
+    assert_eq!(at(filled, &["tx", "nonce"]).text(), Some("0x0"));
+    assert!(number(at(filled, &["tx", "gas"])) >= 21_000);
+    assert!(number(at(filled, &["tx", "maxFeePerGas"])) > 1_000_000_000);
+
+    let transfer = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let lines = client.user("txpool_inspect", "[]");
+    let lines = write(at(&lines, &["result", "pending"]));
+    assert!(
+        lines.contains("0x00000000000000000000000000000000C0FfeE00: 12345 wei + 300000 gas"),
+        "{lines}"
+    );
+    let made = client.make(&first, 1);
+    assert_eq!(status(&client.insert(&made)), "VALID");
+    client.choose(&hash_of(&made), "null");
+    let index = "[\"0x1\",\"0x0\"]";
+    let raw = client.text("eth_getRawTransactionByBlockNumberAndIndex", index);
+    assert_eq!(raw, TRANSFERS[0]);
+    assert_eq!(client.block_of(&transfer), Some(hash_of(&made)));
+
+    // What the transfer has changed.
+    let raw = client.text("debug_getRawBlockAccessList", "[\"latest\"]");
+    let payload = at(&made, &["executionPayload"]);
+    assert_eq!(Some(raw.as_str()), at(payload, &["blockAccessList"]).text());
+    let list = client.user("eth_getBlockAccessList", "[\"latest\"]");
+    let list = at(&list, &["result"]).items();
+    let account = |address: &str| {
+        let is_it = |account: &&Json| at(account, &["address"]).text() == Some(address);
+        list.iter().find(is_it).unwrap()
+    };
+    assert_eq!(
+        write(at(account(RECEIVER), &["balanceChanges"])),
+        "[{\"index\":\"0x1\",\"value\":\"0x3039\"}]"
+    );
+    assert_eq!(
+        write(at(account(SENDER), &["nonceChanges"])),
+        "[{\"index\":\"0x1\",\"value\":\"0x1\"}]"
+    );
+    let unknown = client.user("eth_getBlockAccessList", "[\"0x9\"]");
+    assert_eq!(at(&unknown, &["result"]), &Json::Null);
+    let unknown = client.user("debug_getRawBlockAccessList", "[\"0x9\"]");
+    assert_eq!(write(at(&unknown, &["error", "code"])), "-32001");
+
+    // What somebody without the state needs for the block, from the header before it on.
+    let witness = client.user("debug_executionWitness", "[\"0x1\"]");
+    let witness = at(&witness, &["result"]);
+    let headers = at(witness, &["headers"]).items();
+    assert_eq!(headers.len(), 1);
+    let parent = hex(headers[0].text().unwrap()).unwrap();
+    assert_eq!(to_hex(&keccak256(&parent)), first);
+    let first_block = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let root = at(&first_block, &["result", "stateRoot"]).text().unwrap();
+    let is_root = |node: &Json| to_hex(&keccak256(&hex(node.text().unwrap()).unwrap())) == root;
+    assert!(at(witness, &["state"]).items().iter().any(is_root));
+    assert!(!at(witness, &["codes"]).items().is_empty());
+
+    // The consensus layer can get the same with the status, encoded and in order.
+    let sorted = |name: &str| {
+        let mut all = Vec::new();
+        for item in at(witness, &[name]).items() {
+            all.push(hex(item.text().unwrap()).unwrap());
+        }
+        all.sort();
+        let mut items = Vec::new();
+        for item in &all {
+            put_bytes(&mut items, item);
+        }
+        items
+    };
+    let mut fields = Vec::new();
+    for items in [parent, sorted("codes"), sorted("state"), Vec::new()] {
+        put_list(&mut fields, &items);
+    }
+    let mut encoded = Vec::new();
+    put_list(&mut encoded, &fields);
+    let requests = write(at(&made, &["executionRequests"]));
+    let (payload_text, root_text) = (write(payload), beacon_root());
+    let answer = client.engine(
+        "engine_newPayloadWithWitnessV5",
+        &format!("[{payload_text},[],\"{root_text}\",{requests}]"),
+    );
+    let answer = at(&answer, &["result"]);
+    assert_eq!(status(answer), "VALID");
+    assert_eq!(
+        at(answer, &["witness"]).text(),
+        Some(to_hex(&encoded).as_str())
+    );
+
+    // The same block with another state root, and the hash that this gives.
+    let root = at(payload, &["stateRoot"]).text().unwrap();
+    let other_root = format!("0x{}", "ab".repeat(32));
+    let header = client.text("debug_getRawHeader", "[\"latest\"]");
+    let header = hex(&header.replace(&root[2..], &other_root[2..])).unwrap();
+    let bad = to_hex(&keccak256(&header));
+    let text = write(&made).replace(root, &other_root);
+    let text = text.replace(&hash_of(&made), &bad);
+    let answer = client.insert(&parse(text.as_bytes()).unwrap());
+    assert_eq!(status(&answer), "INVALID");
+    let found = client.user("debug_getBadBlocks", "[]");
+    let found = at(&found, &["result"]).items();
+    assert_eq!(found.len(), 1);
+    assert_eq!(at(&found[0], &["hash"]).text(), Some(bad.as_str()));
+    let shown = at(&found[0], &["block", "stateRoot"]).text();
+    assert_eq!(shown, Some(other_root.as_str()));
 }
 
 /// What users ask about transactions, with the two transfers in the second block.
@@ -688,9 +1150,242 @@ fn answers_users() {
 
     // Receipts are there after a restart too.
     client.stop();
-    let again = Client::start_in(client.folder.clone());
+    let again = Client::start_in(client.folder.clone(), GENESIS);
     let restored = again.user("eth_getBlockReceipts", "[\"0x2\"]");
     assert_eq!(at(&restored, &["result"]).items(), all);
+}
+
+/// Sends a whole request, and returns the whole answer.
+fn talk(address: &str, request: &str) -> String {
+    let mut stream = TcpStream::connect(address).unwrap();
+    stream.write_all(request.as_bytes()).unwrap();
+    let mut answer = String::new();
+    stream.read_to_string(&mut answer).unwrap();
+    answer
+}
+
+#[test]
+fn gives_numbers_to_programs_that_watch_it() {
+    let client = Client::start_with(
+        folder("metrics"),
+        GENESIS,
+        &["--hosts", "a.example, B.example"],
+    );
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    assert_eq!(status(&client.insert(&client.make(first, 1))), "VALID");
+    let ask = |address: &str, host: &str| {
+        let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        talk(address, &request)
+    };
+    for host in [
+        client.rpc.as_str(),
+        "localhost",
+        "a.example:8545",
+        "b.example",
+    ] {
+        let answer = ask(&client.rpc, host);
+        assert!(answer.starts_with("HTTP/1.1 200 "), "{host}: {answer}");
+        assert!(
+            answer.contains("\neth_rattle_valid_blocks_total 1\n"),
+            "{answer}"
+        );
+        assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
+    }
+    // A page could have given this name the address of this machine.
+    assert!(ask(&client.rpc, "evil.example:8545").starts_with("HTTP/1.1 403 "));
+    assert!(ask(&client.engine, &client.engine).starts_with("HTTP/1.1 401 "));
+}
+
+/// The user's side of a WebSocket.
+struct Socket(TcpStream);
+
+impl Socket {
+    /// Asks for one, and returns it with the status.
+    fn open(client: &Client, more: &str) -> (Socket, u32) {
+        let mut stream = TcpStream::connect(&client.rpc).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(60)))
+            .unwrap();
+        let head = format!(
+            "GET / HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive, Upgrade\r\n\
+             Upgrade: websocket\r\nSec-WebSocket-Version: 13\r\n\
+             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n{more}\r\n",
+            client.rpc
+        );
+        stream.write_all(head.as_bytes()).unwrap();
+        let mut answer = Vec::new();
+        while !answer.ends_with(b"\r\n\r\n") {
+            let mut byte = [0];
+            stream.read_exact(&mut byte).unwrap();
+            answer.push(byte[0]);
+        }
+        let answer = String::from_utf8(answer).unwrap();
+        let status = answer.split(' ').nth(1).unwrap().parse().unwrap();
+        assert!(status != 101 || answer.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        (Socket(stream), status)
+    }
+
+    fn send(&mut self, first: u8, data: &[u8]) {
+        let mask = [1, 2, 3, 4];
+        let mut frame = vec![first, 0x80 | 126];
+        frame.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        if data.len() < 126 {
+            frame = vec![first, 0x80 | data.len() as u8];
+        }
+        frame.extend_from_slice(&mask);
+        for (i, byte) in data.iter().enumerate() {
+            frame.push(byte ^ mask[i % 4]);
+        }
+        self.0.write_all(&frame).unwrap();
+    }
+
+    fn next(&mut self) -> (u8, Vec<u8>) {
+        let mut head = [0; 2];
+        self.0.read_exact(&mut head).unwrap();
+        let mut size = head[1] as usize;
+        if size == 126 {
+            let mut long = [0; 2];
+            self.0.read_exact(&mut long).unwrap();
+            size = u16::from_be_bytes(long) as usize;
+        }
+        let mut data = vec![0; size];
+        self.0.read_exact(&mut data).unwrap();
+        (head[0], data)
+    }
+
+    fn message(&mut self) -> Json {
+        let (first, data) = self.next();
+        assert_eq!(first, 0x81);
+        parse(&data).unwrap()
+    }
+
+    /// Subscribes, and returns the name of the subscription.
+    fn subscribe(&mut self, parameters: &str) -> String {
+        self.send(0x81, request("eth_subscribe", parameters).as_bytes());
+        let answer = self.message();
+        String::from(at(&answer, &["result"]).text().unwrap())
+    }
+
+    /// The next news, which has to be for this subscription.
+    fn news(&mut self, subscription: &str) -> Json {
+        let message = self.message();
+        assert_eq!(at(&message, &["method"]).text(), Some("eth_subscription"));
+        let name = at(&message, &["params", "subscription"]).text();
+        assert_eq!(name, Some(subscription), "{}", write(&message));
+        at(&message, &["params", "result"]).clone()
+    }
+}
+
+#[test]
+fn tells_users_the_news() {
+    let client = Client::start("news");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let blocks = client.text("eth_newBlockFilter", "[]");
+    let waiting = client.text("eth_newPendingTransactionFilter", "[]");
+    let logs = client.text("eth_newFilter", "[{\"fromBlock\":\"0x1\"}]");
+    let others = client.text(
+        "eth_newFilter",
+        &format!("[{{\"address\":\"{SENDER}\",\"topics\":[]}}]"),
+    );
+    let changes = |filter: &str| {
+        let answer = client.user("eth_getFilterChanges", &format!("[\"{filter}\"]"));
+        at(&answer, &["result"]).items().to_vec()
+    };
+    let hashes = |blocks: &[&str]| -> Vec<Json> {
+        let text = |block: &&str| Json::Text(String::from(*block));
+        blocks.iter().map(text).collect()
+    };
+    for filter in [&blocks, &waiting, &logs, &others] {
+        assert!(changes(filter).is_empty());
+    }
+
+    // A page in a browser can't listen, and HTTP has no subscriptions.
+    assert_eq!(Socket::open(&client, "Origin: http://a.b\r\n").1, 403);
+    let refused = client.user("eth_subscribe", "[\"newHeads\"]");
+    assert_eq!(write(at(&refused, &["error", "code"])), "-32601");
+    let (mut socket, found) = Socket::open(&client, "");
+    assert_eq!(found, 101);
+    let new_waiting = socket.subscribe("[\"newPendingTransactions\"]");
+    let new_logs = socket.subscribe("[\"logs\",{}]");
+    // This one comes at once, and then only when it changes.
+    let syncing = socket.subscribe("[\"syncing\"]");
+    assert_eq!(socket.news(&syncing), Json::Bool(false));
+
+    // A transfer makes a log since Amsterdam.
+    let transfer = client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    assert_eq!(socket.news(&new_waiting).text(), Some(transfer.as_str()));
+    // The same once more is no news.
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let one = client.make(&first, 1);
+    let other = client.make(&first, 2);
+    let (hash, other_hash) = (hash_of(&one), hash_of(&other));
+    assert_eq!(status(&client.insert(&one)), "VALID");
+    assert_eq!(status(&client.insert(&other)), "VALID");
+    assert!(changes(&blocks).is_empty());
+    client.choose(&hash, "null");
+    let log = socket.news(&new_logs);
+    assert_eq!(at(&log, &["blockHash"]).text(), Some(hash.as_str()));
+    assert_eq!(
+        at(&log, &["transactionHash"]).text(),
+        Some(transfer.as_str())
+    );
+    assert_eq!(at(&log, &["removed"]), &Json::Bool(false));
+    assert_eq!(changes(&blocks), hashes(&[&hash]));
+    assert_eq!(changes(&waiting), hashes(&[&transfer]));
+    assert_eq!(changes(&logs), std::slice::from_ref(&log));
+    for filter in [&blocks, &waiting, &logs, &others] {
+        assert!(changes(filter).is_empty());
+    }
+    let found = client.user("eth_getFilterLogs", &format!("[\"{logs}\"]"));
+    assert_eq!(at(&found, &["result"]).items(), [log]);
+
+    // A message in two frames, with a ping between them.
+    let text = request("eth_unsubscribe", &format!("[\"{new_waiting}\"]"));
+    socket.send(0x01, &text.as_bytes()[..20]);
+    socket.send(0x89, b"hello");
+    socket.send(0x80, &text.as_bytes()[20..]);
+    assert_eq!(socket.next(), (0x8a, b"hello".to_vec()));
+    assert_eq!(at(&socket.message(), &["result"]), &Json::Bool(true));
+    let heads = socket.subscribe("[\"newHeads\"]");
+    let wanted = format!("[\"transactionReceipts\",{{\"transactionHashes\":[\"{transfer}\"]}}]");
+    let its_receipt = socket.subscribe(&wanted);
+    let wanted = format!("[\"transactionReceipts\",{{\"transactionHashes\":[\"{hash}\"]}}]");
+    socket.subscribe(&wanted);
+    let receipts = socket.subscribe("[\"transactionReceipts\"]");
+
+    // Another block takes the place of the first, with the same transfer.
+    client.choose(&other_hash, "null");
+    let mut old = socket.news(&new_logs);
+    assert_eq!(at(&old, &["blockHash"]).text(), Some(hash.as_str()));
+    assert_eq!(at(&old, &["removed"]), &Json::Bool(true));
+    let new = socket.news(&new_logs);
+    assert_eq!(at(&new, &["blockHash"]).text(), Some(other_hash.as_str()));
+    assert_eq!(at(&new, &["removed"]), &Json::Bool(false));
+    let head = socket.news(&heads);
+    assert_eq!(at(&head, &["hash"]).text(), Some(other_hash.as_str()));
+    assert_eq!(at(&head, &["number"]).text(), Some("0x1"));
+    let found = client.user("eth_getTransactionReceipt", &format!("[\"{transfer}\"]"));
+    let found = [at(&found, &["result"]).clone()];
+    assert_eq!(
+        at(&found[0], &["blockHash"]).text(),
+        Some(other_hash.as_str())
+    );
+    assert_eq!(socket.news(&its_receipt).items(), found);
+    assert_eq!(socket.news(&receipts).items(), found);
+    assert_eq!(changes(&logs), [old.clone(), new]);
+    assert_eq!(changes(&blocks), hashes(&[&other_hash]));
+
+    let gone = client.user("eth_uninstallFilter", &format!("[\"{logs}\"]"));
+    assert_eq!(at(&gone, &["result"]), &Json::Bool(true));
+    old = client.user("eth_getFilterChanges", &format!("[\"{logs}\"]"));
+    assert_eq!(
+        at(&old, &["error", "message"]).text(),
+        Some("filter not found")
+    );
+    socket.send(0x88, &[3, 232]);
+    assert_eq!(socket.next(), (0x88, vec![3, 232]));
 }
 
 #[test]

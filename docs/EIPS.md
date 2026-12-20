@@ -1,11 +1,12 @@
 # EIPs
 
-Each EIP that changed how blocks run or are checked since the merge, with where it
-is in the code, and how many of its own official tests pass. The idea for this
+Each EIP that changed how blocks run or are checked, with where it is in the code. Those
+since the merge come first, with how many of their own official tests pass, and then those
+[from before it](#before-the-merge). The idea for this
 table is from [eth2030](https://github.com/alt-research/eth2030/blob/master/docs/EIP_SPEC_IMPL.md).
 
 For the forks up to Osaka, the tests are those in the EIP's folder in `fixtures_develop.tar.gz` of
-[execution-spec-tests v5.4.0](TESTS.md#the-official-suite), run with the program
+[execution-spec-tests v5.4.0](TESTS.md#the-official-suite-before-that), run with the program
 built with proofs. None of them fails. A dash means that the EIP has no folder of
 its own there. Passing tests are evidence, and not a proof, that an EIP is done
 right. To count them again:
@@ -25,7 +26,7 @@ tools/test_eips.sh bazel-bin/tests/conformance/conformance fixtures
 | Shanghai | [4895](https://eips.ethereum.org/EIPS/eip-4895) | Withdrawals | `withdraw` in [chain/block.rs](../crates/chain/src/block.rs) | – | 196 |
 | Cancun | [1153](https://eips.ethereum.org/EIPS/eip-1153) | Transient storage | `storage` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 369 | 375 |
 | Cancun | [4788](https://eips.ethereum.org/EIPS/eip-4788) | Beacon block root | `run_block` in [chain/block.rs](../crates/chain/src/block.rs) | – | 194 |
-| Cancun | [4844](https://eips.ethereum.org/EIPS/eip-4844) | Blobs, KZG point evaluation | `blob_base_fee`, `excess_blob_gas` in [chain/config.rs](../crates/chain/src/config.rs) | 3,295 | 6,991 |
+| Cancun | [4844](https://eips.ethereum.org/EIPS/eip-4844) | Blobs, KZG point evaluation | `blob_base_fee`, `excess_blob_gas` in [chain/config.rs](../crates/chain/src/config.rs), `verify_blobs` in [curves/kzg.rs](../crates/curves/src/kzg.rs) | 3,295 | 6,991 |
 | Cancun | [5656](https://eips.ethereum.org/EIPS/eip-5656) | MCOPY | `memory_and_flow` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 279 | 279 |
 | Cancun | [6780](https://eips.ethereum.org/EIPS/eip-6780) | SELFDESTRUCT only in the same transaction | `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs) | 469 | 536 |
 | Cancun | [7516](https://eips.ethereum.org/EIPS/eip-7516) | BLOBBASEFEE | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) | 13 | 14 |
@@ -38,7 +39,7 @@ tools/test_eips.sh bazel-bin/tests/conformance/conformance fixtures
 | Prague | [7685](https://eips.ethereum.org/EIPS/eip-7685) | Requests | `requests_hash` in [chain/requests.rs](../crates/chain/src/requests.rs) | – | 108 |
 | Prague | [7691](https://eips.ethereum.org/EIPS/eip-7691) | More blobs | `mainnet` in [chain/config.rs](../crates/chain/src/config.rs) | – | – |
 | Prague | [7702](https://eips.ethereum.org/EIPS/eip-7702) | Code for accounts with a key | `authorize` in [chain/execute.rs](../crates/chain/src/execute.rs) | 1,100 | 1,210 |
-| Osaka | [7594](https://eips.ethereum.org/EIPS/eip-7594) | At most 6 blobs in a transaction | `check_in_place` in [chain/execute.rs](../crates/chain/src/execute.rs) | 10 | 12 |
+| Osaka | [7594](https://eips.ethereum.org/EIPS/eip-7594) | At most 6 blobs in a transaction, proofs of cells | `check_in_place` in [chain/execute.rs](../crates/chain/src/execute.rs), `verify_cells` in [curves/kzg.rs](../crates/curves/src/kzg.rs) | 10 | 12 |
 | Osaka | [7823](https://eips.ethereum.org/EIPS/eip-7823) | Limit of MODEXP's input | `modexp` in [evm/modexp.rs](../crates/evm/src/modexp.rs) | 23 | 24 |
 | Osaka | [7825](https://eips.ethereum.org/EIPS/eip-7825) | Gas limit of a transaction | `check_alone` in [chain/execute.rs](../crates/chain/src/execute.rs) | 40 | 44 |
 | Osaka | [7883](https://eips.ethereum.org/EIPS/eip-7883) | Price of MODEXP | `price` in [evm/modexp.rs](../crates/evm/src/modexp.rs) | 764 | 765 |
@@ -65,16 +66,25 @@ The archive also has tests of older EIPs, which run under the forks above:
 
 ## Amsterdam and Bogota
 
-These two forks aren't on mainnet, and their EIPs still change. The versions here are
-those of the test network hegota-devnet-0, as the
-[execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have them at
-f3ca78c. Later test networks may differ.
+Amsterdam is on Sepolia since 6 October and on Hoodi since 15 December 2026. Mainnet gets it
+on 26 January 2027, at 14:40:23 UTC, as the
+[consensus specs](https://github.com/ethereum/consensus-specs/blob/master/configs/mainnet.yaml)
+have it. [Blocks of Sepolia](TESTS.md#blocks-of-sepolia) are valid here.
 
-The tests are those in the EIP's folder in `fixtures_hegota-devnet.tar.gz` of
-[tests-hegota-devnet v0.1.0](TESTS.md#the-official-suite-for-hegotá), run with the program
-built with proofs. None of them fails. The blocks of that network, and 565 blocks of
-Amsterdam that geth made, are [valid here too](TESTS.md#blocks-of-a-test-network). The next
-network, hegota-devnet-1, changes some of these rules, and isn't supported yet.
+Bogota is only on test networks, and its EIPs still change. There are two versions of it here. Which one
+a network has shows in its first state, by the contracts for the keys of EIP-8483:
+
+- **hegota-devnet-0**, as the
+  [execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have it at
+  f3ca78c. The tests counted below are those in the EIP's folder in
+  `fixtures_hegota-devnet.tar.gz` of
+  [tests-hegota-devnet v0.1.0](TESTS.md#the-official-suite-for-hegotá), run with the program
+  built with proofs, from before hegota-devnet-1 was added. None of them fails. The blocks of
+  that network, and 565 blocks of Amsterdam that geth made, are
+  [valid here too](TESTS.md#blocks-of-a-test-network).
+- **hegota-devnet-1**, [below](#hegota-devnet-1). **On 20 December 2026 it had no blocks, no
+  official tests and no final rules yet.** Only
+  [tests of this repository](TESTS.md#hegota-devnet-1) have checked it.
 
 | Fork | EIP | What it adds | Code | State tests | Blockchain tests |
 |---|---|---|---|---|---|
@@ -91,17 +101,84 @@ network, hegota-devnet-1, changes some of these rules, and isn't supported yet.
 | Amsterdam | [8038](https://eips.ethereum.org/EIPS/eip-8038) | New prices for using the state | `store_since_amsterdam` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs), and [evm/gas.rs](../crates/evm/src/gas.rs) | 602 | 613 |
 | Amsterdam | [8246](https://eips.ethereum.org/EIPS/eip-8246) | SELFDESTRUCT burns nothing | `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs) | 24 | 1,327 |
 | Amsterdam | [8282](https://eips.ethereum.org/EIPS/eip-8282) | Requests of builders | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 361 |
+| Bogota | [7805](https://eips.ethereum.org/EIPS/eip-7805) | Lists of transactions that a block should have (FOCIL). The test networks don't use them yet, and there are no official tests. | [chain/listed.rs](../crates/chain/src/listed.rs) | – | – |
 | Bogota | [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE, and accounts whose own key no longer counts | `set_self_delegate` in [evm/frames.rs](../crates/evm/src/frames.rs) | 871 | 1,063 |
 | Bogota | [8141](https://eips.ethereum.org/EIPS/eip-8141) | Transactions made of frames, with proofs by secp256k1 or leanSPHINCS | `check_frames` in [chain/frames.rs](../crates/chain/src/frames.rs), `run_frames` in [evm/frames.rs](../crates/evm/src/frames.rs), and [sphincs](../crates/sphincs/src/lib.rs) | 1,794 | 1,856 |
 | Bogota | [8151](https://eips.ethereum.org/EIPS/eip-8151) | ECRECOVER only for accounts that their key controls | `check_recovered` in [evm/calls.rs](../crates/evm/src/calls.rs) | 845 | 850 |
 | Bogota | [8483](https://eips.ethereum.org/EIPS/eip-8483) | Requests for keys that withstand quantum computers | `collect_requests` in [chain/block.rs](../crates/chain/src/block.rs) | – | 138 |
+
+### hegota-devnet-1
+
+These are the rules that the network's
+[plan](https://notes.ethereum.org/@ethpandaops/hegota-devnet-1) named on 19 December 2026.
+Some were still pull requests then, and may change before they are merged. The others are
+as above.
+
+| EIP | What is different | As in |
+|---|---|---|
+| [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE also while a contract is created | [d108f5a9](https://github.com/ethereum/EIPs/blob/d108f5a9/EIPS/eip-7851.md) |
+| [8141](https://eips.ethereum.org/EIPS/eip-8141) | Claims with keys and messages of 32 to 64 bytes, a signature hash of 40 bytes by SHAKE256, larger leanSPHINCS signatures, no SELFDESTRUCT in frames, a lower base price | [d2bd6d42](https://github.com/ethereum/EIPs/blob/d2bd6d42/EIPS/eip-8141.md) and [#12932](https://github.com/ethereum/EIPs/pull/12932) at 4cebdca7 |
+| 8141 | 48 gas instead of 64 for each byte of a signature, in the floor price | [cb3cde07](https://github.com/ethereum/EIPs/blob/cb3cde07/EIPS/eip-8141.md) |
+| 8141 | Another form of the message that is signed, whose hash also names the transaction. Nodes call it by the hash of all its bytes. This was merged after the plan was written, in place of #12974, which the plan still names. | [c1f411a6](https://github.com/ethereum/EIPs/blob/c1f411a6/EIPS/eip-8141.md) |
+| 8141 | Accounts whose key is in their storage, and can change | [#12975](https://github.com/ethereum/EIPs/pull/12975) at 441aaaba |
+| [8151](https://eips.ethereum.org/EIPS/eip-8151) | A lower price, and no vouching with transient storage | [a6ff8bb4](https://github.com/ethereum/EIPs/blob/a6ff8bb4/EIPS/eip-8151.md) and [#12983](https://github.com/ethereum/EIPs/pull/12983) at a9c7e355 |
+| [8163](https://eips.ethereum.org/EIPS/eip-8163) | The opcode 0xae stays invalid | Nothing to do |
+| [8483](https://eips.ethereum.org/EIPS/eip-8483) | Other contracts, and room for them in the access list | [113fd339](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) |
+| [8565](https://eips.ethereum.org/EIPS/eip-8565) | VOUCH, with which an account stands by one signature: `vouch` in [evm/state.rs](../crates/evm/src/state.rs) | [b178fd67](https://github.com/ethereum/EIPs/blob/b178fd67/EIPS/eip-8565.md) |
+
+EIP-8141 also has rules for which transactions with frames nodes pass on to each other. This client
+only checks the signatures among them, up to 100,000 gas. It passes on all that its pool
+takes.
+
+## Before the merge
+
+The rules of mainnet from its first block on, for networks that have had these forks. All
+official tests for them that clients share [pass](TESTS.md#the-forks-before-the-merge).
+
+| Fork | EIP | What it adds | Code |
+|---|---|---|---|
+| Frontier | – | The first rules, with uncles, a reward for miners, and state roots in receipts | `pay_miners` in [chain/ommers.rs](../crates/chain/src/ommers.rs) |
+| Homestead | [2](https://eips.ethereum.org/EIPS/eip-2) | A higher price of contracts, and only one signature for each transaction | `intrinsic_gas` in [chain/execute.rs](../crates/chain/src/execute.rs) |
+| Homestead | [7](https://eips.ethereum.org/EIPS/eip-7) | DELEGATECALL | `prepare_call` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| DAO fork | [779](https://eips.ethereum.org/EIPS/eip-779) | The move of The DAO's ether | `take_from_dao` in [chain/dao.rs](../crates/chain/src/dao.rs) |
+| Tangerine Whistle | [150](https://eips.ethereum.org/EIPS/eip-150) | Higher prices, and 63 of 64 parts of the gas for calls | `before_berlin` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Spurious Dragon | [155](https://eips.ethereum.org/EIPS/eip-155) | The chain in signatures | `decode` in [chain/transaction.rs](../crates/chain/src/transaction.rs) |
+| Spurious Dragon | [160](https://eips.ethereum.org/EIPS/eip-160) | The price of EXP | `exp_byte` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Spurious Dragon | [161](https://eips.ethereum.org/EIPS/eip-161) | No empty accounts | `finish_transaction` in [evm/state.rs](../crates/evm/src/state.rs) |
+| Spurious Dragon | [170](https://eips.ethereum.org/EIPS/eip-170) | Limit of a contract's size | `deposit` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| Byzantium | [100](https://eips.ethereum.org/EIPS/eip-100) | Uncles in the difficulty | `next_difficulty` in [chain/header.rs](../crates/chain/src/header.rs) |
+| Byzantium | [140](https://eips.ethereum.org/EIPS/eip-140), [211](https://eips.ethereum.org/EIPS/eip-211), [214](https://eips.ethereum.org/EIPS/eip-214) | REVERT, RETURNDATASIZE, RETURNDATACOPY and STATICCALL | `added_in` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
+| Byzantium | [196](https://eips.ethereum.org/EIPS/eip-196), [197](https://eips.ethereum.org/EIPS/eip-197), [198](https://eips.ethereum.org/EIPS/eip-198) | Precompiled contracts for BN254 and MODEXP | `run_precompile` in [evm/precompiles.rs](../crates/evm/src/precompiles.rs) |
+| Byzantium | [649](https://eips.ethereum.org/EIPS/eip-649) | Less for miners, and a later difficulty bomb | `pay_miners` in [chain/ommers.rs](../crates/chain/src/ommers.rs) |
+| Byzantium | [658](https://eips.ethereum.org/EIPS/eip-658) | The status in receipts | `encode` in [chain/receipt.rs](../crates/chain/src/receipt.rs) |
+| Constantinople | [145](https://eips.ethereum.org/EIPS/eip-145), [1014](https://eips.ethereum.org/EIPS/eip-1014), [1052](https://eips.ethereum.org/EIPS/eip-1052) | SHL, SHR, SAR, CREATE2 and EXTCODEHASH | `added_in` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
+| Constantinople | [1234](https://eips.ethereum.org/EIPS/eip-1234) | Less for miners, and a later difficulty bomb | `pay_miners` in [chain/ommers.rs](../crates/chain/src/ommers.rs) |
+| Constantinople | [1283](https://eips.ethereum.org/EIPS/eip-1283) | Prices of SSTORE, which Petersburg took back ([1716](https://eips.ethereum.org/EIPS/eip-1716)) | `store_costs` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Istanbul | [152](https://eips.ethereum.org/EIPS/eip-152) | BLAKE2b | `blake2f` in [evm/precompiles.rs](../crates/evm/src/precompiles.rs) |
+| Istanbul | [1108](https://eips.ethereum.org/EIPS/eip-1108), [1884](https://eips.ethereum.org/EIPS/eip-1884), [2200](https://eips.ethereum.org/EIPS/eip-2200) | Prices of BN254, of reading the state, and of SSTORE | `store_costs` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| Istanbul | [1344](https://eips.ethereum.org/EIPS/eip-1344) | CHAINID | `block_values` in [evm/interpreter.rs](../crates/evm/src/interpreter.rs) |
+| Istanbul | [2028](https://eips.ethereum.org/EIPS/eip-2028) | A lower price of calldata | `intrinsic_gas` in [chain/execute.rs](../crates/chain/src/execute.rs) |
+| Berlin | [2565](https://eips.ethereum.org/EIPS/eip-2565) | The price of MODEXP | `price` in [evm/modexp.rs](../crates/evm/src/modexp.rs) |
+| Berlin | [2718](https://eips.ethereum.org/EIPS/eip-2718), [2930](https://eips.ethereum.org/EIPS/eip-2930) | Types of transactions, and access lists | `has_type` in [chain/transaction.rs](../crates/chain/src/transaction.rs) |
+| Berlin | [2929](https://eips.ethereum.org/EIPS/eip-2929) | Higher prices for what a transaction reads first | `access_cost` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| London | [1559](https://eips.ethereum.org/EIPS/eip-1559), [3198](https://eips.ethereum.org/EIPS/eip-3198) | The base fee, and BASEFEE | `next_base_fee` in [chain/header.rs](../crates/chain/src/header.rs) |
+| London | [3529](https://eips.ethereum.org/EIPS/eip-3529) | Lower refunds | `store_costs` in [evm/gas.rs](../crates/evm/src/gas.rs) |
+| London | [3541](https://eips.ethereum.org/EIPS/eip-3541) | No new code that starts with 0xEF | `deposit` in [evm/calls.rs](../crates/evm/src/calls.rs) |
+| Muir Glacier, London, Arrow Glacier, Gray Glacier | [2384](https://eips.ethereum.org/EIPS/eip-2384), [3554](https://eips.ethereum.org/EIPS/eip-3554), [4345](https://eips.ethereum.org/EIPS/eip-4345), [5133](https://eips.ethereum.org/EIPS/eip-5133) | Later difficulty bombs | `next_difficulty` in [chain/header.rs](../crates/chain/src/header.rs) |
+
+**Proofs of work aren't checked**, as in geth today. A block from before the merge only needs
+the right difficulty, uncles, gas, receipts and state. Anybody can make such blocks without
+any work, so compare their hashes with those of a node that you trust. The merge itself has
+to come at the right total difficulty
+([EIP-3675](https://eips.ethereum.org/EIPS/eip-3675)).
 
 ## Not here
 
 | EIP | Why |
 |---|---|
 | [7549](https://eips.ethereum.org/EIPS/eip-7549), [7917](https://eips.ethereum.org/EIPS/eip-7917) | They are for consensus clients. |
-| [7642](https://eips.ethereum.org/EIPS/eip-7642) | It is about networking. |
-| [7910](https://eips.ethereum.org/EIPS/eip-7910) | It is about JSON-RPC. |
+| [2124](https://eips.ethereum.org/EIPS/eip-2124), [6122](https://eips.ethereum.org/EIPS/eip-6122), [7642](https://eips.ethereum.org/EIPS/eip-7642), [778](https://eips.ethereum.org/EIPS/eip-778), [868](https://eips.ethereum.org/EIPS/eip-868), [1459](https://eips.ethereum.org/EIPS/eip-1459) | They are about networking. `bin/client` follows them. |
+| [7910](https://eips.ethereum.org/EIPS/eip-7910) | It is about JSON-RPC, where `eth_config` follows it. |
+| [8025](https://eips.ethereum.org/EIPS/eip-8025) | It is about proofs that a block is valid, which consensus clients may use. The program that such a proof is about is here, as `stateless --guest`, and [passes its tests](TESTS.md#blocks-as-a-proof-gets-them). It lives in [engine/guest.rs](../crates/engine/src/guest.rs). |
 | [7935](https://eips.ethereum.org/EIPS/eip-7935) | It sets the gas limit that block builders aim for. Here that comes from the consensus client. |
 | [8015](https://eips.ethereum.org/EIPS/eip-8015), [8365](https://eips.ethereum.org/EIPS/eip-8365) | They are in the Hegotá upgrade, but for consensus clients. |

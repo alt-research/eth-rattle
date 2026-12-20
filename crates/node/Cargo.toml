@@ -10,10 +10,16 @@ workspace = true
 
 [dependencies]
 chain = { path = "../chain" }
+curves = { path = "../curves" }
+disk = { path = "../disk" }
 engine = { path = "../engine" }
 evm = { path = "../evm" }
 hashes = { path = "../hashes" }
 json = { path = "../json" }
+p2p = { path = "../p2p" }
 rlp = { path = "../rlp" }
 trie = { path = "../trie" }
 u256 = { path = "../u256" }
+
+[dev-dependencies]
+genesis = { path = "../genesis" }

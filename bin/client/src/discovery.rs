@@ -1,6 +1,7 @@
 // Finds other nodes, as Node Discovery v4 has it: a table of nodes by their distance
 // to this one, whose nearest are asked for more. Those whose record says that they
-// have the same chain are handed on, to be called.
+// have the same chain are handed on, to be called. Version 5 runs beside it, at the
+// same port.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, UdpSocket};
@@ -8,38 +9,40 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::keccak256;
+use node::Node;
 use p2p::discovery::{Found, MOST_PACKET, NODES_IN_PACKET, Packet, Place, Signed};
-use p2p::discovery::{make_record, read_record};
-use p2p::{PublicKey, Random};
+use p2p::eth::ForkId;
+use p2p::{PublicKey, Random, Record, make_record};
 
-use crate::network::{Contact, Network};
+use crate::discovery5::Table;
+use crate::network::Network;
 use crate::{Shared, tell};
 
 type Hash = [u8; 32];
 
 /// How many nodes are kept for each distance.
-const BUCKET_SIZE: usize = 16;
+pub const BUCKET_SIZE: usize = 16;
 /// How many nodes an answer has.
-const MOST_NODES: usize = 16;
+pub const MOST_NODES: usize = 16;
 /// How many nodes are asked for more at once.
-const ASKED_AT_ONCE: usize = 3;
+pub const ASKED_AT_ONCE: usize = 3;
 /// How long a packet counts, in seconds.
 const LIFETIME: u64 = 20;
 /// After so many missing answers in a row, a node is forgotten.
-const MOST_FAILURES: u32 = 3;
+pub const MOST_FAILURES: u32 = 3;
 /// How many nodes are tried that haven't answered yet.
-const MOST_TRIED: usize = 500;
+pub const MOST_TRIED: usize = 500;
 /// This many known nodes with the same chain are enough.
 const ENOUGH: usize = 100;
 
 // Times in milliseconds.
 
 /// How long an answer may take.
-const ANSWER_TIME: u64 = 1500;
+pub const ANSWER_TIME: u64 = 1500;
 /// For how long a node that has answered is known to be there.
 const PROOF_TIME: u64 = 12 * 3_600_000;
 /// How often each node in the table has to answer.
-const CHECK_TIME: u64 = 300_000;
+pub const CHECK_TIME: u64 = 300_000;
 /// How often nodes are asked for more, at first and once there are enough.
 const SEARCH_TIME: u64 = 500;
 const CALM_SEARCH_TIME: u64 = 20_000;
@@ -49,7 +52,7 @@ const ROUND_TIME: u64 = 500;
 const RECORD_TIME: u64 = 60_000;
 
 /// Whether so many milliseconds have passed.
-fn is_past(since: Instant, milliseconds: u64) -> bool {
+pub fn is_past(since: Instant, milliseconds: u64) -> bool {
     since.elapsed().as_millis() as u64 > milliseconds
 }
 
@@ -75,14 +78,23 @@ impl Entry {
     }
 }
 
-pub struct Discovery {
-    network: Arc<Network>,
-    socket: UdpSocket,
-    random: Random,
+/// What both versions of the protocol need.
+pub struct Common {
+    pub network: Arc<Network>,
+    pub random: Random,
+    /// This node's newest record, and its number.
+    pub record: Vec<u8>,
+    pub record_number: u64,
+    /// What the record says.
+    recorded: Option<(ForkId, Place)>,
     own: Place,
+    socket: UdpSocket,
+}
+
+pub struct Discovery {
+    common: Common,
     own_id: Hash,
-    record: Vec<u8>,
-    record_number: u64,
+    newer: Table,
     nodes: BTreeMap<PublicKey, Entry>,
     /// The nodes that the search starts from, which are never forgotten.
     first: Vec<Found>,
@@ -96,7 +108,7 @@ fn now() -> Duration {
 }
 
 /// How many bits at the start of two hashes are the same.
-fn common_bits(a: &Hash, b: &Hash) -> u32 {
+pub fn common_bits(a: &Hash, b: &Hash) -> u32 {
     let mut bits = 0;
     for (a, b) in a.iter().zip(b) {
         let difference = a ^ b;
@@ -108,7 +120,7 @@ fn common_bits(a: &Hash, b: &Hash) -> u32 {
     bits
 }
 
-fn distance(a: &Hash, b: &Hash) -> Hash {
+pub fn distance(a: &Hash, b: &Hash) -> Hash {
     let mut out = *a;
     for (out, b) in out.iter_mut().zip(b) {
         *out ^= b;
@@ -126,8 +138,63 @@ fn is_private(ip: &IpAddr) -> bool {
 
 /// Whether a node at `from` can know a node at `ip` that this one could reach too.
 /// So nobody can make it send packets into its own network from outside.
-fn is_plausible(ip: &IpAddr, from: &IpAddr) -> bool {
+pub fn is_plausible(ip: &IpAddr, from: &IpAddr) -> bool {
     !ip.is_unspecified() && !ip.is_multicast() && (!is_private(ip) || is_private(from))
+}
+
+/// The number and the time of the newest block.
+fn place_of_head(node: &Node) -> (u64, u64) {
+    let head = node.head_header();
+    (head.number, head.timestamp)
+}
+
+impl Common {
+    /// Makes this node's record again if something in it has changed. `head` has the
+    /// number and the time of the newest block.
+    fn renew_record(&mut self, head: (u64, u64)) {
+        let fork = self.network.fork_at(head.0, head.1);
+        let content = Some((fork, self.own));
+        if self.recorded == content {
+            return;
+        }
+        self.recorded = content;
+        self.record_number += 1;
+        self.record = make_record(
+            &self.network.key,
+            &self.own,
+            &fork,
+            self.record_number,
+            &mut self.random,
+        );
+    }
+
+    pub fn send(&self, bytes: &[u8], to: &SocketAddr) {
+        // It can get lost on its way too.
+        let _ = self.socket.send_to(bytes, to);
+    }
+
+    /// What others see is where this node is, unless it was told another address. If
+    /// they see another port, something on the way changes it for each of them, and
+    /// new nodes couldn't reach this one there.
+    pub fn learn_place(&mut self, shared: &Shared, seen: &(IpAddr, u16)) {
+        let (ip, port) = *seen;
+        if !self.own.ip.is_unspecified() || port != self.own.udp {
+            return;
+        }
+        if !ip.is_unspecified() && !is_private(&ip) {
+            self.own.ip = ip;
+            let mut node = shared.node();
+            let head = place_of_head(&node);
+            node.enode = Some(self.network.enode(&SocketAddr::new(ip, self.own.tcp)));
+            drop(node);
+            self.renew_record(head);
+        }
+    }
+
+    /// Hands a node at `ip` on if it has the same chain.
+    pub fn add_contact(&self, record: &Record, ip: &IpAddr) {
+        self.network.add_record(record, ip);
+    }
 }
 
 impl Discovery {
@@ -139,46 +206,40 @@ impl Discovery {
         seed: [u8; 32],
     ) -> Discovery {
         let own_id = keccak256(network.public());
-        let mut out = Discovery {
+        let newer = Table::new(network.public(), first.clone());
+        let mut common = Common {
             network,
-            socket,
             random: Random::new(seed),
-            own: place,
-            own_id,
             record: Vec::new(),
             // After a restart it has to be higher than before.
             record_number: now().as_millis() as u64,
+            recorded: None,
+            own: place,
+            socket,
+        };
+        common.renew_record((0, 0));
+        Discovery {
+            common,
+            own_id,
+            newer,
             nodes: BTreeMap::new(),
             first,
-        };
-        out.renew_record(0);
-        out
-    }
-
-    fn renew_record(&mut self, time: u64) {
-        self.record_number += 1;
-        let fork = self.network.fork_at(time);
-        self.record = make_record(
-            &self.network.key,
-            &self.own,
-            &fork,
-            self.record_number,
-            &mut self.random,
-        );
+        }
     }
 
     fn send(&mut self, packet: &Packet, to: &Place) -> Hash {
         let expires = now().as_secs() + LIFETIME;
-        let key = &self.network.key;
-        let (hash, bytes) = packet.seal(key, &self.own, to, expires, &mut self.random);
-        // It can get lost on its way too.
-        let _ = self.socket.send_to(&bytes, SocketAddr::new(to.ip, to.udp));
+        let common = &mut self.common;
+        let key = &common.network.key;
+        let (hash, bytes) = packet.seal(key, &common.own, to, expires, &mut common.random);
+        common.send(&bytes, &SocketAddr::new(to.ip, to.udp));
         hash
     }
 
     /// Finds nodes for ever.
     pub fn run(mut self, shared: Arc<Shared>) {
         let _ = self
+            .common
             .socket
             .set_read_timeout(Some(Duration::from_millis(100)));
         let mut last_search: Option<Instant> = None;
@@ -187,16 +248,20 @@ impl Discovery {
         let mut buffer = [0u8; MOST_PACKET + 1];
         let mut told = 0;
         loop {
-            if let Ok((size, from)) = self.socket.recv_from(&mut buffer) {
+            if let Ok((size, from)) = self.common.socket.recv_from(&mut buffer) {
                 if size <= MOST_PACKET {
-                    self.take(&shared, &buffer[..size], &from);
+                    let bytes = &buffer[..size];
+                    if !self.newer.take(&mut self.common, &shared, bytes, &from) {
+                        self.take(&shared, bytes, &from);
+                    }
                 }
             }
             if last_check.is_none_or(|time| is_past(time, ROUND_TIME)) {
                 last_check = Some(Instant::now());
                 self.check();
+                self.newer.check(&mut self.common);
             }
-            let count = self.network.contact_count();
+            let count = self.common.network.contact_count();
             let pause = if count < ENOUGH {
                 SEARCH_TIME
             } else {
@@ -205,15 +270,17 @@ impl Discovery {
             if last_search.is_none_or(|time| is_past(time, pause)) {
                 last_search = Some(Instant::now());
                 self.search();
+                self.newer.search(&mut self.common);
             }
             // The fork in the record is that of the newest block.
             if is_past(last_record, RECORD_TIME) {
                 last_record = Instant::now();
-                let time = shared.node().head_header().timestamp;
-                self.renew_record(time);
+                let head = place_of_head(&shared.node());
+                self.common.renew_record(head);
                 if count >= told + 10 {
                     told = count;
-                    let known = self.nodes.len();
+                    // Some nodes are in both tables.
+                    let known = self.nodes.len().max(self.newer.len());
                     tell(&[format!(
                         "knows {known} other nodes, and {count} of them have this chain"
                     )]);
@@ -255,7 +322,10 @@ impl Discovery {
     }
 
     fn ping(&mut self, key: &PublicKey, place: &Place) {
-        let hash = self.send(&Packet::Ping { tcp: self.own.tcp }, place);
+        let ping = Packet::Ping {
+            tcp: self.common.own.tcp,
+        };
+        let hash = self.send(&ping, place);
         if let Some(entry) = self.nodes.get_mut(key) {
             entry.ping = Some((hash, Instant::now()));
         }
@@ -319,11 +389,11 @@ impl Discovery {
     /// Asks some nodes for those near a random key.
     fn search(&mut self) {
         let mut target = [0u8; 64];
-        target[..32].copy_from_slice(&self.random.take());
-        target[32..].copy_from_slice(&self.random.take());
+        target[..32].copy_from_slice(&self.common.random.take());
+        target[32..].copy_from_slice(&self.common.random.take());
         // Other nodes have this one in their tables more if it looks for itself.
         if target[0] < 64 {
-            target = *self.network.public();
+            target = *self.common.network.public();
         }
         for node in self.nearest(&keccak256(&target), ASKED_AT_ONCE) {
             self.send(&Packet::Find(target), &node.place);
@@ -338,7 +408,7 @@ impl Discovery {
             Some(signed) => signed,
             None => return,
         };
-        if signed.expires < now().as_secs() || signed.key == *self.network.public() {
+        if signed.expires < now().as_secs() || signed.key == *self.common.network.public() {
             return;
         }
         let key = signed.key;
@@ -395,7 +465,7 @@ impl Discovery {
                 if is_proved {
                     let answer = Packet::Record {
                         request: signed.hash,
-                        record: self.record.clone(),
+                        record: self.common.record.clone(),
                     };
                     self.send(&answer, &place);
                 }
@@ -407,10 +477,10 @@ impl Discovery {
                 };
                 entry.request = None;
                 entry.has_record = true;
-                if let Some((fork, port)) = read_record(&record, &key) {
-                    if port != 0 && self.network.has_fork(&fork) {
-                        let address = SocketAddr::new(entry.place.ip, port);
-                        self.network.add_contact(Contact::new(key, address, false));
+                let ip = entry.place.ip;
+                if let Some(record) = Record::read(&record) {
+                    if record.key == key {
+                        self.common.add_contact(&record, &ip);
                     }
                 }
             }
@@ -423,7 +493,7 @@ impl Discovery {
         key: &PublicKey,
         ping: &Hash,
         place: &Place,
-        seen: Option<IpAddr>,
+        seen: Option<(IpAddr, u16)>,
     ) {
         let entry = match self.nodes.get_mut(key) {
             Some(entry) if entry.ping.is_some_and(|(hash, _)| hash == *ping) => entry,
@@ -436,16 +506,8 @@ impl Discovery {
         entry.place.udp = place.udp;
         let place = entry.place;
         let has_record = entry.has_record;
-        // What others see is where this node is, unless it was told another address.
-        if let Some(ip) = seen {
-            if self.own.ip.is_unspecified() && !ip.is_unspecified() && !is_private(&ip) {
-                self.own.ip = ip;
-                let mut node = shared.node();
-                let time = node.head_header().timestamp;
-                node.enode = Some(self.network.enode(&SocketAddr::new(ip, self.own.tcp)));
-                drop(node);
-                self.renew_record(time);
-            }
+        if let Some(seen) = seen {
+            self.common.learn_place(shared, &seen);
         }
         if !has_record {
             let hash = self.send(&Packet::AskRecord, &place);

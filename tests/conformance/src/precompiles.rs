@@ -10,7 +10,12 @@ use crate::report::{Report, to_hex};
 /// Which contract a name stands for, and the rules to run it by. The file says
 /// which fork its gas is from, if it says anything.
 fn contract_of(name: &str, fork: &str) -> Option<(u16, Fork)> {
-    let is_old = fork == "byzantium";
+    // Before Istanbul the same contracts cost more.
+    let curve_fork = if fork == "byzantium" {
+        Fork::Byzantium
+    } else {
+        Fork::Osaka
+    };
     Some(match name {
         "ecrecover" => (0x01, Fork::Osaka),
         "sha256" => (0x02, Fork::Osaka),
@@ -20,9 +25,10 @@ fn contract_of(name: &str, fork: &str) -> Option<(u16, Fork)> {
         "modexp_eip7883" => (0x05, Fork::Osaka),
         "modexp" if fork == "berlin" => (0x05, Fork::Prague),
         "modexp" if fork == "osaka" => (0x05, Fork::Osaka),
-        "bn256add" if !is_old => (0x06, Fork::Osaka),
-        "bn256mul" | "bn256scalarmul" if !is_old => (0x07, Fork::Osaka),
-        "ecpairing" | "bn256pairing" if !is_old => (0x08, Fork::Osaka),
+        "modexp" => (0x05, Fork::Byzantium),
+        "bn256add" => (0x06, curve_fork),
+        "bn256mul" | "bn256scalarmul" => (0x07, curve_fork),
+        "ecpairing" | "bn256pairing" => (0x08, curve_fork),
         "blake2f" => (0x09, Fork::Osaka),
         "pointevaluation" => (0x0a, Fork::Osaka),
         "blsg1add" => (0x0b, Fork::Osaka),
@@ -79,7 +85,7 @@ pub fn run(file: &Path, contents: &Json, report: &mut Report) {
     let fork = member("fork").unwrap_or("").to_lowercase();
     let (number, fork) = match contract_of(&name, &fork) {
         Some(contract) => contract,
-        None => return report.skip("no such contract, or pricing from before the merge"),
+        None => return report.skip("no such contract"),
     };
     let tests = contents.get("data").unwrap_or(contents);
     for test in tests.items() {

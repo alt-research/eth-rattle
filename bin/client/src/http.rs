@@ -1,7 +1,7 @@
 // As much of HTTP/1.1 as a server for JSON-RPC needs.
 
 use std::io::{Error, ErrorKind, Read, Result, Write};
-use std::net::TcpStream;
+use std::net::{Ipv4Addr, TcpStream};
 
 const MOST_HEAD: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
@@ -10,10 +10,18 @@ const CHUNK: usize = 64 * 1024;
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Head {
     pub is_post: bool,
+    /// Whether it asks for the numbers about the node.
+    pub wants_metrics: bool,
+    /// The name of this server, as the client knows it.
+    pub host: Option<String>,
     pub is_json: bool,
     pub token: Option<String>,
     /// Whether the connection stays open for more.
     pub keeps: bool,
+    /// The key with which a client asks for a WebSocket.
+    pub socket: Option<String>,
+    /// Whether a web page has made the browser send this.
+    pub is_from_page: bool,
     size: Option<usize>,
     is_chunked: bool,
     /// Whether the client waits for a sign before it sends the body.
@@ -64,13 +72,18 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
     }
     let mut head = Head {
         is_post: first.starts_with("POST "),
+        wants_metrics: first.starts_with("GET /metrics "),
+        host: None,
         is_json: false,
         token: None,
         keeps: first.ends_with("1.1"),
+        socket: None,
+        is_from_page: false,
         size: None,
         is_chunked: false,
         waits: false,
     };
+    let (mut key, mut is_upgrade) = (None, false);
     for line in lines {
         if line.is_empty() {
             break;
@@ -102,6 +115,10 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
                     head.keeps = true;
                 }
             }
+            "host" => head.host = Some(value.to_ascii_lowercase()),
+            "origin" => head.is_from_page = true,
+            "upgrade" => is_upgrade = value.eq_ignore_ascii_case("websocket"),
+            "sec-websocket-key" => key = Some(String::from(value)),
             "expect" => head.waits = value.eq_ignore_ascii_case("100-continue"),
             "authorization" => {
                 if let Some((kind, token)) = value.split_once(' ') {
@@ -113,11 +130,28 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
             _ => (),
         }
     }
+    if is_upgrade && first.starts_with("GET ") {
+        head.socket = key;
+    }
     // With both, two readers could see two different ends.
     if head.is_chunked && head.size.is_some() {
         return None;
     }
     Some(head)
+}
+
+/// Whether a request for `host` may have an answer: one for an address, for `localhost`, or
+/// for one of these names. A web page can give a name of its own the address of this machine,
+/// and would then pass as a page from here. It can't hide that name.
+pub fn is_own_name(host: &str, names: &[String]) -> bool {
+    if host.starts_with('[') {
+        return true;
+    }
+    let name = match host.rsplit_once(':') {
+        Some((name, _)) => name,
+        None => host,
+    };
+    name == "localhost" || name.parse::<Ipv4Addr>().is_ok() || names.iter().any(|one| one == name)
 }
 
 impl Connection {
@@ -126,6 +160,11 @@ impl Connection {
             stream,
             buffer: Vec::new(),
         }
+    }
+
+    /// The stream, and what has been read of it and not used yet.
+    pub fn into_parts(self) -> (TcpStream, Vec<u8>) {
+        (self.stream, self.buffer)
     }
 
     /// Reads some more. Returns whether there was more.
@@ -264,7 +303,7 @@ impl Connection {
 
 #[cfg(test)]
 mod tests {
-    use super::{head_end, parse_head};
+    use super::{head_end, is_own_name, parse_head};
 
     #[test]
     fn heads() {
@@ -282,6 +321,29 @@ mod tests {
         let closed = b"POST / HTTP/1.1\r\nConnection: close\r\nExpect: 100-continue\r\n\r\n";
         let closed = parse_head(closed).unwrap();
         assert!(!closed.keeps && closed.waits);
+    }
+
+    #[test]
+    fn names_of_this_server() {
+        let names = [String::from("node.example")];
+        for host in [
+            "127.0.0.1:8545",
+            "10.0.0.1",
+            "localhost:1",
+            "localhost",
+            "[::1]:8545",
+        ] {
+            assert!(is_own_name(host, &[]), "{host}");
+        }
+        assert!(is_own_name("node.example:8545", &names));
+        for host in [
+            "node.example:8545",
+            "evil.example",
+            "127.0.0.1.evil.example",
+            "",
+        ] {
+            assert!(!is_own_name(host, &[]), "{host}");
+        }
     }
 
     #[test]

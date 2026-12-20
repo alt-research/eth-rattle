@@ -10,7 +10,7 @@ use crate::report::{Report, to_hex};
 
 /// The transaction with its intrinsic gas. The tests are for mainnet's chain id.
 fn read(rules: &Rules, encoded: &[u8]) -> Result<(Transaction, u64), TransactionError> {
-    let transaction = Transaction::decode(encoded)?;
+    let transaction = Transaction::decode(encoded, rules.fork)?;
     if transaction.chain_id.is_some_and(|id| id != 1) {
         return Err(TransactionError::ChainId);
     }
@@ -32,14 +32,14 @@ fn run_one(rules: &Rules, encoded: &[u8], expected: &Json) -> Result<(), String>
     if gas != small(expected, "intrinsicGas")? {
         return Err(format!("the intrinsic gas is {gas}"));
     }
-    let found = transaction_hash(encoded);
+    let found = transaction_hash(encoded, rules.fork);
     if found != hash(expected, "hash")? {
         return Err(format!("the hash is {}", to_hex(&found)));
     }
     Ok(())
 }
 
-pub fn run(contents: &Json, report: &mut Report) {
+pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
     for (name, test) in contents.members() {
         let results = match test.get("result") {
             Some(results) => results,
@@ -49,7 +49,7 @@ pub fn run(contents: &Json, report: &mut Report) {
             }
         };
         for (fork, expected) in results.members() {
-            match rules(fork) {
+            match rules(fork, bogota) {
                 Some(rules) => {
                     let result = bytes(test, "txbytes")
                         .and_then(|encoded| run_one(&rules, &encoded, expected));

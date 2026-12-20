@@ -4,6 +4,7 @@
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 use crate::rlpx::PublicKey;
+use crate::snap;
 
 type Hash = [u8; 32];
 
@@ -32,6 +33,50 @@ pub const ACCESS_LISTS: u64 = ETH + 19;
 pub const VERSIONS: [u64; 3] = [69, 70, 71];
 const BASE_VERSION: u64 = 5;
 
+/// The versions that two nodes speak with each other. The numbers of their messages
+/// follow each other, in the order of the names, so that it depends on the version of
+/// `eth` where those of `snap` start.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Agreed {
+    pub eth: u64,
+    pub snap: Option<u64>,
+}
+
+impl Agreed {
+    /// Where the numbers of `snap` start on the connection.
+    fn snap_start(&self) -> u64 {
+        // Version 71 has brought the access lists.
+        ETH + if self.eth >= 71 { 20 } else { 18 }
+    }
+
+    /// The number of a message on the connection, if both know such a message.
+    pub fn number_of(&self, kind: u64) -> Option<u64> {
+        if kind < self.snap_start() {
+            return Some(kind);
+        }
+        match self.snap {
+            Some(version) if snap::has(version, kind) => {
+                Some(self.snap_start() + kind - snap::SNAP)
+            }
+            _ => None,
+        }
+    }
+
+    /// The message that has this number on the connection, if there is one.
+    pub fn kind_of(&self, number: u64) -> Option<u64> {
+        if number < self.snap_start() {
+            return Some(number);
+        }
+        let version = self.snap?;
+        let place = number - self.snap_start();
+        if place < snap::size_of(version) && snap::has(version, snap::SNAP + place) {
+            Some(snap::SNAP + place)
+        } else {
+            None
+        }
+    }
+}
+
 pub fn list(fields: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
     put_list(&mut out, fields);
@@ -58,13 +103,17 @@ fn to_text(bytes: &[u8]) -> String {
 }
 
 impl Hello {
-    pub fn encode(name: &str, port: u64, key: &PublicKey) -> Vec<u8> {
+    /// `snap` has the versions of that, which may be none.
+    pub fn encode(name: &str, snap: &[u64], port: u64, key: &PublicKey) -> Vec<u8> {
         let mut protocols = Vec::new();
-        for version in VERSIONS {
-            let mut one = Vec::new();
-            put_bytes(&mut one, b"eth");
-            put_u64(&mut one, version);
-            put_list(&mut protocols, &one);
+        let all: [(&str, &[u64]); 2] = [("eth", &VERSIONS), ("snap", snap)];
+        for (name, versions) in all {
+            for version in versions {
+                let mut one = Vec::new();
+                put_bytes(&mut one, name.as_bytes());
+                put_u64(&mut one, *version);
+                put_list(&mut protocols, &one);
+            }
         }
         let mut fields = Vec::new();
         put_u64(&mut fields, BASE_VERSION);
@@ -98,15 +147,24 @@ impl Hello {
         })
     }
 
-    /// The newest version of `eth` that both speak.
-    pub fn version(&self) -> Option<u64> {
+    /// The newest version of a protocol that both speak.
+    fn newest(&self, wanted: &str, versions: &[u64]) -> Option<u64> {
         let mut best = None;
         for (name, version) in &self.protocols {
-            if name == "eth" && VERSIONS.contains(version) && best.is_none_or(|b| b < *version) {
+            if name == wanted && versions.contains(version) && best.is_none_or(|b| b < *version) {
                 best = Some(*version);
             }
         }
         best
+    }
+
+    /// What both speak, if this node has named these versions of `snap`. Without `eth`
+    /// there is nothing to say.
+    pub fn agreed(&self, snap: &[u64]) -> Option<Agreed> {
+        Some(Agreed {
+            eth: self.newest("eth", &VERSIONS)?,
+            snap: self.newest("snap", snap),
+        })
     }
 }
 
@@ -355,6 +413,12 @@ pub fn answer_id(payload: &[u8]) -> Result<u64, RlpError> {
     Reader::new(payload).list()?.u64()
 }
 
+/// Others send at most this many transactions, headers or blocks in a list. Each takes
+/// more memory here than in the message, where an empty one is a single byte.
+const MOST_LISTED: usize = 1 << 16;
+/// How many transactions a node can tell of at once. Any more are left out, as in geth.
+const MOST_ANNOUNCED: usize = 4096;
+
 /// The encoded items of an answer.
 pub fn read_answer(payload: &[u8]) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut fields = Reader::new(payload).list()?;
@@ -365,6 +429,9 @@ pub fn read_answer(payload: &[u8]) -> Result<Vec<Vec<u8>>, RlpError> {
 fn read_items(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut out = Vec::new();
     while !items.is_empty() {
+        if out.len() >= MOST_LISTED {
+            return Err(RlpError::WrongLength);
+        }
         out.push(items.raw()?.to_vec());
     }
     Ok(out)
@@ -383,6 +450,9 @@ pub fn put_transaction(out: &mut Vec<u8>, raw: &[u8]) {
 fn read_transactions(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut out = Vec::new();
     while !items.is_empty() {
+        if out.len() >= MOST_LISTED {
+            return Err(RlpError::WrongLength);
+        }
         out.push(if items.next_is_list() {
             items.raw()?.to_vec()
         } else {
@@ -417,16 +487,19 @@ pub fn announce(transactions: &[(u8, usize, Hash)]) -> Vec<u8> {
     list(&fields)
 }
 
-pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, Hash)>, RlpError> {
+pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, usize, Hash)>, RlpError> {
     let mut fields = Reader::new(payload).list()?;
     let kinds = fields.bytes()?;
-    fields.list()?;
+    let mut sizes = fields.list()?;
     let mut hashes = fields.list()?;
-    let mut out = Vec::with_capacity(kinds.len());
-    for kind in kinds {
-        out.push((*kind, hashes.hash()?));
+    let mut out = Vec::new();
+    for kind in kinds.iter().take(MOST_ANNOUNCED) {
+        out.push((*kind, sizes.u64()? as usize, hashes.hash()?));
     }
-    hashes.finish()?;
+    if out.len() == kinds.len() {
+        sizes.finish()?;
+        hashes.finish()?;
+    }
     Ok(out)
 }
 
@@ -471,13 +544,16 @@ impl Body {
     }
 }
 
-/// The address and the key of a node, from a name such as
-/// `enode://KEY@ADDRESS:PORT`.
-pub fn read_enode(text: &str) -> Option<(PublicKey, &str)> {
+/// The key and the address of a node, and the port at which it can be asked for others if
+/// that is another one, from a name such as `enode://KEY@ADDRESS:PORT?discport=OTHER`.
+pub fn read_enode(text: &str) -> Option<(PublicKey, &str, Option<u16>)> {
     let (key, rest) = text.trim().strip_prefix("enode://")?.split_once('@')?;
-    let address = match rest.split_once('?') {
-        Some((address, _)) => address,
-        None => rest,
+    let (address, port) = match rest.split_once('?') {
+        Some((address, more)) => match more.strip_prefix("discport=") {
+            Some(port) => (address, Some(port.parse().ok()?)),
+            None => (address, None),
+        },
+        None => (rest, None),
     };
     let key = key.as_bytes();
     if key.len() != 128 {
@@ -495,7 +571,7 @@ pub fn read_enode(text: &str) -> Option<(PublicKey, &str)> {
         out[i] = digit(key[2 * i])? << 4 | digit(key[2 * i + 1])?;
         i += 1;
     }
-    Some((out, address))
+    Some((out, address, port))
 }
 
 #[cfg(test)]
@@ -533,10 +609,16 @@ mod tests {
         let hashes = vec![[1; 32], [2; 32], [3; 32]];
         let (id, found) = read_ask_for(&ask_for(5, &hashes), 2).unwrap();
         assert_eq!((id, found.as_slice()), (5, &hashes[..2]));
-        let hello = Hello::decode(&Hello::encode("eth-rattle", 30303, &[4; 64])).unwrap();
-        assert_eq!((hello.version(), hello.port), (Some(71), 30303));
-        let announced = read_announcement(&announce(&[(2, 100, [9; 32]), (0, 5, [8; 32])]));
-        assert_eq!(announced, Ok(vec![(2, [9; 32]), (0, [8; 32])]));
+        let hello = Hello::encode("eth-rattle", &[1, 2], 30303, &[4; 64]);
+        let hello = Hello::decode(&hello).unwrap();
+        assert_eq!(hello.port, 30303);
+        let agreed = |eth, snap| Some(Agreed { eth, snap });
+        assert_eq!(hello.agreed(&[1, 2]), agreed(71, Some(2)));
+        assert_eq!(hello.agreed(&[1]), agreed(71, Some(1)));
+        assert_eq!(hello.agreed(&[]), agreed(71, None));
+        let announced = [(2, 100, [9; 32]), (0, 5, [8; 32])];
+        let read = read_announcement(&announce(&announced));
+        assert_eq!(read, Ok(announced.to_vec()));
         assert_eq!((read_reason(&reason(4)), read_reason(&[4])), (4, 4));
 
         let body = Body {
@@ -546,6 +628,76 @@ mod tests {
         let again = Body::decode(&body.encode()).unwrap();
         assert_eq!(again.transactions, body.transactions);
         assert_eq!(again.withdrawals, body.withdrawals);
+    }
+
+    /// A short message can't take much memory.
+    #[test]
+    fn long_lists_are_refused() {
+        let many = vec![0u8; 16_000_000];
+        let mut fields = Vec::new();
+        put_bytes(&mut fields, &many);
+        put_list(&mut fields, &[]);
+        put_list(&mut fields, &[]);
+        assert!(read_announcement(&list(&fields)).is_err());
+        let announced = vec![(2, 100, [9; 32]); MOST_ANNOUNCED + 1];
+        let read = read_announcement(&announce(&announced)).unwrap();
+        assert_eq!(read[..], announced[..MOST_ANNOUNCED]);
+
+        // Each of these is an empty transaction.
+        let many = list(&vec![0x80; MOST_LISTED]);
+        assert_eq!(transactions(&many, false).unwrap().len(), MOST_LISTED);
+        let many = list(&vec![0x80; MOST_LISTED + 1]);
+        assert!(transactions(&many, false).is_err());
+        assert!(read_answer(&answer(1, &vec![0xc0; MOST_LISTED + 1])).is_err());
+    }
+
+    /// Other nodes speak more than these two, and in any order.
+    #[test]
+    fn numbers_of_messages() {
+        let with = |protocols: &[(&str, u64)]| {
+            let hello = Hello {
+                name: String::new(),
+                protocols: protocols
+                    .iter()
+                    .map(|(name, version)| (String::from(*name), *version))
+                    .collect(),
+                port: 0,
+                key: [0; 64],
+            };
+            hello.agreed(&snap::VERSIONS)
+        };
+        assert_eq!(with(&[("snap", 1), ("les", 4)]), None);
+        assert_eq!(with(&[("eth", 68), ("snap", 1)]), None);
+        let without = with(&[("eth", 72), ("eth", 70), ("snap", 3)]).unwrap();
+        assert_eq!((without.eth, without.snap), (70, None));
+        assert_eq!(without.number_of(snap::GET_ACCOUNTS), None);
+        assert_eq!(without.kind_of(16 + 17), Some(RANGE));
+        assert_eq!(without.kind_of(16 + 18), None);
+
+        // The first message of `snap` follows the last one of `eth`.
+        for (eth, start) in [(69, 34), (70, 34), (71, 36)] {
+            let old = with(&[("wit", 0), ("snap", 1), ("eth", eth), ("eth", 68)]).unwrap();
+            assert_eq!((old.eth, old.snap), (eth, Some(1)));
+            assert_eq!(old.number_of(snap::GET_ACCOUNTS), Some(start));
+            assert_eq!(old.number_of(snap::NODES), Some(start + 7));
+            assert_eq!(old.number_of(snap::GET_LISTS), None);
+            let new = with(&[("snap", 2), ("snap", 1), ("eth", eth)]).unwrap();
+            assert_eq!(new.snap, Some(2));
+            assert_eq!(new.number_of(snap::GET_NODES), None);
+            assert_eq!(new.number_of(snap::LISTS), Some(start + 9));
+            assert_eq!(new.kind_of(start + 6), None);
+            assert_eq!(new.number_of(GET_ACCESS_LISTS).is_some(), eth == 71);
+            for agreed in [old, new] {
+                for number in 0..300 {
+                    if let Some(kind) = agreed.kind_of(number) {
+                        assert_eq!(agreed.number_of(kind), Some(number));
+                    }
+                }
+                assert_eq!(agreed.kind_of(start + 10), None);
+                assert_eq!(agreed.kind_of(u64::MAX), None);
+            }
+            assert_eq!(old.kind_of(start + 8), None);
+        }
     }
 
     /// From EIP-2124: mainnet before and after its first two forks, whose numbers
@@ -572,7 +724,10 @@ mod tests {
     #[test]
     fn names_of_nodes() {
         let name = format!("enode://{}@10.0.0.1:30303?discport=0", "0f".repeat(64));
-        assert_eq!(read_enode(&name), Some(([15; 64], "10.0.0.1:30303")));
+        let address = "10.0.0.1:30303";
+        assert_eq!(read_enode(&name), Some(([15; 64], address, Some(0))));
+        assert_eq!(read_enode(&name[..151]), Some(([15; 64], address, None)));
+        assert_eq!(read_enode(&format!("{name}x")), None);
         assert_eq!(read_enode("enode://12@10.0.0.1:30303"), None);
     }
 }

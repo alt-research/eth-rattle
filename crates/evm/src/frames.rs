@@ -4,13 +4,14 @@
 
 use u256::U256;
 
-use crate::calls::{Evm, delegated_to, keyless_delegation_to, to_word};
+use crate::calls::{Evm, delegated_to, keyless_delegation_to, to_word, transfer};
 use crate::env::{Block, Fork, Transaction};
 use crate::frame::{Frame, cost_of_words};
 use crate::gas::Meter;
 use crate::interpreter::Action;
 use crate::precompiles::is_precompile;
 use crate::state::{EMPTY_CODE, Log, Snapshot, State};
+use crate::trace::TracedCall;
 use crate::{Address, Halt, Hash, gas, warm_precompiles};
 
 // What a frame is for.
@@ -32,9 +33,6 @@ pub const FAILURE: u8 = 0;
 pub const SUCCESS: u8 = 1;
 pub const SKIPPED: u8 = 2;
 
-/// The bytes at the start of a proof frame's data: a key and a message.
-pub const CLAIM_SIZE: usize = 64;
-
 /// The caller of the frames that don't come from the sender.
 const ENTRY_POINT: Address = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xaa,
@@ -46,10 +44,32 @@ const SPHINCS_VERIFIER: Address = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0xa3,
 ];
 const SECP256K1_VERIFIER_GAS: u64 = 3000;
-const SPHINCS_VERIFIER_GAS: u64 = 21200;
 
-/// The first bytes of a call by which an account without code asks to delegate.
+/// Who delegates to this address has the same rules as an account without code,
+/// since hegota-devnet-1.
+const DEFAULT_ACCOUNT: Address = [
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x41,
+];
+
+// The first bytes of what an account without code of its own can ask for: to
+// delegate, and to have another key.
 const SET_DELEGATE: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1];
+const SET_KEY: [u8; 4] = [0x32, 0x7e, 0xf5, 0x92];
+
+/// The first of the slots with that key.
+const KEY_SLOT: Hash = [
+    0x4c, 0xf1, 0x10, 0xaf, 0x06, 0x14, 0xb7, 0xab, 0xfd, 0xf5, 0xbf, 0xd6, 0x05, 0x16, 0xd2, 0xaf,
+    0x65, 0x41, 0xbc, 0x1d, 0x8b, 0xea, 0x93, 0x8b, 0x41, 0x79, 0xb8, 0xd8, 0xc4, 0x95, 0xc5, 0x00,
+];
+/// The longest key that fits into two slots, after the verifier's address and
+/// the key's length.
+const SHORT_KEY: usize = 43;
+
+// How long a key or a message can be, and the two lengths of the signature hash.
+const LEAST_PART: usize = 32;
+const MOST_PART: usize = 64;
+const HASH: usize = 32;
+const WIDE_HASH: usize = 40;
 
 #[derive(Clone, Debug)]
 pub struct TransactionFrame {
@@ -74,8 +94,9 @@ pub struct FrameTransaction {
     /// The most that it can cost in all, with its blobs.
     pub max_fee: U256,
     pub max_priority_fee: U256,
-    /// The hash of everything but the proofs.
-    pub signature_hash: Hash,
+    /// The hash of everything but the proofs. On hegota-devnet-0 it has only 32
+    /// bytes, with zeros after them.
+    pub signature_hash: [u8; WIDE_HASH],
     pub frames: Vec<TransactionFrame>,
 }
 
@@ -93,6 +114,7 @@ pub struct FrameReceipt {
 pub struct FrameRun<'a> {
     pub transaction: &'a FrameTransaction,
     pub current: usize,
+    pub claims: &'a [Claim],
     pub receipts: &'a [FrameReceipt],
     /// What the account that pays has to have.
     pub max_cost: U256,
@@ -111,94 +133,163 @@ pub enum FrameError {
     NoPayer,
 }
 
+/// What a proof frame proves, and who checks that.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Claim {
+    verifier: Address,
+    /// A key and a message, since hegota-devnet-1 after the length of each.
+    bytes: Vec<u8>,
+}
+
+/// Where the parts of the claim are that these bytes start with, if they do: the
+/// starts of the key and of the message, and the end.
+fn claim_parts(fork: Fork, data: &[u8]) -> Option<(usize, usize, usize)> {
+    let mut start = 0;
+    let mut key = HASH;
+    let mut message = HASH;
+    if fork >= Fork::Bogota1 {
+        if data.len() < 2 {
+            return None;
+        }
+        start = 2;
+        key = data[0] as usize;
+        message = data[1] as usize;
+    }
+    if key < LEAST_PART || key > MOST_PART || message < LEAST_PART || message > MOST_PART {
+        return None;
+    }
+    let end = start + key + message;
+    if data.len() < end || is_zero(&data[start..start + key]) {
+        return None;
+    }
+    Some((start, start + key, end))
+}
+
+/// The size of the claim at the start of a proof frame's data, if it can be one.
+pub fn claim_size(fork: Fork, data: &[u8]) -> Option<usize> {
+    let (_, _, end) = claim_parts(fork, data)?;
+    Some(end)
+}
+
+fn is_zero(bytes: &[u8]) -> bool {
+    for byte in bytes {
+        if *byte != 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// A key of at most 64 bytes with a message, in the form of a claim.
+fn join_claim(fork: Fork, key: &[u8], message: &[u8]) -> Vec<u8> {
+    let mut claim = Vec::new();
+    if fork >= Fork::Bogota1 {
+        claim.push(key.len() as u8);
+        claim.push(message.len() as u8);
+    }
+    claim.extend_from_slice(key);
+    claim.extend_from_slice(message);
+    claim
+}
+
 impl FrameTransaction {
     /// The account that a frame is about.
     fn target(&self, frame: &TransactionFrame) -> Address {
         frame.to.unwrap_or(self.sender)
     }
 
-    /// The key and the message of a proof frame.
-    fn claim(&self, frame: &TransactionFrame) -> (Hash, Hash) {
-        let mut key = [0u8; 32];
-        key.copy_from_slice(&frame.data[..32]);
-        let mut message = [0u8; 32];
-        message.copy_from_slice(&frame.data[32..CLAIM_SIZE]);
-        if message == [0u8; 32] {
-            message = self.signature_hash;
+    /// The claim that these bytes start with. A message of zeros that is as long
+    /// as a signature hash stands for that hash.
+    fn resolve(&self, fork: Fork, data: &[u8]) -> Option<Vec<u8>> {
+        let (_, start, end) = claim_parts(fork, data)?;
+        let mut claim = data[..end].to_vec();
+        let size = end - start;
+        if (size == HASH || size == WIDE_HASH) && is_zero(&data[start..end]) {
+            claim[start..].copy_from_slice(&self.signature_hash[..size]);
         }
-        (key, message)
+        Some(claim)
     }
 
     /// Checks the proofs that the protocol checks itself, which takes no state, so
     /// that it needn't be done while the transaction runs. `spend` gets the gas for
     /// each and says whether to check it now.
-    pub fn check_proofs(&mut self, mut spend: impl FnMut(u64) -> bool) {
+    pub fn check_proofs(&mut self, fork: Fork, mut spend: impl FnMut(u64) -> bool) {
         let mut i = 0;
         while i < self.frames.len() {
             let frame = &self.frames[i];
-            if frame.mode == PROOF && frame.data.len() >= CLAIM_SIZE {
+            if frame.mode == PROOF {
                 let verifier = self.target(frame);
-                let gas = verifier_gas(&verifier);
-                if gas > 0 && frame.gas >= gas && spend(gas) {
-                    let is_proved = self.holds(&verifier, frame);
-                    self.frames[i].is_proved = Some(is_proved);
+                let gas = verifier_gas(fork, &verifier);
+                if let Some(claim) = self.resolve(fork, &frame.data) {
+                    if gas > 0 && frame.gas >= gas && spend(gas) {
+                        let is_proved = holds(fork, &verifier, frame, &claim);
+                        self.frames[i].is_proved = Some(is_proved);
+                    }
                 }
             }
             i += 1;
         }
     }
 
-    /// Whether the proof of a frame holds, for a verifier of the protocol.
-    fn holds(&self, verifier: &Address, frame: &TransactionFrame) -> bool {
-        if let Some(is_proved) = frame.is_proved {
-            return is_proved;
-        }
-        let (key, message) = self.claim(frame);
-        let proof = &frame.data[CLAIM_SIZE..];
-        if *verifier == SECP256K1_VERIFIER {
-            is_key_proof(&key, &message, proof)
-        } else {
-            is_sphincs_proof(&key, &message, proof)
-        }
-    }
-
-    /// Whether one of the frames proves this. All proofs were checked before
-    /// anything can ask.
-    fn has_claim(&self, verifier: &Hash, key: &Hash, message: &Hash) -> bool {
+    /// What all proof frames prove. Each of them has to be valid.
+    fn claims(&self, fork: Fork) -> Option<Vec<Claim>> {
+        let mut claims = Vec::new();
         for frame in &self.frames {
-            if frame.mode == PROOF
-                && to_word(&self.target(frame)) == *verifier
-                && self.claim(frame) == (*key, *message)
-            {
-                return true;
+            if frame.mode == PROOF {
+                claims.push(Claim {
+                    verifier: self.target(frame),
+                    bytes: self.resolve(fork, &frame.data)?,
+                });
             }
         }
-        false
+        Some(claims)
     }
+}
 
-    /// Whether the account's own key has signed the transaction.
-    fn is_signed_by(&self, address: &Address) -> bool {
-        self.has_claim(
-            &to_word(&SECP256K1_VERIFIER),
-            &to_word(address),
-            &self.signature_hash,
-        )
+/// Whether one of the frames proves this. All proofs were checked before
+/// anything can ask.
+fn has_claim(claims: &[Claim], verifier: &Address, bytes: &[u8]) -> bool {
+    for claim in claims {
+        if claim.verifier == *verifier && claim.bytes == bytes {
+            return true;
+        }
     }
+    false
+}
+
+/// Whether the protocol itself is the one who checks proofs at this address, for
+/// the signatures that EIP-8141 has a lower price for.
+pub fn is_signature_verifier(address: &Address) -> bool {
+    *address == SECP256K1_VERIFIER || *address == SPHINCS_VERIFIER
 }
 
 /// Whether the protocol checks this kind of proof itself.
 pub fn is_protocol_verifier(fork: Fork, address: &Address) -> bool {
-    fork >= Fork::Bogota && (*address == SECP256K1_VERIFIER || *address == SPHINCS_VERIFIER)
+    fork >= Fork::Bogota && is_signature_verifier(address)
 }
 
 /// What a check by the protocol costs, or 0 for other verifiers.
-fn verifier_gas(verifier: &Address) -> u64 {
+fn verifier_gas(fork: Fork, verifier: &Address) -> u64 {
     if *verifier == SECP256K1_VERIFIER {
         SECP256K1_VERIFIER_GAS
     } else if *verifier == SPHINCS_VERIFIER {
-        SPHINCS_VERIFIER_GAS
+        sphincs_verifier_gas(fork)
     } else {
         0
+    }
+}
+
+/// Whether the proof of a frame holds, for a verifier of the protocol. The frame's data
+/// starts with as many bytes as the claim has.
+fn holds(fork: Fork, verifier: &Address, frame: &TransactionFrame, claim: &[u8]) -> bool {
+    if let Some(is_proved) = frame.is_proved {
+        return is_proved;
+    }
+    let proof = &frame.data[claim.len()..];
+    if *verifier == SECP256K1_VERIFIER {
+        is_key_proof(fork, claim, proof)
+    } else {
+        is_sphincs_proof(fork, claim, proof)
     }
 }
 
@@ -227,6 +318,7 @@ struct Runner<'a> {
     /// What all frames see of the transaction, but for its origin.
     common: &'a Transaction,
     max_cost: U256,
+    claims: Vec<Claim>,
     receipts: Vec<FrameReceipt>,
 }
 
@@ -242,6 +334,7 @@ pub fn run_frames(
 ) -> Result<Vec<FrameReceipt>, FrameError> {
     state.start_frames(transaction.frames.len());
     state.warm_address(&transaction.sender);
+    let claims = transaction.claims(fork).ok_or(FrameError::Proof)?;
     let mut runner = Runner {
         state,
         block,
@@ -249,6 +342,7 @@ pub fn run_frames(
         transaction,
         common,
         max_cost,
+        claims,
         receipts: Vec::new(),
     };
     runner.run()?;
@@ -362,6 +456,13 @@ impl<'a> Runner<'a> {
             origin: caller,
             ..self.common.clone()
         };
+        let is_static = frame.mode == VERIFY || frame.mode == PROOF;
+        if let Some(trace) = &mut self.state.trace {
+            let op = if is_static { 0xfa } else { 0xf1 };
+            trace.touch(&to);
+            let call = TracedCall::new(op, caller, Some(to), frame.value, gas.left);
+            trace.enter(call, &input);
+        }
         let outcome = Evm {
             state: &mut *self.state,
             block: self.block,
@@ -370,18 +471,19 @@ impl<'a> Runner<'a> {
             frames: Some(FrameRun {
                 transaction: self.transaction,
                 current: index,
+                claims: &self.claims,
                 receipts: &self.receipts,
                 max_cost: self.max_cost,
             }),
         }
-        .call(
-            caller,
-            to,
-            frame.value,
-            input,
-            gas,
-            frame.mode == VERIFY || frame.mode == PROOF,
-        )?;
+        .call(caller, to, frame.value, input, gas, is_static);
+        if let Some(trace) = &mut self.state.trace {
+            match &outcome {
+                Ok(outcome) => trace.leave(outcome.success, outcome.gas.left, &outcome.output),
+                Err(Halt) => trace.leave(false, 0, &[]),
+            }
+        }
+        let outcome = outcome?;
         Ok(Ended {
             success: outcome.success,
             gas_left: outcome.gas.left,
@@ -402,19 +504,21 @@ impl<'a> Runner<'a> {
         if gas.charge(cost).is_err() || is_precompile {
             return false;
         }
+        let input = match self.transaction.resolve(self.fork, &frame.data) {
+            Some(claim) => claim,
+            None => return false,
+        };
         if is_known {
-            return gas.charge(verifier_gas(&verifier)).is_ok()
-                && self.transaction.holds(&verifier, frame);
+            return gas.charge(verifier_gas(self.fork, &verifier)).is_ok()
+                && holds(self.fork, &verifier, frame, &input);
         }
-        let (key, message) = self.transaction.claim(frame);
-        let proof = &frame.data[CLAIM_SIZE..];
+        let mut input = input;
+        let proof = &frame.data[input.len()..];
         let code = self.state.code_of(&verifier);
         let bytes = &self.state.code(code).bytes;
         if bytes.is_empty() || delegated_to(self.fork, bytes).is_some() {
             return false;
         }
-        let mut input = key.to_vec();
-        input.extend_from_slice(&message);
         input.extend_from_slice(proof);
         let snapshot = self.state.snapshot();
         warm_precompiles(self.state, self.fork);
@@ -452,19 +556,18 @@ impl<'a> Runner<'a> {
             gas::cold_account(self.fork)
         })?;
 
-        let has_code = self.state.code_of(&target) != EMPTY_CODE
-            || is_protocol_verifier(self.fork, &target)
-            || is_precompile(self.fork, &target);
-        if frame.mode == VERIFY && !has_code {
+        let is_empty = self.state.code_of(&target) == EMPTY_CODE;
+        let has_default_code = (is_empty || self.delegates_to_default(&target))
+            && !is_protocol_verifier(self.fork, &target)
+            && !is_precompile(self.fork, &target);
+        if frame.mode == VERIFY && has_default_code {
             // An account without code agrees if its key has signed.
             let scope = frame.flags & APPROVE_SCOPE;
-            let success = frame.data.is_empty()
-                && self.transaction.is_signed_by(&target)
+            let success = scope != 0
+                && frame.data.is_empty()
+                && self.is_signed_by(&target, &mut gas)?
                 && approve(self.state, self.transaction, &self.max_cost, frame, scope)?;
-            return Ok(Ended {
-                success,
-                gas_left: gas.left,
-            });
+            return Ok(end(success, &gas));
         }
         let caller = if frame.mode == SENDER {
             sender
@@ -472,49 +575,193 @@ impl<'a> Runner<'a> {
             ENTRY_POINT
         };
         if !frame.value.is_zero() && self.state.balance(&caller) < frame.value {
-            return Ok(Ended {
-                success: false,
-                gas_left: gas.left,
-            });
+            return Ok(end(false, &gas));
         }
-        let is_empty = self.state.code_of(&target) == EMPTY_CODE;
-        if frame.mode == SENDER
-            && target == sender
-            && is_empty
-            && frame.data.len() >= 4
-            && frame.data[..4] == SET_DELEGATE
-        {
-            return self.set_delegate(frame, gas);
+        if frame.mode == SENDER && target == sender && has_default_code && frame.data.len() >= 4 {
+            if frame.data[..4] == SET_DELEGATE {
+                return self.set_delegate(frame, gas);
+            }
+            if frame.data[..4] == SET_KEY && self.fork >= Fork::Bogota1 {
+                return self.set_key(index, frame, gas);
+            }
+        }
+        if has_default_code && !is_empty {
+            // Nothing runs, and nothing looks at the account it delegates to.
+            transfer(self.state, self.fork, &caller, &target, &frame.value);
+            return Ok(end(true, &gas));
         }
         self.call(index, caller, target, frame, frame.data.clone(), gas)
     }
 
+    /// Whether an account has asked for the rules of an account without code.
+    fn delegates_to_default(&mut self, address: &Address) -> bool {
+        let code = self.state.code_of(address);
+        let bytes = &self.state.code(code).bytes;
+        self.fork >= Fork::Bogota1 && delegated_to(self.fork, bytes) == Some(DEFAULT_ACCOUNT)
+    }
+
+    /// Whether it has also turned off its first key, so that the one in its
+    /// storage counts.
+    fn is_keyed(&mut self, address: &Address) -> bool {
+        let code = self.state.code_of(address);
+        self.fork >= Fork::Bogota1
+            && self.state.code(code).bytes == keyless_delegation_to(&DEFAULT_ACCOUNT)
+    }
+
+    /// Reads one of the slots with an account's key, for the price of SLOAD.
+    fn load_key(
+        &mut self,
+        address: &Address,
+        index: u64,
+        gas: &mut Meter,
+    ) -> Result<[u8; 32], Halt> {
+        let slot = key_slot(index);
+        gas.charge(if self.state.warm_slot(address, &slot) {
+            gas::WARM_ACCESS
+        } else {
+            gas::COLD_SLOT
+        })?;
+        Ok(self.state.slot(address, &slot).to_be_bytes())
+    }
+
+    /// Whether the key of an account without code of its own has signed the
+    /// transaction.
+    fn is_signed_by(&mut self, address: &Address, gas: &mut Meter) -> Result<bool, Halt> {
+        if !self.is_keyed(address) {
+            return Ok(self.proves_key(&SECP256K1_VERIFIER, &to_word(address)));
+        }
+        let mut record = self.load_key(address, 0, gas)?.to_vec();
+        record.extend_from_slice(&self.load_key(address, 1, gas)?);
+        let size = record[20] as usize;
+        if size < LEAST_PART || size > MOST_PART {
+            return Ok(false);
+        }
+        if size > SHORT_KEY {
+            record.extend_from_slice(&self.load_key(address, 2, gas)?);
+        }
+        let mut verifier = [0u8; 20];
+        verifier.copy_from_slice(&record[..20]);
+        Ok(self.proves_key(&verifier, &record[21..21 + size]))
+    }
+
+    /// Whether a key of this verifier has signed the transaction, by either of its
+    /// two hashes.
+    fn proves_key(&self, verifier: &Address, key: &[u8]) -> bool {
+        let hash = &self.transaction.signature_hash;
+        let short = join_claim(self.fork, key, &hash[..HASH]);
+        if has_claim(&self.claims, verifier, &short) {
+            return true;
+        }
+        self.fork >= Fork::Bogota1
+            && has_claim(&self.claims, verifier, &join_claim(self.fork, key, hash))
+    }
+
     /// Makes the sender's account delegate to another one, and turns off its
-    /// key.
+    /// first key.
     fn set_delegate(&mut self, frame: &TransactionFrame, mut gas: Meter) -> Result<Ended, Halt> {
         let sender = self.transaction.sender;
+        if frame.data.len() != 24 {
+            return Ok(end(false, &gas));
+        }
         let mut target = [0u8; 20];
-        let is_whole = frame.data.len() == 24;
-        if is_whole {
-            target.copy_from_slice(&frame.data[4..]);
+        target.copy_from_slice(&frame.data[4..]);
+        if target == [0u8; 20]
+            || (target == DEFAULT_ACCOUNT && self.fork >= Fork::Bogota1)
+            || !self.is_signed_by(&sender, &mut gas)?
+        {
+            return Ok(end(false, &gas));
         }
-        if !is_whole || target == [0u8; 20] || !self.transaction.is_signed_by(&sender) {
-            return Ok(Ended {
-                success: false,
-                gas_left: gas.left,
-            });
-        }
+        self.write_delegation(&target, &mut gas)?;
+        Ok(end(true, &gas))
+    }
+
+    fn write_delegation(&mut self, target: &Address, gas: &mut Meter) -> Result<(), Halt> {
+        let sender = self.transaction.sender;
         if !self.state.is_alive(&sender) {
             self.state.charge_pool(gas::NEW_ACCOUNT_STATE)?;
         }
         gas.charge(gas::ACCOUNT_WRITE)?;
-        self.state.charge_pool(gas::NEW_DELEGATION_STATE)?;
-        self.state.set_code(&sender, keyless_delegation_to(&target));
-        Ok(Ended {
-            success: true,
-            gas_left: gas.left,
-        })
+        if self.state.code_of(&sender) == EMPTY_CODE {
+            self.state.charge_pool(gas::NEW_DELEGATION_STATE)?;
+        }
+        self.state.set_code(&sender, keyless_delegation_to(target));
+        Ok(())
     }
+
+    /// Gives the sender's account another key, which has to have signed the
+    /// transaction too, and turns off its first one.
+    fn set_key(
+        &mut self,
+        index: usize,
+        frame: &TransactionFrame,
+        mut gas: Meter,
+    ) -> Result<Ended, Halt> {
+        let sender = self.transaction.sender;
+        let size = frame.data.len();
+        if size < 24 + LEAST_PART || size > 24 + MOST_PART {
+            return Ok(end(false, &gas));
+        }
+        let mut verifier = [0u8; 20];
+        verifier.copy_from_slice(&frame.data[4..24]);
+        let key = &frame.data[24..];
+        if !self.is_signed_by(&sender, &mut gas)? || !self.proves_key(&verifier, key) {
+            return Ok(end(false, &gas));
+        }
+        if !self.is_keyed(&sender) {
+            self.write_delegation(&DEFAULT_ACCOUNT, &mut gas)?;
+        }
+        let mut record = verifier.to_vec();
+        record.push(key.len() as u8);
+        record.extend_from_slice(key);
+        let words = if key.len() > SHORT_KEY { 3 } else { 2 };
+        record.resize(32 * words, 0);
+        let mut i = 0;
+        while i < words {
+            let value = U256::from_be_slice(&record[32 * i..32 * i + 32]);
+            self.store(index, key_slot(i as u64), value, &mut gas)?;
+            i += 1;
+        }
+        Ok(end(true, &gas))
+    }
+
+    /// Writes a slot of the sender as SSTORE does.
+    fn store(
+        &mut self,
+        index: usize,
+        slot: U256,
+        value: U256,
+        gas: &mut Meter,
+    ) -> Result<(), Halt> {
+        Evm {
+            state: &mut *self.state,
+            block: self.block,
+            transaction: self.common,
+            fork: self.fork,
+            frames: Some(FrameRun {
+                transaction: self.transaction,
+                current: index,
+                claims: &self.claims,
+                receipts: &self.receipts,
+                max_cost: self.max_cost,
+            }),
+        }
+        .store_since_amsterdam(&self.transaction.sender, gas, slot, value)
+    }
+}
+
+fn end(success: bool, gas: &Meter) -> Ended {
+    Ended {
+        success,
+        gas_left: gas.left,
+    }
+}
+
+fn key_slot(index: u64) -> U256 {
+    U256::from_be_slice(&KEY_SLOT).wrapping_add(&U256::from_u64(index))
+}
+
+fn sphincs_verifier_gas(fork: Fork) -> u64 {
+    if fork >= Fork::Bogota1 { 23500 } else { 21200 }
 }
 
 /// Agrees to what `scope` says, on behalf of the frame's account. Returns
@@ -559,12 +806,17 @@ fn approve(
     Ok(true)
 }
 
-/// Whether `proof` is a signature of `message` by the key whose address is
-/// `key`.
-fn is_key_proof(key: &Hash, message: &Hash, proof: &[u8]) -> bool {
-    if proof.len() != 65 || proof[0] > 1 {
+/// Whether `proof` is a signature as the claim says. Its key is an address.
+fn is_key_proof(fork: Fork, claim: &[u8], proof: &[u8]) -> bool {
+    let (key, message) = match claim_parts(fork, claim) {
+        Some((key, message, end)) => (&claim[key..message], &claim[message..end]),
+        None => return false,
+    };
+    if key.len() != HASH || message.len() != HASH || proof.len() != 65 || proof[0] > 1 {
         return false;
     }
+    let mut hash = [0u8; 32];
+    hash.copy_from_slice(message);
     let mut r = [0u8; 32];
     r.copy_from_slice(&proof[1..33]);
     let mut s = [0u8; 32];
@@ -572,7 +824,7 @@ fn is_key_proof(key: &Hash, message: &Hash, proof: &[u8]) -> bool {
     if !curves::is_low_s(&s) {
         return false;
     }
-    match curves::recover(message, &r, &s, proof[0] == 1) {
+    match curves::recover(&hash, &r, &s, proof[0] == 1) {
         Some(public) => {
             let mut address = hashes::keccak256(&public);
             address[..12].fill(0);
@@ -582,19 +834,27 @@ fn is_key_proof(key: &Hash, message: &Hash, proof: &[u8]) -> bool {
     }
 }
 
-/// The same for a leanSPHINCS signature, which comes after its public key. Here
-/// `key` is the public key's hash.
-fn is_sphincs_proof(key: &Hash, message: &Hash, proof: &[u8]) -> bool {
-    if proof.len() != sphincs::PUBLIC_KEY_SIZE + sphincs::SIGNATURE_SIZE {
+/// The same for a leanSPHINCS signature. On hegota-devnet-0 its public key comes
+/// before it, and the claim has only that key's hash.
+fn is_sphincs_proof(fork: Fork, claim: &[u8], proof: &[u8]) -> bool {
+    let (key, message) = match claim_parts(fork, claim) {
+        Some((key, message, end)) => (&claim[key..message], &claim[message..end]),
+        None => return false,
+    };
+    if fork >= Fork::Bogota1 {
+        return sphincs::BITS_160.verify(key, message, proof);
+    }
+    let scheme = sphincs::BITS_144;
+    if proof.len() != scheme.key_size() + scheme.signature_size() {
         return false;
     }
-    let (public, signature) = proof.split_at(sphincs::PUBLIC_KEY_SIZE);
+    let (public, signature) = proof.split_at(scheme.key_size());
     if hashes::keccak256(public) != *key {
         return false;
     }
-    let mut padded = [0u8; sphincs::MESSAGE_SIZE];
-    padded[..32].copy_from_slice(message);
-    sphincs::verify(public, &padded, signature)
+    let mut padded = message.to_vec();
+    padded.resize(scheme.message_size(), 0);
+    scheme.verify(public, &padded, signature)
 }
 
 // The instructions about frames.
@@ -667,15 +927,44 @@ impl<'a> Evm<'a> {
                 frame.push(value)
             }
             0xb4 => {
-                frame.charge(gas::VERY_LOW)?;
-                let verifier = frame.pop()?.to_be_bytes();
-                let key = frame.pop()?.to_be_bytes();
-                let message = frame.pop()?.to_be_bytes();
-                let found = run.transaction.has_claim(&verifier, &key, &message);
+                let verifier = frame.pop()?;
+                let found = if self.fork >= Fork::Bogota1 {
+                    self.has_claim_in_memory(&run, frame, &verifier)?
+                } else {
+                    frame.charge(gas::VERY_LOW)?;
+                    let mut claim = frame.pop()?.to_be_bytes().to_vec();
+                    claim.extend_from_slice(&frame.pop()?.to_be_bytes());
+                    is_claimed(&run, &verifier, &claim)
+                };
                 frame.push(U256::from_bool(found))
             }
             _ => Err(Halt),
         }
+    }
+
+    /// HASCLAIM since hegota-devnet-1, after its first argument: whether the claim
+    /// in a part of the memory is proved.
+    fn has_claim_in_memory(
+        &self,
+        run: &FrameRun,
+        frame: &mut Frame,
+        verifier: &U256,
+    ) -> Result<bool, Halt> {
+        let offset = frame.pop()?;
+        let size = frame.pop()?;
+        let least = (2 + 2 * LEAST_PART) as u64;
+        let most = (2 + 2 * MOST_PART) as u64;
+        if size < U256::from_u64(least) || size > U256::from_u64(most) {
+            frame.charge(gas::VERY_LOW)?;
+            return Ok(false);
+        }
+        let cost = gas::VERY_LOW + cost_of_words(&size, gas::COPY_WORD)?;
+        let region = frame.region(&offset, &size, cost)?;
+        let data = frame.read(region);
+        Ok(match run.transaction.resolve(self.fork, data) {
+            Some(claim) => claim.len() == data.len() && is_claimed(run, verifier, &claim),
+            None => false,
+        })
     }
 
     fn transaction_value(&self, run: &FrameRun, index: &U256) -> Result<U256, Halt> {
@@ -687,7 +976,9 @@ impl<'a> Evm<'a> {
             Some(0x03) => transaction.max_priority_fee,
             Some(0x04) => transaction.max_fee,
             Some(0x07) => U256::from_u64(self.transaction.blob_hashes.len() as u64),
-            Some(0x08) => U256::from_be_slice(&transaction.signature_hash),
+            Some(0x08) if self.fork < Fork::Bogota1 => {
+                U256::from_be_slice(&transaction.signature_hash[..HASH])
+            }
             Some(0x09) => U256::from_u64(transaction.frames.len() as u64),
             Some(0x0a) => U256::from_u64(run.current as u64),
             Some(0x0b) => U256::from_u64(self.state.pool()),
@@ -733,14 +1024,17 @@ impl<'a> Evm<'a> {
         }
         let place = self.state.code_of(&frame.address);
         let code = self.state.code(place).bytes.clone();
-        if delegated_to(self.fork, &code).is_none() || target == [0u8; 20] {
+        // Only an account that is being created has no code while some runs. It
+        // pays for its code when that is stored.
+        let is_new = code.is_empty() && self.fork >= Fork::Bogota1;
+        if (delegated_to(self.fork, &code).is_none() && !is_new) || target == [0u8; 20] {
             return Err(Halt);
         }
         let is_same = match self.state.next_delegation(&frame.address) {
             Some(next) => next == target,
             None => code == keyless_delegation_to(&target),
         };
-        frame.charge(if is_same {
+        frame.charge(if is_same || is_new {
             gas::WARM_ACCESS
         } else {
             gas::WARM_ACCESS + gas::ACCOUNT_WRITE
@@ -748,6 +1042,13 @@ impl<'a> Evm<'a> {
         self.state.set_next_delegation(&frame.address, &target);
         Ok(())
     }
+}
+
+/// Whether a claim is proved, where the verifier is a word that may be too large
+/// for an address.
+fn is_claimed(run: &FrameRun, verifier: &U256, claim: &[u8]) -> bool {
+    let address = verifier.to_address();
+    U256::from_be_slice(&address) == *verifier && has_claim(run.claims, &address, claim)
 }
 
 /// The data of a frame, which a proof can neither read nor offer.

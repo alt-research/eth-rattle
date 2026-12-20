@@ -42,7 +42,9 @@ fn number_of(address: &Address) -> Option<u16> {
 
 pub fn is_precompile(fork: Fork, address: &Address) -> bool {
     let last = match fork {
-        Fork::Paris | Fork::Shanghai => 0x09,
+        Fork::Frontier | Fork::Homestead | Fork::Tangerine | Fork::Spurious => 0x04,
+        Fork::Byzantium | Fork::Constantinople | Fork::Petersburg => 0x08,
+        Fork::Istanbul | Fork::Berlin | Fork::London | Fork::Paris | Fork::Shanghai => 0x09,
         Fork::Cancun => 0x0a,
         _ => 0x11,
     };
@@ -91,7 +93,11 @@ pub fn run_precompile(
 ) -> Result<(u64, Vec<u8>), Halt> {
     let size = input.len() as u64;
     match number_of(address) {
-        Some(0x01) => Ok((pay(gas, 3000)?, recover_address(input))),
+        Some(0x01) => {
+            // EIP-8151 takes off what a first look at the account adds.
+            let cost = if fork >= Fork::Bogota1 { 2800 } else { 3000 };
+            Ok((pay(gas, cost)?, recover_address(input)))
+        }
         Some(0x02) => {
             let rest = pay(gas, 60 + 12 * gas::words(size))?;
             Ok((rest, sha256(input).to_vec()))
@@ -108,17 +114,25 @@ pub fn run_precompile(
         }
         Some(0x05) => modexp(fork, input, gas),
         Some(0x06) => {
-            let rest = pay(gas, 150)?;
+            let cost = if fork < Fork::Istanbul { 500 } else { 150 };
+            let rest = pay(gas, cost)?;
             let sum = Bn254::new().add(&padded(input, 0, 128));
             Ok((rest, sum.map_err(|_| Halt)?.to_vec()))
         }
         Some(0x07) => {
-            let rest = pay(gas, 6000)?;
+            let cost = if fork < Fork::Istanbul { 40000 } else { 6000 };
+            let rest = pay(gas, cost)?;
             let product = Bn254::new().mul(&padded(input, 0, 96));
             Ok((rest, product.map_err(|_| Halt)?.to_vec()))
         }
         Some(0x08) => {
-            let rest = pay(gas, 45000 + 34000 * (size / 192))?;
+            let pairs = size / 192;
+            let cost = if fork < Fork::Istanbul {
+                100_000 + 80000 * pairs
+            } else {
+                45000 + 34000 * pairs
+            };
+            let rest = pay(gas, cost)?;
             if size % 192 != 0 {
                 return Err(Halt);
             }

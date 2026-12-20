@@ -3,19 +3,21 @@
 use std::time::Instant;
 
 use chain::decode_block;
+use curves::CELLS;
 use engine::{PayloadError, gives, read_attributes, read_forkchoice, read_payload};
-use evm::Hash;
+use evm::{Address, Hash, Stop};
 use json::{Json, to_hex};
 use u256::U256;
 
+use crate::events::Subscriptions;
 use crate::node::{Choice, Node, Status};
 use crate::show;
 use crate::show::{data, object, text};
-use crate::users::for_users;
+use crate::users::{encoded_witness, for_users};
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
-const ENGINE_METHODS: [&str; 23] = [
+const ENGINE_METHODS: [&str; 35] = [
     "engine_exchangeCapabilities",
     "engine_exchangeTransitionConfigurationV1",
     "engine_getClientVersionV1",
@@ -24,10 +26,18 @@ const ENGINE_METHODS: [&str; 23] = [
     "engine_newPayloadV3",
     "engine_newPayloadV4",
     "engine_newPayloadV5",
+    "engine_newPayloadV6",
+    "engine_newPayloadWithWitnessV1",
+    "engine_newPayloadWithWitnessV2",
+    "engine_newPayloadWithWitnessV3",
+    "engine_newPayloadWithWitnessV4",
+    "engine_newPayloadWithWitnessV5",
+    "engine_newPayloadWithWitnessV6",
     "engine_forkchoiceUpdatedV1",
     "engine_forkchoiceUpdatedV2",
     "engine_forkchoiceUpdatedV3",
     "engine_forkchoiceUpdatedV4",
+    "engine_forkchoiceUpdatedV5",
     "engine_getPayloadV1",
     "engine_getPayloadV2",
     "engine_getPayloadV3",
@@ -39,6 +49,10 @@ const ENGINE_METHODS: [&str; 23] = [
     "engine_getPayloadBodiesByRangeV1",
     "engine_getPayloadBodiesByRangeV2",
     "engine_getBlobsV1",
+    "engine_getBlobsV2",
+    "engine_getBlobsV3",
+    "engine_getBlobsV4",
+    "engine_getInclusionListV1",
 ];
 
 pub const NAME: &str = "eth-rattle";
@@ -50,6 +64,8 @@ pub fn client_name() -> String {
 }
 
 const MOST_BODIES: u64 = 1024;
+/// How many blobs the consensus layer can ask for at once.
+const MOST_BLOBS: usize = 128;
 /// How many requests can come at once.
 pub const MOST_IN_BATCH: usize = 100;
 
@@ -95,6 +111,22 @@ pub fn broken(message: String) -> Failure {
 /// Answers a parsed request. Only who is trusted can use the methods for the
 /// consensus layer. What is worth a line in the log goes to `news`.
 pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec<String>) -> Json {
+    answer(node, request, is_trusted, None, news)
+}
+
+/// Answers a request of a user who can also subscribe to news.
+pub fn respond_to(node: &mut Node, request: &Json, subscriptions: &mut Subscriptions) -> Json {
+    answer(node, request, false, Some(subscriptions), &mut Vec::new())
+}
+
+fn answer(
+    node: &mut Node,
+    request: &Json,
+    is_trusted: bool,
+    subscriptions: Option<&mut Subscriptions>,
+    news: &mut Vec<String>,
+) -> Json {
+    node.has_stopped = false;
     let id = match request.get("id") {
         Some(id) => id.clone(),
         None => Json::Null,
@@ -116,7 +148,21 @@ pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec
             Err(fail(-32601, "this method is only on the other port"))
         }
     } else {
-        for_users(node, method, parameters)
+        match subscriptions {
+            Some(subscriptions) if method == "eth_subscribe" || method == "eth_unsubscribe" => {
+                subscriptions.answer(node, method, parameters)
+            }
+            _ if is_long(method) => {
+                node.start_question();
+                let answer = for_users(node, method, parameters);
+                match node.end_question() {
+                    None => answer,
+                    Some(Stop::Waiting) => Err(fail(-32000, "the node has no time for this now")),
+                    Some(Stop::Time) => Err(fail(-32000, "this takes too long")),
+                }
+            }
+            _ => for_users(node, method, parameters),
+        }
     };
     let last = match answer {
         Ok(result) => ("result", result),
@@ -137,6 +183,22 @@ pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec
     object(vec![("jsonrpc", text("2.0")), ("id", id), last])
 }
 
+/// Whether an answer can take long. Such a question changes nothing, so it can stop and be
+/// asked again.
+fn is_long(method: &str) -> bool {
+    matches!(
+        method,
+        "eth_call"
+            | "eth_estimateGas"
+            | "eth_createAccessList"
+            | "eth_simulateV1"
+            | "eth_fillTransaction"
+            | "eth_getLogs"
+            | "eth_getFilterLogs"
+            | "eth_feeHistory"
+    ) || method.starts_with("debug_")
+}
+
 pub fn parameter<'a>(
     parameters: &'a [Json],
     index: usize,
@@ -149,8 +211,21 @@ pub fn parameter<'a>(
     }
 }
 
+/// The bytes that some hexadecimal text stands for, which has to begin with `0x`.
+fn strict_bytes(value: &Json) -> Option<Vec<u8>> {
+    if value.text()?.starts_with("0x") {
+        value.bytes()
+    } else {
+        None
+    }
+}
+
+pub fn to_bytes(value: &Json, name: &str) -> Result<Vec<u8>, Failure> {
+    strict_bytes(value).ok_or(wrong(name))
+}
+
 pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
-    match value.bytes() {
+    match strict_bytes(value) {
         Some(bytes) if bytes.len() == 32 => {
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&bytes);
@@ -160,8 +235,26 @@ pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
     }
 }
 
+pub fn to_address(value: &Json) -> Result<Address, Failure> {
+    match strict_bytes(value) {
+        Some(bytes) if bytes.len() == 20 => {
+            let mut address = [0u8; 20];
+            address.copy_from_slice(&bytes);
+            Ok(address)
+        }
+        _ => Err(wrong("an address")),
+    }
+}
+
+pub fn to_wide(value: &Json, name: &str) -> Result<U256, Failure> {
+    match strict_bytes(value) {
+        Some(bytes) if bytes.len() <= 32 => Ok(U256::from_be_slice(&bytes)),
+        _ => Err(wrong(name)),
+    }
+}
+
 pub fn to_number(value: &Json) -> Result<u64, Failure> {
-    match value.bytes() {
+    match strict_bytes(value) {
         Some(bytes) if !bytes.is_empty() && bytes.len() <= 8 => {
             let number = U256::from_be_slice(&bytes);
             number.to_u64().ok_or(wrong("a number"))
@@ -194,7 +287,8 @@ fn for_consensus(
     }
     let (name, version) = version_of(method);
     match name {
-        "engine_newPayload" => new_payload(node, version, parameters, news),
+        "engine_newPayload" => new_payload(node, version, parameters, false, news),
+        "engine_newPayloadWithWitness" => new_payload(node, version, parameters, true, news),
         "engine_forkchoiceUpdated" => forkchoice(node, version, parameters, news),
         "engine_getPayload" => get_payload(node, version, parameters, news),
         "engine_getPayloadBodiesByHash" => {
@@ -229,11 +323,14 @@ fn for_consensus(
             }
             Ok(Json::List(out))
         }
-        // There is no pool of blobs, so none is ever found.
-        "engine_getBlobs" => {
-            let count = parameter(parameters, 0, "the hashes")?.items().len();
-            Ok(Json::List(vec![Json::Null; count]))
+        "engine_getInclusionList" => {
+            let mut out = Vec::new();
+            for raw in node.list() {
+                out.push(data(&raw));
+            }
+            Ok(Json::List(out))
         }
+        "engine_getBlobs" => get_blobs(node, version, parameters),
         "engine_getClientVersion" => Ok(Json::List(vec![object(vec![
             ("code", text("RA")),
             ("name", text(NAME)),
@@ -275,6 +372,21 @@ fn status(name: &str, last_valid: Option<Hash>, reason: Option<String>) -> Json 
     ])
 }
 
+/// Adds whether a block has the listed transactions, for versions that say so.
+fn with_lists(node: &Node, has_lists: bool, status: Json, valid: Option<Hash>) -> Json {
+    match status {
+        Json::Object(mut members) if has_lists => {
+            let value = match valid {
+                Some(hash) => Json::Bool(node.has_listed(&hash)),
+                None => Json::Null,
+            };
+            members.push((String::from("inclusionListSatisfied"), value));
+            Json::Object(members)
+        }
+        status => status,
+    }
+}
+
 /// The start of a hash, for the log.
 fn short(hash: &Hash) -> String {
     to_hex(&hash[..4])
@@ -284,14 +396,32 @@ fn new_payload(
     node: &mut Node,
     version: u64,
     parameters: &[Json],
+    needs_witness: bool,
     news: &mut Vec<String>,
 ) -> Answer {
+    let (status, valid) = take_payload(node, version, parameters, news)?;
+    let mut answer = with_lists(node, version >= 6, status, valid);
+    if let (Json::Object(members), Some(hash), true) = (&mut answer, valid, needs_witness) {
+        let witness = encoded_witness(node, &hash)?;
+        members.push((String::from("witness"), data(&witness)));
+    }
+    Ok(answer)
+}
+
+/// The same without what newer versions add. Also returns the hash of a valid block.
+fn take_payload(
+    node: &mut Node,
+    version: u64,
+    parameters: &[Json],
+    news: &mut Vec<String>,
+) -> Result<(Json, Option<Hash>), Failure> {
     let start = Instant::now();
     let payload = match read_payload(&node.config, version, parameters) {
         Ok(payload) => payload,
         Err(error) if error.code().is_none() => {
             news.push(format!("a payload is invalid: {error:?}"));
-            return Ok(status("INVALID", None, Some(format!("{error:?}"))));
+            let reason = Some(format!("{error:?}"));
+            return Ok((status("INVALID", None, reason), None));
         }
         Err(error) => return Err(error.into()),
     };
@@ -305,15 +435,15 @@ fn new_payload(
             };
             let time = start.elapsed().as_millis();
             news.push(format!("{line} is valid, with {gas} gas, in {time} ms"));
-            Ok(status("VALID", Some(hash), None))
+            Ok((status("VALID", Some(hash), None), Some(hash)))
         }
         Status::Waiting => {
             news.push(format!("{line} waits for those before it"));
-            Ok(status("SYNCING", None, None))
+            Ok((status("SYNCING", None, None), None))
         }
         Status::Invalid { last_valid, reason } => {
             news.push(format!("{line} is invalid: {reason}"));
-            Ok(status("INVALID", Some(last_valid), Some(reason)))
+            Ok((status("INVALID", Some(last_valid), Some(reason)), None))
         }
         Status::Failed(problem) => Err(broken(problem)),
     }
@@ -338,6 +468,11 @@ fn forkchoice(
         Choice::Invalid(last_valid) => status("INVALID", last_valid, None),
         Choice::Refused => return Err(fail(-38002, "invalid forkchoice state")),
     };
+    let valid = match taken {
+        Choice::Taken | Choice::Old => Some(choice.head),
+        _ => None,
+    };
+    let chosen = with_lists(node, version >= 5, chosen, valid);
     let mut id = Json::Null;
     if taken == Choice::Taken {
         if node.head != before {
@@ -364,19 +499,71 @@ fn get_payload(
     let id = parameter(parameters, 0, "the payload's id")?;
     let id = id.bytes().ok_or(wrong("the payload's id"))?;
     match node.build(&id) {
-        Ok(Some(built)) if gives(version, built.fork) => {
+        Ok(Some((built, blobs))) if gives(version, built.fork) => {
             news.push(format!(
                 "made block {} {} with {} transactions",
                 built.header.number,
                 short(&built.header.hash),
                 built.transactions.len()
             ));
-            Ok(show::payload(version, built))
+            Ok(show::payload(version, built, blobs))
         }
         Ok(Some(_)) => Err(PayloadError::UnsupportedFork.into()),
         Ok(None) => Err(fail(-38001, "unknown payload")),
         Err(problem) => Err(broken(problem)),
     }
+}
+
+/// Finds blobs of transactions by their hashes. Version 1 is for the proofs from
+/// before Osaka, and the others for those since then. If one is missing, version 2
+/// gives none.
+fn get_blobs(node: &Node, version: u64, parameters: &[Json]) -> Answer {
+    if version == 1 && node.has_cells() {
+        return Err(PayloadError::UnsupportedFork.into());
+    }
+    let items = parameter(parameters, 0, "the hashes")?.items();
+    if items.len() > MOST_BLOBS {
+        return Err(fail(-38004, "too many blobs"));
+    }
+    let mut hashes = Vec::with_capacity(items.len());
+    for item in items {
+        hashes.push(to_hash(item)?);
+    }
+    let columns = if version >= 4 {
+        to_columns(parameter(parameters, 1, "the columns")?)?
+    } else {
+        Vec::new()
+    };
+    if version >= 2 && (node.is_behind || !node.has_cells()) {
+        return Ok(Json::Null);
+    }
+    let mut out = Vec::with_capacity(hashes.len());
+    for hash in &hashes {
+        match node.blob(hash) {
+            Some((blobs, index)) => out.push(show::blob(version, blobs, index, &columns)),
+            None if version == 2 => return Ok(Json::Null),
+            None => out.push(Json::Null),
+        }
+    }
+    Ok(Json::List(out))
+}
+
+/// The columns whose bits are set, where the first one is the lowest bit of the
+/// first byte.
+fn to_columns(value: &Json) -> Result<Vec<usize>, Failure> {
+    let bits = value.bytes().ok_or(wrong("the columns"))?;
+    if 8 * bits.len() != CELLS {
+        return Err(wrong("the columns"));
+    }
+    let mut out = Vec::new();
+    let mut column = 0;
+    while column < CELLS {
+        if (bits[column / 8] >> (column % 8)) & 1 == 1 {
+            out.push(column);
+        }
+        column += 1;
+    }
+    Ok(out)
 }
 
 fn body(node: &mut Node, version: u64, hash: &Hash) -> Answer {

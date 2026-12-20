@@ -76,10 +76,10 @@ pub fn decode_all(raw: &[&[u8]], fork: Fork, most_gas: u64) -> Vec<Decoded> {
 }
 
 fn decode(bytes: &[u8], fork: Fork, most_gas: u64, spent: &AtomicU64) -> Decoded {
-    let mut transaction = Transaction::decode(bytes)?;
+    let mut transaction = Transaction::decode(bytes, fork)?;
     if fork >= Fork::Bogota {
         if let Some(frames) = &mut transaction.frames {
-            frames.check_proofs(|gas| {
+            frames.check_proofs(fork, |gas| {
                 let before = spent.fetch_add(gas, Ordering::Relaxed);
                 before.saturating_add(gas) <= most_gas
             });

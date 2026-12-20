@@ -18,10 +18,15 @@ dependencies = [
 name = "client"
 version = "0.1.0"
 dependencies = [
+ "chain",
+ "engine",
  "genesis",
  "hashes",
  "json",
  "node",
+ "p2p",
+ "rlp",
+ "trie",
 ]
 
 [[package]]
@@ -31,6 +36,7 @@ dependencies = [
  "chain",
  "engine",
  "evm",
+ "genesis",
  "hashes",
  "json",
  "node",
@@ -40,6 +46,13 @@ dependencies = [
 
 [[package]]
 name = "curves"
+version = "0.1.0"
+dependencies = [
+ "hashes",
+]
+
+[[package]]
+name = "disk"
 version = "0.1.0"
 
 [[package]]
@@ -60,6 +73,7 @@ name = "evm"
 version = "0.1.0"
 dependencies = [
  "curves",
+ "disk",
  "hashes",
  "rlp",
  "sphincs",
@@ -103,13 +117,26 @@ name = "node"
 version = "0.1.0"
 dependencies = [
  "chain",
+ "curves",
+ "disk",
  "engine",
  "evm",
+ "genesis",
  "hashes",
  "json",
+ "p2p",
  "rlp",
  "trie",
  "u256",
+]
+
+[[package]]
+name = "p2p"
+version = "0.1.0"
+dependencies = [
+ "curves",
+ "hashes",
+ "rlp",
 ]
 
 [[package]]
@@ -132,6 +159,7 @@ version = "0.1.0"
 dependencies = [
  "chain",
  "evm",
+ "genesis",
  "hashes",
  "json",
  "trie",
@@ -142,6 +170,7 @@ dependencies = [
 name = "trie"
 version = "0.1.0"
 dependencies = [
+ "disk",
  "hashes",
  "rlp",
 ]

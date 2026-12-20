@@ -1,8 +1,8 @@
 // Signed transactions, as they are in a block.
 
 use curves::{is_low_s, recover};
-use evm::{Address, CLAIM_SIZE, FrameTransaction, Hash, PROOF, TransactionFrame};
-use hashes::keccak256;
+use evm::{Address, Fork, FrameTransaction, Hash, PROOF, TransactionFrame, claim_size};
+use hashes::{keccak256, shake256};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
@@ -69,61 +69,98 @@ pub struct Transaction {
     pub frames: Option<FrameTransaction>,
 }
 
-/// The address of the key whose signature this is.
+/// The address of the key whose signature this is. The larger one of the two that
+/// a signature could have for `s` isn't valid.
 fn signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
-    let s = s.to_be_bytes();
-    if !is_low_s(&s) {
+    if !is_low_s(&s.to_be_bytes()) {
         return None;
     }
+    any_signer(hash, is_odd, r, s)
+}
+
+/// The same with any `s`, as in Frontier.
+fn any_signer(hash: &Hash, is_odd: bool, r: &U256, s: &U256) -> Option<Address> {
+    let s = s.to_be_bytes();
     let key = recover(hash, &r.to_be_bytes(), &s, is_odd)?;
     let mut address = [0u8; 20];
     address.copy_from_slice(&keccak256(&key)[12..]);
     Some(address)
 }
 
-/// The hash that names a transaction, from its encoding. For type 6 it has a hash
-/// in the place of each proof.
-pub fn transaction_hash(raw: &[u8]) -> Hash {
+/// The hash that names a transaction, from its encoding. For type 6 it is the one
+/// that its proofs are about, on hegota-devnet-0 together with hashes of them.
+pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     if raw.is_empty() || raw[0] != 6 {
         return keccak256(raw);
     }
-    let frames = match Transaction::decode(raw) {
+    let frames = match Transaction::decode(raw, fork) {
         Ok(Transaction {
             frames: Some(frames),
             ..
         }) => frames,
         _ => return keccak256(raw),
     };
+    let mut signed = [0u8; 32];
+    signed.copy_from_slice(&frames.signature_hash[..32]);
+    if fork >= Fork::Bogota1 {
+        return signed;
+    }
     let mut proofs = Vec::new();
     for frame in &frames.frames {
-        if frame.mode == PROOF && frame.data.len() >= CLAIM_SIZE {
-            proofs.extend_from_slice(&keccak256(&frame.data[CLAIM_SIZE..]));
+        if frame.mode == PROOF {
+            if let Some(size) = claim_size(fork, &frame.data) {
+                proofs.extend_from_slice(&keccak256(&frame.data[size..]));
+            }
         }
     }
     let mut fields = Vec::new();
-    put_bytes(&mut fields, &frames.signature_hash);
+    put_bytes(&mut fields, &signed);
     put_bytes(&mut fields, &keccak256(&proofs));
     let mut message = vec![6];
     put_list(&mut message, &fields);
     keccak256(&message)
 }
 
+/// The hash by which nodes announce a transaction and ask each other for it. Others
+/// can change the proofs of one with frames, and since hegota-devnet-1 the hash that
+/// names it stays the same then. This one is of all its bytes.
+pub fn payload_hash(raw: &[u8], fork: Fork) -> Hash {
+    if fork >= Fork::Bogota1 {
+        keccak256(raw)
+    } else {
+        transaction_hash(raw, fork)
+    }
+}
+
+/// Whether a fork has a type of transactions.
+pub fn has_type(fork: Fork, kind: u8) -> bool {
+    match kind {
+        0 => true,
+        1 => fork >= Fork::Berlin,
+        2 => fork >= Fork::London,
+        3 => fork >= Fork::Cancun,
+        4 => fork >= Fork::Prague,
+        6 => fork >= Fork::Bogota,
+        _ => false,
+    }
+}
+
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
-    pub fn decode(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+    pub fn decode(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
         if bytes.is_empty() {
             return Err(TransactionError::Type);
         }
         match bytes[0] {
-            0xc0..=0xff => decode_legacy(bytes),
-            1..=4 => decode_typed(bytes[0], &bytes[1..]),
-            6 => decode_frames(&bytes[1..]),
-            _ => Err(TransactionError::Type),
+            0xc0..=0xff => decode_legacy(bytes, fork),
+            kind if !has_type(fork, kind) => Err(TransactionError::Type),
+            6 => decode_frames(&bytes[1..], fork),
+            kind => decode_typed(kind, &bytes[1..]),
         }
     }
 }
 
-fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();
     let nonce = reader.u64()?;
@@ -141,7 +178,7 @@ fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
     let v = v.to_u64().ok_or(TransactionError::ChainId)?;
     let (chain_id, is_odd) = if v == 27 || v == 28 {
         (None, v == 28)
-    } else if v >= 35 {
+    } else if v >= 35 && fork >= Fork::Spurious {
         // EIP-155 puts the chain in the signature.
         let chain_id = (v - 35) / 2;
         put_u64(&mut signed, chain_id);
@@ -153,7 +190,13 @@ fn decode_legacy(bytes: &[u8]) -> Result<Transaction, TransactionError> {
     };
     let mut message = Vec::new();
     put_list(&mut message, &signed);
-    let sender = signer(&keccak256(&message), is_odd, &r, &s).ok_or(TransactionError::Signature)?;
+    let hash = keccak256(&message);
+    let sender = if fork < Fork::Homestead {
+        any_signer(&hash, is_odd, &r, &s)
+    } else {
+        signer(&hash, is_odd, &r, &s)
+    };
+    let sender = sender.ok_or(TransactionError::Signature)?;
     Ok(Transaction {
         kind: 0,
         chain_id,
@@ -275,7 +318,7 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
 }
 
 /// Reads a transaction of EIP-8141, whose proofs aren't checked here.
-fn decode_frames(bytes: &[u8]) -> Result<Transaction, TransactionError> {
+fn decode_frames(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let chain_id = reader.u64()?;
     if !reader.list()?.is_empty() {
@@ -304,10 +347,10 @@ fn decode_frames(bytes: &[u8]) -> Result<Transaction, TransactionError> {
         nonce,
         max_fee,
         max_priority_fee,
-        signature_hash: [0; 32],
+        signature_hash: [0; 40],
         frames,
     };
-    transaction.signature_hash = signature_hash(chain_id, &transaction, &blob_hashes);
+    transaction.signature_hash = signature_hash(fork, chain_id, &transaction, &blob_hashes);
     Ok(Transaction {
         kind: 6,
         chain_id: Some(chain_id),
@@ -353,10 +396,14 @@ fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> 
     })
 }
 
+/// The flag of a frame whose proof isn't there, as in the message that the proofs
+/// are about. No transaction may have it.
+const ELIDED: u8 = 0x40;
+
 /// Adds a frame's fields up to its data.
-fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame) {
+fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame, flags: u8) {
     put_u64(out, frame.mode as u64);
-    put_u64(out, frame.flags as u64);
+    put_u64(out, flags as u64);
     match &frame.to {
         Some(to) => put_bytes(out, to),
         None => put_bytes(out, &[]),
@@ -371,7 +418,7 @@ fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame) {
 /// How many bytes a frame takes in its transaction.
 pub fn frame_size(frame: &TransactionFrame) -> usize {
     let mut fields = Vec::new();
-    put_frame_start(&mut fields, frame);
+    put_frame_start(&mut fields, frame, frame.flags);
     put_bytes(&mut fields, &frame.data);
     let mut out = Vec::new();
     put_list(&mut out, &fields);
@@ -379,21 +426,33 @@ pub fn frame_size(frame: &TransactionFrame) -> usize {
 }
 
 /// The hash that the proofs are about. It has only the length of each proof.
-fn signature_hash(chain_id: u64, transaction: &FrameTransaction, blob_hashes: &[Hash]) -> Hash {
+fn signature_hash(
+    fork: Fork,
+    chain_id: u64,
+    transaction: &FrameTransaction,
+    blob_hashes: &[Hash],
+) -> [u8; 40] {
     let mut frames = Vec::new();
     for frame in &transaction.frames {
         let mut fields = Vec::new();
-        put_frame_start(&mut fields, frame);
         if frame.mode == PROOF {
-            let mut start = frame.data.len();
-            if start > CLAIM_SIZE {
-                start = CLAIM_SIZE;
+            // Without a valid claim, the transaction isn't valid either.
+            let start = claim_size(fork, &frame.data).unwrap_or(frame.data.len());
+            let size = frame.data.len() - start;
+            if fork >= Fork::Bogota1 {
+                put_frame_start(&mut fields, frame, frame.flags | ELIDED);
+                let mut data = frame.data[..start].to_vec();
+                data.extend_from_slice(&(size as u32).to_be_bytes());
+                put_bytes(&mut fields, &data);
+            } else {
+                put_frame_start(&mut fields, frame, frame.flags);
+                let mut parts = Vec::new();
+                put_bytes(&mut parts, &frame.data[..start]);
+                put_u64(&mut parts, size as u64);
+                put_list(&mut fields, &parts);
             }
-            let mut parts = Vec::new();
-            put_bytes(&mut parts, &frame.data[..start]);
-            put_u64(&mut parts, (frame.data.len() - start) as u64);
-            put_list(&mut fields, &parts);
         } else {
+            put_frame_start(&mut fields, frame, frame.flags);
             put_bytes(&mut fields, &frame.data);
         }
         put_list(&mut frames, &fields);
@@ -415,5 +474,11 @@ fn signature_hash(chain_id: u64, transaction: &FrameTransaction, blob_hashes: &[
     put_list(&mut fields, &hashes);
     let mut message = vec![6];
     put_list(&mut message, &fields);
-    keccak256(&message)
+    let mut out = [0u8; 40];
+    if fork >= Fork::Bogota1 {
+        out.copy_from_slice(&shake256(&message, 40));
+    } else {
+        out[..32].copy_from_slice(&keccak256(&message));
+    }
+    out
 }

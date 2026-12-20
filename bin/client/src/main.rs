@@ -2,38 +2,69 @@
 //
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
-//            [--listen ADDRESS:PORT] [--peers ENODE,...]
+//            [--listen ADDRESS:PORT] [--peers ENODE,...] [--import CHAIN.rlp]
+//            [--sync full|snap] [--history BLOCKS]
+//
+// The last file has encoded blocks one after another, as geth's `export` writes
+// them. The client runs them first, and starts with the last one.
 //
 // With `--listen` or `--peers` it also connects to other execution clients, and
 // gets the blocks from them that the consensus client wants and it doesn't have.
 // With both, it starts from those peers to find more.
+//
+// With `--sync snap`, a new node gets the state after a recent block from them, and runs
+// only the blocks after it. It also gets all blocks before that one, or with `--history`
+// only so many of them.
 
 mod discovery;
+mod discovery5;
 mod http;
+mod lists;
 mod network;
+mod serve;
+mod socket;
+mod sync;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discovery::Discovery;
 use http::Connection;
 use json::{Json, to_hex};
+use lists::Finder;
 use network::{Contact, Network};
-use node::{Node, Status};
+use node::{Copier, Node, Round, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
+use p2p::lists::ListName;
 use p2p::{Key, Random};
+use socket::{Look, Socket};
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
+/// For how many milliseconds `eth_sendRawTransactionSync` waits if nothing else is wanted,
+/// and at most.
+const SENDING_TIME: u64 = 20_000;
+const MOST_SENDING_TIME: u64 = 60_000;
+/// How often to ask the node the same, if it has to stop for the consensus layer.
+const MOST_TRIES: usize = 10;
 /// For how many seconds a connection may stay silent.
 const PATIENCE: u64 = 120;
 /// The longest body of a request: of the consensus layer, and of users.
 const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
+/// How long the answers to a list of requests can get before there are no more.
+const MOST_ANSWERED: usize = 256_000_000;
+/// How long blocks wait for requests, in milliseconds.
+const MOST_WAIT: u64 = 50;
+/// How many nodes from before the last start are asked for others.
+const MOST_FIRST: usize = 32;
+/// How many threads copy the state, and how many seconds after a failure they try again.
+const COPY_THREADS: usize = 8;
+const COPY_AGAIN: u64 = 3600;
 
 struct Options {
     genesis: String,
@@ -41,23 +72,81 @@ struct Options {
     jwt: String,
     engine: String,
     rpc: String,
+    import: String,
     /// Where other nodes can connect to this one, or nothing.
     listen: String,
     /// The names of other nodes.
     peers: String,
+    /// The names of this machine that users may ask for, besides its addresses.
+    hosts: String,
+    /// Whether a new node gets a state from others.
+    is_snap: bool,
+    /// How many blocks before that state it gets.
+    history: usize,
 }
 
 /// What all connections use.
 struct Shared {
     node: Mutex<Node>,
+    /// How many threads wait for the node, without those that run many blocks.
+    waiting: AtomicUsize,
+    /// How many requests of the consensus layer wait for the node. What users ask stops for
+    /// them.
+    urgent: Arc<AtomicUsize>,
     /// Only one user at a time waits for the node, so that the consensus layer
     /// never waits for more than one of their requests.
     users: Mutex<()>,
     secret: Vec<u8>,
+    /// What users may call this machine.
+    names: Vec<String>,
 }
 
 impl Shared {
+    /// Waits until no other user has a turn.
+    fn turn(&self) -> MutexGuard<'_, ()> {
+        match self.users.lock() {
+            Ok(turn) => turn,
+            Err(_) => std::process::exit(1),
+        }
+    }
+
+    /// The node, for the consensus layer.
+    fn urgent_node(&self) -> MutexGuard<'_, Node> {
+        self.urgent.fetch_add(1, Ordering::SeqCst);
+        let node = self.node();
+        self.urgent.fetch_sub(1, Ordering::SeqCst);
+        node
+    }
+
+    /// Waits until the consensus layer has what it wants.
+    fn wait_for_urgent(&self) {
+        while self.urgent.load(Ordering::SeqCst) > 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     fn node(&self) -> MutexGuard<'_, Node> {
+        self.waiting.fetch_add(1, Ordering::SeqCst);
+        let node = self.take();
+        self.waiting.fetch_sub(1, Ordering::SeqCst);
+        node
+    }
+
+    /// The node for a thread that takes it again and again. Such a thread would mostly
+    /// get it back before those that wait for it wake up, so it lets them go first.
+    fn node_after_others(&self) -> MutexGuard<'_, Node> {
+        let start = Instant::now();
+        while self.waiting.load(Ordering::SeqCst) > 0 {
+            // There may be new ones all the time.
+            if start.elapsed().as_millis() as u64 >= MOST_WAIT {
+                break;
+            }
+            thread::sleep(Duration::from_micros(50));
+        }
+        self.take()
+    }
+
+    fn take(&self) -> MutexGuard<'_, Node> {
         match self.node.lock() {
             Ok(node) => node,
             // Another thread has died with the node half changed.
@@ -97,6 +186,32 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
                 return connection.answer("401 Unauthorized", "text/plain", b"no token", false);
             }
         }
+        if let (Some(host), false) = (&head.host, is_engine) {
+            if !http::is_own_name(host, &shared.names) {
+                let message = b"this host isn't in --hosts";
+                return connection.answer("403 Forbidden", "text/plain", message, false);
+            }
+        }
+        if let (Some(key), false) = (&head.socket, is_engine) {
+            // Browsers let every page do this, so nobody has asked the user.
+            if head.is_from_page {
+                return connection.answer("403 Forbidden", "text/plain", b"", false);
+            }
+            let (stream, buffer) = connection.into_parts();
+            return talk(shared, Socket::start(stream, buffer, key)?);
+        }
+        if head.wants_metrics && !is_engine {
+            let turn = shared.turn();
+            shared.wait_for_urgent();
+            let text = node::metrics(&shared.node());
+            drop(turn);
+            let kind = "text/plain; version=0.0.4";
+            connection.answer("200 OK", kind, text.as_bytes(), head.keeps)?;
+            if !head.keeps {
+                break;
+            }
+            continue;
+        }
         if !head.is_post {
             return connection.answer("405 Method Not Allowed", "text/plain", b"", false);
         }
@@ -113,8 +228,8 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let body = connection.body(&head, most)?;
         let mut news = Vec::new();
         let answer = match json::parse(&body) {
-            Ok(request) => respond(shared, &request, is_engine, &mut news),
-            Err(_) => not_json(),
+            Ok(request) => respond(shared, &request, is_engine, None, &mut news),
+            Err(_) => problem("-32700", "not valid JSON"),
         };
         tell(&news);
         let text = json::write(&answer);
@@ -126,27 +241,86 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
     Ok(())
 }
 
+/// Answers the requests that come over a WebSocket, and sends the news that the user has
+/// subscribed to, until it ends.
+fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
+    let mut subscriptions = Subscriptions::default();
+    loop {
+        match socket.look(MOST_BYTES[1])? {
+            Look::End => return Ok(()),
+            Look::Nothing => (),
+            Look::Message(message) => {
+                let answer = match json::parse(&message) {
+                    Ok(request) => {
+                        let mut news = Vec::new();
+                        respond(shared, &request, false, Some(&mut subscriptions), &mut news)
+                    }
+                    Err(_) => problem("-32700", "not valid JSON"),
+                };
+                socket.send(&json::write(&answer))?;
+            }
+        }
+        if subscriptions.is_empty() {
+            continue;
+        }
+        let turn = shared.turn();
+        let news = subscriptions.news(&mut shared.node());
+        drop(turn);
+        match news {
+            Some(news) => {
+                for message in &news {
+                    socket.send(&json::write(message))?;
+                }
+            }
+            // It is too slow for what happens.
+            None => return Ok(()),
+        }
+    }
+}
+
 /// Answers a request or a list of them. Between two of a list others get their
 /// turn.
-fn respond(shared: &Shared, request: &Json, is_engine: bool, news: &mut Vec<String>) -> Json {
+fn respond(
+    shared: &Shared,
+    request: &Json,
+    is_engine: bool,
+    mut subscriptions: Option<&mut Subscriptions>,
+    news: &mut Vec<String>,
+) -> Json {
     let mut one = |request: &Json| {
-        let turn = if is_engine {
-            None
-        } else {
-            match shared.users.lock() {
-                Ok(turn) => Some(turn),
-                Err(_) => std::process::exit(1),
+        if is_engine {
+            return node::respond(&mut shared.urgent_node(), request, true, news);
+        }
+        if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
+            return send_and_wait(shared, request);
+        }
+        let _turn = shared.turn();
+        let mut tries = 1;
+        loop {
+            shared.wait_for_urgent();
+            let mut node = shared.node();
+            let answer = match subscriptions.as_deref_mut() {
+                Some(subscriptions) => node::respond_to(&mut node, request, subscriptions),
+                None => node::respond(&mut node, request, false, news),
+            };
+            if !node.has_stopped || tries == MOST_TRIES {
+                return answer;
             }
-        };
-        let answer = node::respond(&mut shared.node(), request, is_engine, news);
-        drop(turn);
-        answer
+            tries += 1;
+        }
     };
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
             let mut out = Vec::with_capacity(requests.len());
+            let mut size = 0;
             for request in requests {
-                out.push(one(request));
+                if size > MOST_ANSWERED {
+                    return problem("-32003", "the answers are too long together");
+                }
+                // As text they take less memory.
+                let text = json::write(&one(request));
+                size += text.len();
+                out.push(Json::Written(text));
             }
             Json::List(out)
         }
@@ -154,13 +328,59 @@ fn respond(shared: &Shared, request: &Json, is_engine: bool, news: &mut Vec<Stri
     }
 }
 
-fn not_json() -> Json {
+/// Sends a transaction, and waits until it is in a block or the time is over. From EIP-7966.
+fn send_and_wait(shared: &Shared, request: &Json) -> Json {
+    let id = request.get("id").unwrap_or(&Json::Null);
+    let ask = |method: &str, parameters: Vec<Json>| {
+        let request = Json::Object(vec![
+            (String::from("id"), id.clone()),
+            (String::from("method"), Json::Text(String::from(method))),
+            (String::from("params"), Json::List(parameters)),
+        ]);
+        respond(shared, &request, false, None, &mut Vec::new())
+    };
+    let given = request.get("params").map_or(&[][..], Json::items);
+    let wanted = match given.get(1) {
+        Some(Json::Number(text)) => text.parse().unwrap_or(0),
+        _ => 0,
+    };
+    let patience = Duration::from_millis(match wanted {
+        0 => SENDING_TIME,
+        _ => std::cmp::min(wanted, MOST_SENDING_TIME),
+    });
+    let start = Instant::now();
+    let sent = ask(
+        "eth_sendRawTransaction",
+        given.iter().take(1).cloned().collect(),
+    );
+    let hash = match sent.get("result") {
+        Some(hash) => hash.clone(),
+        None => return sent,
+    };
+    while start.elapsed() < patience {
+        let answer = ask("eth_getTransactionReceipt", vec![hash.clone()]);
+        if answer.get("result") != Some(&Json::Null) {
+            return answer;
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let mut answer = problem("4", "the transaction waits, but isn't in a block yet");
+    if let Json::Object(members) = &mut answer {
+        for (name, value) in members.iter_mut() {
+            match value {
+                Json::Object(error) => error.push((String::from("data"), hash.clone())),
+                _ if name == "id" => *value = id.clone(),
+                _ => {}
+            }
+        }
+    }
+    answer
+}
+
+fn problem(code: &str, message: &str) -> Json {
     let error = vec![
-        (String::from("code"), Json::Number(String::from("-32700"))),
-        (
-            String::from("message"),
-            Json::Text(String::from("not valid JSON")),
-        ),
+        (String::from("code"), Json::Number(String::from(code))),
+        (String::from("message"), Json::Text(String::from(message))),
     ];
     Json::Object(vec![
         (String::from("jsonrpc"), Json::Text(String::from("2.0"))),
@@ -194,11 +414,78 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
     }
 }
 
+/// Makes new tables of what is on the disk when it is time. That takes long if there is
+/// much, so it doesn't hold the node.
+fn tidy(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let merge = shared.node_after_others().start_merge();
+        if let Some(merge) = merge {
+            let result = merge.run();
+            if let Err(problem) = shared.node_after_others().end_merge(merge, result) {
+                tell(&[problem]);
+            }
+        }
+    }
+}
+
+/// Copies the states that are still needed to new files when it is time, and goes over to
+/// those. Otherwise the old files would grow for ever.
+fn copy(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let copier = match shared.node_after_others().start_copy() {
+            Ok(None) => continue,
+            Ok(Some(copier)) => copier,
+            Err(problem) => {
+                tell(&[problem]);
+                thread::sleep(Duration::from_secs(COPY_AGAIN));
+                continue;
+            }
+        };
+        tell(&[String::from("copies what is still needed of the state")]);
+        let result = copy_to(shared, &copier);
+        shared.node_after_others().end_copy();
+        if let Err(problem) = result {
+            copier.remove();
+            tell(&[format!("the old files stay: {problem}")]);
+            thread::sleep(Duration::from_secs(COPY_AGAIN));
+        }
+    }
+}
+
+fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
+    loop {
+        let start = Instant::now();
+        let round = shared
+            .node_after_others()
+            .next_round(copier, COPY_THREADS)?;
+        match round {
+            Round::Copy(views) => {
+                thread::scope(|scope| {
+                    for view in &views {
+                        scope.spawn(move || copier.work(view));
+                    }
+                });
+                let count = copier.end_round()?;
+                let seconds = start.elapsed().as_secs();
+                tell(&[format!("has copied {count} parts after {seconds} s more")]);
+            }
+            Round::Done(old) => {
+                let milliseconds = start.elapsed().as_millis();
+                old.remove();
+                tell(&[format!("uses the new files after {milliseconds} ms")]);
+                return Ok(());
+            }
+        }
+    }
+}
+
 /// Runs blocks whose parents have come after them, and saves the state now and
 /// then.
 fn work(shared: &Shared) {
     loop {
-        let done = shared.node().step();
+        let done = shared.node_after_others().step();
         match done {
             Some((number, hash, status)) => {
                 let line = match status {
@@ -208,13 +495,17 @@ fn work(shared: &Shared) {
                     Status::Failed(problem) => problem,
                 };
                 tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
-                // The others get their turn.
-                thread::sleep(Duration::from_millis(1));
             }
             None => {
-                let saved = shared.node().save();
+                let mut node = shared.node_after_others();
+                let start = Instant::now();
+                let saved = node.save();
+                drop(node);
                 match saved {
-                    Ok(true) => tell(&[String::from("saved the state")]),
+                    Ok(true) => {
+                        let milliseconds = start.elapsed().as_millis();
+                        tell(&[format!("saved the state in {milliseconds} ms")]);
+                    }
                     Ok(false) => (),
                     Err(problem) => tell(&[problem]),
                 }
@@ -231,8 +522,12 @@ fn options(arguments: &[String]) -> Option<Options> {
         jwt: String::new(),
         engine: String::from("127.0.0.1:8551"),
         rpc: String::from("127.0.0.1:8545"),
+        import: String::new(),
         listen: String::new(),
         peers: String::new(),
+        hosts: String::new(),
+        is_snap: false,
+        history: usize::MAX,
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -243,13 +538,27 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--jwt" => options.jwt = value,
             "--engine" => options.engine = value,
             "--rpc" => options.rpc = value,
+            "--import" => options.import = value,
             "--listen" => options.listen = value,
             "--peers" => options.peers = value,
+            "--hosts" => options.hosts = value,
+            "--sync" => {
+                options.is_snap = match value.as_str() {
+                    "full" => false,
+                    "snap" => true,
+                    _ => return None,
+                }
+            }
+            "--history" => options.history = value.parse().ok()?,
             _ => return None,
         }
         i += 2;
     }
     if options.genesis.is_empty() || options.data.is_empty() {
+        return None;
+    }
+    // Contracts can ask for the hashes of so many blocks.
+    if options.history < 256 {
         return None;
     }
     if options.jwt.is_empty() {
@@ -280,7 +589,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     if options.listen.is_empty() && options.peers.is_empty() {
         return Ok(());
     }
-    let mut seeds = [[0u8; 32]; 3];
+    let mut seeds = [[0u8; 32]; 4];
     let mut source = std::fs::File::open("/dev/urandom").map_err(|error| error.to_string())?;
     for seed in seeds.iter_mut() {
         source.read_exact(seed).map_err(|error| error.to_string())?;
@@ -304,24 +613,48 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         listener = Some(bound);
     }
     let port = own.map_or(0, |own| own.port() as u64);
-    let network = Arc::new(Network::new(key, port, &shared.node(), seeds[1]));
-    let mut first = Vec::new();
+    let network = Arc::new(Network::new(
+        key,
+        port,
+        &shared.node(),
+        seeds[1],
+        options.is_snap,
+        options.history,
+    ));
+    shared.node().to_call = Some(Vec::new());
+    let (mut first, mut lists) = (Vec::new(), Vec::new());
     for name in options.peers.split(',') {
         if name.trim().is_empty() {
             continue;
         }
-        let (key, address) =
-            p2p::eth::read_enode(name).ok_or(format!("{name}: not the name of a node"))?;
-        let address: SocketAddr = address
-            .parse()
-            .map_err(|_| format!("{address}: not an address with a port"))?;
-        network.add_contact(Contact::new(key, address, true));
+        if let Some(list) = ListName::read(name.trim()) {
+            lists.push(list);
+            continue;
+        }
+        let (key, address, udp) =
+            network::read_name(name).ok_or(format!("{name}: not the name of a node"))?;
+        network.add_contact(Contact::new(key, address, true, true));
         let place = Place {
             ip: address.ip(),
-            udp: address.port(),
+            udp,
             tcp: address.port(),
         };
         first.push(Found { key, place });
+    }
+    // Those from before the last start.
+    let path = format!("{}/nodes", options.data);
+    for name in std::fs::read_to_string(&path).unwrap_or_default().lines() {
+        if let Some((key, address, udp)) = network::read_name(name) {
+            network.add_contact(Contact::new(key, address, false, true));
+            if first.len() < MOST_FIRST {
+                let place = Place {
+                    ip: address.ip(),
+                    udp,
+                    tcp: address.port(),
+                };
+                first.push(Found { key, place });
+            }
+        }
     }
     if let Some(own) = own {
         let name = network.enode(&own);
@@ -342,8 +675,12 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         let (network, shared) = (Arc::clone(&network), Arc::clone(shared));
         thread::spawn(move || network.listen(shared, listener));
     }
+    if !lists.is_empty() {
+        let finder = Finder::new(Arc::clone(&network), lists, seeds[3]);
+        thread::spawn(move || finder.run());
+    }
     let (manager, other) = (Arc::clone(&network), Arc::clone(shared));
-    thread::spawn(move || manager.manage(other));
+    thread::spawn(move || manager.manage(other, &path));
     let other = Arc::clone(shared);
     thread::spawn(move || network.catch_up(other));
     Ok(())
@@ -374,6 +711,11 @@ fn run(options: &Options) -> Result<(), String> {
 
     let (mut node, order) = Node::open(config, first, &options.data)?;
     let secret = secret(&options.jwt)?;
+    if options.is_snap && node.drop_unrun()? {
+        tell(&[String::from(
+            "has no blocks yet, since the state wasn't complete",
+        )]);
+    }
     let mut count = 0;
     for hash in &order {
         if node.restore(hash)? {
@@ -382,6 +724,14 @@ fn run(options: &Options) -> Result<(), String> {
                 tell(&[format!("has run {count} blocks from the disk")]);
             }
         }
+    }
+    if !options.import.is_empty() {
+        let path = &options.import;
+        let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        let count = node
+            .import(&bytes)
+            .map_err(|error| format!("{path}: {error}"))?;
+        tell(&[format!("{path} has {count} valid blocks")]);
     }
     let head = node.head_header();
     tell(&[format!(
@@ -399,16 +749,29 @@ fn run(options: &Options) -> Result<(), String> {
         "the consensus client can connect to {}, and users to {}",
         options.engine, options.rpc
     )]);
+    let mut names = Vec::new();
+    for name in options.hosts.split(',') {
+        if !name.trim().is_empty() {
+            names.push(name.trim().to_ascii_lowercase());
+        }
+    }
     let shared = Arc::new(Shared {
+        waiting: AtomicUsize::new(0),
+        urgent: Arc::clone(&node.urgent),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,
+        names,
     });
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, engine, true));
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, rpc, false));
     connect(options, &shared)?;
+    let other = Arc::clone(&shared);
+    thread::spawn(move || tidy(&other));
+    let other = Arc::clone(&shared);
+    thread::spawn(move || copy(&other));
     work(&shared);
     Ok(())
 }
@@ -421,7 +784,10 @@ fn main() {
             eprintln!(
                 "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
-                 \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]"
+                 \x20             [--hosts NAME,...]\n\
+                 \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]\n\
+                 \x20             [--import CHAIN.rlp] [--sync full|snap]\n\
+                 \x20             [--history BLOCKS]"
             );
             std::process::exit(2);
         }

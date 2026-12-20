@@ -1,24 +1,37 @@
 // Runs official test vectors and prints what fails.
 //
-//     conformance KIND PATH...
+//     conformance KIND [--hegota-devnet-0] PATH...
 //
-// KIND is `state`, `blockchain`, `engine`, `reorg` or `transaction`, for the tests
-// that Ethereum's clients share, or `opcodes` or `precompiles`, for the files in
-// geth's core/vm/testdata. A path can be a file or a folder.
+// KIND is `state`, `blockchain`, `engine`, `reorg`, `transaction` or `difficulty`,
+// for the tests that Ethereum's clients share, or `opcodes` or `precompiles`, for
+// the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
+// for Bogota are run with the rules of the test network hegota-devnet-1, or with
+// those of the one before it. The kind `witness` is for blockchain tests too, and runs
+// each valid block again from nothing but the parts of the state that it needs. The kind
+// `guest` is for those that have such parts with them (the releases `tests-zkevm`).
+//
+//     conformance rpc FOLDER
+//
+// Sends the recorded requests of https://github.com/ethereum/execution-apis. The
+// folder is its `tests`.
 
 mod blockchain;
+mod difficulty;
 mod fixture;
+mod guest;
 mod opcodes;
 mod payloads;
 mod precompiles;
 mod reasons;
 mod reorg;
 mod report;
+mod requests;
 mod state;
 mod transaction;
 
 use std::path::{Path, PathBuf};
 
+use chain::Rules;
 use json::{Json, parse};
 
 use crate::report::Report;
@@ -55,16 +68,31 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() < 3 {
         eprintln!(
-            "usage: conformance KIND PATH...\n\
-             KIND: state, blockchain, engine, reorg, transaction, opcodes or precompiles"
+            "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
+             KIND: state, blockchain, witness, guest, engine, reorg, transaction,\n\
+             difficulty, opcodes or precompiles\n\
+             or: conformance rpc FOLDER"
         );
         std::process::exit(2);
     }
-    let mut files = Vec::new();
-    for path in &arguments[2..] {
-        find(Path::new(path), &mut files);
+    let mut bogota = Rules::BOGOTA1;
+    let mut paths = &arguments[2..];
+    if paths[0] == "--hegota-devnet-0" {
+        bogota = Rules::BOGOTA;
+        paths = &paths[1..];
     }
     let mut report = Report::new();
+    if arguments[1] == "rpc" {
+        requests::run(Path::new(&paths[0]), &mut report);
+        if !report.finish() {
+            std::process::exit(1);
+        }
+        return;
+    }
+    let mut files = Vec::new();
+    for path in paths {
+        find(Path::new(path), &mut files);
+    }
     for file in &files {
         report.enter(file);
         let contents = match load(file) {
@@ -75,12 +103,15 @@ fn main() {
             }
         };
         match arguments[1].as_str() {
-            "state" => state::run(&contents, &mut report),
-            "blockchain" => blockchain::run(&contents, &mut report),
-            "engine" => payloads::run(&contents, &mut report),
-            "reorg" => reorg::run(&contents, &mut report),
-            "transaction" => transaction::run(&contents, &mut report),
+            "state" => state::run(&contents, bogota, &mut report),
+            "blockchain" => blockchain::run(&contents, bogota, false, &mut report),
+            "witness" => blockchain::run(&contents, bogota, true, &mut report),
+            "engine" => payloads::run(&contents, bogota, &mut report),
+            "guest" => guest::run(&contents, bogota, &mut report),
+            "reorg" => reorg::run(&contents, bogota, &mut report),
+            "transaction" => transaction::run(&contents, bogota, &mut report),
             "opcodes" => opcodes::run(file, &contents, &mut report),
+            "difficulty" => difficulty::run(&contents, &mut report),
             "precompiles" => precompiles::run(file, &contents, &mut report),
             _ => {
                 eprintln!("unknown kind: {}", arguments[1]);

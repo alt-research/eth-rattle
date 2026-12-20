@@ -1,7 +1,14 @@
-// Checks single blocks of mainnet, each with a witness: the part of the state
-// that the block needs, as nodes of the tries.
+// Checks single blocks, each with a witness: the part of the state that the block
+// needs, as nodes of the tries.
 //
-//     stateless FILE...
+//     stateless [--genesis GENESIS] FILE...
+//
+// They are mainnet's, or those of the network with this genesis file.
+//
+//     stateless [--genesis GENESIS] --guest FILE
+//
+// Reads one block with its witness in the form that the execution specs have for programs
+// inside of a proof, and prints the answer in that form.
 //
 // Each file is JSON with the members `block`, as `debug_getRawBlock` gives it,
 // and `witness`, as `debug_executionWitness` does. The witness needs no trust,
@@ -9,6 +16,7 @@
 // Whether the block is in the real chain has to be checked by its own hash.
 
 use chain::{Config, Error, Head, Header, execute_block};
+use engine::run_guest;
 use evm::{Fork, Unknown};
 use hashes::keccak256;
 use json::Json;
@@ -81,7 +89,7 @@ fn header(value: &Json, config: &Config) -> Result<Header, String> {
         access_list_hash: [0; 32],
         slot_number: 0,
     };
-    let rules = config.rules_at(header.timestamp);
+    let rules = config.rules_of(header.number, header.timestamp, &header.difficulty);
     let rules = rules.ok_or("a header is from an unsupported fork")?;
     if rules.fork >= Fork::Amsterdam {
         header.access_list_hash = hash("blockAccessListHash")?;
@@ -104,24 +112,28 @@ fn missing(unknown: Unknown) -> String {
     match unknown {
         Unknown::Trie(TrieError::Missing(hash)) => format!("it lacks {}", hex(&hash)),
         Unknown::Trie(TrieError::Node) => "it has a bad node".to_string(),
+        Unknown::Trie(TrieError::Disk) => "the disk failed".to_string(),
         Unknown::BlockHash(number) => format!("it lacks the header of block {number}"),
     }
 }
 
-fn check(path: &str) -> Result<Head, String> {
+fn read_json(path: &str) -> Result<Json, String> {
     let text = std::fs::read(path).map_err(|error| error.to_string())?;
-    let file = json::parse(&text).map_err(|error| format!("not valid JSON at byte {}", error.0))?;
-    let config = Config::mainnet();
+    json::parse(&text).map_err(|error| format!("not valid JSON at byte {}", error.0))
+}
+
+fn check(config: &Config, path: &str) -> Result<Head, String> {
+    let file = read_json(path)?;
     let witness = file.get("witness").ok_or("no witness")?;
     let mut headers = Vec::new();
     for value in witness.get("headers").ok_or("no headers")?.items() {
-        headers.push(header(value, &config)?);
+        headers.push(header(value, config)?);
     }
     let codes = list(witness, "codes")?;
     let nodes = list(witness, "state")?;
     let parent = Head::from_witness(headers, nodes, codes)
         .ok_or("the witness has no unbroken chain of headers")?;
-    match execute_block(&config, &parent, &bytes(&file, "block")?) {
+    match execute_block(config, &parent, &bytes(&file, "block")?) {
         Ok(head) => Ok(head),
         Err(Error::Unknown(unknown)) => Err(format!("can't be checked: {}", missing(unknown))),
         Err(error) => Err(format!("isn't valid: {error:?}")),
@@ -130,13 +142,42 @@ fn check(path: &str) -> Result<Head, String> {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
-    if arguments.len() < 2 {
-        eprintln!("usage: stateless FILE...");
+    let (mut genesis, mut files) = (None, &arguments[1..]);
+    if files.len() > 2 && files[0] == "--genesis" {
+        genesis = Some(&files[1]);
+        files = &files[2..];
+    }
+    let is_guest = files.len() == 2 && files[0] == "--guest";
+    if files.is_empty() || (files[0].starts_with("--") && !is_guest) {
+        eprintln!("usage: stateless [--genesis GENESIS] FILE... or --guest FILE");
         std::process::exit(2);
     }
+    let config = match genesis {
+        None => Config::mainnet(),
+        Some(path) => match read_json(path).and_then(|file| genesis::read(&file)) {
+            Ok((config, _)) => config,
+            Err(error) => {
+                eprintln!("{path}: {error}");
+                std::process::exit(2);
+            }
+        },
+    };
+    if is_guest {
+        match std::fs::read(&files[1]) {
+            Ok(message) => {
+                let config_of = |id| (id == config.chain_id).then(|| config.clone());
+                println!("{}", hex(&run_guest(config_of, &message)));
+            }
+            Err(error) => {
+                eprintln!("{}: {error}", files[1]);
+                std::process::exit(2);
+            }
+        }
+        return;
+    }
     let mut failed = false;
-    for path in &arguments[1..] {
-        match check(path) {
+    for path in files {
+        match check(&config, path) {
             Ok(head) => println!(
                 "{} {} is valid, with {} gas",
                 head.header.number,

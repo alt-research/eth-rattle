@@ -7,6 +7,7 @@ use u256::U256;
 
 use crate::block::Attributes;
 use crate::config::{Config, Rules};
+use crate::dao::{DAO_EXTRA_BLOCKS, DAO_EXTRA_DATA};
 use crate::error::Error;
 
 /// The hash of an empty list, for a block without uncles.
@@ -16,9 +17,17 @@ pub const NO_OMMERS: Hash = [
 ];
 
 const MIN_GAS_LIMIT: u64 = 5000;
+const MAX_GAS_LIMIT: u64 = (1 << 63) - 1;
+/// The base fee of the first block that has one.
+pub const FIRST_BASE_FEE: u64 = 1_000_000_000;
+const MIN_DIFFICULTY: u64 = 131_072;
+/// Which part of the difficulty is one step up or down.
+const DIFFICULTY_STEP: u64 = 2048;
+/// After so many blocks each the bomb in the difficulty doubles.
+const BOMB_PERIOD: u64 = 100_000;
 
 /// A header. The fields that its fork doesn't have are zero.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Header {
     /// The hash of the header itself.
     pub hash: Hash,
@@ -35,6 +44,7 @@ pub struct Header {
     pub gas_used: u64,
     pub timestamp: u64,
     pub extra_data: Vec<u8>,
+    /// Before the merge this is a part of the proof of work.
     pub prev_randao: Hash,
     pub nonce: Vec<u8>,
     pub base_fee: U256,
@@ -78,7 +88,7 @@ impl Header {
             extra_data: reader.bytes()?.to_vec(),
             prev_randao: reader.hash()?,
             nonce: sized(&mut reader, 8)?,
-            base_fee: reader.u256()?,
+            base_fee: u256::ZERO,
             withdrawals_root: [0; 32],
             blob_gas_used: 0,
             excess_blob_gas: 0,
@@ -87,10 +97,14 @@ impl Header {
             access_list_hash: [0; 32],
             slot_number: 0,
         };
-        let rules = match config.rules_at(header.timestamp) {
+        let rules = config.rules_of(header.number, header.timestamp, &header.difficulty);
+        let rules = match rules {
             Some(rules) => rules,
             None => return Err(Error::UnknownFork),
         };
+        if rules.fork >= Fork::London {
+            header.base_fee = reader.u256()?;
+        }
         if rules.fork >= Fork::Shanghai {
             header.withdrawals_root = reader.hash()?;
         }
@@ -128,7 +142,9 @@ impl Header {
         put_bytes(&mut fields, &self.extra_data);
         put_bytes(&mut fields, &self.prev_randao);
         put_bytes(&mut fields, &self.nonce);
-        put_u256(&mut fields, &self.base_fee);
+        if fork >= Fork::London {
+            put_u256(&mut fields, &self.base_fee);
+        }
         if fork >= Fork::Shanghai {
             put_bytes(&mut fields, &self.withdrawals_root);
         }
@@ -170,7 +186,7 @@ impl Header {
             gas_limit: next_gas_limit(parent.gas_limit, wanted.gas_limit),
             gas_used: 0,
             timestamp: wanted.timestamp,
-            extra_data: b"eth-rattle".to_vec(),
+            extra_data: Vec::new(),
             prev_randao: wanted.prev_randao,
             nonce: vec![0; 8],
             base_fee: next_base_fee(parent).ok_or(Error::BaseFee)?,
@@ -193,7 +209,7 @@ impl Header {
     }
 
     /// Checks what doesn't take running the block.
-    pub fn validate(&self, parent: &Header, rules: &Rules) -> Result<(), Error> {
+    pub fn validate(&self, parent: &Header, config: &Config, rules: &Rules) -> Result<(), Error> {
         if self.parent_hash != parent.hash {
             return Err(Error::ParentHash);
         }
@@ -203,17 +219,43 @@ impl Header {
         if self.timestamp <= parent.timestamp {
             return Err(Error::Timestamp);
         }
-        if !is_near(self.gas_limit, parent.gas_limit) {
+        // With the base fee, the gas limit became twice what a block should use.
+        let starts_london = config.starts_london(self.number);
+        let gas_limit = if starts_london {
+            parent.gas_limit.saturating_mul(2)
+        } else {
+            parent.gas_limit
+        };
+        if !is_near(self.gas_limit, gas_limit) {
             return Err(Error::GasLimit);
         }
         if self.gas_used > self.gas_limit {
             return Err(Error::GasUsedOverLimit);
         }
-        if next_base_fee(parent) != Some(self.base_fee) {
+        let base_fee = if rules.fork < Fork::London {
+            Some(u256::ZERO)
+        } else if starts_london {
+            Some(U256::from_u64(FIRST_BASE_FEE))
+        } else {
+            next_base_fee(parent)
+        };
+        if base_fee != Some(self.base_fee) {
             return Err(Error::BaseFee);
         }
         if self.extra_data.len() > 32 {
             return Err(Error::ExtraData);
+        }
+        if rules.fork < Fork::Paris {
+            if next_difficulty(parent, self.timestamp, rules) != Some(self.difficulty) {
+                return Err(Error::Difficulty);
+            }
+            if let Some(start) = config.dao_block {
+                let is_marked = self.number >= start && self.number - start < DAO_EXTRA_BLOCKS;
+                if is_marked && self.extra_data != DAO_EXTRA_DATA {
+                    return Err(Error::ExtraData);
+                }
+            }
+            return Ok(());
         }
         if !self.difficulty.is_zero() || self.ommers_hash != NO_OMMERS || self.nonce != [0u8; 8] {
             return Err(Error::ProofOfWork);
@@ -239,7 +281,48 @@ fn is_near(limit: u64, parent: u64) -> bool {
     } else {
         parent - limit
     };
-    difference < parent / 1024 && limit >= MIN_GAS_LIMIT
+    difference < parent / 1024 && (MIN_GAS_LIMIT..=MAX_GAS_LIMIT).contains(&limit)
+}
+
+/// The difficulty that a block at this time must have, up to the merge. There is
+/// none if it is too large to be real.
+pub fn next_difficulty(parent: &Header, timestamp: u64, rules: &Rules) -> Option<U256> {
+    let elapsed = timestamp.saturating_sub(parent.timestamp);
+    // By how many steps it goes up at most, and how many of them are lost
+    // because of the time.
+    let (up, lost) = if rules.fork < Fork::Homestead {
+        (1, if elapsed < 13 { 0 } else { 2 })
+    } else if rules.fork < Fork::Byzantium {
+        (1, elapsed / 10)
+    } else if parent.ommers_hash == NO_OMMERS {
+        (1, elapsed / 9)
+    } else {
+        (2, elapsed / 9)
+    };
+    let step = parent.difficulty.div(&U256::from_u64(DIFFICULTY_STEP));
+    let mut difficulty = if lost <= up {
+        let change = step.checked_mul(&U256::from_u64(up - lost))?;
+        parent.difficulty.checked_add(&change)?
+    } else {
+        let down = if lost - up > 99 { 99 } else { lost - up };
+        let change = step.checked_mul(&U256::from_u64(down))?;
+        parent.difficulty.checked_sub(&change)?
+    };
+    let periods = (parent.number + 1).saturating_sub(rules.bomb_delay) / BOMB_PERIOD;
+    if periods >= 2 {
+        let bomb = u256::ONE.shl(if periods < 258 {
+            periods as usize - 2
+        } else {
+            return None;
+        });
+        difficulty = difficulty.checked_add(&bomb)?;
+    }
+    let least = U256::from_u64(MIN_DIFFICULTY);
+    Some(if difficulty < least {
+        least
+    } else {
+        difficulty
+    })
 }
 
 /// The gas limit that is nearest to the wanted one, as far as a single block can
@@ -253,10 +336,7 @@ fn next_gas_limit(parent: u64, wanted: u64) -> u64 {
     if limit < parent && parent - limit > most {
         limit = parent - most;
     }
-    if limit < MIN_GAS_LIMIT {
-        limit = MIN_GAS_LIMIT;
-    }
-    limit
+    limit.clamp(MIN_GAS_LIMIT, MAX_GAS_LIMIT)
 }
 
 /// The base fee of the block after `parent`, by EIP-1559. There is none if

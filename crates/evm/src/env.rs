@@ -7,13 +7,30 @@ use crate::{Address, Hash, Unknown};
 /// The rules in force, from the oldest to the newest.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub enum Fork {
+    Frontier,
+    Homestead,
+    /// EIP-150, also called Tangerine Whistle.
+    Tangerine,
+    /// EIP-155, 160, 161 and 170, also called Spurious Dragon.
+    Spurious,
+    Byzantium,
+    Constantinople,
+    Petersburg,
+    Istanbul,
+    Berlin,
+    London,
+    /// The merge.
     Paris,
     Shanghai,
     Cancun,
     Prague,
     Osaka,
     Amsterdam,
+    /// As on the test network hegota-devnet-0. This fork isn't final yet, and
+    /// each test network has its own version of it.
     Bogota,
+    /// As on hegota-devnet-1.
+    Bogota1,
 }
 
 #[derive(Clone, Debug)]
@@ -24,25 +41,40 @@ pub struct Block {
     pub coinbase: Address,
     pub gas_limit: u64,
     pub base_fee: U256,
+    /// Before the merge, the difficulty.
     pub prev_randao: Hash,
     pub blob_base_fee: U256,
     /// The number of the consensus layer's slot, since Amsterdam.
     pub slot_number: u64,
     /// Hashes of earlier blocks, with their numbers.
     pub hashes: Vec<(u64, Hash)>,
+    /// Whether these are all that there are, so that any other hash is zero. If
+    /// not, the block can't run without them.
+    pub has_all_hashes: bool,
 }
 
 impl Block {
+    /// The number if it is one of the last 256 blocks'.
+    pub fn in_reach(&self, number: &U256) -> Option<u64> {
+        match number.to_u64() {
+            Some(number) if number < self.number && self.number - number <= 256 => Some(number),
+            _ => None,
+        }
+    }
+
     /// The hash of one of the last 256 blocks, or zero for any other block.
     pub fn hash_of(&self, number: &U256) -> Result<U256, Unknown> {
-        let number = match number.to_u64() {
-            Some(number) if number < self.number && self.number - number <= 256 => number,
-            _ => return Ok(u256::ZERO),
+        let number = match self.in_reach(number) {
+            Some(number) => number,
+            None => return Ok(u256::ZERO),
         };
         for (known, hash) in &self.hashes {
             if *known == number {
                 return Ok(U256::from_be_slice(hash));
             }
+        }
+        if self.has_all_hashes {
+            return Ok(u256::ZERO);
         }
         Err(Unknown::BlockHash(number))
     }

@@ -7,7 +7,9 @@ rattle_binary(
     deps = [
         "@rattle//library/std",
         "//crates/chain",
+        "//crates/engine",
         "//crates/evm",
+        "//crates/genesis",
         "//crates/hashes",
         "//crates/json",
         "//crates/trie",

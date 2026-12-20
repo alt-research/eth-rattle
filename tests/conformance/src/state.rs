@@ -137,7 +137,9 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
         hashes.push((earlier, keccak256(earlier.to_string().as_bytes())));
         back += 1;
     }
-    let prev_randao = if environment.get("currentRandom").is_some() {
+    let prev_randao = if rules.fork < Fork::Paris {
+        hash(environment, "currentDifficulty")?
+    } else if environment.get("currentRandom").is_some() {
         hash(environment, "currentRandom")?
     } else {
         [0; 32]
@@ -158,11 +160,16 @@ fn block(environment: &Json, rules: &Rules) -> Result<Block, String> {
         timestamp: small(environment, "currentTimestamp")?,
         coinbase: address(environment, "currentCoinbase")?,
         gas_limit: small(environment, "currentGasLimit")?,
-        base_fee: number(environment, "currentBaseFee")?,
+        base_fee: if rules.fork < Fork::London {
+            u256::ZERO
+        } else {
+            number(environment, "currentBaseFee")?
+        },
         prev_randao,
         blob_base_fee: rules.blob_base_fee(excess),
         slot_number,
         hashes,
+        has_all_hashes: false,
     })
 }
 
@@ -173,7 +180,7 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
     let block = block(test.get("env").ok_or("no env")?, rules)?;
     let fields = test.get("transaction").ok_or("no transaction")?;
     let decoded = if entry.get("txbytes").is_some() {
-        Transaction::decode(&bytes(entry, "txbytes")?)
+        Transaction::decode(&bytes(entry, "txbytes")?, rules.fork)
     } else {
         Ok(assemble(fields, entry)?)
     };
@@ -193,6 +200,13 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
         (Ok(receipt), None) => logs = receipt.logs,
         (Err(error), Some(reason)) => reasons::check(reason, &Error::Transaction(0, error))?,
     }
+    // The old tests, which have no configuration, come from blocks that pay their
+    // miner nothing. That makes an empty account before EIP-161, even if the
+    // transaction isn't valid.
+    if test.get("config").is_none() {
+        state.touch(&block.coinbase);
+        state.finish_transaction(rules.fork);
+    }
     let root = state.commit().map_err(|error| format!("{error:?}"))?;
     if root != hash(entry, "hash")? {
         return Err(format!("the state root is {}", to_hex(&root)));
@@ -204,7 +218,7 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
     Ok(())
 }
 
-pub fn run(contents: &Json, report: &mut Report) {
+pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {
     for (name, test) in contents.members() {
         let post = match test.get("post") {
             Some(post) => post,
@@ -214,9 +228,9 @@ pub fn run(contents: &Json, report: &mut Report) {
             }
         };
         for (fork, entries) in post.members() {
-            let rules = match rules(fork) {
-                Some(rules) if rules.fork >= Fork::Paris => rules,
-                _ => {
+            let rules = match rules(fork, bogota) {
+                Some(rules) => rules,
+                None => {
                     report.skip(&format!("fork {fork}"));
                     continue;
                 }

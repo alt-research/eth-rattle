@@ -1,13 +1,11 @@
-// How nodes find each other: the packets of Node Discovery v4, and node records as
-// of EIP-778 with the forks of their chain as of EIP-2124.
+// How nodes find each other: the packets of Node Discovery v4.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use curves::{expand, recover};
+use curves::recover;
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
-use crate::eth::ForkId;
 use crate::random::Random;
 use crate::rlpx::{Key, PublicKey};
 
@@ -18,7 +16,6 @@ pub const MOST_PACKET: usize = 1280;
 /// How many nodes fit in one packet.
 pub const NODES_IN_PACKET: usize = 12;
 const HEAD_SIZE: usize = 32 + 65 + 1;
-const MOST_RECORD: usize = 300;
 
 const PING: u8 = 1;
 const PONG: u8 = 2;
@@ -47,10 +44,11 @@ pub enum Packet {
     Ping {
         tcp: u16,
     },
-    /// The answer, with the hash of the ping and the address that it came from.
+    /// The answer, with the hash of the ping, and the address and the port that it
+    /// came from.
     Pong {
         ping: Hash,
-        seen: Option<IpAddr>,
+        seen: Option<(IpAddr, u16)>,
     },
     /// Asks for the nodes closest to a key.
     Find(PublicKey),
@@ -75,7 +73,7 @@ pub struct Signed {
     pub expires: u64,
 }
 
-fn put_ip(out: &mut Vec<u8>, ip: &IpAddr) {
+pub(crate) fn put_ip(out: &mut Vec<u8>, ip: &IpAddr) {
     match ip {
         IpAddr::V4(ip) => put_bytes(out, &ip.octets()),
         IpAddr::V6(ip) => put_bytes(out, &ip.octets()),
@@ -83,7 +81,7 @@ fn put_ip(out: &mut Vec<u8>, ip: &IpAddr) {
 }
 
 /// Some nodes leave their own address empty.
-fn read_ip(reader: &mut Reader) -> Result<Option<IpAddr>, RlpError> {
+pub(crate) fn read_ip(reader: &mut Reader) -> Result<Option<IpAddr>, RlpError> {
     let bytes = reader.bytes()?;
     if bytes.len() == 4 {
         let mut ip = [0u8; 4];
@@ -98,7 +96,7 @@ fn read_ip(reader: &mut Reader) -> Result<Option<IpAddr>, RlpError> {
     }
 }
 
-fn read_port(reader: &mut Reader) -> Result<u16, RlpError> {
+pub(crate) fn read_port(reader: &mut Reader) -> Result<u16, RlpError> {
     let port = reader.u64()?;
     if port > 0xffff {
         Err(RlpError::WrongLength)
@@ -230,7 +228,11 @@ fn read_packet(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
             Packet::Ping { tcp }
         }
         PONG => {
-            let seen = read_ip(&mut reader.list()?)?;
+            let mut to = reader.list()?;
+            let seen = match read_ip(&mut to)? {
+                Some(ip) => Some((ip, read_port(&mut to)?)),
+                None => None,
+            };
             let ping = reader.hash()?;
             Packet::Pong { ping, seen }
         }
@@ -262,127 +264,9 @@ fn read_packet(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
     Ok((packet, reader.u64()?))
 }
 
-// Node records.
-
-/// Makes this node's record. The newest has the highest `number`.
-pub fn make_record(
-    key: &Key,
-    place: &Place,
-    fork: &ForkId,
-    number: u64,
-    random: &mut Random,
-) -> Vec<u8> {
-    let mut content = Vec::new();
-    put_u64(&mut content, number);
-    put_bytes(&mut content, b"eth");
-    let mut id = Vec::new();
-    put_bytes(&mut id, &fork.sum);
-    put_u64(&mut id, fork.next);
-    let mut entry = Vec::new();
-    put_list(&mut entry, &id);
-    put_list(&mut content, &entry);
-    put_bytes(&mut content, b"id");
-    put_bytes(&mut content, b"v4");
-    // The names have to be in order.
-    let names: [&[u8]; 3] = match place.ip {
-        IpAddr::V4(_) => [b"ip", b"tcp", b"udp"],
-        IpAddr::V6(_) => [b"ip6", b"tcp6", b"udp6"],
-    };
-    put_bytes(&mut content, names[0]);
-    put_ip(&mut content, &place.ip);
-    put_bytes(&mut content, b"secp256k1");
-    let mut short = [0u8; 33];
-    short[0] = 2 + (key.public[63] & 1);
-    short[1..].copy_from_slice(&key.public[..32]);
-    put_bytes(&mut content, &short);
-    put_bytes(&mut content, names[1]);
-    put_u64(&mut content, place.tcp as u64);
-    put_bytes(&mut content, names[2]);
-    put_u64(&mut content, place.udp as u64);
-
-    let mut signed = Vec::new();
-    put_list(&mut signed, &content);
-    let made = key.sign(&keccak256(&signed), random);
-    let mut signature = made.r.to_vec();
-    signature.extend_from_slice(&made.s);
-    let mut fields = Vec::new();
-    put_bytes(&mut fields, &signature);
-    fields.extend_from_slice(&content);
-    let mut out = Vec::new();
-    put_list(&mut out, &fields);
-    out
-}
-
-/// The fork of a node's chain and its port for connections, from its record, if
-/// `key` has signed that. Nodes without a chain, such as consensus clients, have no
-/// fork.
-pub fn read_record(record: &[u8], key: &PublicKey) -> Option<(ForkId, u16)> {
-    if record.len() > MOST_RECORD {
-        return None;
-    }
-    let mut reader = Reader::of_list(record).ok()?;
-    let signature = reader.bytes().ok()?;
-    if signature.len() != 64 {
-        return None;
-    }
-    let content = reader.rest();
-    reader.u64().ok()?;
-    let (mut fork, mut port, mut is_own) = (None, None, false);
-    while !reader.is_empty() {
-        let name = reader.bytes().ok()?;
-        if name == b"eth" {
-            let mut id = reader.list().ok()?.list().ok()?;
-            let sum = id.bytes().ok()?;
-            if sum.len() != 4 {
-                return None;
-            }
-            let mut fixed = [0u8; 4];
-            fixed.copy_from_slice(sum);
-            let next = id.u64().ok()?;
-            fork = Some(ForkId { sum: fixed, next });
-        } else if name == b"secp256k1" {
-            let bytes = reader.bytes().ok()?;
-            if bytes.len() != 33 {
-                return None;
-            }
-            let mut short = [0u8; 33];
-            short.copy_from_slice(bytes);
-            is_own = expand(&short)? == *key;
-        } else if name == b"tcp" {
-            port = Some(read_port(&mut reader).ok()?);
-        } else {
-            reader.raw().ok()?;
-        }
-    }
-    let (fork, port) = (fork?, port?);
-    let mut signed = Vec::new();
-    put_list(&mut signed, content);
-    let hash = keccak256(&signed);
-    let mut r = [0u8; 32];
-    r.copy_from_slice(&signature[..32]);
-    let mut s = [0u8; 32];
-    s.copy_from_slice(&signature[32..]);
-    // A record doesn't say which of the two keys has signed it.
-    let is_signed = [false, true]
-        .iter()
-        .any(|odd| recover(&hash, &r, &s, *odd) == Some(*key));
-    if is_own && is_signed {
-        Some((fork, port))
-    } else {
-        None
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn bytes(text: &str) -> Vec<u8> {
-        (0..text.len())
-            .step_by(2)
-            .map(|at| u8::from_str_radix(&text[at..at + 2], 16).unwrap())
-            .collect()
-    }
 
     #[test]
     fn packets_come_back() {
@@ -409,7 +293,7 @@ mod tests {
             Packet::Ping { tcp: 30303 },
             Packet::Pong {
                 ping: [5; 32],
-                seen: Some(to.ip),
+                seen: Some((to.ip, to.udp)),
             },
             Packet::Find([8; 64]),
             Packet::Nodes(nodes),
@@ -426,54 +310,5 @@ mod tests {
             sealed[last] ^= 1;
             assert_eq!(Signed::open(&sealed), None);
         }
-    }
-
-    #[test]
-    fn records_come_back() {
-        let mut random = Random::new([4; 32]);
-        let key = Key::fresh(&mut random);
-        let place = Place {
-            ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
-            udp: 1,
-            tcp: 2,
-        };
-        let fork = ForkId {
-            sum: [0, 1, 2, 3],
-            next: 9,
-        };
-        let record = make_record(&key, &place, &fork, 5, &mut random);
-        assert_eq!(read_record(&record, &key.public), Some((fork, 2)));
-        assert_eq!(read_record(&record, &[1; 64]), None);
-        for at in 0..record.len() {
-            let mut changed = record.clone();
-            changed[at] ^= 1;
-            assert_eq!(read_record(&changed, &key.public), None, "byte {at}");
-        }
-    }
-
-    /// The example of EIP-778 is signed right. It has no chain, so it says nothing
-    /// here.
-    #[test]
-    fn example_of_the_specification() {
-        let record = bytes(
-            "f884b8407098ad865b00a582051940cb9cf36836572411a47278783077011599ed5cd16b76f2635f4e\
-             234738f30813a89eb9137e3e3df5266e3a1f11df72ecf1145ccb9c01826964827634826970847f0000\
-             0189736563703235366b31a103ca634cae0d49acb401d8a4c6b6fe8c55b70d115bf400769cc1400f32\
-             58cd31388375647082765f",
-        );
-        let mut reader = Reader::of_list(&record).unwrap();
-        let signature = reader.bytes().unwrap();
-        let mut signed = Vec::new();
-        put_list(&mut signed, reader.rest());
-        let mut short = [0u8; 33];
-        short.copy_from_slice(&record[record.len() - 33 - 7..record.len() - 7]);
-        let key = expand(&short).unwrap();
-        let (mut r, mut s) = ([0u8; 32], [0u8; 32]);
-        r.copy_from_slice(&signature[..32]);
-        s.copy_from_slice(&signature[32..]);
-        let hash = keccak256(&signed);
-        let found = [false, true].map(|odd| recover(&hash, &r, &s, odd));
-        assert!(found.contains(&Some(key)));
-        assert_eq!(read_record(&record, &key), None);
     }
 }

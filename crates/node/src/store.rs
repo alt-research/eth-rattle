@@ -4,14 +4,15 @@
 //   after another.
 // - `index` has, for each of them in the same order, the header, where the block
 //   is, and the hashes of its transactions.
-// - `state` has the whole state after one block. It is replaced now and then,
-//   so that a restart has to run only the blocks since.
+// - `tries` is a folder with the state after a finalized block, and what is left of
+//   the states before it. `crates/disk` says how. A restart has to run only the
+//   blocks since.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use chain::{decode_block, transaction_hash};
-use evm::Hash;
+use evm::Fork;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 /// Where a block is in the file.
@@ -20,12 +21,16 @@ pub struct Place {
     start: u64,
     block_size: usize,
     access_list_size: usize,
-    /// Nothing for a block that an older version has written, which didn't keep
-    /// the receipts.
+    /// Nothing for a block that this node hasn't run, or that an older version has
+    /// written, which didn't keep the receipts.
     receipts_size: Option<usize>,
 }
 
 impl Place {
+    pub fn has_receipts(&self) -> bool {
+        self.receipts_size.is_some()
+    }
+
     /// How many bytes there are in all.
     fn size(&self) -> u64 {
         let receipts = self.receipts_size.unwrap_or(0) as u64;
@@ -37,8 +42,9 @@ impl Place {
 pub struct Record {
     pub header: Vec<u8>,
     pub place: Place,
-    /// Of its transactions, one hash after another.
-    pub hashes: Vec<u8>,
+    /// Of its transactions, one hash after another. Nothing if the client that
+    /// wrote this didn't keep them.
+    pub hashes: Option<Vec<u8>>,
 }
 
 /// A block as the file has it.
@@ -49,21 +55,14 @@ pub struct Stored {
 }
 
 /// The hashes of a block's transactions, one after another.
-fn hashes_of(block: &[u8]) -> Vec<u8> {
+pub fn hashes_of(block: &[u8], fork: Fork) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(body) = decode_block(block) {
         for raw in &body.transactions {
-            out.extend_from_slice(&transaction_hash(raw));
+            out.extend_from_slice(&transaction_hash(raw, fork));
         }
     }
     out
-}
-
-/// The state after a block.
-pub struct Saved {
-    pub block: Hash,
-    pub nodes: Vec<Vec<u8>>,
-    pub codes: Vec<Vec<u8>>,
 }
 
 pub struct Store {
@@ -93,36 +92,21 @@ fn record(reader: &mut Reader) -> Result<Record, RlpError> {
         access_list_size: fields.u64()? as usize,
         receipts_size: None,
     };
-    let mut hashes = Vec::new();
+    let mut hashes = None;
     if !fields.is_empty() {
-        place.receipts_size = Some(fields.u64()? as usize);
-        hashes = fields.bytes()?.to_vec();
+        // The size of the receipts, if there are any, and the hashes after it.
+        let mut next = fields.raw()?;
+        if !fields.is_empty() {
+            place.receipts_size = Some(Reader::new(next).u64()? as usize);
+            next = fields.raw()?;
+        }
+        hashes = Some(Reader::new(next).bytes()?.to_vec());
     }
     fields.finish()?;
     Ok(Record {
         header,
         place,
         hashes,
-    })
-}
-
-fn saved(bytes: &[u8]) -> Result<Saved, RlpError> {
-    let mut reader = Reader::new(bytes);
-    let block = reader.hash()?;
-    let mut count = reader.u64()?;
-    let mut nodes = Vec::new();
-    while count > 0 {
-        nodes.push(reader.bytes()?.to_vec());
-        count -= 1;
-    }
-    let mut codes = Vec::new();
-    while !reader.is_empty() {
-        codes.push(reader.bytes()?.to_vec());
-    }
-    Ok(Saved {
-        block,
-        nodes,
-        codes,
     })
 }
 
@@ -164,11 +148,6 @@ impl Store {
             end,
         };
         store.cut(good as u64).map_err(fail)?;
-        for record in &mut records {
-            if record.place.receipts_size.is_none() && record.place.block_size > 0 {
-                record.hashes = hashes_of(&store.read(&record.place)?.block);
-            }
-        }
         Ok((store, records))
     }
 
@@ -180,29 +159,48 @@ impl Store {
         Ok(())
     }
 
+    /// Empties both files.
+    pub fn clear(&mut self) -> Result<(), String> {
+        self.end = 0;
+        self.cut(0)
+            .map_err(|error| format!("{}: {error}", self.folder))
+    }
+
+    /// Makes sure that all of it stays, even if the computer stops.
+    pub fn sync(&self) -> Result<(), String> {
+        self.blocks
+            .sync_all()
+            .and_then(|_| self.index.sync_all())
+            .map_err(|error| format!("{}: {error}", self.folder))
+    }
+
+    /// Adds a block, without receipts if it hasn't been run.
     pub fn add(
         &mut self,
         header: &[u8],
+        fork: Fork,
         block: &[u8],
         access_list: &[u8],
-        receipts: &[Vec<u8>],
+        receipts: Option<&[Vec<u8>]>,
     ) -> Result<(Place, Vec<u8>), String> {
-        let hashes = hashes_of(block);
+        let hashes = hashes_of(block, fork);
         let mut encoded = Vec::new();
-        for receipt in receipts {
+        for receipt in receipts.unwrap_or_default() {
             put_bytes(&mut encoded, receipt);
         }
         let place = Place {
             start: self.end,
             block_size: block.len(),
             access_list_size: access_list.len(),
-            receipts_size: Some(encoded.len()),
+            receipts_size: receipts.map(|_| encoded.len()),
         };
         let mut fields = header.to_vec();
         put_u64(&mut fields, place.start);
         put_u64(&mut fields, block.len() as u64);
         put_u64(&mut fields, access_list.len() as u64);
-        put_u64(&mut fields, encoded.len() as u64);
+        if receipts.is_some() {
+            put_u64(&mut fields, encoded.len() as u64);
+        }
         put_bytes(&mut fields, &hashes);
         let mut line = Vec::new();
         put_list(&mut line, &fields);
@@ -258,41 +256,62 @@ impl Store {
         self.blocks.read_exact(&mut stored.block)?;
         self.blocks.read_exact(&mut stored.access_list)
     }
-
-    /// Replaces the saved state. A crash at any moment leaves the old one or the
-    /// new one.
-    pub fn save(&self, state: &Saved) -> Result<(), String> {
-        let mut bytes = Vec::new();
-        put_bytes(&mut bytes, &state.block);
-        put_u64(&mut bytes, state.nodes.len() as u64);
-        for node in &state.nodes {
-            put_bytes(&mut bytes, node);
-        }
-        for code in &state.codes {
-            put_bytes(&mut bytes, code);
-        }
-        let path = format!("{}/state", self.folder);
-        let fresh = format!("{path}.new");
-        write_whole(&fresh, &bytes).map_err(|error| format!("{fresh}: {error}"))?;
-        std::fs::rename(&fresh, &path).map_err(|error| format!("{path}: {error}"))
-    }
-
-    /// The saved state, if there is one.
-    pub fn saved(&self) -> Result<Option<Saved>, String> {
-        let path = format!("{}/state", self.folder);
-        if !std::fs::exists(&path).map_err(|error| format!("{path}: {error}"))? {
-            return Ok(None);
-        }
-        let bytes = std::fs::read(&path).map_err(|error| format!("{path}: {error}"))?;
-        match saved(&bytes) {
-            Ok(state) => Ok(Some(state)),
-            Err(_) => Err(format!("{path}: this file is damaged, and has to go")),
-        }
-    }
 }
 
-fn write_whole(path: &str, bytes: &[u8]) -> std::io::Result<()> {
-    let mut file = File::create(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Blocks with and without receipts, and one as an older version has written it, are
+    /// the same after the files are opened again.
+    #[test]
+    fn blocks_with_and_without_receipts() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let transactions = [vec![0x02, 0xc1, 0x01], vec![0x02, 0xc1, 0x02]];
+        let header = [0xc1, 0x05];
+        let block = chain::encode_block(&header, &transactions, None);
+        let receipts = [vec![1, 2, 3], vec![4]];
+        let (mut store, records) = Store::open(folder).unwrap();
+        assert!(records.is_empty());
+        let mut places = Vec::new();
+        for receipts in [Some(&receipts[..]), None, Some(&receipts[..])] {
+            let added = store.add(&header, Fork::Osaka, &block, &[7; 5], receipts);
+            places.push(added.unwrap());
+        }
+        // The old form has neither the receipts nor the hashes.
+        let mut fields = header.to_vec();
+        for size in [store.end, block.len() as u64, 0] {
+            put_u64(&mut fields, size);
+        }
+        let mut line = Vec::new();
+        put_list(&mut line, &fields);
+        store.append(&block, &line).unwrap();
+        drop(store);
+
+        let (mut store, records) = Store::open(folder).unwrap();
+        assert_eq!(records.len(), 4);
+        for (record, (place, hashes)) in records.iter().zip(&places) {
+            assert_eq!(hashes.len(), 64);
+            assert_eq!(record.hashes.as_ref(), Some(hashes));
+            assert_eq!(record.place.has_receipts(), place.has_receipts());
+            let stored = store.read(&record.place).unwrap();
+            assert_eq!(
+                (stored.block, stored.access_list),
+                (block.clone(), vec![7; 5])
+            );
+            let found = store.receipts(&record.place).unwrap();
+            assert_eq!(found.is_some(), place.has_receipts());
+        }
+        assert!(!records[1].place.has_receipts() && !records[3].place.has_receipts());
+        assert_eq!(records[3].hashes, None);
+        assert_eq!(store.read(&records[3].place).unwrap().block, block);
+
+        store.clear().unwrap();
+        store.sync().unwrap();
+        drop(store);
+        assert!(Store::open(folder).unwrap().1.is_empty());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
 }

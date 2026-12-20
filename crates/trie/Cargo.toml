@@ -9,5 +9,6 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+disk = { path = "../disk" }
 hashes = { path = "../hashes" }
 rlp = { path = "../rlp" }
