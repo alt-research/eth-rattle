@@ -114,6 +114,14 @@ impl U256 {
 
     /// Reads a big-endian number of at most 32 bytes. Any more are ignored.
     pub fn from_be_slice(bytes: &[u8]) -> U256 {
+        // Most are short: the numbers that code pushes.
+        if bytes.len() <= 8 {
+            let mut limb = 0;
+            for byte in bytes {
+                limb = limb << 8 | *byte as u64;
+            }
+            return U256::from_u64(limb);
+        }
         let mut all = [0u8; 32];
         let count = std::cmp::min(bytes.len(), 32);
         all[32 - count..].copy_from_slice(&bytes[..count]);
