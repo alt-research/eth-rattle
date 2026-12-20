@@ -1025,7 +1025,7 @@ impl Network {
                 }
                 if node.has_payload(&name) {
                     peer.remember(&name);
-                    lock(&self.announced).done(&name, true);
+                    lock(&self.announced).done(&name, false);
                     continue;
                 }
                 node.fork()
@@ -1059,11 +1059,15 @@ impl Network {
                 }
                 offered => offered,
             };
-            let is_good = matches!(taken, Ok(Some(_)));
-            if is_good {
-                peer.remember(&name);
-            }
-            lock(&self.announced).done(&name, is_good);
+            let is_bad = match taken {
+                Ok(Some(_)) => {
+                    peer.remember(&name);
+                    false
+                }
+                Ok(None) => true,
+                Err(reason) => !node::may_pass(&reason),
+            };
+            lock(&self.announced).done(&name, is_bad);
         }
         Ok(())
     }

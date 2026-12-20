@@ -205,7 +205,7 @@ fn starts_with_empty_keys() {
 }
 
 /// Signs a transaction of the private key 1 that makes a contract.
-fn creation(nonce: u64, gas: u64, code: &[u8], random: &mut Random) -> Vec<u8> {
+pub fn creation(nonce: u64, gas: u64, code: &[u8], random: &mut Random) -> Vec<u8> {
     let mut secret = [0; 32];
     secret[31] = 1;
     let key = Key::new(secret, random).unwrap();

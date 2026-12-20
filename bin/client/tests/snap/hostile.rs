@@ -302,6 +302,49 @@ fn asks_for_a_transaction_once() {
     assert_eq!(count_peers(&client), 1);
 }
 
+/// A transaction that came too early is asked for again if another node announces it, and
+/// one that can never be taken isn't.
+#[test]
+fn asks_again_for_an_early_transaction() {
+    let client = start_open("early");
+    client.choose(&first_of(&client), "null");
+    let mut random = Random::new([8; 32]);
+    let early = trouble::creation(100, 1_000_000, &[], &mut random);
+    // Its gas isn't enough for anything.
+    let bad = trouble::creation(0, 1, &[], &mut random);
+    let names = [keccak256(&early), keccak256(&bad)];
+    let announcement = eth::announce(&[(2, early.len(), names[0]), (2, bad.len(), names[1])]);
+    let asked = |other: &mut Other| {
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed().as_secs() < 20, "it doesn't ask");
+            match other.receive().unwrap() {
+                (eth::PING, _) => other.send(eth::PONG, &[0xc0]),
+                (eth::GET_TRANSACTIONS, question) => {
+                    break eth::read_ask_for(&question, 10).unwrap();
+                }
+                _ => (),
+            }
+        }
+    };
+
+    let mut first = Other::call(&client, &ETH, START);
+    first.send(eth::NEW_TRANSACTIONS, &announcement);
+    let (id, wanted) = asked(&mut first);
+    assert_eq!(wanted, names);
+    let mut items = Vec::new();
+    eth::put_transaction(&mut items, &early);
+    eth::put_transaction(&mut items, &bad);
+    first.send(eth::POOLED_TRANSACTIONS, &eth::answer(id, &items));
+    // Once this has its answer, so has the message before it.
+    first.send(eth::PING, &[0xc0]);
+    while first.receive().unwrap().0 != eth::PONG {}
+
+    let mut second = Other::call(&client, &ETH, START);
+    second.send(eth::NEW_TRANSACTIONS, &announcement);
+    assert_eq!(asked(&mut second).1, [names[0]]);
+}
+
 /// Some ask for large answers all the time and hardly read them. They get less than they
 /// want, and nobody else has to wait for them.
 #[test]

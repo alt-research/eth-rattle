@@ -98,10 +98,10 @@ impl Announced {
         (item.asked.node == *node).then_some(item.asked)
     }
 
-    /// Notes that a transaction has come, and whether it was good.
-    pub fn done(&mut self, name: &Hash, is_good: bool) {
+    /// Notes that a transaction has come, and whether it is bad and will stay so.
+    pub fn done(&mut self, name: &Hash, is_bad: bool) {
         self.items.remove(name);
-        if !is_good {
+        if is_bad {
             if self.refused.len() >= MOST_REFUSED {
                 self.refused.clear();
             }
@@ -189,7 +189,7 @@ mod tests {
         // Someone else can't answer for it.
         assert!(announced.answered(7, &[2; 64]).is_empty());
         // It gives only one of them.
-        announced.done(&a, true);
+        announced.done(&a, false);
         assert_eq!(announced.answered(7, &[1; 64]), [(b, source(2))]);
         announced.ask(8, &[2; 64], &[b]);
         assert!(announced.late(|_| true).is_empty());
@@ -205,7 +205,7 @@ mod tests {
     fn bad_ones_are_not_asked_for_again() {
         let mut announced = Announced::default();
         assert!(announced.announce(&[1; 32], source(1)));
-        announced.done(&[1; 32], false);
+        announced.done(&[1; 32], true);
         assert!(!announced.announce(&[1; 32], source(2)));
         assert!(announced.announce(&[2; 32], source(2)));
     }

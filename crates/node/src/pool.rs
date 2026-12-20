@@ -29,6 +29,15 @@ pub(crate) const MOST_BYTES: usize = 128 * 1024;
 /// The gas of the signatures that are checked before a transaction with frames may
 /// wait here. EIP-8141 lets nodes pass on no transaction with more.
 const MOST_VERIFY_GAS: u64 = 100_000;
+
+const NEW_RULES: &str = "the rules have just changed";
+const TOO_EARLY: &str = "nonce too high";
+const TOO_POOR: &str = "insufficient funds for gas * price + value";
+
+/// Whether a transaction that was refused for this reason may be taken a moment later.
+pub fn may_pass(reason: &str) -> bool {
+    [NEW_RULES, TOO_EARLY, TOO_POOR].contains(&reason)
+}
 /// How many transactions with blobs an account may have here.
 const MOST_WITH_BLOBS: usize = 16;
 /// For how many blocks the blobs of a transaction stay after it has been in one,
@@ -314,7 +323,7 @@ impl Pool {
             None => return Err(String::from("no fork is known for this time")),
         };
         if offer.fork != rules.fork {
-            return Err(String::from("the rules have just changed"));
+            return Err(String::from(NEW_RULES));
         }
         let (transaction, hash, sent) = (&offer.transaction, offer.hash, &offer.blobs);
         if transaction.kind == 4 && rules.fork < Fork::Prague
@@ -350,7 +359,7 @@ impl Pool {
         if ahead > MOST_AHEAD {
             let before = self.waiting.range((key.0, nonce)..key).count();
             if before as u64 != ahead {
-                return Err(String::from("nonce too high"));
+                return Err(String::from(TOO_EARLY));
             }
         }
         // Somebody else may pay for frames.
@@ -362,9 +371,9 @@ impl Pool {
         let cost = match (cost, self.cost_of_others(&key)) {
             (Some(cost), Some(others)) => match cost.checked_add(&others) {
                 Some(all) if all <= state.balance(&transaction.sender) => cost,
-                _ => return Err(String::from("insufficient funds for gas * price + value")),
+                _ => return Err(String::from(TOO_POOR)),
             },
-            _ => return Err(String::from("insufficient funds for gas * price + value")),
+            _ => return Err(String::from(TOO_POOR)),
         };
         // The fee of frames has a limit only for all of their gas. Whether it is
         // enough shows when a block is made.
