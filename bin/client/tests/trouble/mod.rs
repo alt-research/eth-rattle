@@ -268,8 +268,20 @@ fn makes_blocks_in_time() {
     let time = start.elapsed();
     assert!(time < Duration::from_millis(200), "{time:?}");
     assert_eq!(status(&client.insert(&made)), "VALID");
-    // The other one is in one of them, whether the slow ones were done in time
-    // or not.
     found += &write(at(&made, &["executionPayload", "transactions"]));
+    // The other one is in one of them, or in one of the next two if the slow ones
+    // were all done in time and filled these.
+    let mut last = made;
+    for slot in 3..5 {
+        if found.contains(TRANSFERS[0]) {
+            break;
+        }
+        let answer = client.choose(&hash_of(&last), &attributes(slot));
+        let id = at(&answer, &["result", "payloadId"]).text().unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        last = at(&get(id), &["result"]).clone();
+        assert_eq!(status(&client.insert(&last)), "VALID");
+        found += &write(at(&last, &["executionPayload", "transactions"]));
+    }
     assert_eq!(found.matches(TRANSFERS[0]).count(), 1, "{found}");
 }
