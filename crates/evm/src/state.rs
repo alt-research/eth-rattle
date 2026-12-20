@@ -848,6 +848,11 @@ impl State {
         &self.codes[place].code
     }
 
+    /// The same, to keep while the state changes.
+    pub(crate) fn shared_code(&self, place: usize) -> Arc<Code> {
+        Arc::clone(&self.codes[place].code)
+    }
+
     /// The code with this hash, if it is in memory.
     pub(crate) fn held_code(&self, hash: &Hash) -> Option<Arc<Code>> {
         let held = &self.codes[*self.places.get(hash)?];

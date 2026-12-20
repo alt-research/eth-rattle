@@ -5,7 +5,7 @@ use u256::U256;
 
 use crate::calls::{Call, Create, Evm};
 use crate::env::Fork;
-use crate::frame::{Frame, Region, copy_padded, cost_of_words};
+use crate::frame::{Frame, Region, STACK_LIMIT, copy_padded, cost_of_words};
 use crate::gas::Meter;
 use crate::state::Log;
 use crate::{Address, Halt, gas};
@@ -47,75 +47,314 @@ impl<'a> Evm<'a> {
         let is_old = self.fork < Fork::London;
         // Most of the time, this is the only check before an instruction.
         let is_special = is_pure || is_old || only_one;
+        let has_push0 = self.fork >= Fork::Shanghai;
         let mut is_first = true;
+        // No instruction changes the code that runs.
+        let shared = self.state.shared_code(frame.code);
+        let code = &shared.bytes[..];
+        // The frame's own are behind while the most common instructions run.
+        let mut pc = frame.pc;
+        let mut left = frame.gas.left;
         loop {
-            let code = &self.state.code(frame.code).bytes;
-            if frame.pc >= code.len() {
+            if pc >= code.len() {
+                frame.pc = pc;
+                frame.gas.left = left;
                 if only_one && !is_first {
                     return None;
                 }
                 return Some(Action::Return(Vec::new()));
             }
-            let op = code[frame.pc];
+            let op = code[pc];
             if is_special {
-                if only_one && !is_first {
-                    return None;
-                }
+                let is_over = only_one && !is_first;
                 is_first = false;
-                if (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op)) {
-                    return Some(Action::Halt);
+                let is_refused =
+                    (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op));
+                if is_over || is_refused {
+                    frame.pc = pc;
+                    frame.gas.left = left;
+                    return if is_over { None } else { Some(Action::Halt) };
                 }
             }
-            frame.pc += 1;
-            match self.step(frame, op, depth) {
-                Ok(Flow::Next) => {}
-                Ok(Flow::Leave(action)) => return Some(action),
-                Err(Halt) => return Some(Action::Halt),
-            }
-        }
-    }
-
-    fn step(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
-        match op >> 4 {
-            0x0 | 0x1 => {
-                if op == 0x00 {
-                    return Ok(Flow::Leave(Action::Return(Vec::new())));
-                }
-                self.compute(frame, op)?;
-            }
-            0x2 => hash(frame, op)?,
-            0x3 => self.surroundings(frame, op)?,
-            0x4 => self.block_values(frame, op)?,
-            0x5 => {
-                if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
-                    self.storage(frame, op)?;
+            pc += 1;
+            let stack = &mut frame.stack;
+            let size = stack.len();
+            // The most common ones, which do the same as in `step`. Each first sees
+            // whether there is the gas and the stack for it.
+            // Which kind it is, by its first digit and with the most common first: a
+            // long list of cases would be tried one after another. 0 is for one that
+            // can't pay or has the wrong stack, 1 for one that is done, and 2 for
+            // all others.
+            let kind = op >> 4;
+            let state = if kind == 0x6 || kind == 0x7 {
+                if op == 0x60 {
+                    // PUSH1
+                    let is_done = {
+                        let is_done = left >= gas::VERY_LOW && size < STACK_LIMIT;
+                        if is_done {
+                            left -= gas::VERY_LOW;
+                            // The code may end early, as if zeros followed it.
+                            let value = if pc < code.len() { code[pc] } else { 0 };
+                            pc += 1;
+                            stack.push(U256::from_u64(value as u64));
+                        }
+                        is_done
+                    };
+                    is_done as u8
                 } else {
-                    self.memory_and_flow(frame, op)?;
+                    // PUSH2 to PUSH32
+                    let is_done = {
+                        let is_done = left >= gas::VERY_LOW && size < STACK_LIMIT;
+                        if is_done {
+                            left -= gas::VERY_LOW;
+                            let end = pc + (op as usize - 0x5f);
+                            let value = if end <= code.len() {
+                                U256::from_be_slice(&code[pc..end])
+                            } else {
+                                let missing = end - code.len();
+                                U256::from_be_slice(&code[pc..]).shl(8 * missing)
+                            };
+                            pc = end;
+                            stack.push(value);
+                        }
+                        is_done
+                    };
+                    is_done as u8
                 }
+            } else if kind == 0x8 {
+                // DUP1 to DUP16
+                let is_done = {
+                    let from_top = op as usize - 0x7f;
+                    let is_done = left >= gas::VERY_LOW && size >= from_top && size < STACK_LIMIT;
+                    if is_done {
+                        left -= gas::VERY_LOW;
+                        let value = stack[size - from_top];
+                        stack.push(value);
+                    }
+                    is_done
+                };
+                is_done as u8
+            } else if kind == 0x9 {
+                // SWAP1 to SWAP16
+                let is_done = {
+                    let from_top = op as usize - 0x8f;
+                    let is_done = left >= gas::VERY_LOW && size > from_top;
+                    if is_done {
+                        left -= gas::VERY_LOW;
+                        stack.swap(size - 1, size - 1 - from_top);
+                    }
+                    is_done
+                };
+                is_done as u8
+            } else if kind == 0x5 {
+                if op == 0x5b {
+                    // JUMPDEST
+                    let is_done = {
+                        let is_done = left >= gas::JUMPDEST;
+                        if is_done {
+                            left -= gas::JUMPDEST;
+                        }
+                        is_done
+                    };
+                    is_done as u8
+                } else if op == 0x50 {
+                    // POP
+                    let is_done = {
+                        let is_done = left >= gas::BASE && size > 0;
+                        if is_done {
+                            left -= gas::BASE;
+                            stack.truncate(size - 1);
+                        }
+                        is_done
+                    };
+                    is_done as u8
+                } else if op == 0x56 || op == 0x57 {
+                    // JUMP and JUMPI
+                    let is_done = {
+                        let (cost, taken) = if op == 0x56 {
+                            (gas::MID, 1)
+                        } else {
+                            (gas::HIGH, 2)
+                        };
+                        let is_done = left >= cost && size >= taken;
+                        if is_done {
+                            left -= cost;
+                            let to = stack[size - 1];
+                            let is_taken = op == 0x56 || !stack[size - 2].is_zero();
+                            stack.truncate(size - taken);
+                            if is_taken {
+                                match to.to_u64() {
+                                    Some(to)
+                                        if !self.must_stop()
+                                            && shared.is_destination(to as usize) =>
+                                    {
+                                        pc = to as usize;
+                                    }
+                                    _ => {
+                                        frame.pc = pc;
+                                        frame.gas.left = left;
+                                        return Some(Action::Halt);
+                                    }
+                                }
+                            }
+                        }
+                        is_done
+                    };
+                    is_done as u8
+                } else if op == 0x5a || op == 0x58 || op == 0x59 || (op == 0x5f && has_push0) {
+                    // GAS, PC, MSIZE and PUSH0
+                    let is_done = left >= gas::BASE && size < STACK_LIMIT;
+                    if is_done {
+                        left -= gas::BASE;
+                        let value = match op {
+                            0x5a => left,
+                            0x58 => pc as u64 - 1,
+                            0x59 => frame.memory.len() as u64,
+                            _ => 0,
+                        };
+                        stack.push(U256::from_u64(value));
+                    }
+                    is_done as u8
+                } else {
+                    2
+                }
+            } else if kind <= 0x1 {
+                if op == 0x15 || op == 0x19 {
+                    // ISZERO and NOT
+                    let is_done = {
+                        let is_done = left >= gas::VERY_LOW && size > 0;
+                        if is_done {
+                            left -= gas::VERY_LOW;
+                            let a = stack[size - 1];
+                            stack[size - 1] = if op == 0x15 {
+                                U256::from_bool(a.is_zero())
+                            } else {
+                                a.not()
+                            };
+                        }
+                        is_done
+                    };
+                    is_done as u8
+                } else if op == 0x01 || op == 0x03 || (op >= 0x10 && op <= 0x1d) {
+                    // ADD, SUB, the comparisons, AND, OR, XOR, BYTE and the shifts
+                    let is_done = {
+                        let is_done = left >= gas::VERY_LOW && size > 1;
+                        if is_done {
+                            left -= gas::VERY_LOW;
+                            let a = stack[size - 1];
+                            let b = stack[size - 2];
+                            stack.truncate(size - 1);
+                            stack[size - 2] = match op {
+                                0x01 => a.wrapping_add(&b),
+                                0x03 => a.wrapping_sub(&b),
+                                0x10 => U256::from_bool(a < b),
+                                0x11 => U256::from_bool(a > b),
+                                0x12 => U256::from_bool(a.signed_less(&b)),
+                                0x13 => U256::from_bool(b.signed_less(&a)),
+                                0x14 => U256::from_bool(a == b),
+                                0x16 => a.and(&b),
+                                0x17 => a.or(&b),
+                                0x18 => a.xor(&b),
+                                0x1a => b.byte(&a),
+                                0x1b => b.shl(shift_amount(&a)),
+                                0x1c => b.shr(shift_amount(&a)),
+                                _ => b.sar(shift_amount(&a)),
+                            };
+                        }
+                        is_done
+                    };
+                    is_done as u8
+                } else {
+                    2
+                }
+            } else if kind == 0x3 && (COMMON[op as usize] != 0) {
+                // What the frame and the transaction know: ADDRESS, ORIGIN, CALLER,
+                // CALLVALUE, CALLDATASIZE, CODESIZE, GASPRICE and RETURNDATASIZE
+                let is_done = left >= gas::BASE && size < STACK_LIMIT;
+                if is_done {
+                    left -= gas::BASE;
+                    let value = match op {
+                        0x30 => U256::from_be_slice(&frame.address),
+                        0x32 => U256::from_be_slice(&self.transaction.origin),
+                        0x33 => U256::from_be_slice(&frame.caller),
+                        0x34 => frame.value,
+                        0x36 => U256::from_u64(frame.input.region.size as u64),
+                        0x38 => U256::from_u64(code.len() as u64),
+                        0x3a => self.transaction.gas_price,
+                        _ => U256::from_u64(frame.returned.len() as u64),
+                    };
+                    stack.push(value);
+                }
+                is_done as u8
+            } else {
+                2
+            };
+            if state == 2 {
+                frame.pc = pc;
+                frame.gas.left = left;
+                // The others, by their first digit. PUSH, DUP and SWAP are all above.
+                let flow = match op >> 4 {
+                    0x0 | 0x1 => {
+                        if op == 0x00 {
+                            Ok(Flow::Leave(Action::Return(Vec::new())))
+                        } else {
+                            next(self.compute(frame, op))
+                        }
+                    }
+                    0x2 => next(hash(frame, op)),
+                    0x3 => next(self.surroundings(frame, op)),
+                    0x4 => next(self.block_values(frame, op)),
+                    0x5 => {
+                        if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
+                            next(self.storage(frame, op))
+                        } else {
+                            next(self.memory_and_flow(frame, op))
+                        }
+                    }
+                    0xa => {
+                        if op == 0xaa && self.fork >= Fork::Bogota {
+                            match self.approve(frame) {
+                                Ok(action) => Ok(Flow::Leave(action)),
+                                Err(Halt) => Err(Halt),
+                            }
+                        } else if op == 0xa7 && self.fork >= Fork::Bogota {
+                            match self.set_self_delegate(frame) {
+                                Ok(()) => Ok(Flow::Leave(Action::Return(Vec::new()))),
+                                Err(Halt) => Err(Halt),
+                            }
+                        } else if op == 0xa5 && self.fork >= Fork::Bogota1 {
+                            next(self.vouch(frame))
+                        } else {
+                            next(self.log(frame, op as usize - 0xa0))
+                        }
+                    }
+                    0xb if self.fork >= Fork::Bogota => next(self.frame_values(frame, op)),
+                    0xe if self.fork >= Fork::Amsterdam => next(self.reach(frame, op)),
+                    0xf => self.system(frame, op, depth),
+                    _ => Err(Halt),
+                };
+                match flow {
+                    Ok(Flow::Next) => {}
+                    Ok(Flow::Leave(action)) => return Some(action),
+                    Err(Halt) => return Some(Action::Halt),
+                }
+                pc = frame.pc;
+                left = frame.gas.left;
             }
-            0x6 | 0x7 => self.push_constant(frame, op as usize - 0x5f)?,
-            0x8 => duplicate(frame, op as usize - 0x7f)?,
-            0x9 => swap(frame, op as usize - 0x8f)?,
-            0xa => {
-                if op == 0xaa && self.fork >= Fork::Bogota {
-                    return Ok(Flow::Leave(self.approve(frame)?));
+            let is_done = state != 0;
+            if !is_done {
+                // Either it can't pay, or it has paid and the stack is wrong.
+                let cost = COMMON[op as usize] as u64;
+                if left < cost {
+                    frame.unpaid = cost;
+                } else {
+                    left -= cost;
                 }
-                if op == 0xa7 && self.fork >= Fork::Bogota {
-                    self.set_self_delegate(frame)?;
-                    return Ok(Flow::Leave(Action::Return(Vec::new())));
-                }
-                if op == 0xa5 && self.fork >= Fork::Bogota1 {
-                    self.vouch(frame)?;
-                    return Ok(Flow::Next);
-                }
-                self.log(frame, op as usize - 0xa0)?;
+                frame.pc = pc;
+                frame.gas.left = left;
+                return Some(Action::Halt);
             }
-            0xb if self.fork >= Fork::Bogota => self.frame_values(frame, op)?,
-            0xe if self.fork >= Fork::Amsterdam => self.reach(frame, op)?,
-            0xf => return self.system(frame, op, depth),
-            _ => return Err(Halt),
         }
-        Ok(Flow::Next)
     }
 
     /// Arithmetic, comparisons and bits.
@@ -652,22 +891,6 @@ impl<'a> Evm<'a> {
         Ok(())
     }
 
-    fn push_constant(&mut self, frame: &mut Frame, size: usize) -> Result<(), Halt> {
-        frame.charge(gas::VERY_LOW)?;
-        let code = &self.state.code(frame.code).bytes;
-        let start = frame.pc;
-        let end = start + size;
-        let value = if end <= code.len() {
-            U256::from_be_slice(&code[start..end])
-        } else {
-            // The code ends early, as if zeros followed it.
-            let missing = end - code.len();
-            U256::from_be_slice(&code[start..]).shl(8 * missing)
-        };
-        frame.pc = end;
-        frame.push(value)
-    }
-
     fn log(&mut self, frame: &mut Frame, count: usize) -> Result<(), Halt> {
         if count > 4 {
             return Err(Halt);
@@ -771,21 +994,49 @@ fn hash(frame: &mut Frame, op: u8) -> Result<(), Halt> {
     frame.push(U256::from_be_bytes(&digest))
 }
 
-fn duplicate(frame: &mut Frame, from_top: usize) -> Result<(), Halt> {
-    frame.charge(gas::VERY_LOW)?;
-    let size = frame.stack.len();
-    if size < from_top {
-        return Err(Halt);
+/// That the frame goes on, if an instruction went well.
+fn next(result: Result<(), Halt>) -> Result<Flow, Halt> {
+    match result {
+        Ok(()) => Ok(Flow::Next),
+        Err(Halt) => Err(Halt),
     }
-    frame.push(frame.stack[size - from_top])
 }
 
-fn swap(frame: &mut Frame, from_top: usize) -> Result<(), Halt> {
-    frame.charge(gas::VERY_LOW)?;
-    let size = frame.stack.len();
-    if size <= from_top {
-        return Err(Halt);
+/// What the most common instructions cost, and zero for the others.
+const COMMON: [u8; 256] = {
+    let mut costs = [0; 256];
+    let mut op = 0x60;
+    // PUSH1 to PUSH32, DUP1 to DUP16 and SWAP1 to SWAP16
+    while op < 0xa0 {
+        costs[op] = gas::VERY_LOW as u8;
+        op += 1;
     }
-    frame.stack.swap(size - 1, size - 1 - from_top);
-    Ok(())
-}
+    // ADD and SUB
+    costs[0x01] = gas::VERY_LOW as u8;
+    costs[0x03] = gas::VERY_LOW as u8;
+    // The comparisons, the operations on bits, and the shifts
+    op = 0x10;
+    while op < 0x1e {
+        costs[op] = gas::VERY_LOW as u8;
+        op += 1;
+    }
+    // What the frame and the transaction know
+    costs[0x30] = gas::BASE as u8;
+    costs[0x32] = gas::BASE as u8;
+    costs[0x33] = gas::BASE as u8;
+    costs[0x34] = gas::BASE as u8;
+    costs[0x36] = gas::BASE as u8;
+    costs[0x38] = gas::BASE as u8;
+    costs[0x3a] = gas::BASE as u8;
+    costs[0x3d] = gas::BASE as u8;
+    costs[0x58] = gas::BASE as u8;
+    costs[0x59] = gas::BASE as u8;
+    // POP, GAS and PUSH0
+    costs[0x50] = gas::BASE as u8;
+    costs[0x5a] = gas::BASE as u8;
+    costs[0x5f] = gas::BASE as u8;
+    costs[0x56] = gas::MID as u8;
+    costs[0x57] = gas::HIGH as u8;
+    costs[0x5b] = gas::JUMPDEST as u8;
+    costs
+};
