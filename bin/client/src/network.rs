@@ -19,6 +19,7 @@ use p2p::eth::{self, Agreed, Body, ForkId, HeaderRequest, Hello, Start, Status};
 use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random, Record};
 
+use crate::announced::{Announced, Source};
 use crate::{Shared, serve, sync, tell};
 
 type Hash = [u8; 32];
@@ -60,6 +61,8 @@ const MOST_TROUBLE: usize = 3;
 /// The most that goes into one answer.
 const MOST_HEADERS: u64 = 1024;
 const MOST_ITEMS: usize = 1024;
+/// By how many bytes a transaction may be longer or shorter than announced, as in geth.
+const MOST_WRONG_SIZE: usize = 8;
 const MOST_ANSWER: usize = 2 << 20;
 /// When so much waits to be sent to a node, it gets no more answers until it has taken
 /// some, and at the second number nothing more at all.
@@ -89,6 +92,7 @@ const MOST_IDLE: u64 = 120;
 const MOST_REMEMBERED: usize = 20_000;
 
 // Why a connection ends.
+const WRONG: u64 = 2;
 const USELESS: u64 = 3;
 const TOO_MANY: u64 = 4;
 const ALREADY: u64 = 5;
@@ -175,6 +179,8 @@ pub struct Network {
     peers: Mutex<Vec<Arc<Peer>>>,
     contacts: Mutex<Vec<Contact>>,
     next_request: AtomicUsize,
+    /// Transactions that others have and this node wants.
+    announced: Mutex<Announced>,
     /// Nodes that left when they got a frame transaction with blobs. EIP-8141 has them,
     /// but not every client can read them yet.
     picky: Mutex<BTreeSet<PublicKey>>,
@@ -497,6 +503,7 @@ impl Network {
             next_request: AtomicUsize::new(1),
             picky: Mutex::new(BTreeSet::new()),
             serving: Mutex::new(()),
+            announced: Mutex::new(Announced::default()),
             is_snap,
             history,
         }
@@ -752,6 +759,15 @@ impl Network {
             status.newest
         )]);
         let result = self.listen_to(shared, &peer, &mut stream, &mut receiver);
+        if let Err(error) = &result {
+            // The connection ends when this has been sent.
+            if error.kind() == AGAINST_RULES && peer.send(eth::DISCONNECT, &eth::reason(WRONG)) {
+                let start = Instant::now();
+                while peer.is_here() && start.elapsed().as_secs() < 1 {
+                    pause(5);
+                }
+            }
+        }
         peer.leave();
         let given = *lock(&peer.given);
         if given.is_some_and(|time| time.elapsed().as_secs() < 3) {
@@ -787,13 +803,13 @@ impl Network {
         stream: &mut TcpStream,
         receiver: &mut p2p::Receiver,
     ) -> std::io::Result<()> {
-        let wrong = |_| broken("it has sent a wrong message");
+        let wrong = |_| against_rules("it has sent a wrong message");
         while peer.is_here() {
             let (number, payload) = read_message(stream, receiver, in_seconds(PATIENCE))?;
             let kind = peer
                 .agreed
                 .kind_of(number)
-                .ok_or(broken("it has sent a message that it can't have"))?;
+                .ok_or(against_rules("it has sent a message that it can't have"))?;
             match kind {
                 eth::DISCONNECT => return Err(refused(&payload)),
                 eth::PING => {
@@ -887,8 +903,12 @@ impl Network {
                 eth::TRANSACTIONS | eth::POOLED_TRANSACTIONS => {
                     let is_answer = kind == eth::POOLED_TRANSACTIONS;
                     let sent = eth::transactions(&payload, is_answer).map_err(wrong)?;
-                    if !take_transactions(shared, peer, sent) {
-                        return Err(broken("it has sent blobs with wrong proofs"));
+                    self.take_transactions(shared, peer, sent, is_answer)
+                        .map_err(against_rules)?;
+                    if is_answer {
+                        let id = eth::answer_id(&payload).map_err(wrong)?;
+                        let missing = lock(&self.announced).answered(id, &peer.key);
+                        self.ask_next(shared, missing);
                     }
                 }
                 _ => {}
@@ -897,42 +917,153 @@ impl Network {
         Ok(())
     }
 
-    /// Asks for announced transactions that this node doesn't have.
+    /// Asks for announced transactions that this node doesn't have, unless another node is
+    /// being asked for them.
     fn want(&self, shared: &Shared, peer: &Peer, announced: &[(u8, usize, Hash)]) {
         for (_, _, hash) in announced {
             peer.remember(hash);
         }
-        let mut wanted = Vec::new();
+        let mut missing = Vec::new();
         {
             let node = shared.node();
             if node.is_behind {
                 return;
             }
-            for (_, size, hash) in announced.iter().take(MOST_ITEMS) {
+            for (kind, size, hash) in announced {
                 if !node.has_payload(hash) {
-                    wanted.push((*size, *hash));
+                    missing.push((*kind, *size, *hash));
                 }
             }
         }
+        let mut now = Vec::new();
+        let mut known = lock(&self.announced);
+        missing.truncate(known.room(&peer.key));
+        for (kind, size, hash) in missing {
+            let source = Source {
+                node: peer.key,
+                kind,
+                size,
+            };
+            if known.announce(&hash, source) {
+                now.push((size, hash));
+            }
+        }
+        self.ask_for_transactions(&mut known, peer, &now);
+    }
+
+    fn ask_for_transactions(&self, known: &mut Announced, peer: &Peer, all: &[(usize, Hash)]) {
         // Blobs are large, and other nodes leave out what doesn't fit in an answer.
         let (mut part, mut part_size) = (Vec::new(), 0usize);
-        for (size, hash) in wanted {
-            part.push(hash);
-            part_size = part_size.saturating_add(size);
-            if part.len() == 256 || part_size >= MOST_ANSWER / 2 {
-                self.ask_for_transactions(peer, &part);
+        for (count, (size, hash)) in all.iter().enumerate() {
+            part.push(*hash);
+            part_size = part_size.saturating_add(*size);
+            let is_last = count + 1 == all.len();
+            if is_last || part.len() == 256 || part_size >= MOST_ANSWER / 2 {
+                let id = self.next_request.fetch_add(1, Ordering::SeqCst) as u64;
+                known.ask(id, &peer.key, &part);
+                peer.send(eth::GET_TRANSACTIONS, &eth::ask_for(id, &part));
                 part.clear();
                 part_size = 0;
             }
         }
-        if !part.is_empty() {
-            self.ask_for_transactions(peer, &part);
+    }
+
+    /// Asks these nodes for transactions that others haven't given.
+    fn ask_next(&self, shared: &Shared, next: Vec<(Hash, Source)>) {
+        if next.is_empty() {
+            return;
+        }
+        let is_behind = shared.node().is_behind;
+        let peers = self.peers();
+        let mut known = lock(&self.announced);
+        if is_behind {
+            known.clear();
+            return;
+        }
+        let mut by_node: BTreeMap<PublicKey, Vec<(usize, Hash)>> = BTreeMap::new();
+        for (hash, source) in next {
+            by_node
+                .entry(source.node)
+                .or_default()
+                .push((source.size, hash));
+        }
+        for (key, all) in by_node {
+            match peers.iter().find(|peer| peer.key == key) {
+                Some(peer) => self.ask_for_transactions(&mut known, peer, &all),
+                // The next round finds out who else has them.
+                None => {
+                    let id = self.next_request.fetch_add(1, Ordering::SeqCst) as u64;
+                    let hashes: Vec<Hash> = all.iter().map(|(_, hash)| *hash).collect();
+                    known.ask(id, &key, &hashes);
+                }
+            }
         }
     }
 
-    fn ask_for_transactions(&self, peer: &Peer, hashes: &[Hash]) {
-        let id = self.next_request.fetch_add(1, Ordering::SeqCst) as u64;
-        peer.send(eth::GET_TRANSACTIONS, &eth::ask_for(id, hashes));
+    /// Takes transactions into the pool. Says what is wrong if the node that has sent them
+    /// breaks the rules. Geth ends the connection for the same reasons.
+    fn take_transactions(
+        &self,
+        shared: &Shared,
+        peer: &Peer,
+        transactions: Vec<Vec<u8>>,
+        is_answer: bool,
+    ) -> Result<(), &'static str> {
+        let mut names = BTreeSet::new();
+        for raw in transactions {
+            // Without blobs, this is also what others call it.
+            let name = keccak256(&raw);
+            if !names.insert(name) {
+                continue;
+            }
+            let fork = {
+                let node = shared.node_after_others();
+                if node.is_behind {
+                    return Ok(());
+                }
+                if node.has_payload(&name) {
+                    peer.remember(&name);
+                    lock(&self.announced).done(&name, true);
+                    continue;
+                }
+                node.fork()
+            };
+            // Finding out who has signed it takes most of the time, and needs no node.
+            let offer = match Offer::read(&raw, fork) {
+                Ok(offer) => offer,
+                Err(_) => continue,
+            };
+            let name = *offer.name();
+            if is_answer {
+                let said = lock(&self.announced).said(&name, &peer.key);
+                if let Some(said) = said {
+                    let kind = if raw[0] < 0xc0 { raw[0] } else { 0 };
+                    if said.kind != kind || said.size.abs_diff(raw.len()) > MOST_WRONG_SIZE {
+                        return Err("its transaction isn't what it has announced");
+                    }
+                }
+            }
+            if offer.lacks_blobs() {
+                return Err("its transaction has no blobs, or others");
+            }
+            let offered = shared.node_after_others().take_offer(&offer, false);
+            // Many aren't valid here any more, or not yet.
+            let taken = match offered {
+                Ok(None) => {
+                    if !has_right_proofs(&raw) {
+                        return Err("it has sent blobs with wrong proofs");
+                    }
+                    shared.node_after_others().take_offer(&offer, true)
+                }
+                offered => offered,
+            };
+            let is_good = matches!(taken, Ok(Some(_)));
+            if is_good {
+                peer.remember(&name);
+            }
+            lock(&self.announced).done(&name, is_good);
+        }
+        Ok(())
     }
 
     // Other nodes to call.
@@ -973,6 +1104,9 @@ impl Network {
                     self.add_contact(Contact::new(key, address, true, true));
                 }
             }
+            let is_here = |key: &PublicKey| peers.iter().any(|peer| peer.key == *key);
+            let late = lock(&self.announced).late(is_here);
+            self.ask_next(&shared, late);
             for peer in &peers {
                 let mut new = Vec::new();
                 let is_picky = lock(&self.picky).contains(&peer.key);
@@ -1793,6 +1927,13 @@ fn read_message(
         .ok_or(broken("its message is wrong"))
 }
 
+/// The kind of the error when a node has broken the rules, which it is told.
+const AGAINST_RULES: ErrorKind = ErrorKind::InvalidData;
+
+fn against_rules(what: &str) -> std::io::Error {
+    std::io::Error::new(AGAINST_RULES, what)
+}
+
 /// The kind of the error when a node has enough others.
 const FULL: ErrorKind = ErrorKind::ConnectionAborted;
 
@@ -1939,52 +2080,6 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
         }
     }
     out
-}
-
-/// Takes transactions into the pool. Returns whether the proofs of all blobs are
-/// right.
-fn take_transactions(shared: &Shared, peer: &Peer, transactions: Vec<Vec<u8>>) -> bool {
-    let mut names = BTreeSet::new();
-    for raw in transactions {
-        // Without blobs, this is also what others call it.
-        let name = keccak256(&raw);
-        if !names.insert(name) {
-            continue;
-        }
-        let fork = {
-            let node = shared.node_after_others();
-            if node.is_behind {
-                return true;
-            }
-            if node.has_payload(&name) {
-                peer.remember(&name);
-                continue;
-            }
-            node.fork()
-        };
-        // Finding out who has signed it takes most of the time, and needs no node.
-        let offer = match Offer::read(&raw, fork) {
-            Ok(offer) => offer,
-            Err(_) => continue,
-        };
-        let offered = shared.node_after_others().take_offer(&offer, false);
-        // Many aren't valid here any more, or not yet.
-        let taken = match offered {
-            Ok(None) => {
-                if !has_right_proofs(&raw) {
-                    return false;
-                }
-                shared.node_after_others().take_offer(&offer, true)
-            }
-            offered => offered,
-        };
-        if let Ok(Some(hash)) = taken {
-            if let Some(name) = shared.node_after_others().payload_hash(&hash) {
-                peer.remember(&name);
-            }
-        }
-    }
-    true
 }
 
 #[cfg(test)]

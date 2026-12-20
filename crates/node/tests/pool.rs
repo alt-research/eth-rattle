@@ -234,6 +234,26 @@ fn makes_room_for_those_that_offer_more() {
 }
 
 /// What can't be in a block doesn't stay for ever.
+/// One account can have as many as fit if none is missing between them, but only until
+/// others want the room.
+#[test]
+fn long_rows_have_to_go_first() {
+    let mut tester = Tester::start("rows", 2, 4_000_000_000);
+    for nonce in 0..MOST as u64 {
+        tester.send(0, nonce, 2 * GWEI).unwrap();
+    }
+    let result = tester.send(1, 65, GWEI);
+    tester.refuses(result, "nonce too high");
+    // What offers less than they do has more right to be here.
+    tester.send(1, 0, 1000).unwrap();
+    assert_eq!(tester.nonces(1), [0]);
+    let left = tester.nonces(0);
+    assert_eq!(left.len(), MOST - 64);
+    assert_eq!(left.last(), Some(&(MOST as u64 - 65)));
+    let result = tester.send(0, MOST as u64, 5 * GWEI);
+    tester.refuses(result, "nonce too high");
+}
+
 #[test]
 fn forgets_what_is_stuck() {
     let mut tester = Tester::start("stuck", 2, 1_000_000_000);

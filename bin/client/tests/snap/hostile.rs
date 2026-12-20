@@ -246,6 +246,62 @@ fn callers_leave_places_for_others() {
     wait_until("it isn't there", &|| count_peers(&client) == 27);
 }
 
+/// Only one of the nodes that announce a transaction is asked for it. If it gives something
+/// else, it is told that it has broken the rules, and another one is asked.
+#[test]
+fn asks_for_a_transaction_once() {
+    let client = start_open("once");
+    client.choose(&first_of(&client), "null");
+    let raw = hex(TRANSFERS[0]).unwrap();
+    let name = keccak256(&raw);
+    // The next message that isn't there only to keep the connection.
+    let next = |other: &mut Other| loop {
+        match other.receive() {
+            Some((eth::PING, _)) => other.send(eth::PONG, &[0xc0]),
+            message => break message,
+        }
+    };
+    let asked = |other: &mut Other| {
+        let (kind, question) = next(other).unwrap();
+        assert_eq!(kind, eth::GET_TRANSACTIONS);
+        let (id, names) = eth::read_ask_for(&question, 10).unwrap();
+        assert_eq!(names, [name]);
+        id
+    };
+
+    let mut first = Other::call(&client, &ETH, START);
+    let mut second = Other::call(&client, &ETH, START);
+    first.send(
+        eth::NEW_TRANSACTIONS,
+        &eth::announce(&[(3, raw.len(), name)]),
+    );
+    let id = asked(&mut first);
+    second.send(
+        eth::NEW_TRANSACTIONS,
+        &eth::announce(&[(raw[0], raw.len(), name)]),
+    );
+    let patience = |other: &Other, time| {
+        let time = Some(Duration::from_secs(time));
+        other.stream.set_read_timeout(time).unwrap();
+    };
+    patience(&second, 1);
+    assert!(next(&mut second).is_none());
+    patience(&second, 20);
+
+    let mut items = Vec::new();
+    eth::put_transaction(&mut items, &raw);
+    first.send(eth::POOLED_TRANSACTIONS, &eth::answer(id, &items));
+    let (kind, reason) = next(&mut first).unwrap();
+    assert_eq!((kind, eth::read_reason(&reason)), (eth::DISCONNECT, 2));
+    let id = asked(&mut second);
+    second.send(eth::POOLED_TRANSACTIONS, &eth::answer(id, &items));
+    wait_until("the transaction isn't there", &|| {
+        let pool = client.user("txpool_status", "[]");
+        at(&pool, &["result", "pending"]).text() == Some("0x1")
+    });
+    assert_eq!(count_peers(&client), 1);
+}
+
 /// Some ask for large answers all the time and hardly read them. They get less than they
 /// want, and nobody else has to wait for them.
 #[test]

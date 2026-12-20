@@ -21,6 +21,21 @@ pub struct Offer {
 }
 
 impl Offer {
+    /// What other nodes call it.
+    pub fn name(&self) -> &Hash {
+        &self.payload_hash
+    }
+
+    /// Whether it is one that nobody may send without its blobs, as EIP-4844 has it, but
+    /// came without them or with others.
+    pub fn lacks_blobs(&self) -> bool {
+        match &self.blobs {
+            _ if self.transaction.kind != 3 => false,
+            Some(blobs) => blobs.hashes() != self.transaction.blob_hashes,
+            None => true,
+        }
+    }
+
     /// Reads a transaction by the rules of the head's fork.
     pub fn read(raw: &[u8], fork: Fork) -> Result<Offer, String> {
         let (raw, blobs) = split(raw).map_err(|error| format!("not a transaction: {error:?}"))?;

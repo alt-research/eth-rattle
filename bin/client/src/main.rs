@@ -16,6 +16,7 @@
 // only the blocks after it. It also gets all blocks before that one, or with `--history`
 // only so many of them.
 
+mod announced;
 mod discovery;
 mod discovery5;
 mod http;

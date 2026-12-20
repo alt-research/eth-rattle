@@ -67,7 +67,8 @@ struct Entry {
     failures: u32,
     /// The request for its record.
     request: Option<Hash>,
-    has_record: bool,
+    /// The number of the record that is known, if one is.
+    record: Option<u64>,
     /// When it was last asked for other nodes, and whether an answer may come.
     asked: Option<Instant>,
 }
@@ -169,7 +170,7 @@ fn add_node(nodes: &mut BTreeMap<PublicKey, Entry>, own_id: &Hash, node: &Found)
             ping: None,
             failures: 0,
             request: None,
-            has_record: false,
+            record: None,
             asked: None,
         },
     );
@@ -364,6 +365,7 @@ impl Discovery {
 
     fn ping(&mut self, key: &PublicKey, place: &Place) {
         let ping = Packet::Ping {
+            number: Some(self.common.record_number),
             tcp: self.common.own.tcp,
         };
         let hash = self.send(&ping, place);
@@ -433,8 +435,9 @@ impl Discovery {
             .get(&key)
             .is_some_and(|entry| entry.is_proved() && entry.place.ip == place.ip);
         match signed.packet {
-            Packet::Ping { tcp } => {
+            Packet::Ping { tcp, .. } => {
                 let pong = Packet::Pong {
+                    number: Some(self.common.record_number),
                     ping: signed.hash,
                     seen: None,
                 };
@@ -447,7 +450,9 @@ impl Discovery {
                     }
                 }
             }
-            Packet::Pong { ping, seen } => self.take_pong(shared, &key, &ping, &place, seen),
+            Packet::Pong { ping, seen, number } => {
+                self.take_pong(shared, &key, &ping, &place, seen, number)
+            }
             Packet::Find(target) => {
                 if is_proved {
                     let nodes = self.nearest(&keccak256(&target), MOST_NODES);
@@ -485,10 +490,10 @@ impl Discovery {
                     _ => return,
                 };
                 entry.request = None;
-                entry.has_record = true;
                 let ip = entry.place.ip;
                 if let Some(record) = Record::read(&record) {
                     if record.key == key {
+                        entry.record = Some(record.number);
                         self.common.add_contact(&record, &ip);
                     }
                 }
@@ -503,6 +508,7 @@ impl Discovery {
         ping: &Hash,
         place: &Place,
         seen: Option<(IpAddr, u16)>,
+        number: Option<u64>,
     ) {
         let entry = match self.nodes.get_mut(key) {
             Some(entry) if entry.ping.is_some_and(|(hash, _)| hash == *ping) => entry,
@@ -514,11 +520,15 @@ impl Discovery {
         entry.place.ip = place.ip;
         entry.place.udp = place.udp;
         let place = entry.place;
-        let has_record = entry.has_record;
+        // A node without a number has no record, and one with a higher number a new one.
+        let is_new = match (number, entry.record) {
+            (Some(number), Some(known)) => number > known,
+            (number, _) => number.is_some(),
+        };
         if let Some(seen) = seen {
             self.common.learn_place(shared, &seen);
         }
-        if !has_record {
+        if is_new {
             let hash = self.send(&Packet::AskRecord, &place);
             if let Some(entry) = self.nodes.get_mut(key) {
                 entry.request = Some(hash);

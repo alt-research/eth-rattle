@@ -224,14 +224,15 @@ impl Status {
             .try_into()
             .map_err(|_| RlpError::WrongLength)?;
         let next = fork.u64()?;
+        let (oldest, newest, newest_hash) = read_blocks(&mut fields)?;
         Ok(Status {
             version,
             network,
             first,
             fork: ForkId { sum, next },
-            oldest: fields.u64()?,
-            newest: fields.u64()?,
-            newest_hash: fields.hash()?,
+            oldest,
+            newest,
+            newest_hash,
         })
     }
 }
@@ -246,8 +247,18 @@ pub fn range(oldest: u64, newest: u64, hash: &Hash) -> Vec<u8> {
 }
 
 pub fn read_range(payload: &[u8]) -> Result<(u64, u64), RlpError> {
-    let mut fields = Reader::new(payload).list()?;
-    Ok((fields.u64()?, fields.u64()?))
+    let (oldest, newest, _) = read_blocks(&mut Reader::new(payload).list()?)?;
+    Ok((oldest, newest))
+}
+
+/// The oldest and the newest block of a node, and the newest one's hash. Geth and Reth
+/// refuse the same ones.
+fn read_blocks(fields: &mut Reader) -> Result<(u64, u64, Hash), RlpError> {
+    let (oldest, newest, hash) = (fields.u64()?, fields.u64()?, fields.hash()?);
+    if oldest > newest || hash == [0; 32] {
+        return Err(RlpError::WrongLength);
+    }
+    Ok((oldest, newest, hash))
 }
 
 // Which forks a chain has had, from EIP-2124.
@@ -593,6 +604,9 @@ mod tests {
             newest_hash: [2; 32],
         };
         assert_eq!(Status::decode(&status.encode()), Ok(status));
+        assert_eq!(read_range(&range(3, 3, &[1; 32])), Ok((3, 3)));
+        assert!(read_range(&range(4, 3, &[1; 32])).is_err());
+        assert!(read_range(&range(3, 4, &[0; 32])).is_err());
         for start in [
             Start::Hash([7; 32]),
             Start::Number(0),

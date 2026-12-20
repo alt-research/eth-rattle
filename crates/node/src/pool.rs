@@ -21,7 +21,8 @@ const MOST_WITH_FRAMES: usize = 1024;
 const DROPPED_AT_ONCE: usize = 64;
 /// For how many seconds one may wait that no block could have.
 const MOST_WAIT: u64 = 3 * 3600;
-/// How far ahead of its account's nonce a transaction may be.
+/// How far ahead of its account's nonce a transaction may be, unless all before it are
+/// here. If there is no room for all, those that are further ahead have to go first.
 const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
 pub(crate) const MOST_BYTES: usize = 128 * 1024;
@@ -85,6 +86,8 @@ enum Rank {
     /// No block could have it now, since one before it is missing, or its sender doesn't
     /// have enough.
     Stuck,
+    /// Its sender has many before it.
+    Many,
     /// It offers less than the next block wants. This is how much.
     Cheap(U256),
     /// What the next block's maker would get for each unit of gas.
@@ -207,6 +210,9 @@ pub struct Pool {
     pub taken: u64,
     /// Those of the transactions that wait, and of some that don't any more.
     blobs: Blobs,
+    /// Where each one is, by its hash, and by what other nodes call it.
+    places: BTreeMap<Hash, (Address, u64)>,
+    names: BTreeMap<Hash, (Address, u64)>,
 }
 
 impl Pool {
@@ -218,6 +224,8 @@ impl Pool {
             least: None,
             taken: 0,
             blobs: Blobs::default(),
+            places: BTreeMap::new(),
+            names: BTreeMap::new(),
         }
     }
 
@@ -249,12 +257,8 @@ impl Pool {
 
     /// The transaction with this hash.
     pub fn find(&self, hash: &Hash) -> Option<&[u8]> {
-        for waiting in self.waiting.values() {
-            if waiting.hash == *hash {
-                return Some(&waiting.raw);
-            }
-        }
-        None
+        let waiting = self.waiting.get(self.places.get(hash)?)?;
+        Some(&waiting.raw)
     }
 
     /// The one that other nodes call this, as they send it to each other, which is
@@ -268,8 +272,7 @@ impl Pool {
     }
 
     fn find_payload(&self, payload_hash: &Hash) -> Option<&Waiting> {
-        let mut waiting = self.waiting.values();
-        waiting.find(|waiting| waiting.payload_hash == *payload_hash)
+        self.waiting.get(self.names.get(payload_hash)?)
     }
 
     /// Whether the one that other nodes call this is here.
@@ -279,12 +282,8 @@ impl Pool {
 
     /// What other nodes call the transaction with this hash.
     pub fn payload_hash(&self, hash: &Hash) -> Option<Hash> {
-        for waiting in self.waiting.values() {
-            if waiting.hash == *hash {
-                return Some(waiting.payload_hash);
-            }
-        }
-        None
+        let waiting = self.waiting.get(self.places.get(hash)?)?;
+        Some(waiting.payload_hash)
     }
 
     /// The first nonce from this one on that no transaction of the account has.
@@ -344,10 +343,14 @@ impl Pool {
         if transaction.nonce < nonce {
             return Err(String::from("nonce too low"));
         }
-        if transaction.nonce - nonce > MOST_AHEAD {
-            return Err(String::from("nonce too high"));
-        }
         let key = (transaction.sender, transaction.nonce);
+        let ahead = transaction.nonce - nonce;
+        if ahead > MOST_AHEAD {
+            let before = self.waiting.range((key.0, nonce)..key).count();
+            if before as u64 != ahead {
+                return Err(String::from("nonce too high"));
+            }
+        }
         // Somebody else may pay for frames.
         let cost = match &transaction.frames {
             Some(_) => Some(u256::ZERO),
@@ -435,6 +438,8 @@ impl Pool {
         self.drop_one(&key);
         self.size += new.raw.len();
         self.with_frames += new.has_frames as usize;
+        self.places.insert(hash, key);
+        self.names.insert(new.payload_hash, key);
         self.waiting.insert(key, new);
         Ok(Some(hash))
     }
@@ -443,6 +448,8 @@ impl Pool {
         let old = self.waiting.remove(key)?;
         self.size -= old.raw.len();
         self.with_frames -= old.has_frames as usize;
+        self.places.remove(&old.hash);
+        self.names.remove(&old.payload_hash);
         Some(old)
     }
 
@@ -462,12 +469,13 @@ impl Pool {
     fn ranks(&self, prices: &Prices, state: &mut State) -> Vec<(Rank, (Address, u64))> {
         let mut out = Vec::with_capacity(self.waiting.len());
         let mut sender = None;
-        let (mut next, mut left) = (0, u256::ZERO);
+        let (mut first, mut next, mut left) = (0, 0, u256::ZERO);
         let mut lowest = Rank::Stuck;
         for (key, waiting) in &self.waiting {
             if sender != Some(key.0) {
                 sender = Some(key.0);
-                next = state.nonce(&key.0);
+                first = state.nonce(&key.0);
+                next = first;
                 left = state.balance(&key.0);
                 lowest = Rank::Good(u256::MAX);
             }
@@ -478,6 +486,9 @@ impl Pool {
                     next += 1;
                 }
                 _ => rank = Rank::Stuck,
+            }
+            if rank > Rank::Many && key.1 - first > MOST_AHEAD {
+                rank = Rank::Many;
             }
             if rank < lowest {
                 lowest = rank;
@@ -497,6 +508,9 @@ impl Pool {
     ) -> Rank {
         let mut lowest = prices.rank(new);
         let mut nonce = state.nonce(&key.0);
+        if key.1 - nonce > MOST_AHEAD {
+            lowest = Rank::Many;
+        }
         while nonce < key.1 {
             let rank = match self.waiting.get(&(key.0, nonce)) {
                 Some(waiting) => prices.rank(waiting),
