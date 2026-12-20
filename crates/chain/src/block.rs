@@ -4,7 +4,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
-use evm::{Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses};
+use evm::{
+    Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses,
+};
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list};
@@ -24,6 +26,7 @@ use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
+use crate::together::{run_together, threads_for};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
@@ -356,11 +359,23 @@ pub struct Traces {
     pub has_listed: bool,
 }
 
+/// What can come with a block.
+#[derive(Clone, Copy, Default)]
+pub struct Extras<'a> {
+    /// The transactions that the consensus layer wants to see in there.
+    pub listed: &'a [Vec<u8>],
+    /// What the block is said to read and change, if that is known. With this, its
+    /// transactions can run at the same time.
+    pub access_list: &'a [u8],
+    /// How many threads to use then at least, even if the block isn't worth so many.
+    pub threads: usize,
+}
+
 /// Runs an encoded block on top of `parent`, and checks everything that its
 /// header says about it.
 pub fn execute_block(config: &Config, parent: &Head, bytes: &[u8]) -> Result<Head, Error> {
     let mut next = parent.clone();
-    next.advance(config, bytes, &[])?;
+    next.advance(config, bytes, Extras::default())?;
     Ok(next)
 }
 
@@ -374,15 +389,14 @@ pub fn has_enough_headers(witness: &Witness, header: &Header) -> bool {
 
 impl Head {
     /// The same without a copy of the parent, which this takes the place of. If
-    /// the block isn't valid, nothing changes. `listed` has the transactions that the
-    /// consensus layer wants to see in there.
+    /// the block isn't valid, nothing changes.
     pub fn advance(
         &mut self,
         config: &Config,
         bytes: &[u8],
-        listed: &[Vec<u8>],
+        extras: Extras<'_>,
     ) -> Result<Traces, Error> {
-        let result = run_block(config, self, bytes, listed);
+        let result = run_block(config, self, bytes, extras);
         // If the state isn't known well enough, the block is neither valid nor
         // not.
         let problem = self.state.problem();
@@ -409,7 +423,7 @@ impl Head {
     pub fn witness(&mut self, config: &Config, bytes: &[u8]) -> Result<Witness, Error> {
         self.state.start_trial();
         self.state.start_witness();
-        let result = run_block(config, self, bytes, &[]);
+        let result = run_block(config, self, bytes, Extras::default());
         let problem = self.state.problem();
         let witness = self.state.take_witness();
         self.state.end_trial(self.header.state_root);
@@ -527,7 +541,7 @@ fn run_block(
     config: &Config,
     head: &mut Head,
     bytes: &[u8],
-    listed: &[Vec<u8>],
+    extras: Extras<'_>,
 ) -> Result<(Header, Vec<Ommer>, Traces), Error> {
     let Head {
         header: parent,
@@ -551,14 +565,36 @@ fn run_block(
         return Err(Error::WithdrawalsRoot);
     }
 
+    let mut most_items = header.gas_limit / ACCESS_LIST_ITEM_GAS;
+    if rules.fork >= Fork::Bogota1 {
+        most_items += ACCESS_LIST_SYSTEM_ITEMS;
+    }
     let mut run = Run::start(config, &header, rules, hashes, state);
     let transactions = decode_all(&parts.transactions, rules.fork, header.gas_limit);
-    for (index, transaction) in transactions.into_iter().enumerate() {
-        let fail = |error: TransactionError| Error::Transaction(index, error);
-        let transaction = transaction.map_err(fail)?;
-        run.add(state, &transaction).map_err(fail)?;
+    let mut threads = threads_for(transactions.len(), header.gas_used);
+    if threads < extras.threads {
+        threads = extras.threads;
     }
-    let left_out = shortest(&run, state, &missing(listed, &parts.transactions));
+    let is_known = rules.fork >= Fork::Amsterdam
+        && !extras.access_list.is_empty()
+        && keccak256(extras.access_list) == header.access_list_hash;
+    let mut is_done = false;
+    if is_known && threads > 1 && state.takes_plan() {
+        // There is only one way to write the right list.
+        let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
+        if list.count() > most_items {
+            return Err(Error::AccessListSize);
+        }
+        is_done = run_together(&mut run, state, &transactions, &list, threads)?;
+    }
+    if !is_done {
+        for (index, transaction) in transactions.into_iter().enumerate() {
+            let fail = |error: TransactionError| Error::Transaction(index, error);
+            let transaction = transaction.map_err(fail)?;
+            run.add(state, &transaction).map_err(fail)?;
+        }
+    }
+    let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
     if rules.fork < Fork::Paris {
         pay_miners(state, rules.fork, &header, &ommers);
     }
@@ -572,10 +608,6 @@ fn run_block(
     }
     if rules.fork >= Fork::Prague && requests_hash(&found.requests) != header.requests_hash {
         return Err(Error::RequestsHash);
-    }
-    let mut most_items = header.gas_limit / ACCESS_LIST_ITEM_GAS;
-    if rules.fork >= Fork::Bogota1 {
-        most_items += ACCESS_LIST_SYSTEM_ITEMS;
     }
     if found.access_list_count > most_items {
         return Err(Error::AccessListSize);
@@ -706,6 +738,15 @@ impl Run {
         state.end_part();
     }
 
+    /// Adds what the next transaction has left, which has run by itself.
+    pub(crate) fn keep_part(&mut self, mut receipt: Receipt, used: &Usage) {
+        self.used.add(used);
+        receipt.cumulative_gas = self.used.paid_gas;
+        logs_bloom(&mut self.bloom, &receipt.logs);
+        self.receipts.push(receipt.encode());
+        self.logs.extend(receipt.logs);
+    }
+
     /// Does what comes after the transactions.
     pub fn finish(
         self,
@@ -766,6 +807,8 @@ pub struct Built {
     pub fees: U256,
     /// Those that take too long, and so aren't in there.
     pub slow: Vec<Vec<u8>>,
+    /// Whether the time was over before all others had their turn.
+    pub is_cut: bool,
 }
 
 /// How to choose the transactions of a new block.
@@ -818,10 +861,12 @@ impl Head {
     ) -> Result<Built, Error> {
         let mut left = transactions.to_vec();
         let mut slow = Vec::new();
+        let mut is_cut = false;
         loop {
             match self.build_once(config, wanted, &left, &choosing) {
                 Ok(mut built) => {
                     built.slow = slow;
+                    built.is_cut |= is_cut;
                     return Ok(built);
                 }
                 Err(Error::Slow(place)) if place < left.len() => {
@@ -832,6 +877,7 @@ impl Head {
                             // others.
                             left.truncate(place);
                             choosing.time = None;
+                            is_cut = true;
                         }
                     }
                 }
@@ -882,6 +928,7 @@ fn build_block(
     header.extra_data = choosing.extra_data.clone();
     let mut run = Run::start(config, &header, rules, hashes, state);
     let mut transactions: Vec<Vec<u8>> = Vec::new();
+    let mut is_cut = false;
     let mut size = 0;
     let mut listed = read_listed(&wanted.listed, rules.fork);
     add_listed(&mut run, state, &mut listed, &mut transactions, &mut size);
@@ -899,6 +946,7 @@ fn build_block(
         }
         if let Some(limits) = &choosing.time {
             if Instant::now() >= limits.end {
+                is_cut = true;
                 break;
             }
         }
@@ -952,6 +1000,7 @@ fn build_block(
         access_list: found.access_list,
         fees: found.used.fees,
         slow: Vec::new(),
+        is_cut,
     })
 }
 

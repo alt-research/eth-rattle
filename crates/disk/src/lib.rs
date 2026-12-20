@@ -400,6 +400,11 @@ impl View {
             .map_err(|error| self.disk.fail(error))
     }
 
+    /// A piece, if it is here.
+    pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
+        self.disk.get(hash)
+    }
+
     pub fn numbers(&self) -> u64 {
         self.disk.end / LEAST_ROOM + 1
     }

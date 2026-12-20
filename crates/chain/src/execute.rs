@@ -59,6 +59,15 @@ pub struct Usage {
 }
 
 impl Usage {
+    /// Adds what a transaction has used by itself.
+    pub(crate) fn add(&mut self, other: &Usage) {
+        self.gas += other.gas;
+        self.state_gas += other.state_gas;
+        self.paid_gas += other.paid_gas;
+        self.blob_gas += other.blob_gas;
+        self.fees = self.fees.wrapping_add(&other.fees);
+    }
+
     /// What the block's header says. The two kinds of gas have the same limit.
     pub fn in_header(&self) -> u64 {
         if self.gas < self.state_gas {
@@ -227,6 +236,27 @@ pub fn check_room(
     Ok(())
 }
 
+/// Checks that the block has room for a transaction, which has been checked alone.
+pub(crate) fn check_block_room(
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    used: &Usage,
+) -> Result<(), TransactionError> {
+    let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
+    if transaction.kind == 6 {
+        let limits = check_frames(rules.fork, transaction)?;
+        let gas = limits.most() - limits.state_gas;
+        return check_room(block, rules, used, gas, limits.state_gas, blob_gas);
+    }
+    if rules.fork < Fork::Amsterdam {
+        return check_room(block, rules, used, transaction.gas, 0, blob_gas);
+    }
+    // Any part of the gas may become state gas.
+    let gas = std::cmp::min(transaction.gas, GAS_CAP);
+    check_room(block, rules, used, gas, transaction.gas, blob_gas)
+}
+
 /// Checks the transaction against the block and its sender's account, and
 /// returns the gas price.
 fn check_in_place(
@@ -236,17 +266,8 @@ fn check_in_place(
     transaction: &Transaction,
     used: &Usage,
 ) -> Result<U256, TransactionError> {
+    check_block_room(block, rules, transaction, used)?;
     let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
-    if rules.fork < Fork::Amsterdam {
-        check_room(block, rules, used, transaction.gas, 0, blob_gas)?;
-    } else {
-        // Any part of the gas may become state gas.
-        let mut gas = transaction.gas;
-        if gas > GAS_CAP {
-            gas = GAS_CAP;
-        }
-        check_room(block, rules, used, gas, transaction.gas, blob_gas)?;
-    }
     if rules.fork >= Fork::Osaka && transaction.blob_hashes.len() > BLOB_CAP {
         return Err(TransactionError::TooManyBlobs);
     }

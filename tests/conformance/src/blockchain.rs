@@ -14,6 +14,7 @@ use rlp::Reader;
 use crate::fixture::{bytes, chain_id, config, hash, header, state};
 use crate::reasons;
 use crate::report::{Report, to_hex};
+use crate::together;
 
 /// The hash of an encoded block's parent.
 fn parent_of(block: &[u8]) -> Result<Hash, Error> {
@@ -227,6 +228,8 @@ pub enum Then {
     Nothing,
     /// Run it again from what it needs of the state.
     Witness,
+    /// Run it by its access list too.
+    Together,
     /// Make it again.
     Build,
     /// Make one from its transactions that is ready in time, with as many as fit.
@@ -297,6 +300,10 @@ fn run_one(
                     let is_built = check_build(&config, parent, &block, &head.header, in_time)
                         .map_err(|why| format!("making block {i}: {why}"))?;
                     built += is_built as usize;
+                }
+                if then == Then::Together {
+                    together::check(&config, &heads[&head.header.parent_hash], &block)
+                        .map_err(|why| format!("block {i} is {why}"))?;
                 }
                 if then == Then::Witness {
                     let mut expected = entry.get("executionWitness");

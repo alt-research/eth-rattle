@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{Changes, Choosing, Limits, Simulated, Simulation, SimulationError, TimeLimits};
-use chain::{MAX_AGE, NO_OMMERS, Traces, counts, decode_block, has_enough_headers};
+use chain::{Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
+use chain::{MAX_AGE, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers};
 use disk::Disk;
 use engine::{Forkchoice, Payload};
 use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
@@ -231,6 +231,15 @@ pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> 
     }
 }
 
+/// What has come with a block.
+fn extras_of(payload: &Payload) -> Extras<'_> {
+    Extras {
+        listed: &payload.listed,
+        access_list: &payload.access_list,
+        ..Extras::default()
+    }
+}
+
 /// A hash for a list of transactions, each of which has its size before it.
 fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
     let mut all = Vec::new();
@@ -409,7 +418,14 @@ impl Node {
         }
         let stored = self.store.read(&place)?;
         self.runner
-            .advance(&self.config, &stored.block, &[])
+            .advance(
+                &self.config,
+                &stored.block,
+                Extras {
+                    access_list: &stored.access_list,
+                    ..Extras::default()
+                },
+            )
             .map_err(|error| format!("a block on disk is damaged: {error:?}"))?;
         if let Some(known) = self.blocks.get_mut(hash) {
             known.has_state = true;
@@ -918,7 +934,7 @@ impl Node {
         }
         let result = self
             .runner
-            .advance(&self.config, &payload.block, &payload.listed);
+            .advance(&self.config, &payload.block, extras_of(payload));
         match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
@@ -987,7 +1003,7 @@ impl Node {
         let start = Instant::now();
         let result = self
             .runner
-            .advance(&self.config, &payload.block, &payload.listed);
+            .advance(&self.config, &payload.block, extras_of(payload));
         let traces = match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
@@ -1034,7 +1050,7 @@ impl Node {
         }
         let traces = self
             .runner
-            .advance(&self.config, block, &[])
+            .advance(&self.config, block, Extras::default())
             .map_err(|error| format!("{error:?}"))?;
         self.keep_block(block, &traces)?;
         Ok(hash)
