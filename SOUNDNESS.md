@@ -98,8 +98,9 @@ the consensus client, as for any execution client.
 - **Other nodes** aren't trusted. It asks them for blocks by the hash that the consensus
   client has named, checks every header and body against its hash, and then runs the block.
   The same goes for a state that comes from them: each part of it has to fit the state root of
-  a block that the consensus client has named. They can still cost it time and memory. There are limits for that, and the code was read
-  with such an attack in mind, but nobody has tried a real one.
+  a block that the consensus client has named. They can still cost it time and memory. There are
+  limits for that, and [tests](docs/TESTS.md#when-something-goes-wrong) with nodes that lie, are
+  slow, or ask for a lot. These were written by the same people as the client.
 - **Users** need no token. By default only programs on the same machine can connect. One
   question can take 5 seconds and has to wait when the consensus client needs the node, but
   nothing limits how many questions they ask. Don't put it on a public address.
