@@ -180,7 +180,7 @@ fn shows_what_an_instruction_could_not_pay() {
         &[
             ("result.failed", "true"),
             ("result.structLogs.1.op", "SLOAD"),
-            ("result.structLogs.1.gasCost", "2100"),
+            ("result.structLogs.1.gasCost", "0"),
             ("result.structLogs.1.error", "out of gas"),
         ],
     );

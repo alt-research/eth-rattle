@@ -592,6 +592,24 @@ fn takes_lists_of_transactions() {
 }
 
 #[test]
+fn makes_any_block_only_for_tests() {
+    let wanted = format!("[{},[],\"0x\"]", attributes(1));
+    let usual = Client::start("usual");
+    let answer = usual.user("testing_commitBlockV1", &wanted);
+    assert_eq!(
+        at(&answer, &["error", "code"]),
+        &Json::Number(String::from("-32601"))
+    );
+    assert_eq!(usual.text("eth_blockNumber", "[]"), "0x0");
+
+    let options = ["--testing", "on"];
+    let client = Client::start_with(folder("testing"), GENESIS, &options);
+    let answer = client.user("testing_commitBlockV1", &wanted);
+    assert!(answer.get("result").is_some(), "{}", write(&answer));
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x1");
+}
+
+#[test]
 fn waits_for_missing_blocks() {
     let maker = Client::start("maker");
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");

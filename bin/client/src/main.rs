@@ -4,6 +4,7 @@
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
+//            [--testing on|off]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -16,6 +17,9 @@
 // With `--sync snap`, a new node gets the state after a recent block from them, and runs
 // only the blocks after it. It also gets all blocks before that one, or with `--history`
 // only so many of them.
+//
+// With `--testing on`, users can make any block the head, which only a network for tests
+// should allow.
 
 mod announced;
 mod discovery;
@@ -92,6 +96,8 @@ struct Options {
     hosts: String,
     /// Whether a new node gets a state from others.
     is_snap: bool,
+    /// Whether users may make blocks as they like.
+    is_for_tests: bool,
     /// How many blocks before that state it gets.
     history: usize,
 }
@@ -621,6 +627,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         peers: String::new(),
         hosts: String::new(),
         is_snap: false,
+        is_for_tests: false,
         history: usize::MAX,
     };
     let mut i = 1;
@@ -641,6 +648,13 @@ fn options(arguments: &[String]) -> Option<Options> {
                 options.is_snap = match value.as_str() {
                     "full" => false,
                     "snap" => true,
+                    _ => return None,
+                }
+            }
+            "--testing" => {
+                options.is_for_tests = match value.as_str() {
+                    "off" => false,
+                    "on" => true,
                     _ => return None,
                 }
             }
@@ -835,6 +849,7 @@ fn run(options: &Options) -> Result<(), String> {
 
     let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
+    node.is_for_tests = options.is_for_tests;
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
         tell(&[String::from(
@@ -916,7 +931,8 @@ fn main() {
                  \x20             [--hosts NAME,...]\n\
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
-                 \x20             [--sync full|snap] [--history BLOCKS]"
+                 \x20             [--sync full|snap] [--history BLOCKS]\n\
+                 \x20             [--testing on|off]"
             );
             std::process::exit(2);
         }

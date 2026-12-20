@@ -333,11 +333,13 @@ fn show_step(options: &TraceOptions, fork: Fork, step: &Step) -> Json {
         Some(name) if is_known(fork, step.op) || step.op == 0xfe => name,
         _ => unknown_name(step.op),
     };
+    // One that halts takes all that is left, which isn't a price.
+    let cost = if step.error.is_some() { 0 } else { step.cost };
     let mut members = vec![
         ("pc", number(step.pc as u64)),
         ("op", Json::Text(name)),
         ("gas", number(step.gas)),
-        ("gasCost", number(step.cost)),
+        ("gasCost", number(cost)),
         ("depth", number(step.depth as u64)),
     ];
     if step.state_cost != 0 {
