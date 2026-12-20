@@ -1,20 +1,94 @@
 // Numbers about the node, for programs that watch it, in the text format of Prometheus.
 
 use std::fmt::Write;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::answer::VERSION;
 use crate::node::Node;
 
+/// The bounds in milliseconds by which the times of the blocks are counted. The consensus layer
+/// expects a block within a few seconds.
+const BOUNDS: [u64; 9] = [25, 50, 100, 250, 500, 1000, 2000, 4000, 8000];
+const PAGE: u64 = 4096;
+
 /// What the node has done since it started.
-#[derive(Default)]
 pub struct Counts {
+    /// When it started, in seconds since 1970.
+    start: u64,
     pub valid: u64,
     pub invalid: u64,
+    /// How often blocks have left the chain for others.
+    pub reorgs: u64,
     /// How often it couldn't make a block of its own.
     pub failed_builds: u64,
     /// The gas of the valid blocks, and how long these took to run.
-    pub gas: u64,
-    pub time: Duration,
+    gas: u64,
+    time: Duration,
+    /// How many took no longer than each bound and longer than the one before it.
+    within: [u64; 9],
+}
+
+impl Counts {
+    pub fn new() -> Counts {
+        Counts {
+            start: match SystemTime::now().duration_since(UNIX_EPOCH) {
+                Ok(time) => time.as_secs(),
+                Err(_) => 0,
+            },
+            valid: 0,
+            invalid: 0,
+            reorgs: 0,
+            failed_builds: 0,
+            gas: 0,
+            time: Duration::ZERO,
+            within: [0; 9],
+        }
+    }
+
+    /// Adds a valid block.
+    pub fn add(&mut self, gas: u64, time: Duration) {
+        self.valid += 1;
+        self.gas += gas;
+        self.time += time;
+        let time = time.as_millis() as u64;
+        for (i, bound) in BOUNDS.iter().enumerate() {
+            if time <= *bound {
+                self.within[i] += 1;
+                break;
+            }
+        }
+    }
+}
+
+/// How many bytes of memory this process has, where the system tells.
+fn memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let pages: u64 = text.split(' ').nth(1)?.parse().ok()?;
+    Some(pages * PAGE)
+}
+
+fn seconds(milliseconds: u64) -> String {
+    format!("{}.{:03}", milliseconds / 1000, milliseconds % 1000)
+}
+
+/// The times of the blocks, as Prometheus wants a distribution.
+fn add_times(out: &mut String, counts: &Counts, sum: &str) {
+    let name = "eth_rattle_block_seconds";
+    let _ = writeln!(
+        out,
+        "# HELP {name} How long a valid block took to run\n# TYPE {name} histogram"
+    );
+    let mut count = 0;
+    for (i, bound) in BOUNDS.iter().enumerate() {
+        count += counts.within[i];
+        let bound = seconds(*bound);
+        let _ = writeln!(out, "{name}_bucket{{le=\"{bound}\"}} {count}");
+    }
+    let all = counts.valid;
+    let _ = writeln!(
+        out,
+        "{name}_bucket{{le=\"+Inf\"}} {all}\n{name}_sum {sum}\n{name}_count {all}"
+    );
 }
 
 fn add(out: &mut String, name: &str, kind: &str, help: &str, value: &str) {
@@ -25,14 +99,18 @@ fn add(out: &mut String, name: &str, kind: &str, help: &str, value: &str) {
 }
 
 pub fn metrics(node: &Node) -> String {
-    let mut out = String::new();
+    let mut out = format!(
+        "# HELP eth_rattle_build_info Which client this is\n\
+         # TYPE eth_rattle_build_info gauge\n\
+         eth_rattle_build_info{{version=\"{VERSION}\"}} 1\n"
+    );
     let head = node.head_header();
     let finalized = match node.block(&node.finalized) {
         Some(known) => known.header.number,
         None => 0,
     };
     let counts = &node.counts;
-    let gauges: [(&str, &str, u64); 7] = [
+    let gauges: [(&str, &str, u64); 10] = [
         ("head_block", "Number of the newest block", head.number),
         (
             "head_time",
@@ -64,11 +142,22 @@ pub fn metrics(node: &Node) -> String {
             "Transactions that wait for a block",
             node.pooled() as u64,
         ),
+        (
+            "start_time",
+            "When the client started, in seconds since 1970",
+            counts.start,
+        ),
+        ("disk_bytes", "Size of the files", node.disk_size()),
+        (
+            "memory_bytes",
+            "Memory that the client has, or 0 if the system doesn't tell",
+            memory().unwrap_or(0),
+        ),
     ];
     for (name, help, value) in &gauges {
         add(&mut out, name, "gauge", help, &value.to_string());
     }
-    let counters: [(&str, &str, u64); 4] = [
+    let counters: [(&str, &str, u64); 5] = [
         (
             "valid_blocks_total",
             "Blocks that were run and valid",
@@ -78,6 +167,11 @@ pub fn metrics(node: &Node) -> String {
             "invalid_blocks_total",
             "Blocks that were run and not valid",
             counts.invalid,
+        ),
+        (
+            "reorgs_total",
+            "How often blocks have left the chain for others",
+            counts.reorgs,
         ),
         ("gas_total", "Gas of the valid blocks", counts.gas),
         (
@@ -101,5 +195,6 @@ pub fn metrics(node: &Node) -> String {
         "How long the valid blocks took to run",
         &time,
     );
+    add_times(&mut out, counts, &time);
     out
 }

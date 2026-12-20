@@ -31,4 +31,5 @@ pub use heal::{Healer, Missing, Part, Parts};
 pub use metrics::metrics;
 pub use node::{Builder, Choice, Neighbor, Node, Status};
 pub use offer::Offer;
+pub use pool::may_pass;
 pub use states::{Lacking, Round, slim, whole};

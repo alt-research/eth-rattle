@@ -4,7 +4,7 @@ use chain::{Body, Built, Header, Receipt, Rules, decode_block};
 use chain::{encode_unsigned, next_base_fee, transaction_hash};
 use evm::{Address, Fork, Hash, Witness};
 use hashes::keccak256;
-use json::Json;
+use json::{Json, to_hex};
 use rlp::{put_bytes, put_list};
 use u256::U256;
 
@@ -371,6 +371,38 @@ pub fn progress(node: &Node) -> Json {
         ("currentBlock", quantity(node.head_header().number)),
         ("highestBlock", quantity(node.highest)),
     ])
+}
+
+/// What other nodes can know of this one, with the same names as in geth.
+fn node_info(node: &Node) -> Json {
+    let name = |name: &Option<String>| match name {
+        Some(name) => text(name),
+        None => Json::Null,
+    };
+    let mut out = vec![
+        ("enode", name(&node.enode)),
+        ("enr", name(&node.record)),
+        ("name", Json::Text(client_name())),
+    ];
+    let head = &node.head_header().hash;
+    let eth = object(vec![
+        ("network", Json::Number(format!("{}", node.config.chain_id))),
+        ("genesis", data(&node.first)),
+        ("head", data(head)),
+    ]);
+    out.push(("protocols", object(vec![("eth", eth)])));
+    if let Some((key, address, _)) = node.enode.as_deref().and_then(p2p::eth::read_enode) {
+        let id = to_hex(&keccak256(&key));
+        out.push(("id", text(&id[2..])));
+        out.push(("listenAddr", text(address)));
+        if let Ok(address) = address.parse::<std::net::SocketAddr>() {
+            let port = || Json::Number(format!("{}", address.port()));
+            out.push(("ip", Json::Text(format!("{}", address.ip()))));
+            let ports = object(vec![("discovery", port()), ("listener", port())]);
+            out.push(("ports", ports));
+        }
+    }
+    object(out)
 }
 
 /// The last blocks that this node found invalid, the newest first.
@@ -1117,20 +1149,16 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         }
         "net_version" => Ok(Json::Text(format!("{}", node.config.chain_id))),
         "net_listening" => Ok(Json::Bool(node.enode.is_some())),
-        "admin_nodeInfo" => Ok(object(vec![
-            (
-                "enode",
-                match &node.enode {
-                    Some(name) => text(name),
-                    None => Json::Null,
-                },
-            ),
-            ("name", Json::Text(client_name())),
-        ])),
+        "admin_nodeInfo" => Ok(node_info(node)),
         "admin_peers" => Ok(Json::List(node.peers.iter().map(show::neighbor).collect())),
         "admin_addPeer" => {
             let name = match parameter(parameters, 0, "the name of the node")? {
-                Json::Text(name) if p2p::eth::read_enode(name).is_some() => name.clone(),
+                Json::Text(name)
+                    if p2p::eth::read_enode(name).is_some()
+                        || p2p::Record::read_name(name).is_some() =>
+                {
+                    name.clone()
+                }
                 _ => return Err(wrong("the name of the node")),
             };
             match &mut node.to_call {

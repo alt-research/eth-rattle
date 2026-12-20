@@ -4,13 +4,12 @@
 use curves::expand;
 use hashes::keccak256;
 
-use crate::record::{Record, is_signed};
+use crate::record::{NODE, Record, is_signed};
 use crate::rlpx::PublicKey;
 
 const LIST: &str = "enrtree://";
 const ROOT: &str = "enrtree-root:v1 ";
 const BRANCH: &str = "enrtree-branch:";
-const NODE: &str = "enr:";
 
 /// Where a list is, and whose signature it has.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -66,7 +65,7 @@ fn base32(text: &str) -> Option<Vec<u8>> {
 }
 
 /// In the form for addresses on the web.
-fn base64(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn base64(text: &str) -> Option<Vec<u8>> {
     decode(text, 6, |byte| match byte {
         b'A'..=b'Z' => Some(byte - b'A'),
         b'a'..=b'z' => Some(byte - b'a' + 26),
@@ -136,8 +135,8 @@ impl Entry {
         if text.starts_with(LIST) {
             return ListName::read(text).map(Entry::List);
         }
-        if let Some(node) = text.strip_prefix(NODE) {
-            return Record::read(&base64(node)?).map(Entry::Node);
+        if text.starts_with(NODE) {
+            return Record::read_name(text).map(Entry::Node);
         }
         let mut names = Vec::new();
         let all = text.strip_prefix(BRANCH)?;

@@ -1,0 +1,42 @@
+# What somebody should look at. docs/OPERATING.md says what each one can mean.
+groups:
+  - name: eth-rattle
+    rules:
+      - alert: Down
+        expr: up{job="eth-rattle"} == 0
+        for: 2m
+        labels: {severity: page}
+        annotations: {summary: "The client doesn't answer."}
+      - alert: InvalidBlock
+        expr: increase(eth_rattle_invalid_blocks_total[15m]) > 0
+        labels: {severity: page}
+        annotations: {summary: "The client has refused a block. It is in the folder bad."}
+      - alert: OldHead
+        expr: time() - eth_rattle_head_time > 120
+        for: 3m
+        labels: {severity: page}
+        annotations: {summary: "The newest block is over 2 minutes old."}
+      - alert: FailedBuild
+        expr: increase(eth_rattle_failed_builds_total[15m]) > 0
+        labels: {severity: page}
+        annotations: {summary: "The client couldn't make a block for a validator."}
+      - alert: NoPeers
+        expr: eth_rattle_peers == 0
+        for: 5m
+        labels: {severity: warn}
+        annotations: {summary: "No other node is connected."}
+      - alert: SlowBlocks
+        expr: >
+          increase(eth_rattle_block_seconds_count[30m])
+          - ignoring(le) increase(eth_rattle_block_seconds_bucket{le="2.000"}[30m]) > 2
+        labels: {severity: warn}
+        annotations: {summary: "Several blocks took over 2 seconds to run."}
+      - alert: NotSaved
+        expr: eth_rattle_head_block - eth_rattle_saved_block > 2000
+        for: 30m
+        labels: {severity: warn}
+        annotations: {summary: "The state on the disk is over 2,000 blocks old."}
+      - alert: ManyReorgs
+        expr: increase(eth_rattle_reorgs_total[1h]) > 20
+        labels: {severity: warn}
+        annotations: {summary: "Blocks left the chain over 20 times in an hour."}

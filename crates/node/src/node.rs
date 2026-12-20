@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
+use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
@@ -214,14 +215,20 @@ pub struct Node {
     pub is_behind: bool,
     /// The last head that the consensus layer has chosen, also if it isn't known.
     pub target: Hash,
+    /// All that it has chosen then, if that block was missing.
+    postponed: Option<Forkchoice>,
     /// The name by which other nodes can call this one, if they can.
     pub enode: Option<String>,
+    /// The same in the newer form, which this node has signed.
+    pub record: Option<String>,
     /// The other nodes that this one is connected to.
     pub peers: Vec<Neighbor>,
     /// The names of nodes that a user wants it to call, if it can call any.
     pub to_call: Option<Vec<String>>,
     /// Transactions that other nodes haven't been told of.
     fresh: Vec<(u8, usize, Hash)>,
+    /// The thread that tells other nodes of those, which may sleep until there are some.
+    pub teller: Option<Thread>,
     pub events: Events,
     pub filters: Filters,
     /// How many requests of the consensus layer wait for this node. Questions of users
@@ -319,17 +326,20 @@ impl Node {
             finalized: NO_BLOCK,
             invalid: BTreeMap::new(),
             listed: BTreeMap::new(),
-            bad_blocks: VecDeque::new(),
+            bad_blocks: store.bad(MOST_BAD_BLOCKS).into(),
             waiting: BTreeMap::new(),
             waiting_size: 0,
             ready: Vec::new(),
             again: Vec::new(),
             is_behind: false,
             target: NO_BLOCK,
+            postponed: None,
             enode: None,
+            record: None,
             peers: Vec::new(),
             to_call: None,
             fresh: Vec::new(),
+            teller: None,
             events: Events::default(),
             filters: Filters::default(),
             urgent: Arc::new(AtomicUsize::new(0)),
@@ -337,7 +347,7 @@ impl Node {
             each_time: Duration::from_millis(EACH_TIME),
             has_stopped: false,
             highest: 0,
-            counts: Counts::default(),
+            counts: Counts::new(),
             pool: Pool::new(),
             jobs: Vec::new(),
             has_builder: false,
@@ -1126,11 +1136,33 @@ impl Node {
         Some(last_valid)
     }
 
+    /// Notes an invalid block, and with it those that wait for it.
     fn add_invalid(&mut self, hash: Hash, last_valid: Hash) {
         if self.invalid.len() >= MOST_INVALID {
             self.invalid.clear();
         }
         self.invalid.insert(hash, last_valid);
+        let mut found = vec![hash];
+        while let Some(parent) = found.pop() {
+            for payload in self.waiting.remove(&parent).unwrap_or_default() {
+                self.waiting_size -= payload.block.len() + payload.access_list.len();
+                self.invalid.insert(payload.hash, last_valid);
+                found.push(payload.hash);
+            }
+        }
+    }
+
+    /// Notes blocks that come one after another, the first of them after an invalid one. So the
+    /// consensus layer hears of it when it asks for the last one again, which is all that it
+    /// knows of them.
+    pub fn refuse_after(&mut self, hash: &Hash, later: &[Hash]) {
+        let last_valid = match self.invalid.get(hash) {
+            Some(last_valid) => *last_valid,
+            None => return,
+        };
+        for hash in later {
+            self.add_invalid(*hash, last_valid);
+        }
     }
 
     fn wait(&mut self, payload: Payload) {
@@ -1179,9 +1211,8 @@ impl Node {
         let traces = match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
-                self.counts.valid += 1;
-                self.counts.gas += self.runner.header.gas_used;
-                self.counts.time += start.elapsed();
+                let gas = self.runner.header.gas_used;
+                self.counts.add(gas, start.elapsed());
                 traces
             }
             Err(Error::Unknown(problem)) => {
@@ -1194,9 +1225,14 @@ impl Node {
                     self.bad_blocks.pop_front();
                 }
                 self.bad_blocks.push_back(payload.block.clone());
+                let reason = format!("{error:?}");
+                // The node can go on without it.
+                if let Err(problem) = self.store.add_bad(payload, &reason) {
+                    self.problems.push(problem);
+                }
                 return Status::Invalid {
                     last_valid: payload.parent_hash,
-                    reason: format!("{error:?}"),
+                    reason,
                 };
             }
         };
@@ -1289,6 +1325,9 @@ impl Node {
         } else {
             self.run(&payload)
         };
+        if status == Status::Valid {
+            self.catch_up(&payload.hash);
+        }
         Some((payload.number, payload.hash, status))
     }
 
@@ -1385,8 +1424,23 @@ impl Node {
     /// Makes a valid block the head until the one that the consensus layer has chosen
     /// is here, if it comes after the head.
     pub fn follow(&mut self, hash: &Hash) {
-        if self.is_behind && self.is_before(&self.head, hash) {
+        if !self.catch_up(hash) && self.is_behind && self.is_before(&self.head, hash) {
             self.set_head(*hash);
+        }
+    }
+
+    /// Does what the consensus layer has chosen before if this valid block is the one that
+    /// was missing. It may not say it again. Returns whether it is that one.
+    fn catch_up(&mut self, hash: &Hash) -> bool {
+        match self.postponed.take() {
+            Some(choice) if choice.head == *hash => {
+                self.choose(&choice);
+                true
+            }
+            other => {
+                self.postponed = other;
+                false
+            }
         }
     }
 
@@ -1435,10 +1489,12 @@ impl Node {
             Some(known) if known.was_run() || self.is_in_chain(&choice.head) => known.header.number,
             _ => {
                 self.is_behind = true;
+                self.postponed = Some(*choice);
                 return Choice::Unknown;
             }
         };
         self.is_behind = false;
+        self.postponed = None;
         let is_known = |hash: &Hash| *hash == NO_BLOCK || self.is_before(hash, &choice.head);
         if self.chain.get(&number) == Some(&choice.head) {
             if let Some(known) = self.blocks.get(&self.finalized) {
@@ -1575,6 +1631,9 @@ impl Node {
             }
             added.push(at);
             at = known.header.parent_hash;
+        }
+        if !removed.is_empty() {
+            self.counts.reorgs += 1;
         }
         for block in removed {
             self.events.add(Event::Removed(block));
@@ -1816,6 +1875,9 @@ impl Node {
                     if let Some(whole) = self.pool.find_whole(&name) {
                         let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
                         self.fresh.push((kind, whole.len(), name));
+                        if let Some(teller) = &self.teller {
+                            teller.unpark();
+                        }
                     }
                 }
             }
@@ -1840,6 +1902,11 @@ impl Node {
     /// A blob by its hash, as its place in the blobs of a transaction.
     pub fn blob(&self, hash: &Hash) -> Option<(&Sidecar, usize)> {
         self.pool.blob(hash, self.has_cells())
+    }
+
+    /// How many bytes the files have.
+    pub fn disk_size(&self) -> u64 {
+        self.store.size()
     }
 
     pub fn pooled(&self) -> usize {

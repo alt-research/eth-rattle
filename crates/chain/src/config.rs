@@ -3,7 +3,7 @@
 use evm::{Address, EMPTY_CODE, Fork, State};
 use u256::U256;
 
-use crate::block::{VALIDATOR_KEYS, VALIDATOR_KEYS_0};
+use crate::block::{BUILDER_KEYS, BUILDER_KEYS_0, VALIDATOR_KEYS, VALIDATOR_KEYS_0};
 
 /// The gas of one blob.
 pub const BLOB_GAS: u64 = 1 << 17;
@@ -138,11 +138,13 @@ impl Rules {
     };
 
     /// The version of Bogota in a network with this first state. It shows in the
-    /// contract for the keys of validators.
+    /// contracts for the keys of validators and builders. One of them is enough,
+    /// since a network can create the other later.
     pub fn bogota_in(state: &mut State) -> Rules {
-        if state.code_of(&VALIDATOR_KEYS_0) != EMPTY_CODE
-            && state.code_of(&VALIDATOR_KEYS) == EMPTY_CODE
-        {
+        let mut has = |contracts: [Address; 2]| {
+            state.code_of(&contracts[0]) != EMPTY_CODE || state.code_of(&contracts[1]) != EMPTY_CODE
+        };
+        if has([VALIDATOR_KEYS_0, BUILDER_KEYS_0]) && !has([VALIDATOR_KEYS, BUILDER_KEYS]) {
             Rules::BOGOTA
         } else {
             Rules::BOGOTA1

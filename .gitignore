@@ -1,4 +1,4 @@
 /bazel-*
 /MODULE.bazel.lock
-/target/
+target/
 /build/

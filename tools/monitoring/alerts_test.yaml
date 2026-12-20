@@ -1,0 +1,44 @@
+# promtool test rules alerts_test.yaml
+rule_files: [alerts.yaml]
+evaluation_interval: 15s
+tests:
+  # All is well: a block every 12 seconds, all fast. 40 minutes.
+  - interval: 15s
+    input_series:
+      - {series: 'up{job="eth-rattle"}', values: "1x160"}
+      - {series: 'eth_rattle_head_time{job="eth-rattle"}', values: "0+15x160"}
+      - {series: 'eth_rattle_peers{job="eth-rattle"}', values: "16x160"}
+      - {series: 'eth_rattle_invalid_blocks_total{job="eth-rattle"}', values: "0x160"}
+      - {series: 'eth_rattle_failed_builds_total{job="eth-rattle"}', values: "0x160"}
+      - {series: 'eth_rattle_reorgs_total{job="eth-rattle"}', values: "0+1x10 10x150"}
+      - {series: 'eth_rattle_head_block{job="eth-rattle"}', values: "5000+1x160"}
+      - {series: 'eth_rattle_saved_block{job="eth-rattle"}', values: "4872+1x160"}
+      - {series: 'eth_rattle_block_seconds_count{job="eth-rattle"}', values: "0+1x160"}
+      - {series: 'eth_rattle_block_seconds_bucket{job="eth-rattle",le="2.000"}', values: "0+1x160"}
+    promql_expr_test:
+      - {expr: 'ALERTS{alertstate="firing"}', eval_time: 39m, exp_samples: []}
+  # All that can go wrong, after 5 minutes.
+  - interval: 15s
+    input_series:
+      - {series: 'up{job="eth-rattle"}', values: "1x20 0x140"}
+      - {series: 'eth_rattle_head_time{job="eth-rattle"}', values: "0+15x20 300x140"}
+      - {series: 'eth_rattle_peers{job="eth-rattle"}', values: "16x20 0x140"}
+      - {series: 'eth_rattle_invalid_blocks_total{job="eth-rattle"}', values: "0x20 0+1x140"}
+      - {series: 'eth_rattle_failed_builds_total{job="eth-rattle"}', values: "0x20 0+1x140"}
+      - {series: 'eth_rattle_reorgs_total{job="eth-rattle"}', values: "0x20 0+1x140"}
+      - {series: 'eth_rattle_head_block{job="eth-rattle"}', values: "5000x160"}
+      - {series: 'eth_rattle_saved_block{job="eth-rattle"}', values: "4872x20 100x140"}
+      - {series: 'eth_rattle_block_seconds_count{job="eth-rattle"}', values: "0+1x160"}
+      - {series: 'eth_rattle_block_seconds_bucket{job="eth-rattle",le="2.000"}', values: "0+1x20 20x140"}
+    promql_expr_test:
+      - expr: 'count by (alertname) (ALERTS{alertstate="firing"})'
+        eval_time: 39m
+        exp_samples:
+          - {labels: '{alertname="Down"}', value: 1}
+          - {labels: '{alertname="FailedBuild"}', value: 1}
+          - {labels: '{alertname="InvalidBlock"}', value: 1}
+          - {labels: '{alertname="ManyReorgs"}', value: 1}
+          - {labels: '{alertname="NoPeers"}', value: 1}
+          - {labels: '{alertname="NotSaved"}', value: 1}
+          - {labels: '{alertname="OldHead"}', value: 1}
+          - {labels: '{alertname="SlowBlocks"}', value: 1}

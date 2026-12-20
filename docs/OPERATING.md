@@ -52,21 +52,31 @@ WantedBy=multi-user.target
 - `Restart` is needed. If one thread stops in the middle of a change, the whole program ends
   rather than go on with what is half done.
 - The consensus client needs the same secret, which is in `/var/lib/eth-rattle/jwt.hex`. Give it
-  read access to that file only, or name another file with `--jwt`.
+  read access to that file only, or name another file with `--jwt`. If the file is ever empty, the
+  client makes a new secret and says so. Then start the consensus client again too.
 - The log goes to the journal. If it can't be written, the client goes on without it.
 
 Open the port of `--listen` to everybody, for TCP and UDP. Keep the two others, 8551 and 8545, on
 the machine itself: the first lets whoever has the secret choose the chain, and the second needs
 no secret at all.
 
+With `--listen 0.0.0.0:30303`, the client learns its address from other nodes. Behind a router, or
+in a container, tell it the one that others can reach: `--public 203.0.113.5`, or with another port
+`--public 203.0.113.5:30304`.
+
 ## What to watch
 
 `http://127.0.0.1:8545/metrics` has numbers for Prometheus. Their names begin with `eth_rattle_`.
+[`tools/monitoring`](../tools/monitoring) has a file to start Prometheus with, and alerts for most of
+the signs below. `promtool test rules alerts_test.yaml` checks those.
 
 | Sign | What it means |
 |---|---|
 | `head_block` stays the same for a minute | The consensus client says nothing, or a block is missing. `highest_block` shows whether others are ahead. |
-| `invalid_blocks_total` grows | On a public network this is most likely a bug here. Keep the folder and the log, and please [report it](../SECURITY.md). `debug_getBadBlocks` has the blocks. |
+| `invalid_blocks_total` grows | On a public network this is most likely a bug here. Keep the folder and the log, and please [report it](../SECURITY.md). The folder `bad` in the data has the last 100 such blocks with the reasons, and `debug_getBadBlocks` gives some of them. |
+| `block_seconds` grows | Blocks take longer to run. The consensus client needs them within a few seconds, so the buckets over 2 seconds should stay empty. The log has the gas and the time of each block. |
+| `reorgs_total` grows quickly | Other nodes disagree about the newest block, or this one gets blocks late. |
+| `memory_bytes` grows for days | It should level off within hours. |
 | `failed_builds_total` grows | The client couldn't make a block for a validator. It gives an older or an empty one instead. The log says why, and it is a bug here. |
 | `saved_block` stays far behind `head_block` | The state can't be written. The log says why. |
 | `peers` is 0 for some minutes | The port is closed, or none of the names in `--peers` answers. |
@@ -86,7 +96,7 @@ an hour later. `admin_prune` starts this now. On Hoodi it took 42 minutes.
 
 - **Copying the folder.** Stop the client first. A copy of files that change is worthless.
 - **What is in there.** `blocks` and `index` have the blocks, `tries` the state, `nodes` the names
-  of other nodes, `jwt.hex` the secret, `nodekey.hex` the key that makes up the node's own name,
+  of other nodes, `bad` the blocks that weren't valid, `jwt.hex` the secret, `nodekey.hex` the key that makes up the node's own name,
   and `lock` nothing. Two clients with the same `nodekey.hex` get in each other's way.
 - **Only one client for one folder.** A second one ends with `another client uses this folder`.
   The lock goes away with the process, also after a crash, and so never has to be removed.

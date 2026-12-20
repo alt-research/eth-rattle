@@ -174,8 +174,38 @@ fn starts_after_a_power_cut() {
     assert_eq!(chosen(&again, &hash_of(&blocks[399])), "VALID");
 }
 
+/// The secret and the node's key were empty after a power cut. Others are made then, but not
+/// for a file with something wrong in it, which somebody may still want.
+#[test]
+fn starts_with_empty_keys() {
+    let options = ["--listen", "127.0.0.1:0"];
+    let mut client = Client::start_with(folder("empty-keys"), GENESIS, &options);
+    client.stop();
+    let paths = ["jwt.hex", "nodekey.hex"].map(|name| client.folder.join(name));
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap().len(), 66);
+        std::fs::write(path, "").unwrap();
+    }
+    let mut again = Client::start_with(client.folder.clone(), GENESIS, &options);
+    assert_ne!(again.secret, client.secret);
+    extend(&again, &first_of(&again), 1..=1);
+    again.stop();
+    for path in &paths {
+        assert_eq!(std::fs::read(path).unwrap().len(), 66);
+    }
+    std::fs::write(&paths[0], "0x12").unwrap();
+    let ended = Command::new(program())
+        .args(["--genesis", GENESIS])
+        .args(["--data", client.folder.to_str().unwrap()])
+        .args(["--engine", &next_address(), "--rpc", &next_address()])
+        .output()
+        .unwrap();
+    assert!(!ended.status.success());
+    assert_eq!(std::fs::read(&paths[0]).unwrap(), b"0x12");
+}
+
 /// Signs a transaction of the private key 1 that makes a contract.
-fn creation(nonce: u64, gas: u64, code: &[u8], random: &mut Random) -> Vec<u8> {
+pub fn creation(nonce: u64, gas: u64, code: &[u8], random: &mut Random) -> Vec<u8> {
     let mut secret = [0; 32];
     secret[31] = 1;
     let key = Key::new(secret, random).unwrap();

@@ -592,6 +592,24 @@ fn takes_lists_of_transactions() {
 }
 
 #[test]
+fn makes_any_block_only_for_tests() {
+    let wanted = format!("[{},[],\"0x\"]", attributes(1));
+    let usual = Client::start("usual");
+    let answer = usual.user("testing_commitBlockV1", &wanted);
+    assert_eq!(
+        at(&answer, &["error", "code"]),
+        &Json::Number(String::from("-32601"))
+    );
+    assert_eq!(usual.text("eth_blockNumber", "[]"), "0x0");
+
+    let options = ["--testing", "on"];
+    let client = Client::start_with(folder("testing"), GENESIS, &options);
+    let answer = client.user("testing_commitBlockV1", &wanted);
+    assert!(answer.get("result").is_some(), "{}", write(&answer));
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x1");
+}
+
+#[test]
 fn waits_for_missing_blocks() {
     let maker = Client::start("maker");
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
@@ -613,17 +631,62 @@ fn waits_for_missing_blocks() {
     assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "SYNCING");
     assert!(client.user("eth_syncing", "[]").get("result") != Some(&Json::Bool(false)));
     assert_eq!(status(&client.insert(&blocks[0])), "VALID");
-    let start = Instant::now();
-    loop {
-        let chosen = client.choose(&parent, "null");
-        if status(at(&chosen, &["result", "payloadStatus"])) == "VALID" {
-            break;
-        }
-        assert!(start.elapsed() < Duration::from_secs(30));
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    assert_eq!(client.text("eth_blockNumber", "[]"), "0x6");
+    // Nobody has to tell it again.
+    wait_until("it doesn't go to the head", &|| {
+        client.text("eth_blockNumber", "[]") == "0x6"
+    });
+    let chosen = client.choose(&parent, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
     assert!(client.user("eth_syncing", "[]").get("result") == Some(&Json::Bool(false)));
+}
+
+/// The consensus layer may only know the last of some blocks when an earlier one turns out to
+/// be invalid, so this has to go for those after it too.
+#[test]
+fn refuses_what_comes_after_an_invalid_block() {
+    let maker = Client::start("lastvalid");
+    let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let other_root = format!("0x{}", "ab".repeat(32));
+    let (mut parent, mut bad_parent) = (first.clone(), first.clone());
+    let mut blocks = Vec::new();
+    for slot in 1..=4 {
+        let made = maker.make(&parent, slot);
+        maker.insert(&made);
+        let hash = hash_of(&made);
+        maker.choose(&hash, "null");
+        // The first one gets another state root, and so all of them another hash.
+        let root = at(&made, &["executionPayload", "stateRoot"]).text();
+        let (name, old, new) = match slot {
+            1 => ("stateRoot", root.unwrap(), other_root.as_str()),
+            _ => ("parentHash", parent.as_str(), bad_parent.as_str()),
+        };
+        let header = maker.text("debug_getRawHeader", "[\"latest\"]");
+        let header = header.replace(&old[2..], &new[2..]);
+        let bad = to_hex(&keccak256(&hex(&header).unwrap()));
+        // The hash of the parent is in the list of what the block changes too.
+        let member = |value: &str| format!("\"{name}\":\"{value}\"");
+        let text = write(&made).replace(&member(old), &member(new));
+        let text = text.replace(&hash, &bad);
+        blocks.push(parse(text.as_bytes()).unwrap());
+        (parent, bad_parent) = (hash, bad);
+    }
+
+    let client = Client::start("refuses");
+    for block in blocks[1..].iter().rev() {
+        assert_eq!(status(&client.insert(block)), "SYNCING");
+    }
+    let chosen = client.choose(&bad_parent, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "SYNCING");
+    assert_eq!(status(&client.insert(&blocks[0])), "INVALID");
+    let chosen = client.choose(&bad_parent, "null");
+    let refused = at(&chosen, &["result", "payloadStatus"]);
+    assert_eq!(status(refused), "INVALID");
+    assert_eq!(
+        at(refused, &["latestValidHash"]).text(),
+        Some(first.as_str())
+    );
+    assert_eq!(status(&client.insert(&blocks[3])), "INVALID");
 }
 
 fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
@@ -636,20 +699,25 @@ fn wait_until(what: &str, is_done: &dyn Fn() -> bool) {
 
 /// The name by which other nodes can call a client.
 fn enode(client: &Client) -> String {
+    name(client, "enode")
+}
+
+/// One of its names: `enode`, or `enr` for its record.
+fn name(client: &Client, form: &str) -> String {
     let info = client.user("admin_nodeInfo", "[]");
-    String::from(at(&info, &["result", "enode"]).text().unwrap())
+    String::from(at(&info, &["result", form]).text().unwrap())
 }
 
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
     let first = Client::start_with(folder("first"), GENESIS, &["--listen", &next_address()]);
-    let start = |name: &str, peer: &Client| {
-        let options = ["--listen", &next_address(), "--peers", &enode(peer)];
-        Client::start_with(folder(name), GENESIS, &options)
+    let start = |folder_name: &str, peer: &str| {
+        let options = ["--listen", &next_address(), "--peers", peer];
+        Client::start_with(folder(folder_name), GENESIS, &options)
     };
-    let second = start("second", &first);
-    let third = start("third", &second);
+    let second = start("second", &enode(&first));
+    let third = start("third", &name(&second, "enr"));
     wait_until("not all find each other", &|| {
         [&first, &second, &third]
             .iter()
@@ -667,12 +735,31 @@ fn finds_other_nodes() {
         );
     }
 
+    // What others are told may be another address than the one where it listens.
+    let listen = next_address();
+    let port = listen.split(':').nth(1).unwrap();
+    for (public, wanted) in [
+        ("203.0.113.5", format!("203.0.113.5:{port}")),
+        ("203.0.113.5:9", String::from("203.0.113.5:9")),
+    ] {
+        let options = ["--listen", &listen, "--public", public];
+        let hidden = Client::start_with(folder("hidden"), GENESIS, &options);
+        assert!(enode(&hidden).ends_with(&format!("@{wanted}")));
+        let info = hidden.user("admin_nodeInfo", "[]");
+        let info = at(&info, &["result"]);
+        assert_eq!(at(info, &["listenAddr"]).text(), Some(wanted.as_str()));
+        assert_eq!(at(info, &["ip"]).text(), Some("203.0.113.5"));
+        assert_eq!(write(at(info, &["protocols", "eth", "network"])), "1337");
+    }
+
     // A fourth has nobody to call until a user names one.
     let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
     let wrong = fourth.user("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
     assert!(wrong.get("error").is_some());
-    fourth.user("admin_addPeer", &format!("[\"{}\"]", enode(&first)));
+    let wrong = fourth.user("admin_addPeer", "[\"enr:-IS4QHCYrYZbAKWCBRlAy5zz\"]");
+    assert!(wrong.get("error").is_some());
+    fourth.user("admin_addPeer", &format!("[\"{}\"]", name(&first, "enr")));
     wait_until("it doesn't call the node", &|| {
         fourth.text("net_peerCount", "[]") != "0x0"
     });
@@ -919,7 +1006,7 @@ fn refuses_what_is_wrong() {
 /// What else users ask about blocks and waiting transactions.
 #[test]
 fn shows_lists_and_bad_blocks() {
-    let client = Client::start("lists");
+    let mut client = Client::start("lists");
     let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let first = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let empty = client.user("eth_getBlockAccessList", "[\"0x0\"]");
@@ -1034,6 +1121,18 @@ fn shows_lists_and_bad_blocks() {
     assert_eq!(at(&found[0], &["hash"]).text(), Some(bad.as_str()));
     let shown = at(&found[0], &["block", "stateRoot"]).text();
     assert_eq!(shown, Some(other_root.as_str()));
+
+    // It stays on the disk, with the reason.
+    let name = client.folder.join(format!("bad/0000000001-1-{bad}.txt"));
+    let reason = std::fs::read_to_string(name).unwrap();
+    assert!(reason.starts_with(&format!("block 1 {bad}\nafter {first}\n")));
+    client.stop();
+    let again = Client::start_in(client.folder.clone(), GENESIS);
+    let kept = again.user("debug_getBadBlocks", "[]");
+    assert_eq!(
+        write(at(&kept, &["result"]).items()[0].get("hash").unwrap()),
+        format!("\"{bad}\"")
+    );
 }
 
 /// What users ask about transactions, with the two transfers in the second block.
@@ -1196,6 +1295,16 @@ fn gives_numbers_to_programs_that_watch_it() {
             "{answer}"
         );
         assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
+        for line in [
+            "build_info{version=\"0.1.0\"} 1",
+            "block_seconds_bucket{le=\"8.000\"} 1",
+            "block_seconds_bucket{le=\"+Inf\"} 1",
+            "block_seconds_count 1",
+            "reorgs_total 0",
+        ] {
+            assert!(answer.contains(&format!("eth_rattle_{line}\n")), "{answer}");
+        }
+        assert!(!answer.contains("\neth_rattle_disk_bytes 0\n"), "{answer}");
     }
     // A page could have given this name the address of this machine.
     assert!(ask(&client.rpc, "evil.example:8545").starts_with("HTTP/1.1 403 "));

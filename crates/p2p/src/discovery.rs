@@ -17,6 +17,10 @@ pub const MOST_PACKET: usize = 1280;
 pub const NODES_IN_PACKET: usize = 12;
 const HEAD_SIZE: usize = 32 + 65 + 1;
 
+/// Later times than this aren't ones. Geth and Reth have them before all others, as
+/// negative numbers.
+const LATEST: u64 = i64::MAX as u64;
+
 const PING: u8 = 1;
 const PONG: u8 = 2;
 const FIND: u8 = 3;
@@ -40,15 +44,18 @@ pub struct Found {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Packet {
-    /// Asks whether the receiver is there. It has the sender's port for connections.
+    /// Asks whether the receiver is there. It has the sender's port for connections, and
+    /// the number of its record if it has one, as EIP-868 wants.
     Ping {
         tcp: u16,
+        number: Option<u64>,
     },
-    /// The answer, with the hash of the ping, and the address and the port that it
-    /// came from.
+    /// The answer, with the hash of the ping, the address and the port that it came from,
+    /// and the number of the sender's record.
     Pong {
         ping: Hash,
         seen: Option<(IpAddr, u16)>,
+        number: Option<u64>,
     },
     /// Asks for the nodes closest to a key.
     Find(PublicKey),
@@ -174,6 +181,11 @@ impl Packet {
         if kind != RECORD {
             put_u64(&mut fields, expires);
         }
+        if let Packet::Ping { number, .. } | Packet::Pong { number, .. } = self {
+            if let Some(number) = number {
+                put_u64(&mut fields, *number);
+            }
+        }
         let mut data = vec![kind];
         put_list(&mut data, &fields);
         let made = key.sign(&keccak256(&data), random);
@@ -217,7 +229,7 @@ impl Signed {
 /// More fields than these can come, and more bytes after them.
 fn read_packet(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
     let mut reader = Reader::new(data).list()?;
-    let packet = match kind {
+    let mut packet = match kind {
         PING => {
             reader.u64()?;
             let mut from = reader.list()?;
@@ -225,7 +237,7 @@ fn read_packet(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
             read_port(&mut from)?;
             let tcp = read_port(&mut from)?;
             reader.list()?;
-            Packet::Ping { tcp }
+            Packet::Ping { tcp, number: None }
         }
         PONG => {
             let mut to = reader.list()?;
@@ -234,7 +246,11 @@ fn read_packet(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
                 None => None,
             };
             let ping = reader.hash()?;
-            Packet::Pong { ping, seen }
+            Packet::Pong {
+                ping,
+                seen,
+                number: None,
+            }
         }
         FIND => Packet::Find(read_key(&mut reader)?),
         NODES => {
@@ -257,11 +273,18 @@ fn read_packet(kind: u8, data: &[u8]) -> Result<(Packet, u64), RlpError> {
         RECORD => {
             let request = reader.hash()?;
             let record = reader.raw()?.to_vec();
-            return Ok((Packet::Record { request, record }, u64::MAX));
+            return Ok((Packet::Record { request, record }, LATEST));
         }
         _ => return Err(RlpError::WrongLength),
     };
-    Ok((packet, reader.u64()?))
+    let expires = reader.u64()?;
+    if expires > LATEST {
+        return Err(RlpError::WrongLength);
+    }
+    if let Packet::Ping { number, .. } | Packet::Pong { number, .. } = &mut packet {
+        *number = reader.u64().ok();
+    }
+    Ok((packet, expires))
 }
 
 #[cfg(test)]
@@ -290,10 +313,18 @@ mod tests {
             NODES_IN_PACKET
         ];
         for packet in [
-            Packet::Ping { tcp: 30303 },
+            Packet::Ping {
+                tcp: 30303,
+                number: None,
+            },
+            Packet::Ping {
+                tcp: 30303,
+                number: Some(9),
+            },
             Packet::Pong {
                 ping: [5; 32],
                 seen: Some((to.ip, to.udp)),
+                number: Some(0),
             },
             Packet::Find([8; 64]),
             Packet::Nodes(nodes),
@@ -306,6 +337,8 @@ mod tests {
             assert_eq!(opened.key, key.public);
             assert_eq!(opened.expires, 77);
             assert_eq!(opened.packet, packet);
+            let (_, never) = packet.seal(&key, &own, &to, LATEST + 1, &mut random);
+            assert_eq!(Signed::open(&never), None);
             let last = sealed.len() - 1;
             sealed[last] ^= 1;
             assert_eq!(Signed::open(&sealed), None);

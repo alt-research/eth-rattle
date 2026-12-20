@@ -2,20 +2,26 @@
 //
 //     client --genesis GENESIS.json --data FOLDER [--jwt FILE]
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
-//            [--listen ADDRESS:PORT] [--peers ENODE,...] [--import CHAIN.rlp]
-//            [--sync full|snap] [--history BLOCKS]
+//            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
+//            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
+//            [--testing on|off]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
 //
 // With `--listen` or `--peers` it also connects to other execution clients, and
 // gets the blocks from them that the consensus client wants and it doesn't have.
-// With both, it starts from those peers to find more.
+// With both, it starts from those peers to find more. If others reach it at another
+// address than the one where it listens, `--public` tells them.
 //
 // With `--sync snap`, a new node gets the state after a recent block from them, and runs
 // only the blocks after it. It also gets all blocks before that one, or with `--history`
 // only so many of them.
+//
+// With `--testing on`, users can make any block the head, which only a network for tests
+// should allow.
 
+mod announced;
 mod discovery;
 mod discovery5;
 mod http;
@@ -27,7 +33,7 @@ mod sync;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -82,12 +88,16 @@ struct Options {
     import: String,
     /// Where other nodes can connect to this one, or nothing.
     listen: String,
+    /// Where others can reach it, if that is somewhere else.
+    public: String,
     /// The names of other nodes.
     peers: String,
     /// The names of this machine that users may ask for, besides its addresses.
     hosts: String,
     /// Whether a new node gets a state from others.
     is_snap: bool,
+    /// Whether users may make blocks as they like.
+    is_for_tests: bool,
     /// How many blocks before that state it gets.
     history: usize,
 }
@@ -565,16 +575,23 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
 /// then.
 fn work(shared: &Shared) {
     loop {
-        let done = shared.node_after_others().step();
+        let (done, head) = {
+            let mut node = shared.node_after_others();
+            (node.step(), node.head)
+        };
         match done {
             Some((number, hash, status)) => {
                 let line = match status {
+                    Status::Valid if hash == head => String::from("is valid, and the head"),
                     Status::Valid => String::from("is valid"),
                     Status::Waiting => String::from("waits for those before it"),
                     Status::Invalid { reason, .. } => format!("is invalid: {reason}"),
                     Status::Failed(problem) => problem,
                 };
-                tell(&[format!("block {number} {} {line}", to_hex(&hash[..4]))]);
+                // Whoever looks into an invalid one needs the whole hash.
+                let is_short = line.starts_with("is valid") || line.starts_with("waits");
+                let hash = to_hex(if is_short { &hash[..4] } else { &hash });
+                tell(&[format!("block {number} {hash} {line}")]);
             }
             None => {
                 let mut node = shared.node_after_others();
@@ -606,9 +623,11 @@ fn options(arguments: &[String]) -> Option<Options> {
         rpc: String::from("127.0.0.1:8545"),
         import: String::new(),
         listen: String::new(),
+        public: String::new(),
         peers: String::new(),
         hosts: String::new(),
         is_snap: false,
+        is_for_tests: false,
         history: usize::MAX,
     };
     let mut i = 1;
@@ -622,12 +641,20 @@ fn options(arguments: &[String]) -> Option<Options> {
             "--rpc" => options.rpc = value,
             "--import" => options.import = value,
             "--listen" => options.listen = value,
+            "--public" => options.public = value,
             "--peers" => options.peers = value,
             "--hosts" => options.hosts = value,
             "--sync" => {
                 options.is_snap = match value.as_str() {
                     "full" => false,
                     "snap" => true,
+                    _ => return None,
+                }
+            }
+            "--testing" => {
+                options.is_for_tests = match value.as_str() {
+                    "off" => false,
+                    "on" => true,
                     _ => return None,
                 }
             }
@@ -649,10 +676,26 @@ fn options(arguments: &[String]) -> Option<Options> {
     Some(options)
 }
 
+/// Whether a file is empty, as a power cut leaves one that has only just been written.
+fn is_empty(path: &str) -> std::io::Result<bool> {
+    let about = std::fs::metadata(path)?;
+    Ok(about.is_file() && about.len() == 0)
+}
+
 /// The secret in a file. If there is no such file, makes one.
 fn secret(path: &str) -> Result<Vec<u8>, String> {
     let fail = |error: std::io::Error| format!("{path}: {error}");
-    if !std::fs::exists(path).map_err(fail)? {
+    let mut is_there = std::fs::exists(path).map_err(fail)?;
+    if is_there && is_empty(path).map_err(fail)? {
+        // The consensus client may just be writing it.
+        thread::sleep(Duration::from_secs(1));
+        if is_empty(path).map_err(fail)? {
+            tell(&[format!("{path} is empty, so there is a new one now")]);
+            std::fs::remove_file(path).map_err(fail)?;
+            is_there = false;
+        }
+    }
+    if !is_there {
         let mut secret = [0u8; 32];
         let mut random = std::fs::File::open("/dev/urandom").map_err(fail)?;
         random.read_exact(&mut secret).map_err(fail)?;
@@ -664,6 +707,19 @@ fn secret(path: &str) -> Result<Vec<u8>, String> {
         Some(secret) if secret.len() == 32 => Ok(secret),
         _ => Err(format!("{path}: this has to be 32 bytes in hexadecimal")),
     }
+}
+
+/// Where others reach what listens here. The user can name an address, also with another
+/// port, such as if a router passes on what comes for this computer.
+fn public_address(text: &str, local: &SocketAddr) -> Result<SocketAddr, String> {
+    if text.is_empty() {
+        return Ok(*local);
+    }
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, local.port()));
+    }
+    text.parse()
+        .map_err(|_| format!("{text}: not an address, such as 203.0.113.5 or 203.0.113.5:30303"))
 }
 
 /// Starts the connections to other nodes.
@@ -687,12 +743,11 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         let address = &options.listen;
         let bound =
             TcpListener::bind(address.as_str()).map_err(|error| format!("{address}: {error}"))?;
-        own = Some(
-            bound
-                .local_addr()
-                .map_err(|error| format!("{address}: {error}"))?,
-        );
-        listener = Some(bound);
+        let local = bound
+            .local_addr()
+            .map_err(|error| format!("{address}: {error}"))?;
+        own = Some(public_address(&options.public, &local)?);
+        listener = Some((bound, local));
     }
     let port = own.map_or(0, |own| own.port() as u64);
     let network = Arc::new(Network::new(
@@ -738,22 +793,23 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
             }
         }
     }
-    if let Some(own) = own {
+    if let (Some(own), Some((_, local))) = (own, &listener) {
         let name = network.enode(&own);
         tell(&[format!("other nodes can connect to {name}")]);
         shared.node().enode = Some(name);
         // Discovery has the same port, but for UDP.
-        let socket = UdpSocket::bind(own).map_err(|error| format!("{own}: {error}"))?;
+        let socket = UdpSocket::bind(local).map_err(|error| format!("{local}: {error}"))?;
         let place = Place {
             ip: own.ip(),
             udp: own.port(),
             tcp: own.port(),
         };
         let discovery = Discovery::new(Arc::clone(&network), socket, place, first, seeds[2]);
+        shared.node().record = Some(discovery.record_name());
         let other = Arc::clone(shared);
         thread::spawn(move || discovery.run(other));
     }
-    if let Some(listener) = listener {
+    if let Some((listener, _)) = listener {
         let (network, shared) = (Arc::clone(&network), Arc::clone(shared));
         thread::spawn(move || network.listen(shared, listener));
     }
@@ -768,7 +824,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     Ok(())
 }
 
-/// Writes a new file that only its owner can read.
+/// Writes a new file that only its owner can read, and waits until it is on the disk.
 fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut file = std::fs::OpenOptions::new()
@@ -776,7 +832,15 @@ fn write_private(path: &str, bytes: &[u8]) -> std::io::Result<()> {
         .create_new(true)
         .mode(0o600)
         .open(path)?;
-    file.write_all(bytes)
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    // This is for its name.
+    let folder = match path.rsplit_once('/') {
+        Some(("", _)) => "/",
+        Some((folder, _)) => folder,
+        None => ".",
+    };
+    std::fs::File::open(folder)?.sync_all()
 }
 
 /// Makes sure that no other client uses the folder, since each would destroy what the other
@@ -809,6 +873,7 @@ fn run(options: &Options) -> Result<(), String> {
 
     let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
+    node.is_for_tests = options.is_for_tests;
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
         tell(&[String::from(
@@ -888,9 +953,10 @@ fn main() {
                 "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
-                 \x20             [--listen ADDRESS:PORT] [--peers ENODE,...]\n\
-                 \x20             [--import CHAIN.rlp] [--sync full|snap]\n\
-                 \x20             [--history BLOCKS]"
+                 \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
+                 \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
+                 \x20             [--sync full|snap] [--history BLOCKS]\n\
+                 \x20             [--testing on|off]"
             );
             std::process::exit(2);
         }

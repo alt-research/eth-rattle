@@ -72,7 +72,9 @@ on 26 January 2027, at 14:40:23 UTC, as the
 have it. [Blocks of Sepolia](TESTS.md#blocks-of-sepolia) are valid here.
 
 Bogota is only on test networks, and its EIPs still change. There are two versions of it here. Which one
-a network has shows in its first state, by the contracts for the keys of EIP-8483:
+a network has shows in its first state, by the contracts for the keys of EIP-8483. A network that
+creates them later can name its version in the genesis file, as `"hegotaDevnet": 0` or `1` in
+`config`:
 
 - **hegota-devnet-0**, as the
   [execution specs](https://github.com/ethereum/execution-specs/tree/f3ca78c) have it at
@@ -84,7 +86,8 @@ a network has shows in its first state, by the contracts for the keys of EIP-848
   [valid here too](TESTS.md#blocks-of-a-test-network).
 - **hegota-devnet-1**, [below](#hegota-devnet-1). **On 20 December 2026 it had no blocks, no
   official tests and no final rules yet.** Only
-  [tests of this repository](TESTS.md#hegota-devnet-1) have checked it.
+  [tests of this repository](TESTS.md#hegota-devnet-1) and
+  [other clients](TESTS.md#judged-by-other-clients) have checked it.
 
 | Fork | EIP | What it adds | Code | State tests | Blockchain tests |
 |---|---|---|---|---|---|

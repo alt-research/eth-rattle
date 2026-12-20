@@ -21,13 +21,23 @@ const MOST_WITH_FRAMES: usize = 1024;
 const DROPPED_AT_ONCE: usize = 64;
 /// For how many seconds one may wait that no block could have.
 const MOST_WAIT: u64 = 3 * 3600;
-/// How far ahead of its account's nonce a transaction may be.
+/// How far ahead of its account's nonce a transaction may be, unless all before it are
+/// here. If there is no room for all, those that are further ahead have to go first.
 const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
 pub(crate) const MOST_BYTES: usize = 128 * 1024;
 /// The gas of the signatures that are checked before a transaction with frames may
 /// wait here. EIP-8141 lets nodes pass on no transaction with more.
 const MOST_VERIFY_GAS: u64 = 100_000;
+
+const NEW_RULES: &str = "the rules have just changed";
+const TOO_EARLY: &str = "nonce too high";
+const TOO_POOR: &str = "insufficient funds for gas * price + value";
+
+/// Whether a transaction that was refused for this reason may be taken a moment later.
+pub fn may_pass(reason: &str) -> bool {
+    [NEW_RULES, TOO_EARLY, TOO_POOR].contains(&reason)
+}
 /// How many transactions with blobs an account may have here.
 const MOST_WITH_BLOBS: usize = 16;
 /// For how many blocks the blobs of a transaction stay after it has been in one,
@@ -49,6 +59,8 @@ struct Waiting {
     cost: U256,
     /// The time of the head when it came.
     since: u64,
+    /// How many came before it.
+    order: u64,
 }
 
 impl Waiting {
@@ -85,6 +97,8 @@ enum Rank {
     /// No block could have it now, since one before it is missing, or its sender doesn't
     /// have enough.
     Stuck,
+    /// Its sender has many before it.
+    Many,
     /// It offers less than the next block wants. This is how much.
     Cheap(U256),
     /// What the next block's maker would get for each unit of gas.
@@ -207,6 +221,9 @@ pub struct Pool {
     pub taken: u64,
     /// Those of the transactions that wait, and of some that don't any more.
     blobs: Blobs,
+    /// Where each one is, by its hash, and by what other nodes call it.
+    places: BTreeMap<Hash, (Address, u64)>,
+    names: BTreeMap<Hash, (Address, u64)>,
 }
 
 impl Pool {
@@ -218,6 +235,8 @@ impl Pool {
             least: None,
             taken: 0,
             blobs: Blobs::default(),
+            places: BTreeMap::new(),
+            names: BTreeMap::new(),
         }
     }
 
@@ -249,12 +268,8 @@ impl Pool {
 
     /// The transaction with this hash.
     pub fn find(&self, hash: &Hash) -> Option<&[u8]> {
-        for waiting in self.waiting.values() {
-            if waiting.hash == *hash {
-                return Some(&waiting.raw);
-            }
-        }
-        None
+        let waiting = self.waiting.get(self.places.get(hash)?)?;
+        Some(&waiting.raw)
     }
 
     /// The one that other nodes call this, as they send it to each other, which is
@@ -268,8 +283,7 @@ impl Pool {
     }
 
     fn find_payload(&self, payload_hash: &Hash) -> Option<&Waiting> {
-        let mut waiting = self.waiting.values();
-        waiting.find(|waiting| waiting.payload_hash == *payload_hash)
+        self.waiting.get(self.names.get(payload_hash)?)
     }
 
     /// Whether the one that other nodes call this is here.
@@ -279,12 +293,8 @@ impl Pool {
 
     /// What other nodes call the transaction with this hash.
     pub fn payload_hash(&self, hash: &Hash) -> Option<Hash> {
-        for waiting in self.waiting.values() {
-            if waiting.hash == *hash {
-                return Some(waiting.payload_hash);
-            }
-        }
-        None
+        let waiting = self.waiting.get(self.places.get(hash)?)?;
+        Some(waiting.payload_hash)
     }
 
     /// The first nonce from this one on that no transaction of the account has.
@@ -313,7 +323,7 @@ impl Pool {
             None => return Err(String::from("no fork is known for this time")),
         };
         if offer.fork != rules.fork {
-            return Err(String::from("the rules have just changed"));
+            return Err(String::from(NEW_RULES));
         }
         let (transaction, hash, sent) = (&offer.transaction, offer.hash, &offer.blobs);
         if transaction.kind == 4 && rules.fork < Fork::Prague
@@ -344,10 +354,14 @@ impl Pool {
         if transaction.nonce < nonce {
             return Err(String::from("nonce too low"));
         }
-        if transaction.nonce - nonce > MOST_AHEAD {
-            return Err(String::from("nonce too high"));
-        }
         let key = (transaction.sender, transaction.nonce);
+        let ahead = transaction.nonce - nonce;
+        if ahead > MOST_AHEAD {
+            let before = self.waiting.range((key.0, nonce)..key).count();
+            if before as u64 != ahead {
+                return Err(String::from(TOO_EARLY));
+            }
+        }
         // Somebody else may pay for frames.
         let cost = match &transaction.frames {
             Some(_) => Some(u256::ZERO),
@@ -357,9 +371,9 @@ impl Pool {
         let cost = match (cost, self.cost_of_others(&key)) {
             (Some(cost), Some(others)) => match cost.checked_add(&others) {
                 Some(all) if all <= state.balance(&transaction.sender) => cost,
-                _ => return Err(String::from("insufficient funds for gas * price + value")),
+                _ => return Err(String::from(TOO_POOR)),
             },
-            _ => return Err(String::from("insufficient funds for gas * price + value")),
+            _ => return Err(String::from(TOO_POOR)),
         };
         // The fee of frames has a limit only for all of their gas. Whether it is
         // enough shows when a block is made.
@@ -378,6 +392,7 @@ impl Pool {
             has_frames: transaction.frames.is_some(),
             cost,
             since: head.timestamp,
+            order: self.taken,
             hash,
             payload_hash: offer.payload_hash,
             raw: offer.raw.clone(),
@@ -435,6 +450,8 @@ impl Pool {
         self.drop_one(&key);
         self.size += new.raw.len();
         self.with_frames += new.has_frames as usize;
+        self.places.insert(hash, key);
+        self.names.insert(new.payload_hash, key);
         self.waiting.insert(key, new);
         Ok(Some(hash))
     }
@@ -443,6 +460,8 @@ impl Pool {
         let old = self.waiting.remove(key)?;
         self.size -= old.raw.len();
         self.with_frames -= old.has_frames as usize;
+        self.places.remove(&old.hash);
+        self.names.remove(&old.payload_hash);
         Some(old)
     }
 
@@ -462,12 +481,13 @@ impl Pool {
     fn ranks(&self, prices: &Prices, state: &mut State) -> Vec<(Rank, (Address, u64))> {
         let mut out = Vec::with_capacity(self.waiting.len());
         let mut sender = None;
-        let (mut next, mut left) = (0, u256::ZERO);
+        let (mut first, mut next, mut left) = (0, 0, u256::ZERO);
         let mut lowest = Rank::Stuck;
         for (key, waiting) in &self.waiting {
             if sender != Some(key.0) {
                 sender = Some(key.0);
-                next = state.nonce(&key.0);
+                first = state.nonce(&key.0);
+                next = first;
                 left = state.balance(&key.0);
                 lowest = Rank::Good(u256::MAX);
             }
@@ -478,6 +498,9 @@ impl Pool {
                     next += 1;
                 }
                 _ => rank = Rank::Stuck,
+            }
+            if rank > Rank::Many && key.1 - first > MOST_AHEAD {
+                rank = Rank::Many;
             }
             if rank < lowest {
                 lowest = rank;
@@ -497,6 +520,9 @@ impl Pool {
     ) -> Rank {
         let mut lowest = prices.rank(new);
         let mut nonce = state.nonce(&key.0);
+        if key.1 - nonce > MOST_AHEAD {
+            lowest = Rank::Many;
+        }
         while nonce < key.1 {
             let rank = match self.waiting.get(&(key.0, nonce)) {
                 Some(waiting) => prices.rank(waiting),
@@ -673,34 +699,40 @@ impl Pool {
     }
 
     /// The transactions in the order in which they should go into a block: the
-    /// highest tip first, but each sender's own by their nonces. Blobs need the
-    /// proofs that the block's fork wants.
+    /// highest tip first and then the oldest, but each sender's own by their nonces.
+    /// Blobs need the proofs that the block's fork wants.
     pub fn best(&self, state: &mut State, base_fee: &U256, fork: Fork) -> Vec<Vec<u8>> {
-        // The next one of each sender, by its tip.
-        let mut next: BTreeMap<(U256, Address), u64> = BTreeMap::new();
+        // The next one of each sender, by its rank.
+        let mut next: BTreeMap<((U256, u64), Address), u64> = BTreeMap::new();
         let mut last = None;
         for key in self.waiting.keys() {
             if last != Some(key.0) {
                 last = Some(key.0);
                 let nonce = state.nonce(&key.0);
-                if let Some(tip) = self.tip_of(&key.0, nonce, base_fee, fork) {
-                    next.insert((tip, key.0), nonce);
+                if let Some(rank) = self.rank_in_block(&key.0, nonce, base_fee, fork) {
+                    next.insert((rank, key.0), nonce);
                 }
             }
         }
         let mut out = Vec::new();
         while let Some(((_, sender), nonce)) = next.pop_last() {
             out.push(self.waiting[&(sender, nonce)].raw.clone());
-            if let Some(tip) = self.tip_of(&sender, nonce + 1, base_fee, fork) {
-                next.insert((tip, sender), nonce + 1);
+            if let Some(rank) = self.rank_in_block(&sender, nonce + 1, base_fee, fork) {
+                next.insert((rank, sender), nonce + 1);
             }
         }
         out
     }
 
     /// What the coinbase gets for each unit of gas, if the transaction is here,
-    /// with the right blobs, and its fee is enough.
-    fn tip_of(&self, sender: &Address, nonce: u64, base_fee: &U256, fork: Fork) -> Option<U256> {
+    /// with the right blobs, and its fee is enough. The second number is higher for older ones.
+    fn rank_in_block(
+        &self,
+        sender: &Address,
+        nonce: u64,
+        base_fee: &U256,
+        fork: Fork,
+    ) -> Option<(U256, u64)> {
         let waiting = self.waiting.get(&(*sender, nonce))?;
         if waiting.max_blob_fee.is_some()
             && self.blobs.of(&waiting.hash)?.has_cells() != wants_cells(fork)
@@ -708,10 +740,6 @@ impl Pool {
             return None;
         }
         let room = waiting.max_fee.checked_sub(base_fee)?;
-        if room < waiting.tip {
-            Some(room)
-        } else {
-            Some(waiting.tip)
-        }
+        Some((std::cmp::min(room, waiting.tip), u64::MAX - waiting.order))
     }
 }
