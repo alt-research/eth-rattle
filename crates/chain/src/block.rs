@@ -607,7 +607,7 @@ fn run_block(
     // Without a list, other threads can at least read the state ahead.
     let mut warm = Vec::new();
     if planned.is_none() {
-        warm = warmers(state, transactions.len());
+        warm = warmers(state, rules.fork, transactions.len());
     }
     let (begun, is_over) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
     let work = || {

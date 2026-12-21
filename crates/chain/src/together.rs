@@ -304,10 +304,11 @@ fn read(
 }
 
 /// States for the threads that run a block's transactions ahead, if that is worth it. Only a
-/// block without a list needs that, and only if the state comes from a disk.
-pub(crate) fn warmers(state: &State, transactions: usize) -> Vec<State> {
+/// block without a list needs that, and only if the state comes from a disk. Before
+/// Byzantium, each transaction changes the tries, which these states would share.
+pub(crate) fn warmers(state: &State, fork: Fork, transactions: usize) -> Vec<State> {
     let mut states = Vec::new();
-    if !state.has_disk() || transactions < 2 {
+    if !state.has_disk() || transactions < 2 || fork < Fork::Byzantium {
         return states;
     }
     let count = std::cmp::min(std::cmp::min(processors(), MOST_WARMERS), transactions - 1);
@@ -348,12 +349,23 @@ pub(crate) fn warm_up(
                 let root = own.root();
                 let brake = Brake::ahead(Arc::clone(is_over), Duration::from_secs(MOST_AHEAD));
                 own.brake = Some(Box::new(brake));
-                let mut used = Usage::default();
-                let _ = execute_transaction(own, block, rules, transaction, &mut used);
+                let _ = run_ahead(own, block, rules, transaction);
                 own.go_to(root);
             }
         },
     );
+}
+
+/// Runs a transaction as if its sender's earlier ones in the block were done already.
+/// Otherwise its nonce would be wrong, and nothing would run.
+fn run_ahead(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+) -> Result<Receipt, TransactionError> {
+    state.set_nonce(&transaction.sender, transaction.nonce);
+    execute_transaction(state, block, rules, transaction, &mut Usage::default())
 }
 
 /// Whether the changes are few enough to make them while the block runs.
@@ -372,4 +384,56 @@ pub(crate) fn is_early(list: &Accesses) -> bool {
 fn readers_for(reads: usize) -> usize {
     let most = std::cmp::min(4 * processors(), MOST_READERS);
     std::cmp::min(reads / READS_PER_THREAD + 1, most)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All transactions of a sender run ahead at the same time, and not only the first.
+    #[test]
+    fn runs_later_transactions_of_a_sender_ahead() {
+        let (sender, contract) = ([1; 20], [2; 20]);
+        let mut state = State::new();
+        state.set_balance(&sender, U256::from_u64(1 << 60));
+        // Reads slot 1 and stops.
+        state.set_code(&contract, vec![0x60, 1, 0x54, 0]);
+        state.finish_transaction(Fork::Osaka);
+        let block = Block {
+            chain_id: 1,
+            number: 1,
+            timestamp: 1,
+            coinbase: [0; 20],
+            gas_limit: 30_000_000,
+            base_fee: u256::ZERO,
+            prev_randao: [0; 32],
+            blob_base_fee: u256::ZERO,
+            slot_number: 0,
+            hashes: Vec::new(),
+            has_all_hashes: false,
+        };
+        let transaction = Transaction {
+            kind: 0,
+            chain_id: Some(1),
+            nonce: 3,
+            max_priority_fee: u256::ONE,
+            max_fee: u256::ONE,
+            gas: 100_000,
+            to: Some(contract),
+            value: u256::ZERO,
+            data: Vec::new(),
+            access_list: Vec::new(),
+            max_blob_fee: u256::ZERO,
+            blob_hashes: Vec::new(),
+            authorizations: Vec::new(),
+            sender,
+            frames: None,
+        };
+        let mut rules = Rules::FRONTIER;
+        rules.fork = Fork::Osaka;
+        let mut used = Usage::default();
+        let alone = execute_transaction(&mut state, &block, &rules, &transaction, &mut used);
+        assert!(alone.is_err());
+        assert!(run_ahead(&mut state, &block, &rules, &transaction).is_ok());
+    }
 }
