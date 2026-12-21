@@ -3,8 +3,8 @@
 For whoever keeps `client` running on a server. [`skills/run-client`](../skills/run-client/SKILL.md)
 says how to start it and what its options mean, and [TESTS.md](TESTS.md) what it was tried with.
 
-It is still research: nobody outside has audited it, it has never followed mainnet, and nobody has
-made blocks with it for a live network. Don't let a validator with real money depend on it.
+It is still research: nobody outside has audited it, it has followed mainnet for hours only, and
+nobody has made blocks with it for a live network. Don't let a validator with real money depend on it.
 
 ## What it needs
 
@@ -15,7 +15,8 @@ made blocks with it for a live network. Don't let a validator with real money de
 | Disk | 55 to 81 GB | It grows by what blocks change until the old states are removed. **Keep twice the size free**, see below. An SSD, since the state is read in small pieces all over the files. |
 | Blocks | 16 kB each on average, so about 0.1 GB a day | They are never removed. |
 
-Mainnet's state is several times as large, and nothing was measured there.
+Mainnet's state is several times as large: [513 GB of files, and 1.0 to 1.6 GB of
+memory](TESTS.md#mainnet).
 
 ## As a service
 
