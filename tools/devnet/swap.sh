@@ -1,5 +1,5 @@
 #!/bin/bash
-# Puts another program into running nodes, one after another: swap.sh CLIENT el-2-ethrex-lighthouse...
+# Puts another program into running nodes, one after another: swap.sh CLIENT el-2-eth-rattle-lighthouse...
 # Says how long each takes to get to the head of the first node again.
 set -u
 program=$1; shift
