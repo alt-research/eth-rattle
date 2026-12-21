@@ -6,11 +6,13 @@
 // the list is made again from what the transactions really did. If it is the same, then
 // each has run as it would have after the others.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use evm::{
-    Accesses, Address, Code, EMPTY_CODE_HASH, Encoded, Fork, Hash, Lookup, Plan, State, Unknown,
+    Accesses, Address, Block, Brake, Code, EMPTY_CODE_HASH, Encoded, Fork, Hash, Lookup, Plan,
+    State, Unknown,
 };
 use threads::{processors, share_out};
 use trie::{EMPTY_ROOT, TrieError};
@@ -18,6 +20,7 @@ use u256::U256;
 
 use crate::ahead::{Decoded, decode, threads_to_decode};
 use crate::block::Run;
+use crate::config::Rules;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Usage, check_block_room, execute_transaction};
 use crate::receipt::Receipt;
@@ -33,6 +36,10 @@ const READS_PER_THREAD: usize = 4;
 const SLOTS_AT_ONCE: usize = 16;
 /// How many bytes of code are read ahead. A list can name far more than its block can run.
 const MOST_CODE_AHEAD: usize = 16 << 20;
+/// How many threads run transactions ahead, only to read the state from the disk.
+const MOST_WARMERS: usize = 16;
+/// How many seconds a transaction may run ahead. That is a whole slot.
+const MOST_AHEAD: u64 = 12;
 /// How many changes one thread can make to the state while others run the block. For more
 /// than that, it is better to wait and to use them all.
 const MOST_EARLY: usize = 512;
@@ -294,6 +301,59 @@ fn read(
     };
     let values = own.slots(&root, &keys[..std::cmp::min(keys.len(), SLOTS_AT_ONCE)])?;
     Ok((account, values))
+}
+
+/// States for the threads that run a block's transactions ahead, if that is worth it. Only a
+/// block without a list needs that, and only if the state comes from a disk.
+pub(crate) fn warmers(state: &State, transactions: usize) -> Vec<State> {
+    let mut states = Vec::new();
+    if !state.has_disk() || transactions < 2 {
+        return states;
+    }
+    let count = std::cmp::min(std::cmp::min(processors(), MOST_WARMERS), transactions - 1);
+    for _ in 0..count {
+        match state.start_early() {
+            Ok(own) => states.push(own),
+            Err(_) => break,
+        }
+    }
+    states
+}
+
+/// Runs transactions on states of their own while the block runs them one after another,
+/// so that what they read comes from the disk at the same time. What they do doesn't count.
+/// Those that the block has begun already are left out, and once `is_over` isn't 0, all end.
+pub(crate) fn warm_up(
+    states: Vec<State>,
+    transactions: &[Decoded],
+    block: &Block,
+    rules: &Rules,
+    begun: &AtomicUsize,
+    is_over: &Arc<AtomicUsize>,
+) {
+    let count = states.len();
+    let states = Mutex::new(states);
+    share_out(
+        transactions.len(),
+        count,
+        || match states.lock() {
+            Ok(mut states) => states.pop(),
+            Err(_) => None,
+        },
+        |own: &mut Option<State>, index| {
+            if is_over.load(Ordering::Relaxed) > 0 || index < begun.load(Ordering::Relaxed) {
+                return;
+            }
+            if let (Some(own), Ok(transaction)) = (own, &transactions[index]) {
+                let root = own.root();
+                let brake = Brake::ahead(Arc::clone(is_over), Duration::from_secs(MOST_AHEAD));
+                own.brake = Some(Box::new(brake));
+                let mut used = Usage::default();
+                let _ = execute_transaction(own, block, rules, transaction, &mut used);
+                own.go_to(root);
+            }
+        },
+    );
 }
 
 /// Whether the changes are few enough to make them while the block runs.

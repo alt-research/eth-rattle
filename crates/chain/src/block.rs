@@ -1,7 +1,7 @@
 // Running a whole block and checking it against its header.
 
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use evm::{
@@ -27,7 +27,7 @@ use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
-use crate::together::{is_early, prepare, run_together, threads_for};
+use crate::together::{is_early, prepare, run_together, threads_for, warm_up, warmers};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
@@ -604,16 +604,29 @@ fn run_block(
             early = state.start_early().ok().map(|start| (start, list, plan));
         }
     }
+    // Without a list, other threads can at least read the state ahead.
+    let mut warm = Vec::new();
+    if planned.is_none() {
+        warm = warmers(state, transactions.len());
+    }
+    let (begun, is_over) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
         if let (Some((list, plan)), true) = (&planned, threads > 1) {
             run_together(&mut run, state, &transactions, list, plan, threads)?;
         } else {
-            for (index, transaction) in transactions.iter().enumerate() {
-                let fail = |error: TransactionError| Error::Transaction(index, error);
-                let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
-                run.add(state, transaction).map_err(fail)?;
-            }
+            let mut one_by_one = || -> Result<(), Error> {
+                for (index, transaction) in transactions.iter().enumerate() {
+                    begun.store(index + 1, Ordering::Relaxed);
+                    let fail = |error: TransactionError| Error::Transaction(index, error);
+                    let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
+                    run.add(state, transaction).map_err(fail)?;
+                }
+                Ok(())
+            };
+            let result = one_by_one();
+            is_over.store(1, Ordering::Relaxed);
+            result?;
         }
         let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
         if rules.fork < Fork::Paris {
@@ -668,6 +681,11 @@ fn run_block(
     };
     let (early, traces) = match early {
         Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
+        None if !warm.is_empty() => {
+            let block = block_values(config, &header, &rules, hashes);
+            let ahead = || warm_up(warm, &transactions, &block, &rules, &begun, &is_over);
+            (None, beside(ahead, work).1)
+        }
         None => (None, work()),
     };
     let traces = traces?;
