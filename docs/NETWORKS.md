@@ -38,7 +38,7 @@ On 20 December 2026, with hive at 28abc34d and the client built with proofs:
 | `ethereum/sync` | 12 of 12 | This client gets a chain from Geth and Geth from this client, by running all blocks and by getting a state |
 | `ethereum/rpc-compat` | 471 of 471 | Answers to users, compared with recorded ones |
 | `ethereum/engine` | 383 of 383 | What a consensus client says and asks, also with wrong blocks and changes of the chain |
-| `ethereum/eels/consume-wirex`, tests of Bogota | 7,920 of 7,920 | Blocks that come from another node instead of the consensus client |
+| `ethereum/eels/consume-wirex`, tests of Bogota | 7,908 of 7,908 | Blocks that come from another node instead of the consensus client. 24 more are skipped: 22 chains of one block, and 2 that can't be sent between nodes. |
 
 - The three of `devp2p` are two tests of discovery v5, `PingMultiIP` and `FindnodeWrongIP`, and the
   entry that stands for the whole group. They fail for Geth too on the machine that was used. Both
