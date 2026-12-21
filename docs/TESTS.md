@@ -12,13 +12,13 @@ networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 671a5f4aba669e86fe03bbaa116cb799ac0a8730a2c676f4affd1e674f87da22
+# b6200176f0fe93d838b71f9f586ba38bb123a4c2184c0b79d8d493d2271d75ed
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# ff66b2d0d501d731ab3ff3b2f11adff58d6a6008e205a98435c6c05186b8684a
-# b81edb17cd42e529dc0cd5e4210e44c72dd485b2d0f2fda49c5f54a8f01c81b5
-# 0f7a8ba0754757c26ff72c942e1ea66623e1053599de6934f017dba6dc4ed092
+# a27856f269d4cc59c34c9b44a324249cef844dbf9b2a37cbd9e6820c1f941816
+# 05c39fee043fa235fd85fee32d642a61ab5b9b8d85cfaf275cfc8a75c71aa8a6
+# 2cbde5cbb11f1f2f5bf0b6ff6071fa8dd9243f65dcc971068df9e287cd04f619
 sha256sum bazel-bin/bin/client/client
-# b3d0c835204c5ece40ad86fbb1dac383966099286a751ca3a6454ee2d16dc5fc
+# 2c37a9ceb87a27c91e258ad20a14918eda1f2f72d181a4bcaf362911bed483ba
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -485,22 +485,53 @@ Cargo built the program that got the state and removed the old ones. An earlier 
 proofs gave the numbers for the questions while it followed the chain and for the restart, and the
 newest one those for the 705 blocks.
 
+### Mainnet
+
+On 20 and 21 December 2026, the client joined mainnet with `--sync snap --history 1024`, beside
+Lighthouse from a checkpoint. The machine has 32 processors (EPYC 7B12), 125 GB of memory and a
+network disk.
+
+| What | Result |
+|---|---|
+| The state from other nodes | 439,383,126 accounts and 1,685,764,631 slots in 3.1 hours |
+| What was missing at the end, since the state had changed meanwhile | An earlier version looked for it for 5.5 hours without an end. Then the threads that look for it no longer waited for each other, and the rest took 10 minutes. |
+| Files | 513 GB |
+| Memory | 1.0 to 1.6 GB, besides what the system keeps files in |
+| Blocks that it ran while it followed the chain | 1,763, all valid. Cargo built the programs for a part of them. |
+
+Mainnet has no access lists yet, so transactions run one after another. Other threads run them ahead
+only to read the state from the disk. To see what that gives, it was switched on and off in turns of
+about a minute in one running client. These are only new blocks, with 30 million gas on average:
+
+| | Blocks | Average | In the middle | Slowest |
+|---|---|---|---|---|
+| Without reading ahead | 89 | 1.21 s | 1.15 s | 2.9 s |
+| With reading ahead | 89 | 0.46 s | 0.35 s | 1.9 s |
+
+Cargo built the program for this table, since the one with proofs can't be switched.
+
+**Some blocks take as long as a slot, which is 12 seconds.** In an earlier and longer run of that
+kind, with and without reading ahead, 41 of 481 blocks took over 3 seconds, 10 over 8, and the
+slowest 13. The eight slowest are full of large transactions to one contract. In the six of them
+that were looked at more closely, one account sends several of these, and only the first can run
+ahead.
+
 ### Beside other clients
 
-On 20 December 2026, each client got the same 90 blocks of Hoodi, 4,250,701 to 4,250,790, through the
-Engine API. They have 104 million gas and 38 transactions on average. The machine has 32 processors
+On 20 and 21 December 2026, each client got the same 90 blocks of Hoodi, 4,250,701 to 4,250,790,
+through the Engine API. They have 104 million gas and 38 transactions on average. The machine has 32 processors
 (EPYC 7B12), 125 GB of memory and a network disk. Each client ran alone, with its default settings
 and without other nodes, from a state of its own. Each was started again for this, with no
-files in memory, and first ran the 8 to 10 blocks before these. Then a block came every second, and
-every half second for eth-rattle. The times are those for the answer to `engine_newPayload`, in
-milliseconds. Small blocks have less than 5 million gas, and full ones at least 190 million.
+files in memory, and first ran the 8 to 10 blocks before these. Then a block came every second. The
+times are those for the answer to `engine_newPayload`, in milliseconds. Small blocks have less than
+5 million gas, and full ones at least 190 million.
 
 | Client | Small | Full | All | Slowest | Processor time per block | Own memory |
 |---|---|---|---|---|---|---|
-| Reth 2.12.1 | 8.5 | 14.0 | 11.4 | 32 | 0.30 s | 0.5 GB |
+| Reth 2.12.1 | 9.4 | 15.0 | 12.3 | 37 | 0.33 s | 0.5 GB |
 | Nethermind 2.3.0 | 5.8 | 17.4 | 11.9 | 41 | 0.21 s | 1.2 GB |
+| eth-rattle, built with proofs | 8.3 | 17.5 | 13.2 | 41 | 0.10 s | 0.2 GB |
 | Erigon 3.8.3 | 10.8 | 23.9 | 17.7 | 40 | 0.32 s | 1.7 GB |
-| eth-rattle, built with proofs | 9.1 | 29.2 | 19.7 | 51 | 0.23 s | 0.2 GB |
 | Besu 26.12.0 | 11.2 | 97.8 | 56.9 | 122 | 1.05 s | 4.3 GB |
 
 Geth 1.17.11 only ran 100 earlier blocks, 4,250,581 to 4,250,680: 20.0 ms for all, where Reth took
@@ -508,6 +539,9 @@ Geth 1.17.11 only ran 100 earlier blocks, 4,250,581 to 4,250,680: 20.0 ms for al
 
 What to keep in mind:
 
+- The rows for Reth and eth-rattle are averages of three rounds each from 21 December, in turns and
+  with a block every second. The other clients ran once, the day before. An older version of
+  eth-rattle took 18.4 to 19 ms on both days, so the machine was about as fast.
 - Full blocks of Hoodi mostly repeat one loop that burns gas, so they say little about mainnet.
 - All these blocks have access lists (EIP-7928). Here, eth-rattle reads the state ahead and runs
   transactions at the same time by them. Without a list, as on mainnet before Amsterdam, it runs one

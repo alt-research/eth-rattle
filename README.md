@@ -60,7 +60,7 @@ with a client that runs beside a consensus client. It is written in the Rust dia
   for proofs that a block is valid. Nobody has made such a proof with it yet.
 - 🧪 **A client for test networks**: a consensus client can drive it through the Engine API.
   It checks blocks, makes them, follows the chain that it is told to, finds other nodes, and
-  gets blocks or a whole state from them. It has followed Hoodi and hegota-devnet-0.
+  gets blocks or a whole state from them. It has followed mainnet, Hoodi and hegota-devnet-0.
 - 💬 **JSON-RPC** over HTTP and WebSocket, with traces as from geth and from Parity's client.
 - 🔐 **Its own cryptography**: secp256k1, P-256, BN254, BLS12-381 with pairings, KZG
   proofs, leanSPHINCS, and all hashes.
@@ -161,7 +161,8 @@ A consensus client has to say which blocks are in the chain, as for every execut
 
 The established clients have these, and this one doesn't:
 
-- **Mainnet.** It has never followed mainnet. Hoodi is the largest network that it has followed.
+- **Speed on mainnet.** It follows mainnet, but [some blocks take it 8 to 13
+  seconds](docs/TESTS.md#mainnet), and a slot has 12.
 - **Old states.** It removes old states while it runs, so it is no archive: a call or a proof
   for a block from long ago can't be answered.
 - **Old blocks as files.** It gets old blocks from other nodes, and can't read or write the
@@ -346,17 +347,19 @@ This is the fastest of seven runs on a shared 2.25 GHz EPYC 7B12, where the slow
 It includes reading the JSON files and checking every witness, and a few threads share some of the
 work. The program stops at an integer overflow. No other client was measured there.
 
-On Hoodi, the client takes 20 ms for a block on average, with 104 million gas and the state on a
-network disk. That is 5.3 billion gas per second with 32 processors. Reth and Nethermind take 11 to
-12 ms for the same blocks, Erigon 18 ms and Besu 57 ms. It needs the least memory of the five,
-0.2 GB of its own where Reth has 0.5 GB and Besu 4.3 GB. A block costs it 0.23 s of processor
-time, less than Reth's 0.30 s and a little more than Nethermind's 0.21 s.
+On Hoodi, the client takes 13 ms for a block on average, with 104 million gas and the state on a
+network disk. That is 7.9 billion gas per second with 32 processors. Reth and Nethermind take 12 ms
+for the same blocks, Erigon 18 ms and Besu 57 ms. It needs the least memory of the five, 0.2 GB of
+its own where Reth has 0.5 GB and Besu 4.3 GB, and the least processor time: 0.10 s for a block,
+where Nethermind takes 0.21 s and Reth 0.33 s.
 [The table](docs/TESTS.md#beside-other-clients) has all of these.
 
 **This says little about mainnet.** Full blocks of Hoodi mostly repeat one loop and change few slots,
 and their access lists let the client read the state ahead and run transactions at the same time.
 Blocks of mainnet have no such lists before Amsterdam, so the client runs their transactions one
-after another. It was not measured on mainnet.
+after another, and other threads only read the state ahead. [New blocks of
+mainnet](docs/TESTS.md#mainnet) take half a second on average there, but some took 8
+to 13 seconds. No other client was measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
@@ -427,8 +430,8 @@ the consensus client. Never sign transactions with this code.
 
 No, not for anything that has real money on it. It follows Hoodi beside Lighthouse, and it was
 tried with [full disks, sudden ends and hostile nodes](docs/TESTS.md#when-something-goes-wrong).
-But nobody outside has audited it, it has never followed mainnet, it has run for days and not for
-months, and its results are tested and not proved. For that, use one of the
+But nobody outside has audited it, some blocks of mainnet take it as long as a slot, it has run for
+days and not for months, and its results are tested and not proved. For that, use one of the
 [established clients](https://ethereum.org/en/developers/docs/nodes-and-clients/).
 To run it on a test network, see [OPERATING.md](docs/OPERATING.md).
 
