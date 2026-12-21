@@ -1,7 +1,7 @@
-"""Starts eth-rattle in ethereum-package, which doesn't know it yet.
+"""Starts eth-rattle in ethereum-package, to which package.py adds it.
 
-The package thinks that it starts ethrex, and gives the options of that. This turns them into
-those of eth-rattle, and offers the metrics at the port where the package wants them.
+The package gives it options of the kind that another client takes. This turns them into those of
+eth-rattle, and offers the metrics at the port where the package wants them.
 """
 
 import http.server
@@ -35,7 +35,7 @@ def main():
     own = given.get("--nat.extip") or socket.gethostbyname(socket.gethostname())
     # The names by which other containers call this one.
     numbers = [*range(1, 10), *("%02d" % number for number in range(1, 20))]
-    hosts = ["el-%s-ethrex-%s" % (number, name) for number in numbers for name in CONSENSUS]
+    hosts = ["el-%s-eth-rattle-%s" % (number, name) for number in numbers for name in CONSENSUS]
     command = ["/usr/local/bin/client", "--genesis", given["--network"]]
     command += ["--data", given["--datadir"], "--jwt", given["--authrpc.jwtsecret"]]
     command += ["--engine", "0.0.0.0:" + given["--authrpc.port"]]

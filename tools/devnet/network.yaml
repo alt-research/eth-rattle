@@ -1,11 +1,11 @@
-# eth-rattle twice, under the name of ethrex, beside Geth, Reth, Besu and Nethermind.
+# eth-rattle twice, beside Geth, Reth, Besu and Nethermind.
 participants:
   - el_type: geth
     el_image: ethpandaops/geth:hegota-devnet-0
     cl_type: lighthouse
     cl_image: ethpandaops/lighthouse:hegota-devnet-0
     validator_count: 128
-  - el_type: ethrex
+  - el_type: eth-rattle
     el_image: eth-rattle:local
     cl_type: lighthouse
     cl_image: ethpandaops/lighthouse:hegota-devnet-0
@@ -25,7 +25,7 @@ participants:
     cl_type: lighthouse
     cl_image: ethpandaops/lighthouse:hegota-devnet-0
     validator_count: 128
-  - el_type: ethrex
+  - el_type: eth-rattle
     el_image: eth-rattle:local
     cl_type: lodestar
     cl_image: ethpandaops/lodestar:hegota-devnet-0

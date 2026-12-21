@@ -318,20 +318,18 @@ $C reorg fixtures/blockchain_tests_engine_reorg
   <img src="docs/images/devnet.png" width="820" alt="The explorer of a private network. Six execution clients, two of them eth-rattle, are at the same block, but for Besu. Below are the latest blocks, with the client that made each one.">
 </p>
 
-On 20 December 2026, a private network with the rules of hegota-devnet-1 ran for 46 minutes. It was
-started with ethPandaOps' [ethereum-package](https://github.com/ethpandaops/ethereum-package) and
+On 20 and 21 December 2026, a private network with the rules of hegota-devnet-1 ran for 13 hours. It
+was started with ethPandaOps' [ethereum-package](https://github.com/ethpandaops/ethereum-package) and
 their images for that network: two nodes of this client, built with proofs, beside Reth, ethrex,
 Nethermind and Besu, with Lighthouse, Lodestar and Teku. All had validators, and a program filled
 the blocks with transactions. The picture is from the network's explorer,
 [Dora](https://github.com/ethpandaops/dora), with the rows of this client marked.
 
-- This client, Reth, ethrex and Nethermind had the same 187 blocks, through the change to Bogota,
+- This client, Reth, ethrex and Nethermind had the same 3,250 blocks, through the change to Bogota,
   and the network finalized.
-- This client made 49 of these blocks, with 17,658 transactions.
+- This client made 811 of these blocks, with 293,299 transactions.
 - Besu's image stopped at the first block of Bogota. It still looks for the contracts of
   hegota-devnet-0.
-- The package doesn't know this client yet. So it runs in the place of ethrex, as nodes 2 and 6 of
-  the picture, and node 3 is ethrex itself.
 
 [docs/NETWORKS.md](docs/NETWORKS.md#a-private-network) has the commands for such a network.
 

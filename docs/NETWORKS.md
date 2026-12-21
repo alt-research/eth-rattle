@@ -83,8 +83,8 @@ python3 tools/devnet/look.py                      # do all agree, and who made w
 kurtosis enclave rm -f rattle                     # the end
 ```
 
-The package doesn't know this client yet. So `start.py` takes the options that the package has
-for ethrex, and turns them into those of this client.
+The package doesn't know this client yet. So `package.py` adds it to a copy of the package, under
+its own name, `eth-rattle`, and `start.py` turns the package's options into those of this client.
 
 The network comes with an explorer, [Dora](https://github.com/ethpandaops/dora). This shows its
 address on the machine, which a browser there can open:
@@ -109,8 +109,8 @@ ethereum_genesis_generator_params:
 ### Drills
 
 ```sh
-tools/devnet/swap.sh CLIENT el-2-ethrex-lighthouse    # another program in a running node
-tools/devnet/split.sh 300                             # two halves that can't reach each other
+tools/devnet/swap.sh CLIENT el-2-eth-rattle-lighthouse    # another program in a running node
+tools/devnet/split.sh 300                                 # two halves that can't reach each other
 ```
 
 On 20 December 2026, this network ran for 100 minutes with the images of hegota-devnet-0. These are the
