@@ -14,6 +14,7 @@ mod modexp;
 mod plan;
 mod precompiles;
 mod state;
+mod steps;
 mod trace;
 
 pub use accesses::Accesses;

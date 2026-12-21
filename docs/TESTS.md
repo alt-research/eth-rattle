@@ -195,6 +195,22 @@ of a sum, one loop for all pairs of a pairing, and a last power with fewer steps
 still plain code without assembly, which a proof couldn't cover, so clients with hand-written
 fields are faster at these.
 
+Loops are another such thing. Code that has jumped often runs in a second form from then on
+([steps.rs](../crates/evm/src/steps.rs)): it is cut at its jumps, with one check of the gas and
+the stack for each part, and a PUSH is joined to the instruction after it. Whatever this form
+doesn't have, and every part whose check fails, runs byte by byte as before, so both ways give
+the same. The idea of one check for each part is that of evmone's advanced interpreter. A test
+runs 6,000 random programs both ways, with gas that ends anywhere.
+All official tests of the tables above also pass with a build in which every code runs in this
+form from its first jump on.
+
+The loop that fills the blocks of Hoodi has 12 instructions and counts until its gas is nearly
+gone. 60 calls of it with 16 million gas each took 1.64 s on one thread of a shared 2.2 GHz Xeon,
+and take 0.52 s in this form, with the program that is built with the proofs. Of the 88 files
+with benchmarks of single instructions, those for SWAP run 15% faster since then and those for
+PUSH 6% slower, though they don't use this form: the compiler lays out the loop of the
+interpreter differently. All 88 together take 1% less time, and the 20 blocks of mainnet the same.
+
 From Amsterdam on, a block comes with a list of what each of its transactions changes (EIP-7928).
 By this list, the client runs the transactions at the same time, each from the state that those
 before it leave. Then it makes the list again from what they really did, and the two have to be

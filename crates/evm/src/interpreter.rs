@@ -55,6 +55,17 @@ impl<'a> Evm<'a> {
         // The frame's own are behind while the most common instructions run.
         let mut pc = frame.pc;
         let mut left = frame.gas.left;
+        // Loops of the most common instructions run faster in another form, which
+        // is made once enough jumps have shown that it is worth it. Its instructions
+        // are the same in all forks since Shanghai.
+        let hot_after = self.state.hot_after;
+        let may_be_fast = !is_special && has_push0 && hot_after != u64::MAX;
+        let mut fast = if may_be_fast {
+            shared.made_fast()
+        } else {
+            None
+        };
+        let mut jumps_to_hot = hot_after.saturating_mul(1 + code.len() as u64 / 64);
         loop {
             if pc >= code.len() {
                 frame.pc = pc;
@@ -189,6 +200,30 @@ impl<'a> Evm<'a> {
                                             && shared.is_destination(to as usize) =>
                                     {
                                         pc = to as usize;
+                                        if may_be_fast {
+                                            if fast.is_none() {
+                                                if jumps_to_hot == 0 {
+                                                    fast = Some(shared.fast());
+                                                } else {
+                                                    jumps_to_hot -= 1;
+                                                }
+                                            }
+                                            let entry = match fast {
+                                                Some(fast) => fast.entry(to).map(|at| (fast, at)),
+                                                None => None,
+                                            };
+                                            if let Some((fast, at)) = entry {
+                                                frame.pc = pc;
+                                                frame.gas.left = left;
+                                                if let Some(action) =
+                                                    self.run_steps(frame, fast, at)
+                                                {
+                                                    return Some(action);
+                                                }
+                                                pc = frame.pc;
+                                                left = frame.gas.left;
+                                            }
+                                        }
                                     }
                                     _ => {
                                         frame.pc = pc;
@@ -645,7 +680,7 @@ impl<'a> Evm<'a> {
     }
 
     /// Whether a brake ends this call. Nothing runs for long without a jump or a call.
-    fn must_stop(&mut self) -> bool {
+    pub(crate) fn must_stop(&mut self) -> bool {
         match &mut self.state.brake {
             Some(brake) => brake.is_on(),
             None => false,
@@ -974,7 +1009,7 @@ pub fn added_in(op: u8) -> Fork {
 }
 
 /// A number of bits to shift by, where any from 256 on are the same.
-fn shift_amount(by: &U256) -> usize {
+pub(crate) fn shift_amount(by: &U256) -> usize {
     match by.to_u64() {
         Some(amount) if amount < 256 => amount as usize,
         _ => 256,

@@ -8,7 +8,7 @@
 // by walking back over it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use disk::{Disk, Saving};
 use hashes::keccak256;
@@ -21,6 +21,7 @@ use crate::brake::Brake;
 use crate::jumps::destinations;
 use crate::plan::{Early, Lookup, PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
+use crate::steps::Fast;
 use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
 
@@ -114,6 +115,8 @@ pub struct Code {
     destinations: Vec<u64>,
     /// Whether there are just no bytes because they aren't known.
     is_missing: bool,
+    /// The form that loops run faster in, once some run has made it.
+    fast: OnceLock<Fast>,
 }
 
 /// A code that the state has. Other threads may have it too.
@@ -139,7 +142,23 @@ impl Code {
             bytes,
             hash,
             is_missing: false,
+            fast: OnceLock::new(),
         }
+    }
+
+    /// The form that loops run faster in, if a run has made it.
+    pub(crate) fn made_fast(&self) -> Option<&Fast> {
+        self.fast.get()
+    }
+
+    /// How many bytes of memory it takes.
+    fn size(&self) -> usize {
+        self.bytes.len() + self.fast.get().map_or(0, Fast::size)
+    }
+
+    /// The same, made now if nothing has.
+    pub(crate) fn fast(&self) -> &Fast {
+        self.fast.get_or_init(|| Fast::new(&self.bytes))
     }
 
     fn missing(hash: Hash) -> Code {
@@ -152,6 +171,10 @@ impl Code {
         at < self.bytes.len() && (self.destinations[at / 64] >> (at % 64)) & 1 == 1
     }
 }
+
+/// After how many jumps code is worth the faster form, for each 64 bytes of it. Making
+/// that form takes about as long as so many jumps.
+const HOT_AFTER: u64 = 32;
 
 /// How many bytes of code stay in memory when all of it is on disk.
 const MOST_CODE: usize = 64 << 20;
@@ -337,6 +360,10 @@ pub struct State {
     pub trace: Option<Box<Trace>>,
     /// What can stop calls, if they aren't part of a block.
     pub brake: Option<Box<Brake>>,
+    /// After how many jumps, for each 64 bytes of its code and for the first, a run of
+    /// some code changes to the form that loops run faster in. With 0 that is at the
+    /// first jump, and with `u64::MAX` never. Both give the same.
+    pub hot_after: u64,
 
     /// How much of `codes` belongs to accounts in the tries.
     kept_codes: usize,
@@ -434,6 +461,7 @@ impl State {
             accesses: None,
             trace: None,
             brake: None,
+            hot_after: HOT_AFTER,
             kept_codes: 1,
             codes_before: None,
             moved: BTreeMap::new(),
@@ -890,7 +918,7 @@ impl State {
         }
         let mut size = 0;
         for held in &self.codes {
-            size += held.code.bytes.len();
+            size += held.code.size();
         }
         // Others may be in use.
         if size > MOST_CODE && self.codes.iter().all(|held| held.is_saved) {
