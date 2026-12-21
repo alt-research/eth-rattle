@@ -10,7 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use disk::{Disk, Saving};
+use disk::{Disk, Saving, View};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes, TrieError};
@@ -220,6 +220,11 @@ pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), Stri
     } else {
         disk.add(&name, bytes)
     }
+}
+
+/// The same for a view of a disk.
+pub fn view_has_code(view: &View, hash: &Hash) -> Result<bool, String> {
+    Ok(view.find(hash)?.is_some() || view.find(&other_name(hash))?.is_some())
 }
 
 /// Whether some code is on a disk.

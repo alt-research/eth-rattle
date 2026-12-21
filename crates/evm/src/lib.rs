@@ -35,7 +35,7 @@ pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{
     Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Log, State, Unknown, Uses, Witness,
 };
-pub use state::{has_code, parts_of, write_code};
+pub use state::{has_code, parts_of, view_has_code, write_code};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,

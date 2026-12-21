@@ -23,7 +23,7 @@ use std::thread;
 use std::time::Instant;
 
 use hashes::keccak256;
-use node::{Healer, Missing, Part, Parts};
+use node::{Healer, Missing, Part, Parts, has_all};
 use p2p::PublicKey;
 use p2p::snap::{self, AccountRequest, Entries, NodeRequest, SlotRequest};
 use trie::{Checked, check_range, write_path};
@@ -818,11 +818,20 @@ impl<'a> Task<'a> {
                 pause(5);
                 continue;
             }
-            let found = self.shared.node_after_others().has_all(&batch);
-            let found = match found {
+            // Looking on the disk takes long, and others can do it at the same time.
+            let view = self.shared.node_after_others().view();
+            let found = view.and_then(|view| has_all(&view, &batch));
+            let mut found = match found {
                 Ok(found) => found,
                 Err(problem) => return self.fail(&problem),
             };
+            let fresh = self
+                .shared
+                .node_after_others()
+                .add_fresh(&batch, &mut found);
+            if let Err(problem) = fresh {
+                return self.fail(&problem);
+            }
             let mut wanted: BTreeMap<Hash, Missing> = BTreeMap::new();
             let mut healer = lock(shared);
             for (one, is_here) in batch.into_iter().zip(found) {
