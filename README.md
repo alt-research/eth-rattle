@@ -161,7 +161,7 @@ A consensus client has to say which blocks are in the chain, as for every execut
 
 The established clients have these, and this one doesn't:
 
-- **Speed on mainnet.** It follows mainnet, but [some blocks take it 8 to 13
+- **Speed on mainnet.** It follows mainnet, but [some blocks took it 8 to 13
   seconds](docs/TESTS.md#mainnet), and a slot has 12.
 - **Old states.** It removes old states while it runs, so it is no archive: a call or a proof
   for a block from long ago can't be answered.
@@ -358,8 +358,9 @@ where Nethermind takes 0.21 s and Reth 0.33 s.
 and their access lists let the client read the state ahead and run transactions at the same time.
 Blocks of mainnet have no such lists before Amsterdam, so the client runs their transactions one
 after another, and other threads only read the state ahead. [New blocks of
-mainnet](docs/TESTS.md#mainnet) take half a second on average there, but some took 8
-to 13 seconds. No other client was measured on mainnet.
+mainnet](docs/TESTS.md#mainnet) take 0.4 seconds on average there. Some took an earlier
+version 8 to 13, and none of that kind came while the newest was measured. No other client was
+measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
@@ -430,7 +431,7 @@ the consensus client. Never sign transactions with this code.
 
 No, not for anything that has real money on it. It follows Hoodi beside Lighthouse, and it was
 tried with [full disks, sudden ends and hostile nodes](docs/TESTS.md#when-something-goes-wrong).
-But nobody outside has audited it, some blocks of mainnet take it as long as a slot, it has run for
+But nobody outside has audited it, some blocks of mainnet took it as long as a slot, it has run for
 days and not for months, and its results are tested and not proved. For that, use one of the
 [established clients](https://ethereum.org/en/developers/docs/nodes-and-clients/).
 To run it on a test network, see [OPERATING.md](docs/OPERATING.md).

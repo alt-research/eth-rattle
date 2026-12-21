@@ -12,13 +12,13 @@ networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# b6200176f0fe93d838b71f9f586ba38bb123a4c2184c0b79d8d493d2271d75ed
+# d815ca145e9f6964836d7e3b92f0cd723a646752913a814215849033918fbcb7
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# a27856f269d4cc59c34c9b44a324249cef844dbf9b2a37cbd9e6820c1f941816
-# 05c39fee043fa235fd85fee32d642a61ab5b9b8d85cfaf275cfc8a75c71aa8a6
-# 2cbde5cbb11f1f2f5bf0b6ff6071fa8dd9243f65dcc971068df9e287cd04f619
+# 91443f2998548cb5d555a10c0e7871285c2903cc87a8b9b5d565f60ba0d9eb97
+# 0a2a8b7d05c7b3dfb81821734b2a1bc449f2fe8966b20252cf519ca629217c15
+# 5d582137e49d2427bd0a7b91b6e1debc858fc58cf24de3b7729468b28a4f6fb1
 sha256sum bazel-bin/bin/client/client
-# 2c37a9ceb87a27c91e258ad20a14918eda1f2f72d181a4bcaf362911bed483ba
+# 36664f5ceb86d34fe535b3936e553af78101507e56e38aaa295d41c61f218f57
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -500,28 +500,29 @@ network disk.
 | Blocks that it ran while it followed the chain | 1,763, all valid. Cargo built the programs for a part of them. |
 
 Mainnet has no access lists yet, so transactions run one after another. Other threads run them ahead
-only to read the state from the disk. To see what that gives, it was switched on and off in turns of
-about a minute in one running client. These are only new blocks, with 30 million gas on average:
+only to read the state from the disk. To see what that gives, three ways took turns of about a
+minute in one running client. These are only new blocks, with 30 million gas on average:
 
 | | Blocks | Average | In the middle | Slowest |
 |---|---|---|---|---|
 | Without reading ahead | 89 | 1.21 s | 1.15 s | 2.9 s |
-| With reading ahead | 89 | 0.46 s | 0.35 s | 1.9 s |
+| With only the first transaction of each sender ahead | 89 | 0.46 s | 0.35 s | 1.9 s |
+| With all transactions ahead, as the client does it | 92 | 0.41 s | 0.26 s | 3.9 s |
 
 Cargo built the program for this table, since the one with proofs can't be switched.
 
-**Some blocks take as long as a slot, which is 12 seconds.** In an earlier and longer run of that
-kind, with and without reading ahead, 41 of 481 blocks took over 3 seconds, 10 over 8, and the
-slowest 13. The eight slowest are full of large transactions to one contract. In the six of them
-that were looked at more closely, one account sends several of these, and only the first can run
-ahead.
+**Some blocks took as long as a slot, which is 12 seconds.** In an earlier and longer run, with
+nothing ahead or only the first transaction of each sender, 41 of 481 blocks took over 3 seconds, 10
+over 8, and the slowest 13. The eight slowest are full of large transactions to one contract. In the
+six of them that were looked at more closely, one account sends several of these. The client now
+runs all of them ahead, but no such block came while that was measured.
 
 ### Beside other clients
 
 On 20 and 21 December 2026, each client got the same 90 blocks of Hoodi, 4,250,701 to 4,250,790,
-through the Engine API. They have 104 million gas and 38 transactions on average. The machine has 32 processors
-(EPYC 7B12), 125 GB of memory and a network disk. Each client ran alone, with its default settings
-and without other nodes, from a state of its own. Each was started again for this, with no
+through the Engine API. They have 104 million gas and 38 transactions on average. The machine has 32
+processors (EPYC 7B12), 125 GB of memory and a network disk. Each client ran alone, with its default
+settings and without other nodes, from a state of its own. Each was started again for this, with no
 files in memory, and first ran the 8 to 10 blocks before these. Then a block came every second. The
 times are those for the answer to `engine_newPayload`, in milliseconds. Small blocks have less than
 5 million gas, and full ones at least 190 million.
