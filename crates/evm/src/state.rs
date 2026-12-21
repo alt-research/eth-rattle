@@ -525,6 +525,9 @@ impl State {
     // Between the tries and the accounts.
 
     fn read_account(&mut self, address: &Address) -> Result<Option<Account>, TrieError> {
+        if self.ends_reads() {
+            return Ok(None);
+        }
         let planned = match &self.plan {
             Some(plan) => plan.account(address, self.part),
             None => None,
@@ -550,6 +553,9 @@ impl State {
 
     /// What a slot holds that nothing has asked for yet, in the storage with this root.
     fn read_slot(&mut self, address: &Address, root: &Hash, key: &U256) -> Result<U256, TrieError> {
+        if self.ends_reads() {
+            return Ok(u256::ZERO);
+        }
         let mut root = *root;
         if root == PLANNED_ROOT {
             if let Some(plan) = &self.plan {
@@ -570,6 +576,14 @@ impl State {
             return Ok(value);
         }
         read_slot(&mut self.nodes, &root, key)
+    }
+
+    /// Whether this is only for a transaction that ran ahead of its block, which is over.
+    fn ends_reads(&self) -> bool {
+        match &self.brake {
+            Some(brake) => brake.ends_reads(),
+            None => false,
+        }
     }
 
     /// What has been read of this state already.

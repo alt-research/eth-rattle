@@ -1,6 +1,10 @@
 // A call borrows its caller's memory. The caller has to get it back however the call ends.
 
-use evm::{Address, Block, Evm, Fork, Meter, State, Transaction};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use evm::{Address, Block, Brake, Evm, Fork, Meter, State, Transaction};
 use u256::U256;
 
 const CALLER: u8 = 0xa1;
@@ -117,4 +121,35 @@ fn gives_the_memory_back() {
     for size in [0, 5, 200] {
         assert_eq!(run(&[0x60, size, 0x5f, 0x5f, CREATE, 0x50]), before);
     }
+}
+
+/// A transaction that runs ahead of its block ends with it, also between jumps.
+#[test]
+fn ends_what_runs_ahead() {
+    let is_over = Arc::new(AtomicUsize::new(0));
+    let (who, one) = (address(CALLER), U256::from_u64(1));
+    let mut state = State::new();
+    state.set_nonce(&who, 1);
+    for key in 1..4 {
+        state.set_slot(&who, U256::from_u64(key), one);
+    }
+    state.commit().unwrap();
+    state.brake = Some(Box::new(Brake::ahead(
+        Arc::clone(&is_over),
+        Duration::from_secs(60),
+    )));
+
+    assert_eq!(state.slot(&who, &one), one);
+    let runs = |state: &mut State| state.brake.as_mut().unwrap().is_on();
+    assert!(!runs(&mut state));
+    // The slowest precompiled contract gets little gas, however much the block has.
+    assert!(state.brake.as_ref().unwrap().room() < 1_000_000);
+
+    is_over.store(1, Ordering::Relaxed);
+    assert!(runs(&mut state));
+    // What is in memory stays, and nothing else gets read.
+    assert_eq!(state.slot(&who, &one), one);
+    assert_eq!(state.slot(&who, &U256::from_u64(2)), u256::ZERO);
+    state.brake = None;
+    assert_eq!(state.slot(&who, &U256::from_u64(3)), one);
 }
