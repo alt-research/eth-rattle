@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use chain::{Head, Header};
 use disk::{Disk, Merge, View};
 use engine::Payload;
-use evm::{Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, write_code};
+use evm::{Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, view_has_code, write_code};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Nodes};
 
@@ -145,17 +145,21 @@ impl Node {
         self.disk()?.has(hash)
     }
 
-    /// Which of these are on the disk.
-    pub fn has_all(&mut self, wanted: &[Missing]) -> Result<Vec<bool>, String> {
+    /// What is on the disk now, for a thread that looks for many pieces at once.
+    pub fn view(&mut self) -> Result<View, String> {
+        self.disk()?.view()
+    }
+
+    /// Of those that a view doesn't have, finds the nodes that have come since. This never
+    /// reads anything.
+    pub fn add_fresh(&mut self, wanted: &[Missing], found: &mut [bool]) -> Result<(), String> {
         let disk = self.disk()?;
-        let mut out = Vec::with_capacity(wanted.len());
-        for one in wanted {
-            out.push(match one.part {
-                Part::Code => has_code(disk, &one.hash)?,
-                _ => disk.has(&one.hash)?,
-            });
+        for (one, is_here) in wanted.iter().zip(found) {
+            if !*is_here && one.part != Part::Code {
+                *is_here = disk.is_fresh(&one.hash);
+            }
         }
-        Ok(out)
+        Ok(())
     }
 
     /// What these accounts of a trie need beside themselves.
@@ -384,6 +388,18 @@ impl Node {
         }
         Ok(Round::Done(old))
     }
+}
+
+/// Which of these a view has. Many threads can look at the same time.
+pub fn has_all(view: &View, wanted: &[Missing]) -> Result<Vec<bool>, String> {
+    let mut out = Vec::with_capacity(wanted.len());
+    for one in wanted {
+        out.push(match one.part {
+            Part::Code => view_has_code(view, &one.hash)?,
+            _ => view.find(&one.hash)?.is_some(),
+        });
+    }
+    Ok(out)
 }
 
 fn add_parts(

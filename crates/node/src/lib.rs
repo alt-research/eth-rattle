@@ -32,4 +32,4 @@ pub use metrics::metrics;
 pub use node::{Builder, Choice, Neighbor, Node, Save, Status};
 pub use offer::Offer;
 pub use pool::may_pass;
-pub use states::{Lacking, Round, slim, whole};
+pub use states::{Lacking, Round, has_all, slim, whole};
