@@ -251,7 +251,7 @@ apart, and give their transactions to the function that `engine_getPayload` uses
 |---|---|
 | Each valid block since the merge, made again from the same transactions, has the same hash. This is so with all of them asked for, and with those chosen that fit. From `fixtures_hegota-devnet.tar.gz`, as above | 119,322 of 119,322 tests that have such blocks |
 | The same with `fixtures.tar.gz` of v21.0.3 and `fixtures_develop.tar.gz` of v5.4.0 | 77,288 of 77,288 and 60,069 of 60,069 |
-| From the transactions of the slowest blocks, those with 60, 100 and 150 million gas of the section before, a block is ready within a second | 3,674 of 3,674 |
+| From the transactions of the slowest blocks, those with 60, 100 and 150 million gas of the section before, a block is ready within a second | 3,674 of 3,674. In an earlier run, with other tests on the same machine, 2 were late, by 0.06 and 0.13 seconds. |
 
 ```sh
 target/release/conformance build --hegota-devnet-0 fixtures/blockchain_tests
