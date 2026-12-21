@@ -157,6 +157,23 @@ A consensus client has to say which blocks are in the chain, as for every execut
 [Hoodi](docs/TESTS.md#hoodi).
 [A script](tools/feed_payloads.py) can take its place for tests.
 
+### What isn't there yet
+
+The established clients have these, and this one doesn't:
+
+- **Mainnet.** It has never followed mainnet. Hoodi is the largest network that it has followed.
+- **Old states.** It removes old states while it runs, so it is no archive: a call or a proof
+  for a block from long ago can't be answered.
+- **Old blocks as files.** It gets old blocks from other nodes, and can't read or write the
+  era files that clients exchange them in.
+- **A proof from a zkVM.** `stateless --guest` checks a block in the form of EIP-8025, but so
+  far nothing proves that run.
+- **Some ways to ask.** There are no `txpool_` methods, no GraphQL and no IPC socket.
+- **Proofs of work.** Blocks from before the merge are run, but their proofs of work aren't
+  checked.
+- **Releases.** There are no programs or images to download. It is built from source.
+- **An audit.** Nobody outside has reviewed it.
+
 ## Usage
 
 ```sh
