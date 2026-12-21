@@ -12,13 +12,13 @@ networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 8236744f561f076545175e3f9d28847746cfd22994dc7835ff79dafd4f2bb6bb
+# 671a5f4aba669e86fe03bbaa116cb799ac0a8730a2c676f4affd1e674f87da22
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 48e58a3dc8e40b683575107a4d8c501c0b61c2fd37a73167470b58687f16f9a1
-# 0fcdc0b8f12ba4344f6641a513d0c3a4c48f4253868c98fb3f30e6c08b152a9d
-# fdabc9f674e5f1c1aaf7848d5829d14b9523b85a3208720e4b9539f1b64c7501
+# ff66b2d0d501d731ab3ff3b2f11adff58d6a6008e205a98435c6c05186b8684a
+# b81edb17cd42e529dc0cd5e4210e44c72dd485b2d0f2fda49c5f54a8f01c81b5
+# 0f7a8ba0754757c26ff72c942e1ea66623e1053599de6934f017dba6dc4ed092
 sha256sum bazel-bin/bin/client/client
-# 20a01f0220f321cefe23084adb80dc24ba4d0b4f0e89ef91c7a7e629930920bc
+# b3d0c835204c5ece40ad86fbb1dac383966099286a751ca3a6454ee2d16dc5fc
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
