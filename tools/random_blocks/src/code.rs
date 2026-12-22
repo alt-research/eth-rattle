@@ -64,7 +64,7 @@ fn keep(code: &mut Vec<u8>, dice: &mut Dice) {
 }
 
 /// What ecRecover takes for a signature by this account.
-fn signed_by(account: &Account, dice: &mut Dice) -> Vec<u8> {
+pub fn signed_by(account: &Account, dice: &mut Dice) -> Vec<u8> {
     let message = [dice.below(2) as u8; 32];
     let signature = account.sign(&message);
     let mut out = message.to_vec();
@@ -317,6 +317,15 @@ pub fn contract(dice: &mut Dice, scene: &Scene, own: usize) -> Vec<u8> {
         }
         _ => {}
     }
+    code
+}
+
+/// What [crate::accounts::ASKING] does.
+pub fn asking() -> Vec<u8> {
+    // CALLDATACOPY(0, 0, 128), STATICCALL(GAS, 1, 0, 128, 128, 32), SSTORE(0, MLOAD(128))
+    let mut code = hex("60805f5f37");
+    code.extend(hex("6020608060805f60015afa50"));
+    code.extend(hex("6080515f55"));
     code
 }
 
