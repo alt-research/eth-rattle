@@ -11,8 +11,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use evm::{
-    Accesses, Address, Block, Brake, Code, EMPTY_CODE_HASH, Encoded, Fork, Hash, Lookup, Plan,
-    State, Unknown,
+    Accesses, Address, Block, Brake, Code, EMPTY_CODE_HASH, Encoded, Fork, Guesses, Hash, Known,
+    Left, Lookup, Plan, State, Unknown,
 };
 use threads::{processors, share_out};
 use trie::{EMPTY_ROOT, TrieError};
@@ -36,8 +36,10 @@ const READS_PER_THREAD: usize = 4;
 const SLOTS_AT_ONCE: usize = 16;
 /// How many bytes of code are read ahead. A list can name far more than its block can run.
 const MOST_CODE_AHEAD: usize = 16 << 20;
-/// How many threads run transactions ahead, only to read the state from the disk.
+/// How many threads run transactions ahead.
 const MOST_WARMERS: usize = 16;
+/// How often to go over a block's transactions ahead of it.
+const TIMES_AHEAD: usize = 4;
 /// How many seconds a transaction may run ahead. That is a whole slot.
 const MOST_AHEAD: u64 = 12;
 /// How many changes one thread can make to the state while others run the block. For more
@@ -303,54 +305,142 @@ fn read(
     Ok((account, values))
 }
 
+/// What has come of a transaction that runs ahead.
+#[derive(Default)]
+enum Turn {
+    #[default]
+    Waiting,
+    /// The block has come to it, so nobody needs to run it ahead any more.
+    Taken,
+    Done(Box<Finished>),
+}
+
+pub(crate) struct Finished {
+    pub receipt: Receipt,
+    pub used: Usage,
+    pub left: Left,
+}
+
+/// The transactions of a block that run ahead while it runs them one after another. A thread
+/// that runs one holds its lock.
+pub(crate) struct Turns {
+    turns: Vec<Mutex<Turn>>,
+    guesses: Arc<Guesses>,
+}
+
+impl Turns {
+    pub fn new(transactions: usize) -> Turns {
+        let mut turns = Vec::with_capacity(transactions);
+        for _ in 0..transactions {
+            turns.push(Mutex::new(Turn::Waiting));
+        }
+        Turns {
+            turns,
+            guesses: Arc::new(Guesses::new()),
+        }
+    }
+
+    /// Shows to the others what a transaction has written now that the block itself had to
+    /// run it, after what it did ahead was of no use.
+    pub fn correct(&self, index: usize, left: &Left, state: &State) {
+        state.correct(left, &self.guesses, index);
+    }
+
+    /// Takes what a transaction has done. If it is under way and `waits` is set, this waits
+    /// for it, which is sooner than to begin again. Also says whether it had to.
+    pub fn take(&self, index: usize, waits: bool) -> (Option<Box<Finished>>, bool) {
+        let Some(turn) = self.turns.get(index) else {
+            return (None, false);
+        };
+        let (mut turn, has_waited) = match turn.try_lock() {
+            Ok(turn) => (turn, false),
+            Err(_) if !waits => return (None, false),
+            Err(_) => match turn.lock() {
+                Ok(turn) => (turn, true),
+                Err(_) => return (None, true),
+            },
+        };
+        match std::mem::replace(&mut *turn, Turn::Taken) {
+            Turn::Done(finished) => (Some(finished), has_waited),
+            _ => (None, has_waited),
+        }
+    }
+
+    /// Runs a transaction ahead, unless the block has come to it. It runs again only if it
+    /// would find something else now.
+    fn run(&self, index: usize, work: impl FnOnce() -> Option<Finished>) {
+        if let Ok(mut turn) = self.turns[index].try_lock() {
+            let old = match &*turn {
+                Turn::Waiting => None,
+                Turn::Done(old) if old.left.is_old() => Some(&old.left),
+                _ => return,
+            };
+            if let Some(finished) = work() {
+                finished.left.show(old);
+                *turn = Turn::Done(Box::new(finished));
+            }
+        }
+    }
+}
+
 /// States for the threads that run a block's transactions ahead, if that is worth it. Only a
-/// block without a list needs that, and only if the state comes from a disk. Before
-/// Byzantium, each transaction changes the tries, which these states would share.
-pub(crate) fn warmers(state: &State, fork: Fork, transactions: usize) -> Vec<State> {
+/// block without a list needs that. Before Byzantium, each transaction changes the tries,
+/// which these states would share.
+pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec<State> {
     let mut states = Vec::new();
-    if !state.has_disk() || transactions < 2 || fork < Fork::Byzantium {
+    let is_worth_it = state.has_disk() || (processors() > 1 && state.takes_plan());
+    if !is_worth_it || transactions < 2 || fork < Fork::Byzantium {
         return states;
     }
+    let known = Arc::new(Known::new());
+    state.known = Some(Arc::clone(&known));
     let count = std::cmp::min(std::cmp::min(processors(), MOST_WARMERS), transactions - 1);
     for _ in 0..count {
-        match state.start_early() {
-            Ok(own) => states.push(own),
+        match state.share() {
+            Ok(mut own) => {
+                own.known = Some(Arc::clone(&known));
+                states.push(own);
+            }
             Err(_) => break,
         }
     }
     states
 }
 
-/// Runs transactions on states of their own while the block runs them one after another,
-/// so that what they read comes from the disk at the same time. What they do doesn't count.
-/// Those that the block has begun already are left out, and once `is_over` isn't 0, all end.
+/// Runs transactions on states of their own while the block runs them one after another, so
+/// that what they read comes from the disk at the same time. If nothing that one has seen is
+/// different when its turn comes, the block takes what it has done. Those that the block has
+/// come to already are left out, and once `is_over` isn't 0, all end.
 pub(crate) fn warm_up(
     states: Vec<State>,
     transactions: &[Decoded],
     block: &Block,
     rules: &Rules,
-    begun: &AtomicUsize,
+    turns: &Turns,
     is_over: &Arc<AtomicUsize>,
 ) {
     let count = states.len();
     let states = Mutex::new(states);
+    // After the first time, only those run whose guesses have changed.
     share_out(
-        transactions.len(),
+        transactions.len() * TIMES_AHEAD,
         count,
         || match states.lock() {
             Ok(mut states) => states.pop(),
             Err(_) => None,
         },
         |own: &mut Option<State>, index| {
-            if is_over.load(Ordering::Relaxed) > 0 || index < begun.load(Ordering::Relaxed) {
+            if is_over.load(Ordering::Relaxed) > 0 {
                 return;
             }
+            let index = index % transactions.len();
             if let (Some(own), Ok(transaction)) = (own, &transactions[index]) {
-                let root = own.root();
-                let brake = Brake::ahead(Arc::clone(is_over), Duration::from_secs(MOST_AHEAD));
-                own.brake = Some(Box::new(brake));
-                let _ = run_ahead(own, block, rules, transaction);
-                own.go_to(root);
+                turns.run(index, || {
+                    let brake = Brake::ahead(Arc::clone(is_over), Duration::from_secs(MOST_AHEAD));
+                    own.brake = Some(Box::new(brake));
+                    let guesses = Arc::clone(&turns.guesses);
+                    run_ahead(own, block, rules, transaction, Some((guesses, index)))
+                });
             }
         },
     );
@@ -363,9 +453,17 @@ fn run_ahead(
     block: &Block,
     rules: &Rules,
     transaction: &Transaction,
-) -> Result<Receipt, TransactionError> {
-    state.set_nonce(&transaction.sender, transaction.nonce);
-    execute_transaction(state, block, rules, transaction, &mut Usage::default())
+    guesses: Option<(Arc<Guesses>, usize)>,
+) -> Option<Finished> {
+    let mut used = Usage::default();
+    state.start_ahead(&transaction.sender, transaction.nonce, guesses);
+    let result = execute_transaction(state, block, rules, transaction, &mut used);
+    let left = state.end_ahead();
+    Some(Finished {
+        receipt: result.ok()?,
+        used,
+        left: left?,
+    })
 }
 
 /// Whether the changes are few enough to make them while the block runs.
@@ -399,6 +497,7 @@ mod tests {
         // Reads slot 1 and stops.
         state.set_code(&contract, vec![0x60, 1, 0x54, 0]);
         state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap();
         let block = Block {
             chain_id: 1,
             number: 1,
@@ -434,6 +533,212 @@ mod tests {
         let mut used = Usage::default();
         let alone = execute_transaction(&mut state, &block, &rules, &transaction, &mut used);
         assert!(alone.is_err());
-        assert!(run_ahead(&mut state, &block, &rules, &transaction).is_ok());
+        assert!(run_ahead(&mut state, &block, &rules, &transaction, None).is_some());
+    }
+    /// Numbers that look random, but are the same each time.
+    struct Dice(u64);
+
+    impl Dice {
+        fn below(&mut self, limit: u64) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 11) % limit
+        }
+
+        /// Senders, contracts, accounts with nothing, and the one that gets the fees.
+        fn address(&mut self) -> Address {
+            [self.below(13) as u8 + 1; 20]
+        }
+
+        fn slot(&mut self) -> u8 {
+            self.below(4) as u8
+        }
+    }
+
+    const COINBASE: Address = [13; 20];
+
+    fn push_address(code: &mut Vec<u8>, address: &Address) {
+        code.push(0x73);
+        code.extend_from_slice(address);
+    }
+
+    /// Code that looks at things and changes them, and mostly ends well.
+    fn some_code(dice: &mut Dice) -> Vec<u8> {
+        let mut code = Vec::new();
+        for _ in 0..dice.below(6) + 1 {
+            let (from, to) = (dice.slot(), dice.slot());
+            match dice.below(14) {
+                // Adds 1 to a slot, and puts that into another one.
+                0..=2 => code.extend([0x60, from, 0x54, 0x60, 1, 0x01, 0x60, to, 0x55]),
+                // Clears a slot, or fills it.
+                3 => code.extend([0x60, dice.below(2) as u8, 0x60, to, 0x55]),
+                // Stores a balance, the size of some code, or its hash.
+                4 | 5 => {
+                    push_address(&mut code, &dice.address());
+                    let op = [0x31, 0x3b, 0x3f][dice.below(3) as usize];
+                    code.extend([op, 0x60, to, 0x55]);
+                }
+                6 => code.extend([0x47, 0x60, to, 0x55]),
+                // Calls something with some ether, and stores whether that has worked.
+                7..=9 => {
+                    code.extend([0x60, 0, 0x60, 0, 0x60, 0, 0x60, 0]);
+                    code.extend([0x61, 0, dice.below(3) as u8]);
+                    push_address(&mut code, &dice.address());
+                    code.extend([0x61, 0x60, 0, 0xf1, 0x60, to, 0x55]);
+                }
+                // Creates a contract with nothing, or at the same address each time.
+                10 => code.extend([0x60, 0, 0x60, 0, 0x60, from, 0xf0, 0x60, to, 0x55]),
+                11 => code.extend([0x60, 1, 0x60, 0, 0x60, 0, 0x60, from, 0xf5, 0x50]),
+                // Reverts if a slot has a value.
+                12 => {
+                    let after = code.len() as u8 + 12;
+                    code.extend([0x60, from, 0x54, 0x15, 0x60, after]);
+                    code.extend([0x57, 0x60, 0, 0x60, 0, 0xfd, 0x5b]);
+                }
+                _ => {
+                    if dice.below(3) == 0 {
+                        push_address(&mut code, &dice.address());
+                        code.push(0xff);
+                    }
+                }
+            }
+        }
+        code
+    }
+
+    fn some_transaction(dice: &mut Dice) -> Transaction {
+        let to = dice.address();
+        let creates = dice.below(8) == 0;
+        let value = match dice.below(4) {
+            0 => dice.below(5),
+            1 => dice.below(3_000_000),
+            _ => 0,
+        };
+        Transaction {
+            kind: 0,
+            chain_id: Some(1),
+            nonce: 0,
+            max_priority_fee: u256::ONE,
+            max_fee: u256::ONE,
+            gas: 60_000 + dice.below(400_000),
+            to: if creates { None } else { Some(to) },
+            value: U256::from_u64(value),
+            data: if creates { some_code(dice) } else { Vec::new() },
+            access_list: Vec::new(),
+            max_blob_fee: u256::ZERO,
+            blob_hashes: Vec::new(),
+            authorizations: Vec::new(),
+            sender: [dice.below(4) as u8 + 1; 20],
+            frames: None,
+        }
+    }
+
+    /// Runs many blocks as a whole and with what other states have done ahead, in any order
+    /// and with some left out, and compares all that comes of it.
+    #[test]
+    fn takes_only_what_would_be_the_same() {
+        let forks = [
+            Fork::Byzantium,
+            Fork::Istanbul,
+            Fork::London,
+            Fork::Shanghai,
+            Fork::Cancun,
+            Fork::Osaka,
+        ];
+        let (mut taken, mut refused, mut again) = (0, 0, 0);
+        for seed in 1..1500u64 {
+            let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            let mut rules = Rules::FRONTIER;
+            rules.fork = forks[dice.below(6) as usize];
+            let block = Block {
+                chain_id: 1,
+                number: 1,
+                timestamp: 1,
+                coinbase: COINBASE,
+                gas_limit: 30_000_000,
+                base_fee: u256::ZERO,
+                prev_randao: [0; 32],
+                blob_base_fee: u256::ZERO,
+                slot_number: 0,
+                hashes: Vec::new(),
+                has_all_hashes: false,
+            };
+            let mut state = State::new();
+            for number in 1..=4 {
+                let balance = 400_000 + dice.below(8_000_000);
+                state.set_balance(&[number; 20], U256::from_u64(balance));
+            }
+            // If the account for the fees is new, no two transactions go together.
+            if dice.below(8) > 0 {
+                state.set_balance(&COINBASE, U256::from_u64(dice.below(1000) + 1));
+            }
+            for number in 5..=9 {
+                state.set_balance(&[number; 20], U256::from_u64(dice.below(4)));
+                state.set_nonce(&[number; 20], dice.below(2));
+                state.set_code(&[number; 20], some_code(&mut dice));
+                let slot = U256::from_u64(dice.slot() as u64);
+                state.set_slot(&[number; 20], slot, U256::from_u64(dice.below(3)));
+            }
+            state.finish_transaction(rules.fork);
+            state.commit().unwrap();
+
+            // Those that can be in the block, and what they do there.
+            let mut alone = state.share().unwrap();
+            let (mut transactions, mut expected) = (Vec::new(), Vec::new());
+            for _ in 0..dice.below(12) + 2 {
+                let mut transaction = some_transaction(&mut dice);
+                transaction.nonce = alone.nonce(&transaction.sender);
+                let mut used = Usage::default();
+                let result =
+                    execute_transaction(&mut alone, &block, &rules, &transaction, &mut used);
+                if let Ok(receipt) = result {
+                    transactions.push(transaction);
+                    expected.push(format!("{receipt:?} {used:?}"));
+                }
+            }
+
+            let turns = Turns::new(transactions.len());
+            let mut own = state.share().unwrap();
+            let ahead = |own: &mut State, index: usize| {
+                let guesses = Some((Arc::clone(&turns.guesses), index));
+                turns.run(index, || {
+                    run_ahead(own, &block, &rules, &transactions[index], guesses)
+                });
+            };
+            for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
+                ahead(&mut own, dice.below(transactions.len() as u64) as usize);
+            }
+            for (index, transaction) in transactions.iter().enumerate() {
+                let finished = turns.take(index, true).0;
+                let (receipt, used) = match finished {
+                    Some(finished) if state.could_take(&finished.left) => {
+                        taken += 1;
+                        state.take_left(finished.left);
+                        (finished.receipt, finished.used)
+                    }
+                    finished => {
+                        let mut used = Usage::default();
+                        let receipt =
+                            execute_transaction(&mut state, &block, &rules, transaction, &mut used);
+                        if let Some(finished) = finished {
+                            refused += 1;
+                            turns.correct(index, &finished.left, &state);
+                        }
+                        (receipt.unwrap(), used)
+                    }
+                };
+                let found = format!("{receipt:?} {used:?}");
+                assert_eq!(found, expected[index], "seed {seed}, transaction {index}");
+                if index + 1 < transactions.len() && dice.below(2) == 0 {
+                    let rest = (transactions.len() - index - 1) as u64;
+                    ahead(&mut own, index + 1 + dice.below(rest) as usize);
+                    again += 1;
+                }
+            }
+            let roots = (state.commit().unwrap(), alone.commit().unwrap());
+            assert_eq!(roots.0, roots.1, "seed {seed}");
+        }
+        assert!(taken > 2000 && refused > 2000 && again > 2000);
     }
 }

@@ -8,11 +8,14 @@ mod env;
 mod frame;
 mod frames;
 mod gas;
+mod guesses;
 mod interpreter;
 mod jumps;
+mod known;
 mod modexp;
 mod plan;
 mod precompiles;
+mod starts;
 mod state;
 mod steps;
 mod trace;
@@ -30,10 +33,12 @@ pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
+pub use guesses::Guesses;
+pub use known::Known;
 pub use plan::{Early, Lookup, Plan};
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{
-    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Log, State, Unknown, Uses, Witness,
+    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Left, Log, State, Unknown, Uses, Witness,
 };
 pub use state::{has_code, parts_of, view_has_code, write_code};
 pub use trace::{
