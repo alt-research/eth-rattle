@@ -284,7 +284,7 @@ fn check_in_place(
         return Err(TransactionError::NonceTooHigh);
     }
     match most_cost(transaction, blob_gas) {
-        Some(cost) if cost <= state.balance(&transaction.sender) => {}
+        Some(cost) if state.can_pay(&transaction.sender, &cost) => {}
         _ => return Err(TransactionError::Funds),
     }
     let code = state.code_of(&transaction.sender);
@@ -568,7 +568,7 @@ pub fn try_transaction(
         return Err(TransactionError::MaxBlobFeeUnderBlobBaseFee);
     }
     match most_cost(&transaction, blob_gas) {
-        Some(cost) if cost <= state.balance(&transaction.sender) => {}
+        Some(cost) if state.can_pay(&transaction.sender, &cost) => {}
         _ => return Err(TransactionError::Funds),
     }
     let before = used.paid_gas;
@@ -626,8 +626,7 @@ fn pay_and_run(
     let blob_gas = BLOB_GAS * transaction.blob_hashes.len() as u64;
     let payment =
         times(&gas_price, transaction.gas).wrapping_add(&times(&block.blob_base_fee, blob_gas));
-    let balance = state.balance(&sender).wrapping_sub(&payment);
-    state.set_balance(&sender, balance);
+    state.pay(&sender, &payment);
     state.set_nonce(&sender, transaction.nonce + 1);
 
     // What is over EIP-7825's limit can only be state gas.

@@ -21,13 +21,17 @@ use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
 use crate::error::{Error, TransactionError};
-use crate::execute::{Limits, Trial, Usage, execute_transaction, try_transaction};
+use crate::execute::{
+    Limits, Trial, Usage, check_block_room, execute_transaction, try_transaction,
+};
 use crate::header::Header;
 use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Receipt, logs_bloom};
 use crate::requests::{add_deposits, requests_hash};
-use crate::together::{is_early, prepare, run_together, threads_for, warm_up, warmers};
+use crate::together::{
+    Finished, Turns, is_early, prepare, run_together, threads_for, warm_up, warmers,
+};
 use crate::transaction::Transaction;
 
 /// EIP-7934's limit.
@@ -35,6 +39,9 @@ const MAX_BLOCK_SIZE: usize = 8 << 20;
 /// How many earlier blocks a contract can ask about, and one more for a call in
 /// the newest block itself.
 const KNOWN_HASHES: usize = 257;
+/// How often a block waits for a transaction that runs ahead, only to have to run it again.
+/// Its transactions may all depend on each other.
+const MOST_WASTED: usize = 4;
 const GWEI: u64 = 1_000_000_000;
 
 /// How much of the block's gas limit each item of its access list takes.
@@ -604,23 +611,42 @@ fn run_block(
             early = state.start_early().ok().map(|start| (start, list, plan));
         }
     }
-    // Without a list, other threads can at least read the state ahead.
+    // Without a list, other threads run transactions ahead. What they do counts only if it
+    // turns out that nothing before them matters to them.
     let mut warm = Vec::new();
     if planned.is_none() {
         warm = warmers(state, rules.fork, transactions.len());
     }
-    let (begun, is_over) = (AtomicUsize::new(0), Arc::new(AtomicUsize::new(0)));
+    let turns = Turns::new(if warm.is_empty() {
+        0
+    } else {
+        transactions.len()
+    });
+    let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
+    let is_over = Arc::new(AtomicUsize::new(0));
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
         if let (Some((list, plan)), true) = (&planned, threads > 1) {
             run_together(&mut run, state, &transactions, list, plan, threads)?;
         } else {
+            let mut wasted = 0;
             let mut one_by_one = || -> Result<(), Error> {
                 for (index, transaction) in transactions.iter().enumerate() {
-                    begun.store(index + 1, Ordering::Relaxed);
                     let fail = |error: TransactionError| Error::Transaction(index, error);
                     let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
-                    run.add(state, transaction).map_err(fail)?;
+                    let (finished, has_waited) = turns.take(index, wasted < MOST_WASTED);
+                    match finished {
+                        Some(finished) if can_take && state.could_take(&finished.left) => {
+                            run.take(state, transaction, *finished).map_err(fail)?;
+                        }
+                        finished => {
+                            wasted += has_waited as usize;
+                            run.add(state, transaction).map_err(fail)?;
+                            if let Some(finished) = finished {
+                                turns.correct(index, &finished.left, state);
+                            }
+                        }
+                    }
                 }
                 Ok(())
             };
@@ -683,11 +709,12 @@ fn run_block(
         Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
         None if !warm.is_empty() => {
             let block = block_values(config, &header, &rules, hashes);
-            let ahead = || warm_up(warm, &transactions, &block, &rules, &begun, &is_over);
+            let ahead = || warm_up(warm, &transactions, &block, &rules, &turns, &is_over);
             (None, beside(ahead, work).1)
         }
         None => (None, work()),
     };
+    state.known = None;
     let traces = traces?;
     let root = match early.flatten() {
         Some(early) if early.root() == header.state_root => state.commit_early(early),
@@ -773,6 +800,19 @@ impl Run {
         let receipt =
             execute_transaction(state, &self.block, &self.rules, transaction, &mut self.used)?;
         self.keep(state, receipt);
+        Ok(())
+    }
+
+    /// The same for one that has run ahead, if it would do the same here.
+    pub(crate) fn take(
+        &mut self,
+        state: &mut State,
+        transaction: &Transaction,
+        finished: Finished,
+    ) -> Result<(), TransactionError> {
+        check_block_room(&self.block, &self.rules, transaction, &self.used)?;
+        state.take_left(finished.left);
+        self.keep_part(finished.receipt, &finished.used);
         Ok(())
     }
 

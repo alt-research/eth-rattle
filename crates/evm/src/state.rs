@@ -18,9 +18,12 @@ use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
+use crate::guesses::{Guesses, Writes};
 use crate::jumps::destinations;
+use crate::known::Known;
 use crate::plan::{Early, Lookup, PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
+use crate::starts::{Found, Starts};
 use crate::steps::Fast;
 use crate::trace::{Trace, TracedAccount};
 use crate::{Address, Fork, Halt, Hash};
@@ -35,6 +38,10 @@ struct Account {
     storage: BTreeMap<U256, U256>,
     /// Where the other slots are.
     storage_root: Hash,
+    /// Those that may have been written. The others don't have to go back to the tries.
+    written: BTreeSet<U256>,
+    /// Whether anything of the account may be different since the last commit.
+    is_changed: bool,
 }
 
 impl Account {
@@ -45,6 +52,8 @@ impl Account {
             code: EMPTY_CODE,
             storage: BTreeMap::new(),
             storage_root: EMPTY_ROOT,
+            written: BTreeSet::new(),
+            is_changed: true,
         }
     }
 
@@ -396,6 +405,65 @@ pub struct State {
     ahead: Option<(Hash, Arc<Plan>)>,
     /// The codes that have come from the disk since somebody asked.
     loaded: Vec<Arc<Code>>,
+    /// What the transaction under way has found, if it runs ahead of its block.
+    starts: Option<Starts>,
+    /// What precompiled contracts have given in the block, if several threads run it. This is
+    /// for one block, since other forks have other prices.
+    pub known: Option<Arc<Known>>,
+}
+
+/// What a transaction leaves that ran ahead of its block, with all that this rests on.
+#[derive(Debug)]
+pub struct Left {
+    starts: Starts,
+    /// All accounts that it has looked at, as they are after it, with their codes.
+    accounts: Vec<(Address, Option<(Account, Held)>)>,
+}
+
+impl Left {
+    fn writes(&self) -> Writes {
+        let mut writes = Vec::new();
+        for (address, found) in &self.accounts {
+            let (Some((account, _)), Some(start)) = (found, self.starts.accounts.get(address))
+            else {
+                continue;
+            };
+            for slot in &start.slots {
+                match account.storage.get(&slot.key) {
+                    Some(now) if *now != slot.value => writes.push((*address, slot.key, *now)),
+                    _ => {}
+                }
+            }
+        }
+        writes
+    }
+
+    /// Shows what this leaves to the transactions after it, instead of what `old` does.
+    pub fn show(&self, old: Option<&Left>) {
+        if let Some((guesses, index)) = &self.starts.guesses {
+            let old = old.map(Left::writes).unwrap_or_default();
+            guesses.replace(*index, &old, &self.writes());
+        }
+    }
+
+    /// Whether others have since shown that a slot will hold something else than this has
+    /// found there.
+    pub fn is_old(&self) -> bool {
+        let Some((guesses, index)) = &self.starts.guesses else {
+            return false;
+        };
+        for (address, start) in &self.starts.accounts {
+            for slot in &start.slots {
+                if guesses
+                    .get(*index, address, &slot.key)
+                    .is_some_and(|now| now != slot.value)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
 }
 
 /// The places of contracts' code that was read, and the lowest number of a block whose
@@ -479,6 +547,8 @@ impl State {
             ahead: None,
             saving: Vec::new(),
             loaded: Vec::new(),
+            starts: None,
+            known: None,
         }
     }
 
@@ -516,8 +586,10 @@ impl State {
                 nonce,
                 balance,
                 code,
+                written: storage.keys().copied().collect(),
                 storage,
                 storage_root: EMPTY_ROOT,
+                is_changed: true,
             }),
         );
     }
@@ -542,12 +614,17 @@ impl State {
                 }
             }
         };
+        if let Some(starts) = &mut self.starts {
+            starts.add(address, found.clone());
+        }
         Ok(found.map(|encoded| Account {
             nonce: encoded.nonce,
             balance: encoded.balance,
             code: self.place_of(encoded.code_hash),
             storage: BTreeMap::new(),
             storage_root: encoded.storage_root,
+            written: BTreeSet::new(),
+            is_changed: false,
         }))
     }
 
@@ -640,28 +717,38 @@ impl State {
 
     fn update_tries(&mut self) -> Result<Hash, TrieError> {
         let mut tries = Vec::new();
-        for account in self.accounts.values().flatten() {
-            let mut slots = Vec::with_capacity(account.storage.len());
-            for (key, value) in &account.storage {
-                let mut encoded = Vec::new();
-                if !value.is_zero() {
-                    put_u256(&mut encoded, value);
+        let mut places = Vec::new();
+        for (address, account) in &self.accounts {
+            let Some(account) = account else {
+                continue;
+            };
+            let mut slots = Vec::with_capacity(account.written.len());
+            for key in &account.written {
+                // Those from before its storage was cleared aren't there any more.
+                if let Some(value) = account.storage.get(key) {
+                    let mut encoded = Vec::new();
+                    if !value.is_zero() {
+                        put_u256(&mut encoded, value);
+                    }
+                    slots.push((keccak256(&key.to_be_bytes()).to_vec(), encoded));
                 }
-                slots.push((keccak256(&key.to_be_bytes()).to_vec(), encoded));
             }
             if !slots.is_empty() {
                 tries.push((account.storage_root, slots));
+                places.push(*address);
             }
         }
-        let mut roots = self.nodes.update_all(tries)?.into_iter();
+        let roots = self.nodes.update_all(tries)?;
+        let mut roots = places.iter().zip(roots).peekable();
         let mut changes = Vec::with_capacity(self.accounts.len());
         for (address, found) in &self.accounts {
             let mut encoded = Vec::new();
             if let Some(account) = found {
-                let mut storage_root = account.storage_root;
-                if !account.storage.is_empty() {
-                    storage_root = roots.next().unwrap_or(storage_root);
+                if !account.is_changed {
+                    continue;
                 }
+                let new = roots.next_if(|(place, _)| *place == address);
+                let storage_root = new.map_or(account.storage_root, |(_, root)| root);
                 let mut fields = Vec::new();
                 put_u64(&mut fields, account.nonce);
                 put_u256(&mut fields, &account.balance);
@@ -1074,17 +1161,44 @@ impl State {
     }
 
     pub fn balance(&mut self, address: &Address) -> U256 {
+        let balance = self.funds(address);
+        if let Some(starts) = &mut self.starts {
+            starts.see_balance(address);
+        }
+        balance
+    }
+
+    /// The same for a payment, which doesn't depend on all of it.
+    fn funds(&mut self, address: &Address) -> U256 {
         match self.find(address) {
             Some(account) => account.balance,
             None => u256::ZERO,
         }
     }
 
+    /// What a payment would leave, if there is enough for it.
+    fn after_paying(&mut self, address: &Address, amount: &U256) -> Option<U256> {
+        let left = self.funds(address).checked_sub(amount);
+        if let Some(starts) = &mut self.starts {
+            starts.see_payment(address, left);
+        }
+        left
+    }
+
+    /// Whether the account has so much.
+    pub fn can_pay(&mut self, address: &Address, amount: &U256) -> bool {
+        amount.is_zero() || self.after_paying(address, amount).is_some()
+    }
+
     pub fn nonce(&mut self, address: &Address) -> u64 {
-        match self.find(address) {
+        let nonce = match self.find(address) {
             Some(account) => account.nonce,
             None => 0,
+        };
+        if let Some(starts) = &mut self.starts {
+            starts.see_nonce(address);
         }
+        nonce
     }
 
     /// The hash of the account's code.
@@ -1158,13 +1272,31 @@ impl State {
             },
             None => return u256::ZERO,
         };
-        let value = match self.read_slot(address, &root, key) {
-            Ok(value) => value,
-            Err(problem) => {
-                self.note(Unknown::Trie(problem));
-                u256::ZERO
-            }
+        let guess = match &self.starts {
+            Some(starts) => starts.guess(address, key),
+            None => None,
         };
+        let value = match guess {
+            Some(value) => value,
+            None => match self.read_slot(address, &root, key) {
+                Ok(value) => value,
+                Err(problem) => {
+                    self.note(Unknown::Trie(problem));
+                    u256::ZERO
+                }
+            },
+        };
+        if let Some(starts) = &mut self.starts {
+            let (key, is_guess) = (*key, guess.is_some());
+            starts.add_slot(
+                address,
+                Found {
+                    key,
+                    value,
+                    is_guess,
+                },
+            );
+        }
         self.existing(address).storage.insert(*key, value);
         value
     }
@@ -1205,6 +1337,11 @@ impl State {
     }
 
     fn is_vacant(&mut self, address: &Address) -> bool {
+        self.exists(address);
+        if let Some(starts) = &mut self.starts {
+            starts.see_nonce(address);
+            starts.see_all_slots(address);
+        }
         let account = match self.find(address) {
             Some(account) => account,
             None => return true,
@@ -1228,7 +1365,9 @@ impl State {
             self.journal.push(Change::Account(*address));
             self.accounts.insert(*address, Some(Account::new()));
         }
-        self.existing(address)
+        let account = self.existing(address);
+        account.is_changed = true;
+        account
     }
 
     /// Adds the account if there is none. Since EIP-161 the transaction's end
@@ -1247,6 +1386,13 @@ impl State {
     }
 
     pub fn set_balance(&mut self, address: &Address, balance: U256) {
+        self.put_balance(address, balance);
+        if let Some(starts) = &mut self.starts {
+            starts.see_balance(address);
+        }
+    }
+
+    fn put_balance(&mut self, address: &Address, balance: U256) {
         let account = self.account_mut(address);
         let old = account.balance;
         account.balance = balance;
@@ -1259,8 +1405,15 @@ impl State {
         if amount.is_zero() && !self.exists(address) {
             return;
         }
-        let balance = self.balance(address).wrapping_add(amount);
-        self.set_balance(address, balance);
+        let balance = self.funds(address).wrapping_add(amount);
+        self.put_balance(address, balance);
+    }
+
+    /// Takes `amount` away. Only for somebody's question there may be too little.
+    pub fn pay(&mut self, address: &Address, amount: &U256) {
+        self.after_paying(address, amount);
+        let left = self.funds(address).wrapping_sub(amount);
+        self.put_balance(address, left);
     }
 
     /// Moves `amount`, if there is enough.
@@ -1268,9 +1421,9 @@ impl State {
         if amount.is_zero() {
             return true;
         }
-        match self.balance(from).checked_sub(amount) {
+        match self.after_paying(from, amount) {
             Some(rest) => {
-                self.set_balance(from, rest);
+                self.put_balance(from, rest);
                 self.add_balance(to, amount);
                 true
             }
@@ -1283,6 +1436,9 @@ impl State {
         let old = account.nonce;
         account.nonce = nonce;
         self.journal.push(Change::Nonce(*address, old));
+        if let Some(starts) = &mut self.starts {
+            starts.see_nonce(address);
+        }
     }
 
     pub fn set_code(&mut self, address: &Address, bytes: Vec<u8>) {
@@ -1304,7 +1460,9 @@ impl State {
         if old == value {
             return;
         }
-        self.account_mut(address).storage.insert(key, value);
+        let account = self.account_mut(address);
+        account.storage.insert(key, value);
+        account.written.insert(key);
         self.journal.push(Change::Slot(*address, key, old));
     }
 
@@ -1320,6 +1478,10 @@ impl State {
         let old = std::mem::take(&mut account.storage);
         let old_root = account.storage_root;
         account.storage_root = EMPTY_ROOT;
+        account.is_changed = true;
+        if let Some(starts) = &mut self.starts {
+            starts.is_lost = true;
+        }
         self.journal.push(Change::Storage(*address, old, old_root));
     }
 
@@ -1907,6 +2069,144 @@ impl State {
         })
     }
 
+    // Running transactions ahead of their block.
+
+    /// Goes to the start of a transaction that runs ahead, on the state as of the last commit.
+    /// Its sender's nonce is taken as the transaction says, since others may come first.
+    pub fn start_ahead(
+        &mut self,
+        sender: &Address,
+        nonce: u64,
+        guesses: Option<(Arc<Guesses>, usize)>,
+    ) {
+        self.drop_transaction();
+        self.accounts.clear();
+        self.problem = None;
+        self.starts = Some(Starts {
+            guesses,
+            ..Starts::default()
+        });
+        if let Some(account) = self.find(sender) {
+            account.nonce = nonce;
+        }
+        if let Some(starts) = &mut self.starts {
+            starts.move_nonce(sender, nonce);
+        }
+    }
+
+    /// What the transaction that has just ended leaves, if a block could take that.
+    pub fn end_ahead(&mut self) -> Option<Left> {
+        let starts = self.starts.take()?;
+        let has_stopped = match &self.brake {
+            Some(brake) => brake.stop.is_some() || brake.ends_reads(),
+            None => false,
+        };
+        if self.problem.is_some() || has_stopped || starts.is_lost {
+            return None;
+        }
+        let mut accounts = Vec::with_capacity(self.accounts.len());
+        for (address, found) in std::mem::take(&mut self.accounts) {
+            let found = found.map(|account| {
+                let held = self.codes[account.code].clone();
+                (account, held)
+            });
+            accounts.push((address, found));
+        }
+        Some(Left { starts, accounts })
+    }
+
+    /// What the state holds in the slots that a transaction has written when it ran ahead,
+    /// for those after it. It has now run here.
+    pub fn correct(&self, left: &Left, guesses: &Guesses, index: usize) {
+        let old = left.writes();
+        let mut new = Vec::with_capacity(old.len());
+        for (address, key, _) in &old {
+            if let Some(Some(account)) = self.accounts.get(address) {
+                if let Some(value) = account.storage.get(key) {
+                    new.push((*address, *key, *value));
+                }
+            }
+        }
+        guesses.replace(index, &old, &new);
+    }
+
+    /// Whether the transaction would do the same now.
+    pub fn could_take(&self, left: &Left) -> bool {
+        for (address, start) in &left.starts.accounts {
+            let now = match self.accounts.get(address) {
+                Some(now) => now,
+                // Nothing has looked at it since the last commit.
+                None if start.is_later || start.slots.iter().any(|slot| slot.is_guess) => {
+                    return false;
+                }
+                None => continue,
+            };
+            let (now, before) = match (now, &start.account) {
+                (None, None) => continue,
+                (Some(now), Some(before)) => (now, before),
+                _ => return false,
+            };
+            let code = &self.codes[now.code].code.hash;
+            if before.code_hash != *code
+                || before.storage_root != now.storage_root
+                || !start.takes_nonce(before, now.nonce)
+                || !start.takes_balance(before, &now.balance)
+                || (start.is_bare && !now.storage.is_empty())
+            {
+                return false;
+            }
+            for slot in &start.slots {
+                match now.storage.get(&slot.key) {
+                    Some(now) if *now == slot.value => {}
+                    None if !slot.is_guess => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+
+    /// Takes what a transaction leaves as if it had run here. `could_take` has to be true.
+    pub fn take_left(&mut self, left: Left) {
+        for (address, found) in left.accounts {
+            let mut new = match found {
+                Some((mut account, held)) => {
+                    account.code = self.keep_held(held);
+                    account
+                }
+                None => {
+                    self.accounts.insert(address, None);
+                    continue;
+                }
+            };
+            let start = left.starts.accounts.get(&address);
+            let before = start.and_then(|start| start.account.as_ref());
+            if let (Some(Some(now)), Some(before)) = (self.accounts.get_mut(&address), before) {
+                // The balance may be another one than it has started with.
+                let balance = now.balance.wrapping_add(&new.balance);
+                now.balance = balance.wrapping_sub(&before.balance);
+                if start.is_some_and(|start| start.has_nonce) {
+                    now.nonce = new.nonce;
+                }
+                now.code = new.code;
+                now.storage.append(&mut new.storage);
+                now.written.append(&mut new.written);
+                now.is_changed |= new.is_changed;
+            } else {
+                self.accounts.insert(address, Some(new));
+            }
+        }
+    }
+
+    /// The place of a code that another thread has, which may not know its bytes.
+    fn keep_held(&mut self, held: Held) -> usize {
+        let place = self.place_of(held.code.hash);
+        if self.codes[place].code.is_missing && !held.code.is_missing {
+            self.codes[place] = held;
+        }
+        place
+    }
+
     /// Whether the part under way has asked for an account or a slot that the plan doesn't
     /// have. Then the list that it comes from can't be right.
     pub fn is_off_plan(&self) -> bool {
@@ -1988,12 +2288,16 @@ impl State {
                     code: self.place_of(before.code_hash),
                     storage: BTreeMap::new(),
                     storage_root: before.storage_root,
+                    written: BTreeSet::new(),
+                    is_changed: true,
                 });
                 self.accounts.insert(*address, account);
             }
             let code = code.map(|(_, bytes)| self.add_code(bytes.clone()));
             let place = self.accounts.entry(*address).or_default();
             let mut account = place.take().unwrap_or_else(Account::new);
+            account.is_changed = true;
+            account.written.extend(slots.iter().map(|(key, _)| *key));
             account.storage.extend(slots);
             if let Some((_, balance)) = balance {
                 account.balance = *balance;

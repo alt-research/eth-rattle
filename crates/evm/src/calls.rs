@@ -499,9 +499,9 @@ impl<'a> Evm<'a> {
             None => u64::MAX,
         };
         if gas <= room {
-            return run_precompile(self.fork, address, input, gas);
+            return self.run_or_recall(address, input, gas);
         }
-        match run_precompile(self.fork, address, input, room) {
+        match self.run_or_recall(address, input, room) {
             Ok((left, output)) => Ok((left + (gas - room), output)),
             Err(halt) => {
                 // Maybe its input was wrong instead. There is no need to know.
@@ -511,6 +511,26 @@ impl<'a> Evm<'a> {
                 Err(halt)
             }
         }
+    }
+
+    /// Runs the precompiled contract at an address, unless it is known what it gives.
+    fn run_or_recall(
+        &self,
+        address: &Address,
+        input: &[u8],
+        gas: u64,
+    ) -> Result<(u64, Vec<u8>), Halt> {
+        let known = match &self.state.known {
+            Some(known) => known,
+            None => return run_precompile(self.fork, address, input, gas),
+        };
+        if let Some((cost, output)) = known.get(address, input) {
+            let left = gas.checked_sub(cost).ok_or(Halt)?;
+            return Ok((left, output));
+        }
+        let (left, output) = run_precompile(self.fork, address, input, gas)?;
+        known.add(address, input, gas - left, &output);
+        Ok((left, output))
     }
 
     /// Holds back a recovered address if that account has code of its own, or
@@ -662,7 +682,7 @@ impl<'a> Evm<'a> {
             let call = TracedCall::new(op, frame.address, Some(to), shown, sent);
             trace.enter(call, input);
         }
-        if depth >= DEPTH_LIMIT || self.state.balance(&frame.address) < value {
+        if depth >= DEPTH_LIMIT || !self.state.can_pay(&frame.address, &value) {
             if let Some(trace) = &mut self.state.trace {
                 trace.refuse(refused_call(depth), sent, sent);
             }
@@ -749,7 +769,7 @@ impl<'a> Evm<'a> {
 
         let caller = frame.address;
         let nonce = self.state.nonce(&caller);
-        if self.state.balance(&caller) < value || nonce == u64::MAX || depth >= DEPTH_LIMIT {
+        if !self.state.can_pay(&caller, &value) || nonce == u64::MAX || depth >= DEPTH_LIMIT {
             // Other clients show this only before Amsterdam too.
             if self.state.trace.is_some() && !self.is_amsterdam() {
                 let sent = self.most_to_send(frame);

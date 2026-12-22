@@ -1,0 +1,231 @@
+// What a block may take from a transaction that ran ahead of it. Each test changes one thing
+// between the two.
+
+use std::sync::Arc;
+
+use evm::{Address, Fork, Guesses, State};
+use u256::U256;
+
+const SENDER: Address = [1; 20];
+/// Has a nonce, 100 of ether, code, and 5 in slot 1.
+const CONTRACT: Address = [2; 20];
+/// Has 7 of ether and nothing else.
+const PLAIN: Address = [3; 20];
+/// Has nothing but a nonce.
+const USED: Address = [4; 20];
+const NOBODY: Address = [5; 20];
+
+fn number(value: u64) -> U256 {
+    U256::from_u64(value)
+}
+
+fn start() -> State {
+    let mut state = State::new();
+    state.set_nonce(&SENDER, 1);
+    state.set_balance(&SENDER, number(1000));
+    state.set_nonce(&CONTRACT, 1);
+    state.set_balance(&CONTRACT, number(100));
+    state.set_code(&CONTRACT, vec![0]);
+    state.set_slot(&CONTRACT, number(1), number(5));
+    state.set_balance(&PLAIN, number(7));
+    state.set_nonce(&USED, 1);
+    state.finish_transaction(Fork::Osaka);
+    state.commit().unwrap();
+    state
+}
+
+/// Whether the block takes what `work` does ahead, after it has itself done `change`. If so,
+/// both together have to be the same as if they had run one after the other.
+fn takes(change: impl Fn(&mut State), work: impl Fn(&mut State)) -> bool {
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    own.start_ahead(&SENDER, 1, None);
+    work(&mut own);
+    own.finish_transaction(Fork::Osaka);
+    let left = own.end_ahead().unwrap();
+    change(&mut state);
+    state.finish_transaction(Fork::Osaka);
+    if !state.could_take(&left) {
+        return false;
+    }
+    state.take_left(left);
+    let mut expected = start();
+    change(&mut expected);
+    expected.finish_transaction(Fork::Osaka);
+    work(&mut expected);
+    expected.finish_transaction(Fork::Osaka);
+    assert_eq!(state.commit().unwrap(), expected.commit().unwrap());
+    true
+}
+
+#[test]
+fn code() {
+    let look = |state: &mut State| {
+        state.code_of(&CONTRACT);
+    };
+    assert!(takes(|_| {}, look));
+    assert!(takes(|state| state.set_nonce(&CONTRACT, 2), look));
+    assert!(!takes(|state| state.set_code(&CONTRACT, vec![1]), look));
+}
+
+#[test]
+fn slots() {
+    let look = |state: &mut State| {
+        state.slot(&CONTRACT, &number(1));
+    };
+    let set = |key: u64, value: u64| {
+        move |state: &mut State| state.set_slot(&CONTRACT, number(key), number(value))
+    };
+    assert!(takes(set(2, 6), look));
+    assert!(takes(set(2, 6), set(1, 6)));
+    assert!(!takes(set(1, 6), look));
+    assert!(!takes(|state| state.clear_storage(&CONTRACT), look));
+}
+
+#[test]
+fn storage_that_goes() {
+    let mut own = start().share().unwrap();
+    own.start_ahead(&SENDER, 1, None);
+    own.clear_storage(&CONTRACT);
+    own.finish_transaction(Fork::Osaka);
+    assert!(own.end_ahead().is_none());
+}
+
+#[test]
+fn places_for_new_contracts() {
+    let look = |state: &mut State| {
+        state.is_free(Fork::Osaka, &PLAIN);
+    };
+    assert!(takes(|state| state.add_balance(&PLAIN, &number(1)), look));
+    let fill = |state: &mut State| state.set_slot(&PLAIN, number(1), number(1));
+    assert!(!takes(fill, look));
+}
+
+#[test]
+fn nonces() {
+    let look = |state: &mut State| {
+        state.nonce(&CONTRACT);
+    };
+    let next = |state: &mut State| state.set_nonce(&CONTRACT, 2);
+    assert!(!takes(next, look));
+    assert!(!takes(|state| state.set_nonce(&CONTRACT, 5), next));
+    // Whether an account is empty can depend on it.
+    let look = |state: &mut State| {
+        state.is_alive(&USED);
+    };
+    assert!(takes(|state| state.set_nonce(&USED, 2), look));
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    own.start_ahead(&SENDER, 1, None);
+    look(&mut own);
+    let left = own.end_ahead().unwrap();
+    state.set_nonce(&USED, 0);
+    assert!(!state.could_take(&left));
+}
+
+#[test]
+fn later_transactions_of_a_sender() {
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    own.start_ahead(&SENDER, 3, None);
+    assert_eq!(own.nonce(&SENDER), 3);
+    own.set_nonce(&SENDER, 4);
+    own.finish_transaction(Fork::Osaka);
+    let left = own.end_ahead().unwrap();
+    assert!(!state.could_take(&left));
+    state.set_nonce(&SENDER, 2);
+    assert!(!state.could_take(&left));
+    state.set_nonce(&SENDER, 3);
+    assert!(state.could_take(&left));
+    state.finish_transaction(Fork::Osaka);
+    state.take_left(left);
+    assert_eq!(state.nonce(&SENDER), 4);
+}
+
+#[test]
+fn balances() {
+    let has = |balance: u64| move |state: &mut State| state.set_balance(&CONTRACT, number(balance));
+    let pay = |state: &mut State| {
+        assert!(state.transfer(&CONTRACT, &NOBODY, &number(60)));
+    };
+    assert!(takes(has(500), pay));
+    // Just enough, and not.
+    assert!(takes(has(60), pay));
+    assert!(!takes(has(59), pay));
+    let there_and_back = |state: &mut State| {
+        assert!(state.transfer(&CONTRACT, &SENDER, &number(60)));
+        assert!(state.transfer(&SENDER, &CONTRACT, &number(60)));
+        assert!(state.transfer(&CONTRACT, &SENDER, &number(10)));
+    };
+    assert!(takes(has(60), there_and_back));
+    assert!(!takes(has(59), there_and_back));
+    let look = |state: &mut State| {
+        state.balance(&CONTRACT);
+    };
+    assert!(!takes(has(101), look));
+    assert!(takes(has(100), look));
+    let fail = |state: &mut State| {
+        assert!(!state.transfer(&CONTRACT, &SENDER, &number(101)));
+    };
+    assert!(!takes(has(101), fail));
+    let add = |state: &mut State| state.add_balance(&CONTRACT, &number(5));
+    assert!(takes(has(0), add));
+}
+
+#[test]
+fn accounts_that_go() {
+    let add = |state: &mut State| state.add_balance(&PLAIN, &number(1));
+    let pay_all = |state: &mut State| {
+        assert!(state.transfer(&PLAIN, &SENDER, &number(7)));
+    };
+    assert!(takes(|_| {}, pay_all));
+    assert!(!takes(add, pay_all));
+    assert!(!takes(pay_all, add));
+    assert!(!takes(
+        |state| state.set_balance(&NOBODY, number(1)),
+        |state| {
+            state.exists(&NOBODY);
+        }
+    ));
+}
+
+/// What others may leave counts only if the block has just that.
+#[test]
+fn guesses() {
+    let guesses = Arc::new(Guesses::new());
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    let mut run = |index: usize, slot: u64, value: Option<u64>| {
+        own.start_ahead(&SENDER, 1, Some((Arc::clone(&guesses), index)));
+        let found = own.slot(&CONTRACT, &number(slot));
+        if let Some(value) = value {
+            own.set_slot(&CONTRACT, number(slot), number(value));
+        }
+        own.finish_transaction(Fork::Osaka);
+        (found, own.end_ahead().unwrap())
+    };
+    let (_, first) = run(1, 1, Some(9));
+    let (found, second) = run(2, 1, None);
+    assert_eq!(found, number(5));
+    assert!(!second.is_old());
+    first.show(None);
+    assert!(second.is_old());
+    let (found, second) = run(2, 1, None);
+    assert_eq!(found, number(9));
+    assert!(!second.is_old());
+    // This one comes before.
+    assert_eq!(run(0, 1, None).0, number(5));
+
+    assert!(!state.could_take(&second));
+    state.nonce(&CONTRACT);
+    assert!(!state.could_take(&second));
+    state.set_slot(&CONTRACT, number(1), number(8));
+    assert!(!state.could_take(&second));
+    // The first one runs again in the block, and leaves something else than it did.
+    state.finish_transaction(Fork::Osaka);
+    state.correct(&first, &guesses, 1);
+    assert!(second.is_old());
+    let (found, second) = run(2, 1, None);
+    assert_eq!(found, number(8));
+    assert!(state.could_take(&second));
+}
