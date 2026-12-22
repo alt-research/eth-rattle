@@ -573,6 +573,39 @@ keeps the base price at 12,000 gas. The test of the EIP's examples adds the
 cargo test --release -p chain -p node -p client
 ```
 
+### Official tests for hegota-devnet-1
+
+On 22 December 2026 we ran the Rattle build on all forks in the release.
+These SHA-256 hashes identify the archive and the test runner.
+
+```sh
+sha256sum fixtures_hegota-devnet.tar.gz
+# f463fc01d9b76d38de35dab0b23e88bbe6d153947b07b301d1d036c98207aadf
+sha256sum bazel-bin/tests/conformance/conformance
+# acb08944fd784d86d2acdfddd9839d8fb00745c6259ac095c49bcad2d3745a3a
+```
+
+| Kind | Passed | Failed | Skipped |
+|---|---:|---:|---:|
+| State | 135,241 | 0 | 0 |
+| Blockchain | 166,861 | 0 | 0 |
+| Engine API | 132,679 | 0 | 0 |
+| Transaction | 960 | 0 | 0 |
+| Reorg | 500 | 0 | 12 |
+| Sync | 27 | 0 | 0 |
+| **Total** | **436,268** | **0** | **12** |
+
+The skipped cases need a network of clients. Run the commands for the
+[earlier archive](#the-official-suite-for-hegotá) without `--hegota-devnet-0`.
+As with that archive, omit `blockchain_tests_engine_x`, which duplicates the
+Engine API fixtures. Use `engine` for `blockchain_tests_sync`.
+
+The all-fork run caught a difference in EIP-7702. Before the fix, 848 cases failed
+in each of the state, blockchain and Engine API runs across Prague, Osaka and
+Amsterdam. Delegating to a precompile executes empty code even if the state
+stores code at that address. `delegation_to_identity_returns_nothing` in
+`crates/evm/tests/calls.rs` checks all four call instructions.
+
 ### Earlier tests from devnets/hegota/1
 
 On 21 December, before the release, the generator at
@@ -603,7 +636,7 @@ as `frame-unconvertible`. These runs are separate from the [released suite](#the
 
 ### Random blocks
 
-On 21 December 2026, with the new selectors, fee limits and checks on APPROVE, the client
+On 22 December 2026, with the new selectors, fee limits and checks on APPROVE, the client
 built and ran 1,000 blocks again. They included 993 frame transactions with 4,217 frames.
 All 1,000 blocks passed the client's own checks. To repeat the run with Cargo:
 

@@ -20,11 +20,15 @@ sha256sum fixtures.tar.gz    # on a Mac: shasum -a 256
 # 46bd48fb71a23da084218fe856fe442ab0c8d00c85c1c1aead0d2a965804fd24
 ```
 
-For Bogota, take `fixtures_hegota-devnet.tar.gz` of release
-[tests-hegota-devnet@v0.1.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0)
-of the execution specs instead. It has 1.86 GB, and takes 25 GB once it is unpacked. Its
-hash and counts are in [docs/TESTS.md](../../docs/TESTS.md#the-official-suite-for-hegotá). The
-same page has older releases, and those for [proofs of blocks](../../docs/TESTS.md#blocks-as-a-proof-gets-them)
+For Bogota, get `fixtures_hegota-devnet.tar.gz` from the release for the target network.
+Check the archive's SHA-256 before unpacking it in a separate folder.
+
+- [Devnet-1, v1.0.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v1.0.0)
+  has its [hash and counts here](../../docs/TESTS.md#official-tests-for-hegota-devnet-1).
+- [Devnet-0, v0.1.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v0.1.0)
+  has its [hash and counts here](../../docs/TESTS.md#the-official-suite-for-hegotá).
+
+The same page has older releases, and those for [proofs of blocks](../../docs/TESTS.md#blocks-as-a-proof-gets-them)
 (kinds `guest` and `witness`) and for [slow blocks](../../docs/TESTS.md#blocks-that-take-the-most-time).
 
 ## Run them
@@ -42,8 +46,7 @@ tools/test_eips.sh $C FIXTURES                      # a count for each EIP
 
 - Each program uses one core. For all tests, start it for several subfolders at once, and
   add up the counts.
-- For the archive for Hegotá, put `--hegota-devnet-0` after the kind of tests. Otherwise those
-  for Bogota run with the rules of hegota-devnet-1.
+- Devnet-1 is the default for Bogota. Only for devnet-0, put `--hegota-devnet-0` after the kind of tests.
 - The exit code is 1 if a test fails, and also if a folder has only skipped tests. Go by
   the last line.
 

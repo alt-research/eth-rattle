@@ -18,7 +18,7 @@ execution clients.
   that it has in memory, so a long chain also needs `--history N`. It has followed Hoodi that
   way. Nobody has tried mainnet, whose state is several times as large.
 - It knows all forks from Frontier to Bogota. It checks no proofs of work. Bogota's rules are
-  those of hegota-devnet-0, or those planned for hegota-devnet-1. It chooses by the contracts
+  those of hegota-devnet-0 or hegota-devnet-1. It chooses by the contracts
   in the genesis file. Later test networks may have other rules. `docs/EIPS.md` has the
   versions.
 
