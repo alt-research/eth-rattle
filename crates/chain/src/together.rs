@@ -36,8 +36,9 @@ const READS_PER_THREAD: usize = 4;
 const SLOTS_AT_ONCE: usize = 16;
 /// How many bytes of code are read ahead. A list can name far more than its block can run.
 const MOST_CODE_AHEAD: usize = 16 << 20;
-/// How many threads run transactions ahead.
+/// How many threads run transactions ahead. Those that wait for the disk leave room for others.
 const MOST_WARMERS: usize = 16;
+const MOST_ON_DISK: usize = 32;
 /// How often to go over a block's transactions ahead of it.
 const TIMES_AHEAD: usize = 4;
 /// How many seconds a transaction may run ahead. That is a whole slot.
@@ -394,7 +395,12 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     }
     let known = Arc::new(Known::new());
     state.known = Some(Arc::clone(&known));
-    let count = std::cmp::min(std::cmp::min(processors(), MOST_WARMERS), transactions - 1);
+    let most = if state.has_disk() {
+        std::cmp::min(2 * processors(), MOST_ON_DISK)
+    } else {
+        std::cmp::min(processors(), MOST_WARMERS)
+    };
+    let count = std::cmp::min(most, transactions - 1);
     for _ in 0..count {
         match state.share() {
             Ok(mut own) => {
