@@ -6,19 +6,20 @@ is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
 The programs are from the sources with these SHA-256 hashes. They ran all official tests, the
-tests with witnesses, the blocks that take the most time, the blocks of mainnet, the first six
-sets of vectors from other clients, and hive. The rest ran with earlier builds, also the private
-networks and the random blocks in [NETWORKS.md](NETWORKS.md).
+tests with witnesses, the blocks that take the most time, and hive. The first official tests for
+hegota-devnet-1 and the newest random blocks for other clients ran with a build by cargo of the same
+sources. The rest ran with earlier builds, also the blocks of mainnet, the vectors from other clients
+and the private networks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# d815ca145e9f6964836d7e3b92f0cd723a646752913a814215849033918fbcb7
+# c4015cd426d7ef1d1863096699517e3071e420f326bfb412005283985546f7f3
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 91443f2998548cb5d555a10c0e7871285c2903cc87a8b9b5d565f60ba0d9eb97
-# 0a2a8b7d05c7b3dfb81821734b2a1bc449f2fe8966b20252cf519ca629217c15
-# 5d582137e49d2427bd0a7b91b6e1debc858fc58cf24de3b7729468b28a4f6fb1
+# b7ed9b6e0026effd7561598aaf24f6a1f5fd213599eb85d20111ead27d44b645
+# 92dbd40706a4e810f2825ebf05734703758aea292c4aab7a92c0dbbde13c3330
+# 02b02ec1236c4f0d6cd63beb25a2731871aee573abef5b4577f3c4642a5885bc
 sha256sum bazel-bin/bin/client/client
-# 36664f5ceb86d34fe535b3936e553af78101507e56e38aaa295d41c61f218f57
+# 34afb65e2ecc9e6b850df01f30bcd6da6eb56653e803684fb63ab5030525dae8
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -606,6 +607,17 @@ Others can find such a rule. So the client [made blocks for them](NETWORKS.md#ra
 and the images for this network that ethPandaOps had on 20 December 2026 said whether these are
 valid: Reth 15a6707, ethrex 2acc860 and Nethermind 51381a6. A block counts as valid only if its
 gas, its receipts, its access list, its requests and the state after it are all the same.
+
+That was with the rules as planned. With those of the official tests, and newer images, on
+22 December 2026:
+
+| Blocks | Judges | Result |
+|---|---|---|
+| 110,000 blocks with 88,562 frame transactions (355,279 frames) and 112,676 others | Nethermind and ethrex | All valid |
+| 10,000 of these blocks | Reth | 5,166 refused: this image still has a base price of 9,000 gas |
+| 16,500 transactions that had no place in a block, each alone | Nethermind and ethrex | They said the same of each, but for one with a wrong parity, as below |
+
+And before, on 20 December:
 
 | Blocks | Judges | Result |
 |---|---|---|
