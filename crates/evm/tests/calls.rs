@@ -16,6 +16,8 @@ const BROKEN: u8 = 0xa3;
 const PASSES_ON: u8 = 0xa4;
 /// Has no code.
 const NOBODY: u8 = 0xa5;
+/// Delegates to the identity precompile.
+const DELEGATOR: u8 = 0xa6;
 
 const CALL: u8 = 0xf1;
 const CALLCODE: u8 = 0xf2;
@@ -54,6 +56,10 @@ fn run(middle: &[u8]) -> Vec<u8> {
 
     let mut state = State::new();
     state.set_code(&address(CALLER), code);
+    let mut delegation = vec![0xef, 0x01, 0x00];
+    delegation.extend(address(4));
+    state.set_code(&address(DELEGATOR), delegation);
+    state.set_code(&address(4), vec![0xfe]);
     let echo = vec![0x36, 0x5f, 0x5f, 0x37, 0x36, 0x5f, 0xf3];
     state.set_code(&address(ECHO), echo);
     state.set_code(&address(BROKEN), vec![0x60, 0xff, 0x5f, 0x52, 0xfe]);
@@ -95,6 +101,19 @@ fn run(middle: &[u8]) -> Vec<u8> {
     let outcome = outcome.ok().unwrap();
     assert!(outcome.success);
     outcome.output
+}
+
+/// EIP-7702 treats a delegated precompile as empty, even with code in the state.
+#[test]
+fn delegation_to_identity_returns_nothing() {
+    for op in [CALL, CALLCODE, DELEGATECALL, STATICCALL] {
+        let mut code = call(op, DELEGATOR);
+        code.pop(); // Keep the success flag.
+        code.extend([0x5f, 0x53, 0x3d, 0x60, 1, 0x53]);
+        let output = run(&code);
+        assert_eq!(&output[..2], &[1, 0]);
+        assert_eq!(output[200], 200);
+    }
 }
 
 #[test]

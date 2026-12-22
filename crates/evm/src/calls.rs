@@ -310,7 +310,9 @@ impl<'a> Evm<'a> {
             });
         }
         let code = self.state.code_of(&call.code_address);
-        if code == EMPTY_CODE {
+        // A delegation to a precompile or protocol verifier executes neither
+        // the builtin nor any code stored at its address.
+        if code == EMPTY_CODE || (call.is_delegated && self.is_builtin(&call.code_address)) {
             return Started::Ended(Outcome {
                 success: true,
                 gas: call.gas,
@@ -831,9 +833,9 @@ impl<'a> Evm<'a> {
         if let Some(trace) = &mut self.state.trace {
             trace.destroy(own, heir, balance);
         }
-        // Since EIP-6780 only a contract that is as young as the transaction
-        // goes away.
-        if self.fork < Fork::Cancun || self.state.was_created(&own) {
+        // EIP-6780 limits deletion to contracts created in this transaction.
+        // With SENDALL (EIP-4758) even those contracts survive.
+        if self.fork < Fork::Cancun || self.fork < Fork::Bogota1 && self.state.was_created(&own) {
             // This burns what it left to itself, until EIP-8246 in Amsterdam.
             if !self.is_amsterdam() {
                 self.state.set_balance(&own, u256::ZERO);

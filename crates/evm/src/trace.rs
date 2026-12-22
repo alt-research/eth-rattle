@@ -923,6 +923,7 @@ pub fn instruction_name(fork: Fork, op: u8) -> Option<String> {
         0xfa => "STATICCALL",
         0xfd => "REVERT",
         0xfe => "INVALID",
+        0xff if fork >= Fork::Bogota1 => "SENDALL",
         0xff => "SELFDESTRUCT",
         _ => return None,
     };

@@ -180,6 +180,8 @@ fn starts_after_a_power_cut() {
 fn starts_with_empty_keys() {
     let options = ["--listen", "127.0.0.1:0"];
     let mut client = Client::start_with(folder("empty-keys"), GENESIS, &options);
+    // The RPC port is bound before the node key is written. Wait for an answer.
+    assert_eq!(client.text("eth_blockNumber", "[]"), "0x0");
     client.stop();
     let paths = ["jwt.hex", "nodekey.hex"].map(|name| client.folder.join(name));
     for path in &paths {
