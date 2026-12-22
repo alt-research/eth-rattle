@@ -13,7 +13,7 @@ and the private networks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# c4015cd426d7ef1d1863096699517e3071e420f326bfb412005283985546f7f3
+# 5623f2b982e78c06fa16acb465a7862d64be27ffaa0de554acf1e637ee50b3b2
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
 # b7ed9b6e0026effd7561598aaf24f6a1f5fd213599eb85d20111ead27d44b645
 # 92dbd40706a4e810f2825ebf05734703758aea292c4aab7a92c0dbbde13c3330
