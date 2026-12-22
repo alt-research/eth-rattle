@@ -121,6 +121,37 @@ tools/devnet/up.sh bazel-bin/bin/client/client hegota ../eth-cl-rattle/devnet/he
 The package starts it as `ethlambda`, another consensus client that takes the same options. So
 that's its name in the names of the containers.
 
+**Stop Dora before post-quantum keys are registered** (EIP-8483). Its version of 22 December 2026
+can't read a state with such keys, and asks the nodes for the same old states again and again.
+[Its developers know](https://github.com/ethpandaops/dora/pull/980).
+
+On that day, ten nodes ran for nearly five hours on one machine, with 64 validators each and the rules
+of hegota-devnet-1. Four had this client, in a version from before it
+[ran transactions ahead](TESTS.md#transactions-ahead-of-their-block), and four had eth-cl-rattle.
+A program sent transactions all the time, and 14 validators got post-quantum keys. These are 9 epochs
+with Dora, and 5 after it was stopped:
+
+| Consensus client | Execution client | Blocks made | Sync messages | Blocks made, without Dora | Sync messages, without Dora |
+|---|---|---|---|---|---|
+| eth-cl-rattle | eth-rattle | 22 of 22 | 98% | 20 of 20 | 100% |
+| eth-cl-rattle, with Teku's validators | eth-rattle | not running | | 19 of 19 | 100% |
+| Lighthouse | eth-rattle | 40 of 40 | 98% | 20 of 20 | 100% |
+| Nimbus | eth-rattle | 17 of 36 | 41% | 13 of 14 | 100% |
+| eth-cl-rattle | ethrex | 22 of 22 | 98% | 6 of 6 | 100% |
+| eth-cl-rattle, with Lighthouse's validators | Nethermind | 28 of 28 | 98% | 19 of 19 | 100% |
+| ethlambda | ethrex | 31 of 31 | 98% | 16 of 16 | 100% |
+| Prysm | Nethermind | 33 of 33 | 98% | 19 of 19 | 100% |
+| Lodestar | Reth | 26 of 27 | 84% | 17 of 17 | 100% |
+| Teku | Besu | 0 of 30 | 0% | 0 of 10 | 0% |
+
+- Nimbus works out each old state that Dora asks for, and does nothing else meanwhile. So it began some
+  slots up to 17 seconds late. This client answered each of its 18 requests for a block within 26 ms.
+- Reth f5202ef crashed 42 times in 100 minutes (`SIGSEGV`), and no more in the 70 minutes after Dora was stopped.
+  Whether Dora was the reason isn't known.
+- Besu 15d54bf left the chain of the others at block 67, so Teku made no blocks.
+- The machine was off for 54 minutes. All nodes went on from what they had saved, but Teku's validators
+  only after the files `*.json.lock` beside their keys were gone.
+
 ### Drills
 
 ```sh
