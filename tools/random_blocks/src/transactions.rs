@@ -7,10 +7,10 @@ use rlp::{put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
 use crate::accounts::{
-    Account, LEANSPHINCS_VERIFIER, NEAR, SECP256K1_VERIFIER, Scene, TRUSTING, address, claim,
-    made_up_key, protocol_address,
+    ASKING, Account, LEANSPHINCS_VERIFIER, NEAR, SECP256K1_VERIFIER, Scene, TRUSTING, address,
+    claim, made_up_key, protocol_address,
 };
-use crate::code::{Start, contract};
+use crate::code::{Start, contract, signed_by};
 use crate::dice::Dice;
 
 const DEFAULT: u64 = 0;
@@ -204,6 +204,9 @@ impl Sender<'_> {
         };
         for _ in 0..more {
             frames.push(self.any_frame(dice, who));
+            if dice.one_in(12) {
+                frames.extend(self.vouching(dice, who));
+            }
         }
 
         let mut first = Vec::new();
@@ -274,6 +277,29 @@ impl Sender<'_> {
             TRUSTING
         };
         proof(&to, 3_000 + dice.below(9_000), data)
+    }
+
+    /// The sender vouches for a signature of its own by the default code, and the next frame
+    /// asks about it. The answer only depends on that if the account has another key by then.
+    fn vouching(&self, dice: &mut Dice, who: usize) -> [Frame; 2] {
+        let signature = signed_by(&self.scene.near[who], dice);
+        let mut vouch = vec![2];
+        vouch.extend_from_slice(&keccak256(&signature));
+        vouch.extend_from_slice(&[0; 31]);
+        vouch.push(dice.below(3) as u8);
+        [
+            (SENDER, Vec::new(), vouch),
+            (DEFAULT, ASKING.to_vec(), signature),
+        ]
+        .map(|(mode, to, data)| Frame {
+            mode,
+            flags: 0,
+            to,
+            gas: 100_000,
+            state_gas: 200_000,
+            value: 0,
+            data,
+        })
     }
 
     fn any_frame(&self, dice: &mut Dice, who: usize) -> Frame {

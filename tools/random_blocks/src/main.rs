@@ -21,7 +21,7 @@ use evm::Fork;
 use json::{Json, to_hex};
 use u256::U256;
 
-use accounts::{NEAR, Scene, TRUSTING};
+use accounts::{ASKING, NEAR, Scene, TRUSTING};
 use code::Start;
 use dice::Dice;
 use transactions::Sender;
@@ -121,6 +121,11 @@ fn main() {
         ..Start::default()
     };
     put_account(&mut more, &TRUSTING, 1, "0x0", &trusting);
+    let asking = Start {
+        code: code::asking(),
+        ..Start::default()
+    };
+    put_account(&mut more, &ASKING, 1, "0x0", &asking);
     let mut scenes = Vec::new();
     for index in 0..number(2) {
         let scene = Scene::new(index);

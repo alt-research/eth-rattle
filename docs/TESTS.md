@@ -651,11 +651,25 @@ and nothing panicked. That finds crashes and contradictions, but not a rule that
 
 ### Judged by other clients
 
-Before the changes of 21 December to default code and APPROVE, the client
-[made blocks for other clients](NETWORKS.md#random-blocks-for-other-clients),
-and the images for this network that ethPandaOps had on 20 December 2026 said whether these are
-valid: Reth 15a6707, ethrex 2acc860 and Nethermind 51381a6. A block counts as valid only if its
-gas, its receipts, its access list, its requests and the state after it are all the same.
+Others can find such a rule. So the client [makes blocks for them](NETWORKS.md#random-blocks-for-other-clients),
+and the images that ethPandaOps has for this network say whether these are valid. A block counts as
+valid only if its gas, its receipts, its access list, its requests and the state after it are all
+the same.
+
+With the rules of the first release, on 22 December 2026, the judges were Reth 4649ca0, ethrex
+406c84b and Nethermind 822e1a8:
+
+| Blocks | Judges | Result |
+|---|---|---|
+| 200,000 blocks with 162,613 frame transactions (685,985 frames) and 206,638 others, also with signatures by the accounts' own keys | Reth, ethrex and Nethermind | All valid |
+| 30,000 transactions that had no place in a block, each alone | The same | All said the same of each, but for one with a wrong parity, as below |
+| 10,000 blocks from a copy of this client that forgets what an account vouches for by the default code | Reth, ethrex and Nethermind | All three refused the same 265 |
+
+In half of the 200,000 blocks a frame that vouches is often followed by one that asks ecRecover about
+that signature. Before that was so, none of 10,000 blocks showed whether such a vouch counts.
+
+Before the changes of 21 December to default code and APPROVE, they were Reth 15a6707, ethrex
+2acc860 and Nethermind 51381a6, of 20 December 2026:
 
 | Blocks | Judges | Result |
 |---|---|---|
@@ -667,8 +681,8 @@ gas, its receipts, its access list, its requests and the state after it are all 
   block with the right one. But it refuses a block with the wrong one, as the others do.
 - Signatures for a frame transaction are for a hash that EIP-8141 changed
   [late on 19 December](https://github.com/ethereum/EIPs/pull/12882). The images of Reth and ethrex
-  have the form before that, so they refuse every block with such a signature. Nethermind's has
-  the new one.
+  of 20 December have the form before that, so they refused every block with such a signature.
+  Nethermind's had the new one, and by 22 December all three did.
 - Besu's image 284fa97 still looks for the contracts of hegota-devnet-0. So it refuses the first
   block of Bogota, also in the private network below.
 

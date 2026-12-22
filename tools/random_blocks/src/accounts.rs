@@ -11,6 +11,8 @@ use crate::dice::Dice;
 pub const NEAR: usize = 8;
 /// The verifier that accepts every proof: a contract that stops at once.
 pub const TRUSTING: Address = [0x31; 20];
+/// A contract that asks ecRecover about a signature, and stores the answer.
+pub const ASKING: Address = [0x32; 20];
 /// Where EIP-8141 has its protocol verifiers, and the code of accounts without any.
 pub const SECP256K1_VERIFIER: Address = protocol_address(0xa1);
 pub const LEANSPHINCS_VERIFIER: Address = protocol_address(0xa3);
