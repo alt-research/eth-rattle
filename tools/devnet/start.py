@@ -12,7 +12,7 @@ import sys
 import threading
 import urllib.request
 
-CONSENSUS = "lighthouse lodestar teku nimbus prysm grandine".split()
+CONSENSUS = "ethlambda lighthouse lodestar teku nimbus prysm grandine".split()
 
 
 class Metrics(http.server.BaseHTTPRequestHandler):

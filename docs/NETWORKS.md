@@ -106,6 +106,21 @@ ethereum_genesis_generator_params:
 
 [TESTS.md](TESTS.md#judged-by-other-clients) has what came out of that.
 
+### With eth-cl-rattle
+
+[eth-cl-rattle](https://github.com/jiayaoqijia/eth-cl-rattle) is a consensus client in Rattle.
+[Its guide](https://github.com/jiayaoqijia/eth-cl-rattle/blob/main/docs/NETWORKS.md) says how to
+make an image of it, with the name `eth-cl-rattle:hegota`. It also has two networks for
+hegota-devnet-1: `hegota.yaml` with only these two clients, and `hegota-clients.yaml`, with others
+beside them. With both repositories in one folder, this starts the second:
+
+```sh
+tools/devnet/up.sh bazel-bin/bin/client/client hegota ../eth-cl-rattle/devnet/hegota-clients.yaml
+```
+
+The package starts it as `ethlambda`, another consensus client that takes the same options. So
+that's its name in the names of the containers.
+
 ### Drills
 
 ```sh
