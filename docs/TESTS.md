@@ -554,14 +554,40 @@ What to keep in mind:
 
 ## hegota-devnet-1
 
-This network changes [some of Bogota's rules](EIPS.md#hegota-devnet-1). On 20 December 2026 it
-hadn't started, and its official tests weren't out. Until then, these stand in for them:
+This network changes [some of Bogota's rules](EIPS.md#hegota-devnet-1). Its first official
+tests are in the archive `fixtures_hegota-devnet.tar.gz` of release
+[tests-hegota-devnet@v1.0.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v1.0.0),
+from 22 December 2026. It has tests for all forks from Frontier to Bogota.
+
+| Tests | Passed |
+|---|---|
+| State | 135,241 of 135,241 |
+| Blockchain | 166,861 of 166,861 |
+| Engine API | 132,679 of 132,679 |
+| Syncing, as calls of the Engine API | 27 of 27 |
+| Changes of the chain (`blockchain_tests_engine_reorg`) | 500 of 500 |
+| Transaction | 960 of 960 |
+
+```sh
+sha256sum fixtures_hegota-devnet.tar.gz  # f463fc01d9b76d38de35dab0b23e88bbe6d153947b07b301d1d036c98207aadf
+bazel-bin/tests/conformance/conformance state fixtures/state_tests
+```
+
+- The first version of these rules here was from the network's plan, before there were tests.
+  With an earlier set of tests, from the same branch of the execution specs, 58% of the blockchain
+  tests failed for it. The base price, SENDALL, the one-byte codes of the default account and
+  some limits had changed since, or were new.
+- The release also has new tests for older forks, back to Prague: an account delegates to the
+  address of a precompiled contract, and the state has code there. By EIP-7702 nothing runs then,
+  but this client ran the code. That is fixed. Nobody can put code at such an address on mainnet.
+
+The tests of this repository check some of it in another way:
 
 | What | Where |
 |---|---|
 | Both hashes of 11 transactions from EIP-8141's own files, and their gas as another program works it out | `hashes_and_prices` in `crates/chain/tests/frames.rs` |
 | An example with a signature of each kind, from a pull request for the EIP, and copies of it with one byte changed | `takes_both_kinds_of_signatures` there |
-| Claims, accounts with a key in their storage, delegations, VOUCH, batches and the access list | The other 15 tests there |
+| Claims, accounts with a key in their storage, delegations, VOUCH, SENDALL, APPROVE, limits, batches and the access list | The other 21 tests there |
 | A block from the client with a request to EIP-8483's contract, signed by another program | `makes_blocks_with_the_rules_of_devnet_1` in `bin/client/tests/engine.rs` |
 | A copy of a transaction with a wrong signature, which must not keep the right one out of the pool | `takes_only_right_signatures_of_frames` in `crates/node/tests/blobs.rs` |
 
@@ -569,9 +595,9 @@ hadn't started, and its official tests weren't out. Until then, these stand in f
 cargo test --release -p chain -p node -p client
 ```
 
-The client's own blocks of random frame transactions were run again: 3.9 million blocks with
-14 million frames that were valid, and before the last change of the rules 8.3 million blocks
-with 30 million frames. Both ways gave the same block each time, and nothing panicked. That finds
+The client's own blocks of random frame transactions were run too, with the rules as planned on
+19 December: 3.9 million blocks with 14 million frames that were valid, and before a change
+8.3 million blocks with 30 million frames. Both ways gave the same block each time, and nothing panicked. That finds
 crashes and contradictions, but not a rule that is misread.
 
 ### Judged by other clients
@@ -640,7 +666,7 @@ places:
 
 - In the execution specs' pull request, HASCLAIM takes a message of zeros as it is. In the EIP
   it stands for the signature hash.
-- Some have the earlier base price of 12,000 gas, the earlier transaction hash, or the
+- Some have the base price of 12,000 gas, which the network kept after all, the earlier transaction hash, or the
   smaller leanSPHINCS signatures of hegota-devnet-0.
 
 ## The client

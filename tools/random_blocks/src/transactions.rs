@@ -7,10 +7,10 @@ use rlp::{put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
 use crate::accounts::{
-    Account, LEANSPHINCS_VERIFIER, NEAR, SECP256K1_VERIFIER, Scene, TRUSTING, address, claim, hex,
+    Account, LEANSPHINCS_VERIFIER, NEAR, SECP256K1_VERIFIER, Scene, TRUSTING, address, claim,
     made_up_key, protocol_address,
 };
-use crate::code::{Start, contract};
+use crate::code::{Start, contract, signed_by};
 use crate::dice::Dice;
 
 const DEFAULT: u64 = 0;
@@ -323,13 +323,21 @@ impl Sender<'_> {
         let size = dice.below(90);
         frame.data = dice.small_bytes(size);
         if mode == SENDER && dice.one_in(4) {
-            // The two operations of the code that accounts without any have.
+            // The three operations of the code that accounts without any have: to delegate,
+            // to vouch for a signature, and to have another key.
             frame.to = Vec::new();
-            if dice.one_in(3) {
-                frame.data = hex("ca5eb5e1");
+            let choice = dice.below(4);
+            if choice == 0 {
+                frame.data = vec![0];
                 frame.data.extend_from_slice(&self.scene.library(dice));
+            } else if choice == 1 {
+                let signature = signed_by(&self.scene.near[who], dice);
+                frame.data = vec![2];
+                frame.data.extend_from_slice(&keccak256(&signature));
+                frame.data.extend_from_slice(&[0; 31]);
+                frame.data.push(dice.below(3) as u8);
             } else {
-                frame.data = hex("327ef592");
+                frame.data = vec![1];
                 let verifier = dice.pick(&[TRUSTING, TRUSTING, protocol_address(0xa3)]);
                 frame.data.extend_from_slice(&verifier);
                 frame.data.extend(made_up_key(dice.below(5)));

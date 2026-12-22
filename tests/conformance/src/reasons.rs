@@ -83,6 +83,10 @@ fn of_transaction(error: &TransactionError) -> &'static [&'static str] {
         TransactionError::MaxFeeUnderBaseFee => {
             &["TransactionException.INSUFFICIENT_MAX_FEE_PER_GAS"]
         }
+        TransactionError::FeeOverflow => &[
+            "TransactionException.GASPRICE_OVERFLOW",
+            "TransactionException.PRIORITY_OVERFLOW",
+        ],
         TransactionError::MaxBlobFeeUnderBlobBaseFee => {
             &["TransactionException.INSUFFICIENT_MAX_FEE_PER_BLOB_GAS"]
         }

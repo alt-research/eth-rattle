@@ -10,8 +10,8 @@ use u256::U256;
 use crate::config::{BLOB_GAS, Rules};
 use crate::error::TransactionError;
 use crate::execute::{
-    BASE_GAS_SINCE_AMSTERDAM, BLOB_CAP, GAS_CAP, TOKEN_GAS, Usage, VALUE_GAS, check_room,
-    count_tokens, times,
+    BASE_GAS_SINCE_AMSTERDAM, BLOB_CAP, GAS_CAP, TOKEN_GAS, Usage, VALUE_GAS, WHOLE_GAS_CAP,
+    check_room, count_tokens, times,
 };
 use crate::receipt::Receipt;
 use crate::trace::{end_trace, start_trace};
@@ -55,7 +55,7 @@ impl Limits {
 /// The gas of any transaction with frames.
 fn base_gas(fork: Fork) -> u64 {
     if fork >= Fork::Bogota1 {
-        9000
+        12000
     } else {
         BASE_GAS_SINCE_AMSTERDAM
     }
@@ -64,13 +64,23 @@ fn base_gas(fork: Fork) -> u64 {
 /// Checks what takes neither the block nor the state.
 pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, TransactionError> {
     let sender = transaction.sender;
-    let frames = match &transaction.frames {
-        Some(inner) => &inner.frames,
+    let inner = match &transaction.frames {
+        Some(inner) => inner,
         None => return Err(TransactionError::Type),
     };
+    let frames = &inner.frames;
     let wrong = |what| Err(TransactionError::Frames(what));
+    // What the sums of all frames break if they don't fit into 64 bits.
+    let too_much = if fork >= Fork::Bogota1 {
+        TransactionError::GasOverCap
+    } else {
+        TransactionError::Frames("gas")
+    };
     if transaction.nonce == u64::MAX {
         return Err(TransactionError::NonceIsMax);
+    }
+    if fork >= Fork::Bogota1 && (is_wide(&inner.max_fee) || is_wide(&inner.max_priority_fee)) {
+        return Err(TransactionError::FeeOverflow);
     }
     if transaction.blob_hashes.len() > BLOB_CAP {
         return Err(TransactionError::TooManyBlobs);
@@ -95,11 +105,11 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         let frame = &frames[i];
         gas = match gas.checked_add(frame.gas) {
             Some(gas) => gas,
-            None => return wrong("gas"),
+            None => return Err(too_much),
         };
         state_gas = match state_gas.checked_add(frame.state_gas) {
             Some(state_gas) if state_gas <= u64::MAX - gas => state_gas,
-            _ => return wrong("gas"),
+            _ => return Err(too_much),
         };
         if frame.mode != SENDER && !frame.value.is_zero() {
             return wrong("value");
@@ -167,14 +177,23 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
     }
     // The sums of all kinds of gas have to stay in 64 bits.
     if state_gas > u64::MAX - 2 * GAS_CAP {
-        return wrong("gas");
+        return Err(too_much);
     }
-    Ok(Limits {
+    let limits = Limits {
         intrinsic,
         floor,
         gas,
         state_gas,
-    })
+    };
+    if fork >= Fork::Bogota1 && limits.most() > WHOLE_GAS_CAP {
+        return Err(TransactionError::GasOverCap);
+    }
+    Ok(limits)
+}
+
+/// Whether a price takes more than 128 bits.
+fn is_wide(price: &U256) -> bool {
+    *price > U256::from_u128(u128::MAX)
 }
 
 fn least(a: U256, b: U256) -> U256 {

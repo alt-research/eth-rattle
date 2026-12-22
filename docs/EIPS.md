@@ -84,10 +84,9 @@ creates them later can name its version in the genesis file, as `"hegotaDevnet":
   built with proofs, from before hegota-devnet-1 was added. None of them fails. The blocks of
   that network, and 565 blocks of Amsterdam that geth made, are
   [valid here too](TESTS.md#blocks-of-a-test-network).
-- **hegota-devnet-1**, [below](#hegota-devnet-1). **On 20 December 2026 it had no blocks, no
-  official tests and no final rules yet.** Only
-  [tests of this repository](TESTS.md#hegota-devnet-1) and
-  [other clients](TESTS.md#judged-by-other-clients) have checked it.
+- **hegota-devnet-1**, [below](#hegota-devnet-1), as the
+  [execution specs](https://github.com/ethereum/execution-specs/tree/370d8cba) have it at
+  370d8cba. All tests of its [first official release](TESTS.md#hegota-devnet-1) pass.
 
 | Fork | EIP | What it adds | Code | State tests | Blockchain tests |
 |---|---|---|---|---|---|
@@ -112,22 +111,38 @@ creates them later can name its version in the genesis file, as `"hegotaDevnet":
 
 ### hegota-devnet-1
 
-These are the rules that the network's
-[plan](https://notes.ethereum.org/@ethpandaops/hegota-devnet-1) named on 19 December 2026.
-Some were still pull requests then, and may change before they are merged. The others are
-as above.
+These are the rules of
+[tests-hegota-devnet v1.0.0](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v1.0.0),
+from 22 December 2026, whose [notes](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v1.0.0)
+name the pull request for each change. The others are as above. The tests counted here are those in
+the EIP's folder of that release, for Bogota and for the step to it.
 
-| EIP | What is different | As in |
-|---|---|---|
-| [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE also while a contract is created | [d108f5a9](https://github.com/ethereum/EIPs/blob/d108f5a9/EIPS/eip-7851.md) |
-| [8141](https://eips.ethereum.org/EIPS/eip-8141) | Claims with keys and messages of 32 to 64 bytes, a signature hash of 40 bytes by SHAKE256, larger leanSPHINCS signatures, no SELFDESTRUCT in frames, a lower base price | [d2bd6d42](https://github.com/ethereum/EIPs/blob/d2bd6d42/EIPS/eip-8141.md) and [#12932](https://github.com/ethereum/EIPs/pull/12932) at 4cebdca7 |
-| 8141 | 48 gas instead of 64 for each byte of a signature, in the floor price | [cb3cde07](https://github.com/ethereum/EIPs/blob/cb3cde07/EIPS/eip-8141.md) |
-| 8141 | Another form of the message that is signed, whose hash also names the transaction. Nodes call it by the hash of all its bytes. This was merged after the plan was written, in place of #12974, which the plan still names. | [c1f411a6](https://github.com/ethereum/EIPs/blob/c1f411a6/EIPS/eip-8141.md) |
-| 8141 | Accounts whose key is in their storage, and can change | [#12975](https://github.com/ethereum/EIPs/pull/12975) at 441aaaba |
-| [8151](https://eips.ethereum.org/EIPS/eip-8151) | A lower price, and no vouching with transient storage | [a6ff8bb4](https://github.com/ethereum/EIPs/blob/a6ff8bb4/EIPS/eip-8151.md) and [#12983](https://github.com/ethereum/EIPs/pull/12983) at a9c7e355 |
-| [8163](https://eips.ethereum.org/EIPS/eip-8163) | The opcode 0xae stays invalid | Nothing to do |
-| [8483](https://eips.ethereum.org/EIPS/eip-8483) | Other contracts, and room for them in the access list | [113fd339](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) |
-| [8565](https://eips.ethereum.org/EIPS/eip-8565) | VOUCH, with which an account stands by one signature: `vouch` in [evm/state.rs](../crates/evm/src/state.rs) | [b178fd67](https://github.com/ethereum/EIPs/blob/b178fd67/EIPS/eip-8565.md) |
+| EIP | What is different | State tests | Blockchain tests |
+|---|---|---|---|
+| [4758](https://eips.ethereum.org/EIPS/eip-4758) | SELFDESTRUCT becomes SENDALL. It only sends the balance, and no contract goes away: `self_destruct` in [evm/calls.rs](../crates/evm/src/calls.rs). | 57 | 68 |
+| [7851](https://eips.ethereum.org/EIPS/eip-7851) | SETSELFDELEGATE also while a contract is created | 1,075 | 1,269 |
+| [8141](https://eips.ethereum.org/EIPS/eip-8141) | See below | 2,740 | 2,800 |
+| [8151](https://eips.ethereum.org/EIPS/eip-8151) | A lower price, and no vouching with transient storage | 1,675 | 1,679 |
+| [8163](https://eips.ethereum.org/EIPS/eip-8163) | The opcode 0xae stays invalid, so there is nothing to do | – | – |
+| [8483](https://eips.ethereum.org/EIPS/eip-8483) | Other contracts, and room for them in the access list | 2 | 200 |
+| [8565](https://eips.ethereum.org/EIPS/eip-8565) | VOUCH, with which an account stands by one signature: `vouch` in [evm/state.rs](../crates/evm/src/state.rs) | 378 | 390 |
+
+What is different in EIP-8141:
+
+- **Claims** have keys and messages of 32 to 64 bytes, each after its length.
+- **The signature hash** has 40 bytes, by SHAKE256, and its start also names the transaction.
+  Nodes call the transaction by the hash of all its bytes.
+- **leanSPHINCS** signatures are larger.
+- **Prices**: 48 gas instead of 64 for each byte of a signature, in the floor price. The base
+  price is still 12,000 gas. A plan for 9,000 was put off.
+- **Limits**: fees have 128 bits, and all gas of a transaction together 32 bits.
+- **APPROVE** fails in a static call outside of frames that check something, and if the sender
+  has no nonce left.
+- **Accounts with a key in their storage** delegate to `0x8141` with their first key turned off.
+  They have the rules of an account without code. A delegation by EIP-7702 to that address gives
+  no such rules.
+- **What an account without code can ask for** starts with one byte: 0 to delegate, 1 for another
+  key, and 2 to vouch for a signature.
 
 EIP-8141 also has rules for which transactions with frames nodes pass on to each other. This client
 only checks the signatures among them, up to 100,000 gas. It passes on all that its pool

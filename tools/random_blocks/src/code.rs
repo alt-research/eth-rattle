@@ -64,7 +64,7 @@ fn keep(code: &mut Vec<u8>, dice: &mut Dice) {
 }
 
 /// What ecRecover takes for a signature by this account.
-fn signed_by(account: &Account, dice: &mut Dice) -> Vec<u8> {
+pub fn signed_by(account: &Account, dice: &mut Dice) -> Vec<u8> {
     let message = [dice.below(2) as u8; 32];
     let signature = account.sign(&message);
     let mut out = message.to_vec();

@@ -310,7 +310,9 @@ impl<'a> Evm<'a> {
             });
         }
         let code = self.state.code_of(&call.code_address);
-        if code == EMPTY_CODE {
+        // Behind a delegation, a precompiled contract is an account without code,
+        // whatever the state has there. EIP-7702 says so.
+        if code == EMPTY_CODE || (call.is_delegated && self.is_builtin(&call.code_address)) {
             return Started::Ended(Outcome {
                 success: true,
                 gas: call.gas,
@@ -792,6 +794,7 @@ impl<'a> Evm<'a> {
         }))
     }
 
+    /// SELFDESTRUCT, which EIP-4758 calls SENDALL.
     pub fn self_destruct(&mut self, frame: &mut Frame) -> Result<(), Halt> {
         let heir = frame.pop()?.to_address();
         let own = frame.address;
@@ -832,8 +835,8 @@ impl<'a> Evm<'a> {
             trace.destroy(own, heir, balance);
         }
         // Since EIP-6780 only a contract that is as young as the transaction
-        // goes away.
-        if self.fork < Fork::Cancun || self.state.was_created(&own) {
+        // goes away, and since EIP-4758 none does.
+        if self.fork < Fork::Cancun || (self.fork < Fork::Bogota1 && self.state.was_created(&own)) {
             // This burns what it left to itself, until EIP-8246 in Amsterdam.
             if !self.is_amsterdam() {
                 self.state.set_balance(&own, u256::ZERO);

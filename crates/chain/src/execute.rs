@@ -43,7 +43,7 @@ const BYTE_FLOOR_GAS: u64 = 64;
 const ACCESS_ADDRESS_GAS_SINCE_AMSTERDAM: u64 = 2900 + 20 * BYTE_FLOOR_GAS;
 const ACCESS_SLOT_GAS_SINCE_AMSTERDAM: u64 = 2000 + 32 * BYTE_FLOOR_GAS;
 const AUTHORIZATION_GAS_SINCE_AMSTERDAM: u64 = 7816;
-const WHOLE_GAS_CAP: u64 = (1 << 32) - 1;
+pub const WHOLE_GAS_CAP: u64 = (1 << 32) - 1;
 
 /// What the block's transactions have used so far.
 #[derive(Clone, Copy, Debug, Default)]

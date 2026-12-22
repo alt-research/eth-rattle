@@ -82,8 +82,8 @@ and geth doesn't do that today either. Anybody can make such a block.
 
 The rules of Bogota are those of test networks. For hegota-devnet-0 they were checked with its
 blocks and their official tests, but those EIPs still change, and few others have read this
-code. For hegota-devnet-1 there were neither blocks nor official tests, so that version is the
-least certain part.
+code. For hegota-devnet-1 there are official tests, but there were no blocks yet, so that version
+is the least certain part.
 
 ### What the client takes on trust
 

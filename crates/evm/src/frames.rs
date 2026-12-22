@@ -45,16 +45,19 @@ const SPHINCS_VERIFIER: Address = [
 ];
 const SECP256K1_VERIFIER_GAS: u64 = 3000;
 
-/// Who delegates to this address has the same rules as an account without code,
-/// since hegota-devnet-1.
+/// Who delegates to this address and has turned off its first key has the same
+/// rules as an account without code, since hegota-devnet-1.
 const DEFAULT_ACCOUNT: Address = [
     0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x81, 0x41,
 ];
 
-// The first bytes of what an account without code of its own can ask for: to
-// delegate, and to have another key.
-const SET_DELEGATE: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1];
-const SET_KEY: [u8; 4] = [0x32, 0x7e, 0xf5, 0x92];
+// The first byte of what an account without code of its own can ask for: to
+// delegate, to have another key, and to vouch for a signature.
+const SET_DELEGATE: u8 = 0;
+const SET_KEY: u8 = 1;
+const SET_VOUCH: u8 = 2;
+/// On hegota-devnet-0 it could only delegate, after these bytes.
+const SET_DELEGATE_0: [u8; 4] = [0xca, 0x5e, 0xb5, 0xe1];
 
 /// The first of the slots with that key.
 const KEY_SLOT: Hash = [
@@ -557,7 +560,7 @@ impl<'a> Runner<'a> {
         })?;
 
         let is_empty = self.state.code_of(&target) == EMPTY_CODE;
-        let has_default_code = (is_empty || self.delegates_to_default(&target))
+        let has_default_code = (is_empty || self.is_keyed(&target))
             && !is_protocol_verifier(self.fork, &target)
             && !is_precompile(self.fork, &target);
         if frame.mode == VERIFY && has_default_code {
@@ -577,12 +580,19 @@ impl<'a> Runner<'a> {
         if !frame.value.is_zero() && self.state.balance(&caller) < frame.value {
             return Ok(end(false, &gas));
         }
-        if frame.mode == SENDER && target == sender && has_default_code && frame.data.len() >= 4 {
-            if frame.data[..4] == SET_DELEGATE {
-                return self.set_delegate(frame, gas);
-            }
-            if frame.data[..4] == SET_KEY && self.fork >= Fork::Bogota1 {
-                return self.set_key(index, frame, gas);
+        if frame.mode == SENDER && target == sender && has_default_code {
+            let data = &frame.data;
+            if self.fork < Fork::Bogota1 {
+                if data.len() >= 4 && data[..4] == SET_DELEGATE_0 {
+                    return self.set_delegate(&data[4..], gas);
+                }
+            } else if !data.is_empty() {
+                match data[0] {
+                    SET_DELEGATE => return self.set_delegate(&data[1..], gas),
+                    SET_KEY => return self.set_key(index, &data[1..], gas),
+                    SET_VOUCH => return self.set_vouch(&data[1..], gas),
+                    _ => {}
+                }
             }
         }
         if has_default_code && !is_empty {
@@ -593,15 +603,8 @@ impl<'a> Runner<'a> {
         self.call(index, caller, target, frame, frame.data.clone(), gas)
     }
 
-    /// Whether an account has asked for the rules of an account without code.
-    fn delegates_to_default(&mut self, address: &Address) -> bool {
-        let code = self.state.code_of(address);
-        let bytes = &self.state.code(code).bytes;
-        self.fork >= Fork::Bogota1 && delegated_to(self.fork, bytes) == Some(DEFAULT_ACCOUNT)
-    }
-
-    /// Whether it has also turned off its first key, so that the one in its
-    /// storage counts.
+    /// Whether an account has the rules of an account without code, but with the
+    /// key in its storage.
     fn is_keyed(&mut self, address: &Address) -> bool {
         let code = self.state.code_of(address);
         self.fork >= Fork::Bogota1
@@ -658,13 +661,13 @@ impl<'a> Runner<'a> {
 
     /// Makes the sender's account delegate to another one, and turns off its
     /// first key.
-    fn set_delegate(&mut self, frame: &TransactionFrame, mut gas: Meter) -> Result<Ended, Halt> {
+    fn set_delegate(&mut self, data: &[u8], mut gas: Meter) -> Result<Ended, Halt> {
         let sender = self.transaction.sender;
-        if frame.data.len() != 24 {
+        if data.len() != 20 {
             return Ok(end(false, &gas));
         }
         let mut target = [0u8; 20];
-        target.copy_from_slice(&frame.data[4..]);
+        target.copy_from_slice(data);
         if target == [0u8; 20]
             || (target == DEFAULT_ACCOUNT && self.fork >= Fork::Bogota1)
             || !self.is_signed_by(&sender, &mut gas)?
@@ -690,20 +693,15 @@ impl<'a> Runner<'a> {
 
     /// Gives the sender's account another key, which has to have signed the
     /// transaction too, and turns off its first one.
-    fn set_key(
-        &mut self,
-        index: usize,
-        frame: &TransactionFrame,
-        mut gas: Meter,
-    ) -> Result<Ended, Halt> {
+    fn set_key(&mut self, index: usize, data: &[u8], mut gas: Meter) -> Result<Ended, Halt> {
         let sender = self.transaction.sender;
-        let size = frame.data.len();
-        if size < 24 + LEAST_PART || size > 24 + MOST_PART {
+        let size = data.len();
+        if size < 20 + LEAST_PART || size > 20 + MOST_PART {
             return Ok(end(false, &gas));
         }
         let mut verifier = [0u8; 20];
-        verifier.copy_from_slice(&frame.data[4..24]);
-        let key = &frame.data[24..];
+        verifier.copy_from_slice(&data[..20]);
+        let key = &data[20..];
         if !self.is_signed_by(&sender, &mut gas)? || !self.proves_key(&verifier, key) {
             return Ok(end(false, &gas));
         }
@@ -721,6 +719,19 @@ impl<'a> Runner<'a> {
             self.store(index, key_slot(i as u64), value, &mut gas)?;
             i += 1;
         }
+        Ok(end(true, &gas))
+    }
+
+    /// Lets ecRecover return the sender's address for one signature, as VOUCH does.
+    fn set_vouch(&mut self, data: &[u8], mut gas: Meter) -> Result<Ended, Halt> {
+        let sender = self.transaction.sender;
+        if data.len() != 64 || !self.is_signed_by(&sender, &mut gas)? {
+            return Ok(end(false, &gas));
+        }
+        gas.charge(gas::WARM_ACCESS)?;
+        let key = U256::from_be_slice(&data[..32]);
+        self.state
+            .set_vouch(&sender, key, U256::from_be_slice(&data[32..]));
         Ok(end(true, &gas))
     }
 
@@ -795,12 +806,16 @@ fn approve(
         Some(rest) => rest,
         None => return Ok(false),
     };
+    // The sender can have got here by creating contracts in earlier frames.
+    let nonce = state.nonce(&transaction.sender);
+    if nonce == u64::MAX {
+        return Err(Halt);
+    }
     approval.payer = Some(target);
     state.set_approval(approval);
     if !state.is_alive(&transaction.sender) {
         state.charge_pool(gas::NEW_ACCOUNT_STATE)?;
     }
-    let nonce = state.nonce(&transaction.sender);
     state.set_nonce(&transaction.sender, nonce + 1);
     state.set_balance(&target, rest);
     Ok(true)
@@ -877,6 +892,10 @@ impl<'a> Evm<'a> {
         let region = frame.region(&offset, &size, 0)?;
         let run = self.frames.ok_or(Halt)?;
         let current = &run.transaction.frames[run.current];
+        // Only in a frame that checks something may a static call agree.
+        if frame.is_static && current.mode != VERIFY && self.fork >= Fork::Bogota1 {
+            return Err(Halt);
+        }
         let scope = match scope.to_u64() {
             Some(scope) if scope <= APPROVE_SCOPE as u64 => scope as u8,
             _ => return Ok(Action::Revert(Vec::new())),

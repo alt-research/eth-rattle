@@ -91,6 +91,8 @@ pub enum TransactionError {
     InitCodeSize,
     PriorityFeeOverMaxFee,
     MaxFeeUnderBaseFee,
+    /// A price of a transaction with frames takes more than 128 bits.
+    FeeOverflow,
     MaxBlobFeeUnderBlobBaseFee,
     /// A type that can't create a contract tried to.
     Creation,
