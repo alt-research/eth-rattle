@@ -38,6 +38,10 @@ struct Account {
     storage: BTreeMap<U256, U256>,
     /// Where the other slots are.
     storage_root: Hash,
+    /// Those that may have been written. The others don't have to go back to the tries.
+    written: BTreeSet<U256>,
+    /// Whether anything of the account may be different since the last commit.
+    is_changed: bool,
 }
 
 impl Account {
@@ -48,6 +52,8 @@ impl Account {
             code: EMPTY_CODE,
             storage: BTreeMap::new(),
             storage_root: EMPTY_ROOT,
+            written: BTreeSet::new(),
+            is_changed: true,
         }
     }
 
@@ -580,8 +586,10 @@ impl State {
                 nonce,
                 balance,
                 code,
+                written: storage.keys().copied().collect(),
                 storage,
                 storage_root: EMPTY_ROOT,
+                is_changed: true,
             }),
         );
     }
@@ -615,6 +623,8 @@ impl State {
             code: self.place_of(encoded.code_hash),
             storage: BTreeMap::new(),
             storage_root: encoded.storage_root,
+            written: BTreeSet::new(),
+            is_changed: false,
         }))
     }
 
@@ -707,28 +717,38 @@ impl State {
 
     fn update_tries(&mut self) -> Result<Hash, TrieError> {
         let mut tries = Vec::new();
-        for account in self.accounts.values().flatten() {
-            let mut slots = Vec::with_capacity(account.storage.len());
-            for (key, value) in &account.storage {
-                let mut encoded = Vec::new();
-                if !value.is_zero() {
-                    put_u256(&mut encoded, value);
+        let mut places = Vec::new();
+        for (address, account) in &self.accounts {
+            let Some(account) = account else {
+                continue;
+            };
+            let mut slots = Vec::with_capacity(account.written.len());
+            for key in &account.written {
+                // Those from before its storage was cleared aren't there any more.
+                if let Some(value) = account.storage.get(key) {
+                    let mut encoded = Vec::new();
+                    if !value.is_zero() {
+                        put_u256(&mut encoded, value);
+                    }
+                    slots.push((keccak256(&key.to_be_bytes()).to_vec(), encoded));
                 }
-                slots.push((keccak256(&key.to_be_bytes()).to_vec(), encoded));
             }
             if !slots.is_empty() {
                 tries.push((account.storage_root, slots));
+                places.push(*address);
             }
         }
-        let mut roots = self.nodes.update_all(tries)?.into_iter();
+        let roots = self.nodes.update_all(tries)?;
+        let mut roots = places.iter().zip(roots).peekable();
         let mut changes = Vec::with_capacity(self.accounts.len());
         for (address, found) in &self.accounts {
             let mut encoded = Vec::new();
             if let Some(account) = found {
-                let mut storage_root = account.storage_root;
-                if !account.storage.is_empty() {
-                    storage_root = roots.next().unwrap_or(storage_root);
+                if !account.is_changed {
+                    continue;
                 }
+                let new = roots.next_if(|(place, _)| *place == address);
+                let storage_root = new.map_or(account.storage_root, |(_, root)| root);
                 let mut fields = Vec::new();
                 put_u64(&mut fields, account.nonce);
                 put_u256(&mut fields, &account.balance);
@@ -1345,7 +1365,9 @@ impl State {
             self.journal.push(Change::Account(*address));
             self.accounts.insert(*address, Some(Account::new()));
         }
-        self.existing(address)
+        let account = self.existing(address);
+        account.is_changed = true;
+        account
     }
 
     /// Adds the account if there is none. Since EIP-161 the transaction's end
@@ -1438,7 +1460,9 @@ impl State {
         if old == value {
             return;
         }
-        self.account_mut(address).storage.insert(key, value);
+        let account = self.account_mut(address);
+        account.storage.insert(key, value);
+        account.written.insert(key);
         self.journal.push(Change::Slot(*address, key, old));
     }
 
@@ -1454,6 +1478,7 @@ impl State {
         let old = std::mem::take(&mut account.storage);
         let old_root = account.storage_root;
         account.storage_root = EMPTY_ROOT;
+        account.is_changed = true;
         if let Some(starts) = &mut self.starts {
             starts.is_lost = true;
         }
@@ -2165,6 +2190,8 @@ impl State {
                 }
                 now.code = new.code;
                 now.storage.append(&mut new.storage);
+                now.written.append(&mut new.written);
+                now.is_changed |= new.is_changed;
             } else {
                 self.accounts.insert(address, Some(new));
             }
@@ -2261,12 +2288,16 @@ impl State {
                     code: self.place_of(before.code_hash),
                     storage: BTreeMap::new(),
                     storage_root: before.storage_root,
+                    written: BTreeSet::new(),
+                    is_changed: true,
                 });
                 self.accounts.insert(*address, account);
             }
             let code = code.map(|(_, bytes)| self.add_code(bytes.clone()));
             let place = self.accounts.entry(*address).or_default();
             let mut account = place.take().unwrap_or_else(Account::new);
+            account.is_changed = true;
+            account.written.extend(slots.iter().map(|(key, _)| *key));
             account.storage.extend(slots);
             if let Some((_, balance)) = balance {
                 account.balance = *balance;
