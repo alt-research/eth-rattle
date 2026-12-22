@@ -356,11 +356,12 @@ where Nethermind takes 0.21 s and Reth 0.33 s.
 
 **This says little about mainnet.** Full blocks of Hoodi mostly repeat one loop and change few slots,
 and their access lists let the client read the state ahead and run transactions at the same time.
-Blocks of mainnet have no such lists before Amsterdam, so the client runs their transactions one
-after another, and other threads only read the state ahead. [New blocks of
-mainnet](docs/TESTS.md#mainnet) take 0.4 seconds on average there. Some took an earlier
-version 8 to 13, and none of that kind came while the newest was measured. No other client was
-measured on mainnet.
+Blocks of mainnet have no such lists before Amsterdam. [New blocks of
+mainnet](docs/TESTS.md#mainnet) took a version of 21 December 0.4 seconds on average there, and some
+took an earlier one 8 to 13. Since then, other threads [run transactions
+ahead](docs/TESTS.md#transactions-ahead-of-their-block), and a block takes over what doesn't depend on
+those before. With the state in memory, that takes a block of mainnet from 84 to 42 ms. It hasn't
+been measured on mainnet itself, and no other client was.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest

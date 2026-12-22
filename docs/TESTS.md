@@ -499,9 +499,10 @@ network disk.
 | Memory | 1.0 to 1.6 GB, besides what the system keeps files in |
 | Blocks that it ran while it followed the chain | 1,763, all valid. Cargo built the programs for a part of them. |
 
-Mainnet has no access lists yet, so transactions run one after another. Other threads run them ahead
-only to read the state from the disk. To see what that gives, three ways took turns of about a
-minute in one running client. These are only new blocks, with 30 million gas on average:
+Mainnet has no access lists yet. The version measured here ran transactions one after another, and
+other threads ran them ahead only to read the state from the disk. (A newer one also [takes over what
+they do](#transactions-ahead-of-their-block).) To see what that gives, three ways took turns of about
+a minute in one running client. These are only new blocks, with 30 million gas on average:
 
 | | Blocks | Average | In the middle | Slowest |
 |---|---|---|---|---|
@@ -516,6 +517,43 @@ nothing ahead or only the first transaction of each sender, 41 of 481 blocks too
 over 8, and the slowest 13. The eight slowest are full of large transactions to one contract. In the
 six of them that were looked at more closely, one account sends several of these. The client now
 runs all of them ahead, but no such block came while that was measured.
+
+### Transactions ahead of their block
+
+Without an access list, nobody says which transactions of a block depend on each other. So other
+threads run them ahead, each from the state before the block, and note all that it has read. When its
+turn comes, the block compares that with what it has now. If all is the same, it takes over the
+result, and otherwise it runs the transaction again. The threads also show each other what they write
+to slots, so that a later transaction can start from that. These are only guesses, which the block
+compares like all else. The idea is that of [Block-STM](https://arxiv.org/abs/2203.06871), which
+ethrex uses for this too.
+
+Two versions took turns on 140 blocks of mainnet from 26,687,119 on, with 267 transactions on
+average, on 22 December 2026. The machine is as above, and all of the state was in memory. These are
+the average times to check a block, without reading its file and witness. Rattle built both programs,
+but without proofs, since they had clocks added:
+
+| Processors | Before | Now | Slowest before | Slowest now |
+|---|---|---|---|---|
+| 32 | 84 ms | 42 ms | 252 ms | 162 ms |
+| 8 | 85 ms | 42 ms | 250 ms | 158 ms |
+| 4 | 91 ms | 53 ms | 257 ms | 164 ms |
+| 2 | 104 ms | 78 ms | 268 ms | 173 ms |
+
+With 32 processors, the block took over 90 of 100 transactions. Most of the others change the same
+balances of USDT or USDC as one before them.
+
+**This hasn't run on mainnet itself yet.** The state comes from a disk there, and that takes most of the
+time. In a simulation on 16 of these blocks, in which each part of the state takes about 0.15 ms when a
+block first reads it, a block took 0.25 s instead of 1.5 s. A real disk may give more or less.
+
+A block can be made so that each transaction depends on the one before. Then all of this is for nothing,
+and such blocks took up to 4% longer with 32 processors, and up to 18% with four.
+
+`takes_only_what_would_be_the_same` in [chain/together.rs](../crates/chain/src/together.rs) compares
+both ways on 1,499 random blocks, whose transactions often depend on each other. It and
+[ahead.rs](../crates/evm/tests/ahead.rs) also have to fail if any one of the comparisons is left out,
+which was tried with 20 such changes.
 
 ### Beside other clients
 
@@ -545,8 +583,8 @@ What to keep in mind:
   eth-rattle took 18.4 to 19 ms on both days, so the machine was about as fast.
 - Full blocks of Hoodi mostly repeat one loop that burns gas, so they say little about mainnet.
 - All these blocks have access lists (EIP-7928). Here, eth-rattle reads the state ahead and runs
-  transactions at the same time by them. Without a list, as on mainnet before Amsterdam, it runs one
-  transaction after another.
+  transactions at the same time by them. Without a list, as on mainnet before Amsterdam, it can only
+  [guess](#transactions-ahead-of-their-block) which ones don't depend on each other.
 - Besu and Nethermind compile their code while they run, so they get faster after more blocks than
   the few that they ran here.
 - eth-rattle ran often while it was made faster, and its blocks were the same ones. Nobody tuned
