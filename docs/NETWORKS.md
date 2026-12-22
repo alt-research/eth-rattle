@@ -145,9 +145,11 @@ with Dora, and 5 after it was stopped:
 | Teku | Besu | 0 of 30 | 0% | 0 of 10 | 0% |
 
 - Nimbus works out each old state that Dora asks for, and does nothing else meanwhile. So it began some
-  slots up to 17 seconds late. This client answered each of its 18 requests for a block within 26 ms.
-- Reth f5202ef crashed 42 times in 100 minutes (`SIGSEGV`), and no more in the 70 minutes after Dora was stopped.
-  Whether Dora was the reason isn't known.
+  slots up to 17 seconds late, and asked for its blocks too late. In 25 minutes with Dora, this client
+  gave it 9 blocks, each within 28 ms, and one request has no answer in the recording. In the 45 minutes
+  after that, nearly all without Dora, it gave 18 blocks within 26 ms, and no request was left open.
+- Reth f5202ef crashed 42 times in 100 minutes (`SIGSEGV`), and no more in the 70 minutes after Dora
+  was stopped. Whether Dora was the reason isn't known.
 - Besu 15d54bf left the chain of the others at block 67, so Teku made no blocks.
 - The machine was off for 54 minutes. All nodes went on from what they had saved, but Teku's validators
   only after the files `*.json.lock` beside their keys were gone.
