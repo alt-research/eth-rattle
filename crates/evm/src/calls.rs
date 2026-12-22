@@ -312,11 +312,7 @@ impl<'a> Evm<'a> {
         let code = self.state.code_of(&call.code_address);
         // A delegation to a precompile or protocol verifier executes neither
         // the builtin nor any code stored at its address.
-        if code == EMPTY_CODE
-            || (self.fork >= Fork::Bogota1
-                && call.is_delegated
-                && self.is_builtin(&call.code_address))
-        {
+        if code == EMPTY_CODE || (call.is_delegated && self.is_builtin(&call.code_address)) {
             return Started::Ended(Outcome {
                 success: true,
                 gas: call.gas,
