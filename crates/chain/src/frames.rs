@@ -10,8 +10,8 @@ use u256::U256;
 use crate::config::{BLOB_GAS, Rules};
 use crate::error::TransactionError;
 use crate::execute::{
-    BASE_GAS_SINCE_AMSTERDAM, BLOB_CAP, GAS_CAP, TOKEN_GAS, Usage, VALUE_GAS, check_room,
-    count_tokens, times,
+    BASE_GAS_SINCE_AMSTERDAM, BLOB_CAP, GAS_CAP, TOKEN_GAS, Usage, VALUE_GAS, WHOLE_GAS_CAP,
+    check_room, count_tokens, times,
 };
 use crate::receipt::Receipt;
 use crate::trace::{end_trace, start_trace};
@@ -52,25 +52,21 @@ impl Limits {
     }
 }
 
-/// The gas of any transaction with frames.
-fn base_gas(fork: Fork) -> u64 {
-    if fork >= Fork::Bogota1 {
-        9000
-    } else {
-        BASE_GAS_SINCE_AMSTERDAM
-    }
-}
-
 /// Checks what takes neither the block nor the state.
 pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, TransactionError> {
     let sender = transaction.sender;
-    let frames = match &transaction.frames {
-        Some(inner) => &inner.frames,
+    let inner = match &transaction.frames {
+        Some(inner) => inner,
         None => return Err(TransactionError::Type),
     };
+    let frames = &inner.frames;
     let wrong = |what| Err(TransactionError::Frames(what));
     if transaction.nonce == u64::MAX {
         return Err(TransactionError::NonceIsMax);
+    }
+    if fork >= Fork::Bogota1 && (inner.max_fee.bits() > 128 || inner.max_priority_fee.bits() > 128)
+    {
+        return Err(TransactionError::Encoding(rlp::RlpError::WrongLength));
     }
     if transaction.blob_hashes.len() > BLOB_CAP {
         return Err(TransactionError::TooManyBlobs);
@@ -84,7 +80,8 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         return wrong("their number");
     }
 
-    let mut intrinsic = base_gas(fork) + FRAME_GAS * frames.len() as u64;
+    // Both Hegotá devnets keep the Amsterdam base price.
+    let mut intrinsic = BASE_GAS_SINCE_AMSTERDAM + FRAME_GAS * frames.len() as u64;
     let mut size = 0;
     let mut signatures = 0;
     let mut gas = 0u64;
@@ -93,6 +90,11 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
     let mut i = 0;
     while i < frames.len() {
         let frame = &frames[i];
+        // Reject oversized components before summing them. Even when the
+        // sum would overflow, this is a gas limit error on devnet-1.
+        if fork >= Fork::Bogota1 && (frame.gas > GAS_CAP || frame.state_gas > WHOLE_GAS_CAP) {
+            return Err(TransactionError::GasOverCap);
+        }
         gas = match gas.checked_add(frame.gas) {
             Some(gas) => gas,
             None => return wrong("gas"),
@@ -159,7 +161,7 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         size += frame_size(frame) as u64;
         i += 1;
     }
-    let floor = base_gas(fork)
+    let floor = BASE_GAS_SINCE_AMSTERDAM
         + FRAME_BYTE_FLOOR_GAS * (size - signatures)
         + SIGNATURE_BYTE_FLOOR_GAS * signatures;
     if gas > GAS_CAP || intrinsic + gas > GAS_CAP || floor > GAS_CAP {
@@ -169,12 +171,16 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
     if state_gas > u64::MAX - 2 * GAS_CAP {
         return wrong("gas");
     }
-    Ok(Limits {
+    let limits = Limits {
         intrinsic,
         floor,
         gas,
         state_gas,
-    })
+    };
+    if fork >= Fork::Bogota1 && limits.most() > WHOLE_GAS_CAP {
+        return Err(TransactionError::GasOverCap);
+    }
+    Ok(limits)
 }
 
 fn least(a: U256, b: U256) -> U256 {

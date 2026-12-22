@@ -970,10 +970,6 @@ impl<'a> Evm<'a> {
                     Action::Revert(output)
                 }))
             }
-            // EIP-8141 doesn't let frames destroy anything.
-            0xff if self.frames.is_some() && self.fork >= Fork::Bogota1 => {
-                Ok(Flow::Leave(Action::Revert(Vec::new())))
-            }
             0xff => {
                 self.self_destruct(frame)?;
                 Ok(Flow::Leave(Action::Return(Vec::new())))

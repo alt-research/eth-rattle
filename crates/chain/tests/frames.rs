@@ -241,8 +241,9 @@ fn hashes_and_prices() {
         let rules = Rules::BOGOTA1;
         let transaction = Transaction::decode(&raw, rules.fork).unwrap();
         let (intrinsic, floor) = check_alone(&rules, &transaction).unwrap();
-        assert_eq!(intrinsic.to_string(), fields[3]);
-        assert_eq!(floor.to_string(), fields[4]);
+        // The EIP vectors use 9,000 base gas. Devnet-1 keeps 12,000 for both prices.
+        assert_eq!(intrinsic, fields[3].parse::<u64>().unwrap() + 3000);
+        assert_eq!(floor, fields[4].parse::<u64>().unwrap() + 3000);
         let hash = transaction.frames.unwrap().signature_hash.to_vec();
         assert_eq!(hash, hex(fields[1]));
         assert_eq!(hash[..32], transaction_hash(&raw, rules.fork));
@@ -257,6 +258,74 @@ fn hashes_and_prices() {
     other[at.unwrap() + 1] = 0x40;
     assert!(Transaction::decode(&raw, Rules::BOGOTA1.fork).is_ok());
     assert!(Transaction::decode(&other, Rules::BOGOTA1.fork).is_err());
+}
+
+#[test]
+fn limits_frame_fees_and_total_gas() {
+    let raw = encode(&WALLET, 0, &[approve()]);
+    let rules = Rules::BOGOTA1;
+    let mut tx = Transaction::decode(&raw, rules.fork).unwrap();
+    let most = U256::from_u128(u128::MAX);
+    let over = most.wrapping_add(&U256::from_u64(1));
+    for (fee, tip) in [(most, most), (over, most), (most, over)] {
+        let inner = tx.frames.as_mut().unwrap();
+        inner.max_fee = fee;
+        inner.max_priority_fee = tip;
+        assert_eq!(check_alone(&rules, &tx).is_ok(), fee == most && tip == most);
+        assert!(check_alone(&Rules::BOGOTA, &tx).is_ok());
+    }
+
+    // Either the floor or the intrinsic gas plus execution can be the larger.
+    for gas in [0, 300_000] {
+        let mut frame = approve();
+        frame.gas = gas;
+        frame.state_gas = 1 << 31;
+        let raw = encode(&WALLET, 0, &[frame]);
+        let mut tx = Transaction::decode(&raw, rules.fork).unwrap();
+        let (intrinsic, floor) = check_alone(&rules, &tx).unwrap();
+        let limit = u32::MAX as u64 - floor.max(intrinsic + gas);
+        tx.frames.as_mut().unwrap().frames[0].state_gas = limit;
+        assert!(check_alone(&rules, &tx).is_ok());
+        tx.frames.as_mut().unwrap().frames[0].state_gas += 1;
+        assert_eq!(check_alone(&rules, &tx), Err(TransactionError::GasOverCap));
+        assert!(check_alone(&Rules::BOGOTA, &tx).is_ok());
+    }
+
+    // A sum that exceeds 64 bits also exceeds the gas limit.
+    for (gas, state_gas) in [(u64::MAX, 0), (1, u64::MAX)] {
+        let mut frame = approve();
+        frame.gas = gas;
+        frame.state_gas = state_gas;
+        let raw = encode(&WALLET, 0, &[approve(), frame]);
+        let tx = Transaction::decode(&raw, rules.fork).unwrap();
+        assert_eq!(check_alone(&rules, &tx), Err(TransactionError::GasOverCap));
+    }
+}
+
+#[test]
+fn approval_checks_the_current_nonce() {
+    // CREATE uses the last nonce before APPROVE tries to collect payment.
+    let mut state = accounts(&[(ONE, hex("5f5f5ff05060035f5faa"))]);
+    let nonce = u64::MAX - 1;
+    state.set_nonce(&ONE, nonce);
+    state.finish_transaction(Rules::BOGOTA1.fork);
+    state.commit().unwrap();
+    let frames = [frame(DEFAULT, APPROVE, &[], &[])];
+    let raw = encode(&ONE, nonce, &frames);
+    let error = run_with(&Rules::BOGOTA1, &mut state, &raw).err();
+    assert_eq!(error, Some(TransactionError::Frame(FrameError::NoPayer)));
+}
+
+#[test]
+fn approval_halts_in_static_calls_outside_verify() {
+    // A halt spends all 65,535 gas sent to the static call. A revert returns most.
+    let mut state = accounts(&[(ONE, passes_on(0xfa, &TWO)), (TWO, hex("60035f5faa"))]);
+    let raw = encode(&WALLET, 0, &[approve(), call(&ONE, &[])]);
+    let old = run_with(&Rules::BOGOTA, &mut state.clone(), &raw).unwrap();
+    let before = old.frames.unwrap().1[1].gas;
+    let done = run(&mut state, &raw);
+    assert_eq!(done[1].status, SUCCESS);
+    assert!(done[1].gas > before + 65_000);
 }
 
 /// Code that puts some bytes into the memory, from its start on.
@@ -440,9 +509,9 @@ fn gives_no_signature_hash() {
     assert_eq!(done[2].status, SUCCESS);
 }
 
-/// SELFDESTRUCT reverts before anything else, so that all gas comes back.
+/// SENDALL without a beneficiary halts exceptionally, even in a frame.
 #[test]
-fn keeps_contracts_in_frames() {
+fn sendall_needs_a_beneficiary() {
     // Calls the contract, and keeps the result plus one and the size of what it
     // has returned.
     let mut caller = hex("5f5f5f5f5f73");
@@ -452,10 +521,40 @@ fn keeps_contracts_in_frames() {
     let frames = [approve(), call(&ONE, &[]), call(&TWO, &[])];
     let done = run(&mut state, &encode(&WALLET, 0, &frames));
     assert_eq!(done[1].status, FAILURE);
-    assert_eq!(done[1].gas, 3000);
+    assert_eq!(done[1].gas, 300_000);
     assert_eq!(done[2].status, SUCCESS);
     assert_eq!(slot(&mut state, &TWO, 0), 1);
     assert_eq!(slot(&mut state, &TWO, 1), 0);
+}
+
+#[test]
+fn sendall_in_frames() {
+    let mut send = hex("73");
+    send.extend_from_slice(&TWO);
+    send.push(0xff);
+    let mut state = accounts(&[(ONE, send.clone()), (TWO, Vec::new())]);
+    let raw = encode(&WALLET, 0, &[approve(), call(&ONE, &[])]);
+    assert_eq!(run(&mut state, &raw)[1].status, SUCCESS);
+    assert_eq!(state.balance(&ONE).to_u64(), Some(0));
+    assert_eq!(
+        state.balance(&TWO).to_u64(),
+        Some(2_000_000_000_000_000_000)
+    );
+    assert_eq!(code(&mut state, &ONE), send);
+
+    // Set a slot and halt during construction. Only the old rules delete it.
+    let mut init = hex("60015f55");
+    init.extend(send);
+    for (rules, expected) in [(&Rules::BOGOTA, 0), (&Rules::BOGOTA1, 1)] {
+        let mut state = accounts(&[(ONE, creates(&init))]);
+        let receipt = run_with(rules, &mut state, &raw).unwrap();
+        assert_eq!(receipt.frames.unwrap().1[1].status, SUCCESS);
+        let created = state.slot(&ONE, &U256::from_u64(0));
+        assert!(!created.is_zero());
+        let address = created.to_address();
+        assert_eq!(state.nonce(&address), expected);
+        assert_eq!(slot(&mut state, &address, 0), expected);
+    }
 }
 
 /// A signature for the precompiled contract, by the private key 1.
@@ -623,6 +722,22 @@ fn keyless_delegation(target: &Address) -> Vec<u8> {
     out
 }
 
+#[test]
+fn delegation_to_a_builtin_runs_no_code() {
+    let mut identity = [0; 20];
+    identity[19] = 4;
+    for target in [identity, protocol_address(0xa1), protocol_address(0xa3)] {
+        let delegation = keyless_delegation(&target);
+        let mut state = accounts(&[(ONE, delegation.clone()), (target, hex("fe"))]);
+        let raw = encode(&WALLET, 0, &[approve(), call(&ONE, &[])]);
+        assert_eq!(run(&mut state, &raw)[1].status, SUCCESS);
+
+        // Even code that would approve the transaction must be ignored.
+        let mut state = accounts(&[(ONE, delegation), (target, hex("60035f5faa"))]);
+        assert!(is_invalid(&mut state, &encode(&ONE, 0, &[approve()])));
+    }
+}
+
 /// Creates a contract from some code, and keeps its address.
 fn creates(code: &[u8]) -> Vec<u8> {
     let mut out = puts(code);
@@ -705,16 +820,84 @@ fn expected_record(key: &[u8]) -> Vec<u8> {
 
 /// The sender takes another key.
 fn set_key(key: &[u8]) -> Frame {
-    let mut data = hex("327ef592");
+    let mut data = vec![1];
     data.extend_from_slice(&TRUSTING);
     data.extend_from_slice(key);
     frame(SENDER, 0, &[], &data)
 }
 
 fn set_delegate(target: &Address) -> Frame {
-    let mut data = hex("ca5eb5e1");
+    let mut data = vec![0];
     data.extend_from_slice(target);
     frame(SENDER, 0, &[], &data)
+}
+
+#[test]
+fn dispatches_default_code() {
+    let mut old = hex("ca5eb5e1");
+    old.extend_from_slice(&WALLET);
+    let mut state = accounts(&[]);
+    let frames = [
+        approve(),
+        call(&signer(), &old),
+        call(&signer(), &[0]),
+        call(&signer(), &[1]),
+        call(&signer(), &[2]),
+        call(&signer(), &[3]),
+        call(&ONE, &[0]),
+    ];
+    let done = run(&mut state, &encode_signed(0, &frames));
+    let statuses: Vec<_> = done[2..].iter().map(|receipt| receipt.status).collect();
+    assert_eq!(
+        statuses,
+        [SUCCESS, FAILURE, FAILURE, FAILURE, SUCCESS, SUCCESS]
+    );
+    assert!(code(&mut state, &signer()).is_empty());
+
+    // An ordinary EIP-7702 delegation to the same address has no default code.
+    let mut ordinary = keyless_delegation(&protocol_address(0x41));
+    ordinary[2] = 0;
+    let mut state = accounts(&[(signer(), ordinary)]);
+    assert!(is_invalid(&mut state, &encode_signed(0, &[approve()])));
+}
+
+#[test]
+fn vouches_with_a_stored_key() {
+    let signature = recoverable(b"with the default code");
+    let mut data = vec![2];
+    data.extend_from_slice(&keccak256(&signature));
+    data.extend_from_slice(&[0; 32]);
+    let clear = call(&signer(), &data);
+    data[33] = 1;
+    let vouch = call(&signer(), &data);
+    let mut state = accounts(&[(ONE, recovers()), (TWO, hex("5f5ffd"))]);
+    let proof = trusted(&[5; 32], &[0; 32]);
+    let frames = [proof.clone(), approve(), set_key(&[5; 32])];
+    run(&mut state, &encode_signed(0, &frames));
+
+    let check = |state: &mut State, nonce, operations: &[Frame], expected: bool| {
+        let mut frames = vec![proof.clone(), approve()];
+        frames.extend_from_slice(operations);
+        frames.push(call(&ONE, &signature));
+        let done = run(state, &encode(&signer(), nonce, &frames));
+        assert_eq!(done.last().unwrap().status, SUCCESS);
+        let found = state.slot(&ONE, &U256::from_u64(0)).to_be_bytes();
+        assert_eq!(found[12..] == signer(), expected);
+        done
+    };
+    let done = check(&mut state, 1, std::slice::from_ref(&vouch), true);
+    assert_eq!(done[2].status, SUCCESS);
+    assert_eq!(done[2].gas, 100 + 2 * 100 + 100);
+    assert_eq!(done[2].state_gas, 0);
+    check(&mut state, 2, &[], false);
+    check(&mut state, 3, &[vouch.clone(), clear], false);
+    let mut short = vouch.clone();
+    short.gas = 399;
+    let done = check(&mut state, 4, &[short], false);
+    assert_eq!((done[2].status, done[2].gas), (FAILURE, 399));
+    let mut batch = vouch;
+    batch.flags = BATCH;
+    check(&mut state, 5, &[batch, call(&TWO, &[])], false);
 }
 
 #[test]

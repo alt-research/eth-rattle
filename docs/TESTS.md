@@ -554,14 +554,18 @@ What to keep in mind:
 
 ## hegota-devnet-1
 
-This network changes [some of Bogota's rules](EIPS.md#hegota-devnet-1). On 20 December 2026 it
-hadn't started, and its official tests weren't out. Until then, these stand in for them:
+This network changes [some of Bogota's rules](EIPS.md#hegota-devnet-1).
+The [first release](https://github.com/ethereum/execution-specs/releases/tag/tests-hegota-devnet%40v1.0.0)
+keeps the base price at 12,000 gas. The test of the EIP's examples adds the
+3,000 gas difference to both the intrinsic price and the floor.
 
 | What | Where |
 |---|---|
 | Both hashes of 11 transactions from EIP-8141's own files, and their gas as another program works it out | `hashes_and_prices` in `crates/chain/tests/frames.rs` |
 | An example with a signature of each kind, from a pull request for the EIP, and copies of it with one byte changed | `takes_both_kinds_of_signatures` there |
-| Claims, accounts with a key in their storage, delegations, VOUCH, batches and the access list | The other 15 tests there |
+| Claims, accounts with a key in their storage, delegations, VOUCH, batches and the access list | Other tests there |
+| SENDALL in a frame and in initcode, stack underflow, and delegations to precompiles and protocol verifiers | `sendall_in_frames`, `sendall_needs_a_beneficiary` and `delegation_to_a_builtin_runs_no_code` there |
+| The selectors of the default code, vouching with a stored key, fee and gas limits, and APPROVE in a static call or at the last nonce | Five tests added there on 21 December 2026 |
 | A block from the client with a request to EIP-8483's contract, signed by another program | `makes_blocks_with_the_rules_of_devnet_1` in `bin/client/tests/engine.rs` |
 | A copy of a transaction with a wrong signature, which must not keep the right one out of the pool | `takes_only_right_signatures_of_frames` in `crates/node/tests/blobs.rs` |
 
@@ -569,14 +573,53 @@ hadn't started, and its official tests weren't out. Until then, these stand in f
 cargo test --release -p chain -p node -p client
 ```
 
-The client's own blocks of random frame transactions were run again: 3.9 million blocks with
-14 million frames that were valid, and before the last change of the rules 8.3 million blocks
-with 30 million frames. Both ways gave the same block each time, and nothing panicked. That finds
-crashes and contradictions, but not a rule that is misread.
+### Earlier tests from devnets/hegota/1
+
+On 21 December, before the release, the generator at
+[d5e05124](https://github.com/ethereum/execution-specs/tree/d5e051240fc8d221af4463a60cb6e83e1be104ff)
+produced 13,115 cases. It marked 4,614 more as `frame-unconvertible`.
+An earlier build with a base price of 9,000 passed 2,908 and failed 10,207.
+A temporary build matched all 13,115 by using 12,000, omitting the two EIP-8483
+requests and using the old four-byte selector. The release includes the requests
+and the one-byte selectors.
+
+### Tests generated from the development branch
+
+Earlier on 21 December, before the [changes to default code and APPROVE](EIPS.md#hegota-devnet-1),
+a run with `--hegota-devnet-0` used
+[f3ca78c8](https://github.com/ethereum/execution-specs/tree/f3ca78c8) with
+[#4200](https://github.com/ethereum/execution-specs/pull/4200),
+[#4220](https://github.com/ethereum/execution-specs/pull/4220),
+[#4173](https://github.com/ethereum/execution-specs/pull/4173) and
+[#4205](https://github.com/ethereum/execution-specs/pull/4205) applied in that order.
+All 3,608 state, 4,046 blockchain, 4,046 Engine API and 79 transaction cases passed.
+Of the blockchain tests, 140 were newer than the last release. The generator failed
+on 34 more cases and marked 4,395 as `frame-unconvertible`.
+
+With [#4176](https://github.com/ethereum/execution-specs/pull/4176) added,
+`test_system_address.py` and `test_static_validity.py` gave 65 state, 79 blockchain,
+79 Engine API and 57 transaction cases. All passed. The generator marked 48 more
+as `frame-unconvertible`. These runs are separate from the [released suite](#the-official-suite-for-hegotá).
+
+### Random blocks
+
+On 21 December 2026, with the new selectors, fee limits and checks on APPROVE, the client
+built and ran 1,000 blocks again. They included 993 frame transactions with 4,217 frames.
+All 1,000 blocks passed the client's own checks. To repeat the run with Cargo:
+
+```sh
+cargo build --release --manifest-path tools/random_blocks/Cargo.toml
+tools/random_blocks/target/release/random_blocks 8141 60 1000 bin/client/tests/genesis-1.json out
+```
+
+Earlier runs covered 3.9 million blocks with 14 million valid frames and, with still older
+rules, 8.3 million blocks with 30 million frames. Both ways gave the same block each time,
+and nothing panicked. That finds crashes and contradictions, but not a rule that is misread.
 
 ### Judged by other clients
 
-Others can find such a rule. So the client [made blocks for them](NETWORKS.md#random-blocks-for-other-clients),
+Before the changes of 21 December to default code and APPROVE, the client
+[made blocks for other clients](NETWORKS.md#random-blocks-for-other-clients),
 and the images for this network that ethPandaOps had on 20 December 2026 said whether these are
 valid: Reth 15a6707, ethrex 2acc860 and Nethermind 51381a6. A block counts as valid only if its
 gas, its receipts, its access list, its requests and the state after it are all the same.
@@ -640,7 +683,7 @@ places:
 
 - In the execution specs' pull request, HASCLAIM takes a message of zeros as it is. In the EIP
   it stands for the signature hash.
-- Some have the earlier base price of 12,000 gas, the earlier transaction hash, or the
+- Some had the earlier transaction hash or the
   smaller leanSPHINCS signatures of hegota-devnet-0.
 
 ## The client
