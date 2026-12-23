@@ -1,9 +1,11 @@
 // ECDSA signatures on secp256k1, with the recovery of the key from them, and
 // secrets that two keys share.
 
+use std::sync::OnceLock;
+
 use crate::base::{Base, Element};
 use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
-use crate::point::{Curve, Jacobian};
+use crate::point::{Curve, Jacobian, digit_of};
 
 /// The numbers modulo the group's order.
 pub(crate) const SCALARS: Field<4> = Field {
@@ -121,7 +123,7 @@ pub fn recover(hash: &[u8; 32], r: &[u8; 32], s: &[u8; 32], odd: bool) -> Option
     let hash_scalar = scalars.reduced(&from_be_bytes(hash));
     let u1 = scalars.neg(&scalars.mul(&hash_scalar, &inverse));
     let u2 = scalars.mul(&s_scalar, &inverse);
-    write_point(&add_multiples(scalars, &G, &u1, &(x, y), &u2))
+    write_point(&add_multiples(scalars, &[u1], &(x, y), &[u2]))
 }
 
 fn write_point(point: &Jacobian<Element>) -> Option<[u8; 64]> {
@@ -165,119 +167,189 @@ fn split(scalars: &Field<4>, scalar: &Short) -> [Short; 2] {
     [first, second]
 }
 
-/// The odd digits from -15 to 15, with zeros between them, that make up a number.
-/// The first is the least significant, and one for 2^i is at i.
+/// The digits of a number with zeros between them. All others are odd, and in absolute value
+/// below 2^(width - 1). The first is the least significant, and one for 2^i is at i.
 struct Digits {
-    digits: [i8; 260],
+    digits: [i16; 256],
     count: usize,
 }
 
-fn digits(scalars: &Field<4>, scalar: &Short) -> Digits {
-    // The negative of a large number is short.
-    let is_negative = scalars.is_large(scalar);
-    let mut value = if is_negative {
-        scalars.value(&scalars.neg(scalar))
-    } else {
-        scalars.value(scalar)
-    };
+fn digits(value: &Short, is_negative: bool, width: usize) -> Digits {
     let mut out = Digits {
-        digits: [0; 260],
+        digits: [0; 256],
         count: 0,
     };
+    let mut bits = 256;
+    while bits > 0 && value[bits / 64 - 1] == 0 {
+        bits -= 64;
+    }
+    // After a digit below zero, the rest of the number is one more.
+    let mut more = 0;
     let mut at = 0;
-    // The number is at most half of the order, so nothing is lost when a digit is taken
-    // away.
-    while at < 260 && value != SHORT_ZERO {
-        if value[0] & 1 == 1 {
-            let low = (value[0] & 31) as i8;
-            let digit = if low > 16 { low - 32 } else { low };
-            value[0] &= !31;
-            if digit < 0 {
-                let mut carry = 32;
-                let mut i = 0;
-                while i < 4 {
-                    let (sum, is_over) = value[i].overflowing_add(carry);
-                    value[i] = sum;
-                    carry = is_over as u64;
-                    i += 1;
-                }
-            }
-            out.digits[at] = if is_negative { -digit } else { digit };
-            out.count = at + 1;
+    // The number is at most half of the order, so nothing is left after 256 bits.
+    while at < 256 && (at < bits || more == 1) {
+        if (value[at / 64] >> (at % 64)) & 1 == more {
+            at += 1;
+            continue;
         }
-        let mut i = 0;
-        while i < 4 {
-            let above = if i < 3 { value[i + 1] << 63 } else { 0 };
-            value[i] = value[i] >> 1 | above;
-            i += 1;
+        let mut digit = digit_of(value, at, width) as i16 + more as i16;
+        more = 0;
+        if digit > 1 << (width - 1) {
+            digit -= 1 << width;
+            more = 1;
         }
-        at += 1;
+        out.digits[at] = if is_negative { -digit } else { digit };
+        out.count = at + 1;
+        at += width;
     }
     out
 }
 
-/// `p * a + q * b`.
-fn add_multiples(
-    scalars: &Field<4>,
-    p: &(Element, Element),
-    a: &Short,
-    q: &(Element, Element),
-    b: &Short,
-) -> Jacobian<Element> {
-    let mut numbers = Vec::with_capacity(4);
-    let mut tables = Vec::with_capacity(4);
-    let mut count = 0;
-    for (point, scalar) in [(p, a), (q, b)] {
-        // Its odd multiples up to 15, and the same for LAMBDA times the point.
-        let mut multiples = [CURVE.jacobian(&Some(*point)); 8];
-        let twice = CURVE.double(&multiples[0]);
-        let mut i = 1;
-        while i < 8 {
-            multiples[i] = CURVE.add(&multiples[i - 1], &twice);
-            i += 1;
+/// The first odd multiples of a point, as x and y for a z that they share.
+fn odd_multiples(point: &(Element, Element), count: usize) -> (Vec<(Element, Element)>, Element) {
+    let twice = CURVE.double(&CURVE.jacobian(&Some(*point)));
+    let step = (twice.x, twice.y);
+    // If the z of all points lacks that of the double, the double is easier to add.
+    let square = Base.square(&twice.z);
+    let mut multiple = Jacobian {
+        x: Base.mul(&point.0, &square),
+        y: Base.mul(&point.1, &Base.mul(&square, &twice.z)),
+        z: Base.one(),
+    };
+    let mut multiples = Vec::with_capacity(count);
+    let mut before = Vec::with_capacity(count);
+    let mut product = Base.one();
+    while multiples.len() < count {
+        if !multiples.is_empty() {
+            multiple = CURVE.add_affine(&multiple, &step);
         }
-        let mut others = multiples;
-        for other in others.iter_mut() {
-            other.x = Base.mul(&other.x, &BETA);
-        }
-        for (part, table) in split(scalars, scalar).iter().zip([multiples, others]) {
-            let number = digits(scalars, part);
-            count = std::cmp::max(count, number.count);
-            numbers.push(number);
-            tables.push(table);
-        }
+        multiples.push(multiple);
+        before.push(product);
+        product = Base.mul(&product, &multiple.z);
     }
-    let mut result = CURVE.infinity();
+    // They share the product of all z. Each one lacks what comes before it and after it.
+    let mut out = vec![(product, product); count];
+    let mut after = Base.one();
     let mut at = count;
     while at > 0 {
         at -= 1;
+        let multiple = &multiples[at];
+        let factor = Base.mul(&before[at], &after);
+        let square = Base.square(&factor);
+        let x = Base.mul(&multiple.x, &square);
+        out[at] = (x, Base.mul(&multiple.y, &Base.mul(&square, &factor)));
+        after = Base.mul(&after, &multiple.z);
+    }
+    (out, Base.mul(&product, &twice.z))
+}
+
+/// How many bits the digits have for multiples of the generator, and of other points.
+const G_WIDTH: usize = 10;
+const WIDTH: usize = 5;
+
+/// The first odd multiples of the generator, and of 2^128 times the generator.
+static G_MULTIPLES: OnceLock<[Vec<(Element, Element)>; 2]> = OnceLock::new();
+
+fn find_g_multiples() -> [Vec<(Element, Element)>; 2] {
+    let mut high = CURVE.jacobian(&Some(G));
+    let mut i = 0;
+    while i < 128 {
+        high = CURVE.double(&high);
+        i += 1;
+    }
+    let high = CURVE.affine(&high).unwrap_or(G);
+    [G, high].map(|point| {
+        let (mut multiples, z) = odd_multiples(&point, 1 << (G_WIDTH - 2));
+        let inverse = Base.invert(&z);
+        let square = Base.square(&inverse);
+        let cube = Base.mul(&square, &inverse);
+        for (x, y) in multiples.iter_mut() {
+            *x = Base.mul(x, &square);
+            *y = Base.mul(y, &cube);
+        }
+        multiples
+    })
+}
+
+/// The generator times the sum of `of_g`, and `point` times the sum of `of_point`.
+fn add_multiples(
+    scalars: &Field<4>,
+    of_g: &[Short],
+    point: &(Element, Element),
+    of_point: &[Short],
+) -> Jacobian<Element> {
+    let g_multiples = G_MULTIPLES.get_or_init(find_g_multiples);
+    let (mut multiples, mut others, mut z) = (Vec::new(), Vec::new(), Base.one());
+    if !of_point.is_empty() {
+        (multiples, z) = odd_multiples(point, 1 << (WIDTH - 2));
+        // The same for LAMBDA times the point.
+        others = multiples.clone();
+        for other in others.iter_mut() {
+            other.0 = Base.mul(&other.0, &BETA);
+        }
+    }
+
+    // Digits, the multiples that they are for, and whether those have the shared z.
+    let mut numbers = Vec::with_capacity(4);
+    for scalar in of_point {
+        for (part, table) in split(scalars, scalar).iter().zip([&multiples, &others]) {
+            // The negative of a large number is short.
+            let is_negative = scalars.is_large(part);
+            let part = if is_negative {
+                scalars.neg(part)
+            } else {
+                *part
+            };
+            let number = digits(&scalars.value(&part), is_negative, WIDTH);
+            numbers.push((number, table, true));
+        }
+    }
+    for scalar in of_g {
+        let value = scalars.value(scalar);
+        for (i, table) in g_multiples.iter().enumerate() {
+            let half = [value[2 * i], value[2 * i + 1], 0, 0];
+            numbers.push((digits(&half, false, G_WIDTH), table, false));
+        }
+    }
+    let mut at = 0;
+    for (number, _, _) in &numbers {
+        at = std::cmp::max(at, number.count);
+    }
+    let mut result = CURVE.infinity();
+    while at > 0 {
+        at -= 1;
         result = CURVE.double(&result);
-        for (number, table) in numbers.iter().zip(&tables) {
+        for (number, table, has_shared_z) in &numbers {
             let digit = number.digits[at];
             if digit == 0 {
                 continue;
             }
-            let mut point = table[(digit.unsigned_abs() / 2) as usize];
+            let (x, mut y) = table[(digit.unsigned_abs() / 2) as usize];
             if digit < 0 {
-                point.y = Base.neg(&point.y);
+                y = Base.neg(&y);
             }
-            result = CURVE.add(&result, &point);
+            result = if *has_shared_z {
+                CURVE.add_affine(&result, &(x, y))
+            } else {
+                CURVE.add_affine_without(&result, &(x, y), &z)
+            };
         }
     }
+    // The shared z was left out until now.
+    result.z = Base.mul(&result.z, &z);
     result
 }
 
-/// A secret number times a point. The secret is split in two random parts, so
-/// that the time says nothing about it.
-fn multiply(
-    scalars: &Field<4>,
-    point: &(Element, Element),
-    secret: &Short,
-    random: &[u8; 32],
-) -> Jacobian<Element> {
+/// Splits a secret number in two random parts, so that the time to multiply by them says
+/// nothing about it.
+fn hide(scalars: &Field<4>, secret: &Short, random: &[u8; 32]) -> [Short; 2] {
     let one = scalars.reduced(&from_be_bytes(random));
-    let other = scalars.sub(secret, &one);
-    add_multiples(scalars, point, &one, point, &other)
+    [one, scalars.sub(secret, &one)]
+}
+
+/// A secret number times the generator.
+fn multiply_g(scalars: &Field<4>, secret: &Short, random: &[u8; 32]) -> Jacobian<Element> {
+    add_multiples(scalars, &hide(scalars, secret, random), &G, &[])
 }
 
 /// Reads a secret key, which is a number from 1 to the group's order.
@@ -294,7 +366,7 @@ fn read_secret(scalars: &Field<4>, secret: &[u8; 32]) -> Option<Short> {
 pub fn public_key(secret: &[u8; 32], random: &[u8; 32]) -> Option<[u8; 64]> {
     let scalars = &SCALARS;
     let secret = read_secret(scalars, secret)?;
-    write_point(&multiply(scalars, &G, &secret, random))
+    write_point(&multiply_g(scalars, &secret, random))
 }
 
 /// What both can compute who have one of the two secret keys: their product with
@@ -310,7 +382,8 @@ pub fn shared_point(secret: &[u8; 32], public: &[u8; 64], random: &[u8; 32]) -> 
     if !CURVE.contains(&x, &y) {
         return None;
     }
-    write_point(&multiply(scalars, &(x, y), &secret, random))
+    let parts = hide(scalars, &secret, random);
+    write_point(&add_multiples(scalars, &[], &(x, y), &parts))
 }
 
 /// A signature from which `recover` can find the key.
@@ -332,7 +405,7 @@ pub fn sign(
     let scalars = &SCALARS;
     let secret = read_secret(scalars, secret)?;
     let nonce = read_secret(scalars, nonce)?;
-    let point = write_point(&multiply(scalars, &G, &nonce, random))?;
+    let point = write_point(&multiply_g(scalars, &nonce, random))?;
     let mut r = [0u8; 32];
     r.copy_from_slice(&point[..32]);
     let r_scalar = read_secret(scalars, &r)?;
@@ -416,14 +489,26 @@ mod tests {
             let a = scalars.reduced(a);
             let b = scalars.reduced(&numbers[(i * 7 + 3) % numbers.len()]);
             for part in split(scalars, &a) {
-                assert!(digits(scalars, &part).count < 131);
+                let value = scalars.value(&part);
+                let other = scalars.value(&scalars.neg(&part));
+                let is_short = |value: &Short| value[2] < 8 && value[3] == 0;
+                assert!(is_short(&value) || is_short(&other));
             }
             let q = CURVE.mul(&g, &random()[..4]);
             let point = CURVE.affine(&q).unwrap();
             let (u, v) = (scalars.value(&a), scalars.value(&b));
             let slow = CURVE.mul_two(&g, &u, &q, &v);
-            let fast = add_multiples(scalars, &G, &a, &point, &b);
+            let fast = add_multiples(scalars, &[a], &point, &[b]);
             assert_eq!(write_point(&fast), write_point(&slow));
+            // Each part alone, and in two parts.
+            let slow = write_point(&CURVE.mul(&g, &u));
+            assert_eq!(write_point(&multiply_g(scalars, &a, &[i as u8; 32])), slow);
+            let slow = write_point(&CURVE.mul(&q, &v));
+            let parts = hide(scalars, &b, &[i as u8 ^ 0xa5; 32]);
+            assert_eq!(
+                write_point(&add_multiples(scalars, &[], &point, &parts)),
+                slow
+            );
         }
     }
 
