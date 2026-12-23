@@ -10,7 +10,7 @@
 //
 // All keys of a trie must have the same length, so no value sits in a branch.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use disk::{Disk, View};
@@ -222,13 +222,19 @@ const MOST_THREADS: usize = 16;
 /// How many changes are worth another thread.
 const CHANGES_PER_THREAD: usize = 64;
 
+/// Nodes in their encoded form, in no order.
+pub type NodeMap = HashMap<Hash, Vec<u8>>;
+
 /// Nodes of any number of tries.
 #[derive(Debug, Default)]
 pub struct Nodes {
     /// Those that aren't on disk, or not for sure. Other threads may have them too.
-    encoded: Arc<BTreeMap<Hash, Vec<u8>>>,
+    encoded: Arc<NodeMap>,
+    /// Those that have come while another thread had the others, since a copy of all takes long.
+    /// None is in both.
+    late: Arc<NodeMap>,
     /// Those that this thread has added, if `encoded` is another one's.
-    own: Option<BTreeMap<Hash, Vec<u8>>>,
+    own: Option<NodeMap>,
     disk: Option<Disk>,
     /// What somebody else has on disk.
     view: Option<View>,
@@ -247,6 +253,7 @@ impl Clone for Nodes {
     fn clone(&self) -> Nodes {
         Nodes {
             encoded: Arc::clone(&self.encoded),
+            late: Arc::clone(&self.late),
             added: self.added.clone(),
             ..Nodes::new()
         }
@@ -256,7 +263,8 @@ impl Clone for Nodes {
 impl Nodes {
     pub fn new() -> Nodes {
         Nodes {
-            encoded: Arc::new(BTreeMap::new()),
+            encoded: Arc::new(NodeMap::new()),
+            late: Arc::new(NodeMap::new()),
             own: None,
             disk: None,
             view: None,
@@ -282,7 +290,7 @@ impl Nodes {
         }
         let mut nodes = self.clone();
         nodes.added = None;
-        nodes.own = Some(BTreeMap::new());
+        nodes.own = Some(NodeMap::new());
         if let Some(disk) = &self.disk {
             nodes.view = Some(disk.view()?);
             nodes.cache = vec![None; SMALL_CACHE_SIZE];
@@ -291,12 +299,15 @@ impl Nodes {
     }
 
     /// What this thread has added to the nodes of another one.
-    pub fn into_own(self) -> BTreeMap<Hash, Vec<u8>> {
+    pub fn into_own(self) -> NodeMap {
         self.own.unwrap_or_default()
     }
 
     /// Adds what another thread has made of these nodes.
-    pub fn add_own(&mut self, own: BTreeMap<Hash, Vec<u8>>) {
+    pub fn add_own(&mut self, own: NodeMap) {
+        if !self.late.is_empty() && Arc::get_mut(&mut self.encoded).is_some() {
+            self.join();
+        }
         for (hash, raw) in own {
             self.insert(hash, raw);
         }
@@ -324,11 +335,35 @@ impl Nodes {
     }
 
     fn insert(&mut self, hash: Hash, raw: Vec<u8>) {
-        let old = Arc::make_mut(&mut self.encoded).insert(hash, raw);
-        if old.is_none() {
+        let is_new = if self.encoded.contains_key(&hash) {
+            false
+        } else if let (true, Some(all)) = (self.late.is_empty(), Arc::get_mut(&mut self.encoded)) {
+            all.insert(hash, raw).is_none()
+        } else {
+            Arc::make_mut(&mut self.late).insert(hash, raw).is_none()
+        };
+        if is_new {
             if let Some(added) = &mut self.added {
                 added.push(hash);
             }
+        }
+    }
+
+    /// All nodes in memory, to change them. If another thread has them too, they are copied.
+    fn join(&mut self) -> &mut NodeMap {
+        let encoded = Arc::make_mut(&mut self.encoded);
+        if !self.late.is_empty() {
+            let late = std::mem::take(&mut self.late);
+            encoded.extend(Arc::try_unwrap(late).unwrap_or_else(|late| (*late).clone()));
+        }
+        encoded
+    }
+
+    /// A node in memory, but for those that this thread has added to another one's.
+    fn held(&self, hash: &Hash) -> Option<&Vec<u8>> {
+        match self.encoded.get(hash) {
+            Some(raw) => Some(raw),
+            None => self.late.get(hash),
         }
     }
 
@@ -340,9 +375,10 @@ impl Nodes {
     /// Forgets the nodes that have come since `start_trial`.
     pub fn end_trial(&mut self) {
         if let Some(added) = self.added.take() {
-            let encoded = Arc::make_mut(&mut self.encoded);
             for hash in added {
-                encoded.remove(&hash);
+                if Arc::make_mut(&mut self.late).remove(&hash).is_none() {
+                    Arc::make_mut(&mut self.encoded).remove(&hash);
+                }
             }
         }
     }
@@ -389,9 +425,14 @@ impl Nodes {
         if let Some(raw) = self.own.as_ref().and_then(|own| own.get(hash)) {
             return Ok(raw);
         }
-        let has_files = self.disk.is_some() || self.view.is_some();
-        if !has_files || self.encoded.contains_key(hash) {
-            return self.encoded.get(hash).ok_or(TrieError::Missing(*hash));
+        if let Some(raw) = self.encoded.get(hash) {
+            return Ok(raw);
+        }
+        if let Some(raw) = self.late.get(hash) {
+            return Ok(raw);
+        }
+        if self.disk.is_none() && self.view.is_none() {
+            return Err(TrieError::Missing(*hash));
         }
         let place = (hash[0] as usize | (hash[1] as usize) << 8 | (hash[2] as usize) << 16)
             % self.cache.len();
@@ -411,14 +452,15 @@ impl Nodes {
     /// A node in its encoded form, for somebody who reads many of them once. They don't
     /// take the place of those that are read often.
     pub(crate) fn raw_once(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
-        match self.encoded.get(hash) {
+        match self.held(hash) {
             Some(raw) => Ok(raw.clone()),
             None => self.read(hash),
         }
     }
 
     /// All nodes in memory.
-    pub(crate) fn into_encoded(self) -> BTreeMap<Hash, Vec<u8>> {
+    pub(crate) fn into_encoded(mut self) -> NodeMap {
+        self.join();
         Arc::try_unwrap(self.encoded).unwrap_or_else(|encoded| (*encoded).clone())
     }
 
@@ -445,7 +487,7 @@ impl Nodes {
     /// The values of all leaves in memory.
     pub fn values(&self) -> Result<Vec<Vec<u8>>, TrieError> {
         let mut values = Vec::new();
-        for raw in self.encoded.values() {
+        for raw in self.encoded.values().chain(self.late.values()) {
             // Most nodes are branches, which have more than two items.
             let mut items = Reader::of_list(raw)?;
             items.raw()?;
@@ -467,7 +509,7 @@ impl Nodes {
         let mut links = vec![link_to(root)];
         while let Some(link) = links.pop() {
             if let Link::Hash(hash) = &link {
-                if !self.encoded.contains_key(hash) || disk.is_fresh(hash) {
+                if self.held(hash).is_none() || disk.is_fresh(hash) {
                     continue;
                 }
                 disk.add(hash, self.raw(hash).map_err(damaged)?)?;
@@ -486,9 +528,10 @@ impl Nodes {
     /// Forgets the nodes in memory that have gone to a disk since the last time, if they
     /// stay there.
     pub fn end_write(&mut self, has_worked: bool) {
-        let encoded = Arc::make_mut(&mut self.encoded);
-        for hash in std::mem::take(&mut self.written) {
-            if has_worked {
+        let written = std::mem::take(&mut self.written);
+        if has_worked {
+            let encoded = self.join();
+            for hash in written {
                 encoded.remove(&hash);
             }
         }
@@ -503,13 +546,13 @@ impl Nodes {
             let node = match &link {
                 Link::Empty => continue,
                 Link::Inline(raw) => decode_node(raw)?,
-                Link::Hash(hash) => match Arc::make_mut(&mut self.encoded).remove(hash) {
+                Link::Hash(hash) => match self.join().remove(hash) {
                     Some(raw) => {
                         let node = decode_node(&raw)?;
-                        Arc::make_mut(&mut other.encoded).insert(*hash, raw);
+                        other.join().insert(*hash, raw);
                         node
                     }
-                    None if self.disk.is_some() || other.encoded.contains_key(hash) => continue,
+                    None if self.disk.is_some() || other.held(hash).is_some() => continue,
                     None => return Err(TrieError::Missing(*hash)),
                 },
             };
@@ -525,15 +568,16 @@ impl Nodes {
     /// Forgets all nodes in memory but those, which have come from `move_to`.
     pub fn keep_only(&mut self, kept: Nodes) {
         self.encoded = kept.encoded;
+        self.late = kept.late;
     }
 
     /// How many nodes aren't on disk.
     pub fn len(&self) -> usize {
-        self.encoded.len()
+        self.encoded.len() + self.late.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.encoded.is_empty()
+        self.encoded.is_empty() && self.late.is_empty()
     }
 
     /// A node that nobody needs to know the use of, such as one that has just come.
@@ -732,7 +776,7 @@ impl Nodes {
                 let (_, links, entries) = &all[*trie];
                 let depth = if links.is_some() { 1 } else { 0 };
                 let link = own.change(link, &entries[*start..*end], depth)?;
-                Ok((link, own.own.replace(BTreeMap::new())))
+                Ok((link, own.own.replace(NodeMap::new())))
             },
         );
 
@@ -1000,6 +1044,182 @@ mod tests {
         assert_eq!(found, Ok(vec![two]));
         assert!(several.share().is_err());
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn others_keep_their_nodes_without_a_copy() {
+        let mut seed = 41;
+        let mut nodes = Nodes::new();
+        let first = add_some(&mut nodes, &EMPTY_ROOT, &mut seed);
+        let mut held = nodes.share().unwrap();
+        let count = nodes.len();
+
+        // What comes now doesn't go to the other one, and nothing is copied for that.
+        let mut other = nodes.share().unwrap();
+        let second = other.update(&first, some_changes(&mut seed)).unwrap();
+        nodes.add_own(other.into_own());
+        assert!(Arc::ptr_eq(&nodes.encoded, &held.encoded));
+        assert!(nodes.len() > count && nodes.late.len() == nodes.len() - count);
+        assert!(all_values(&mut nodes, &second).is_ok());
+        assert!(all_values(&mut held, &first).is_ok());
+        assert_eq!(held.len(), count);
+        assert!(all_values(&mut held, &second).is_err());
+
+        // A later one gets both, and stays as it is as well.
+        let mut later = nodes.share().unwrap();
+        let mut other = nodes.share().unwrap();
+        let third = other.update(&second, some_changes(&mut seed)).unwrap();
+        nodes.add_own(other.into_own());
+        assert!(Arc::ptr_eq(&nodes.encoded, &held.encoded));
+        assert!(all_values(&mut later, &second).is_ok());
+        assert!(all_values(&mut later, &third).is_err());
+        assert!(all_values(&mut nodes, &third).is_ok());
+
+        // The nodes are what they would be without any other thread.
+        let mut alone = Nodes::new();
+        let mut seed = 41;
+        let mut root = EMPTY_ROOT;
+        for step in 0..3 {
+            root = match step {
+                0 => add_some(&mut alone, &root, &mut seed),
+                _ => alone.update(&root, some_changes(&mut seed)).unwrap(),
+            };
+        }
+        assert_eq!(root, third);
+        assert_eq!(sorted_nodes(&nodes), sorted_nodes(&alone));
+
+        // Nodes that are there already don't come twice, whoever has them.
+        let all = sorted_nodes(&nodes);
+        for raw in all.values() {
+            nodes.add(raw.clone());
+        }
+        assert_eq!(sorted_nodes(&nodes), all);
+        drop((held, later));
+        for raw in all.values() {
+            nodes.add(raw.clone());
+        }
+        assert_eq!(sorted_nodes(&nodes), all);
+
+        // They come together once nobody else has them.
+        let mut other = nodes.share().unwrap();
+        let fourth = other.update(&third, some_changes(&mut seed)).unwrap();
+        nodes.add_own(other.into_own());
+        assert!(nodes.late.is_empty());
+        assert!(all_values(&mut nodes, &fourth).is_ok());
+        assert!(all_values(&mut nodes, &first).is_ok());
+    }
+
+    #[test]
+    fn late_nodes_can_go_again() {
+        let mut seed = 43;
+        let mut nodes = Nodes::new();
+        let first = add_some(&mut nodes, &EMPTY_ROOT, &mut seed);
+        let before = sorted_nodes(&nodes);
+        let mut held = nodes.share().unwrap();
+
+        // A trial forgets those that have come, and no others.
+        nodes.start_trial();
+        let second = nodes.update(&first, some_changes(&mut seed)).unwrap();
+        assert!(!nodes.late.is_empty());
+        nodes.end_trial();
+        assert_eq!(sorted_nodes(&nodes), before);
+        assert!(Arc::ptr_eq(&nodes.encoded, &held.encoded));
+        assert!(all_values(&mut nodes, &second).is_err());
+
+        // A trie moves with its late nodes.
+        let second = nodes.update(&first, some_changes(&mut seed)).unwrap();
+        assert!(!nodes.late.is_empty());
+        let mut kept = Nodes::new();
+        let mut moved = nodes.move_to(&mut kept, &second).unwrap();
+        nodes.keep_only(kept);
+        let mut values = all_values(&mut nodes, &second).unwrap();
+        moved.sort();
+        values.sort();
+        assert_eq!(moved, values);
+        assert!(all_values(&mut nodes, &first).is_err());
+        assert!(all_values(&mut held, &first).is_ok());
+
+        // The same with all nodes at once.
+        let mut other = nodes.share().unwrap();
+        nodes.update(&second, some_changes(&mut seed)).unwrap();
+        assert!(!nodes.late.is_empty());
+        let (count, listed) = (nodes.len(), nodes.values().unwrap().len());
+        let all = nodes.into_encoded();
+        assert_eq!(all.len(), count);
+        assert!(listed > values.len());
+        assert!(all_values(&mut other, &second).is_ok());
+    }
+
+    #[test]
+    fn late_nodes_go_to_the_disk() {
+        let folder = std::env::temp_dir().join(format!("trie-late-{}", std::process::id()));
+        let folder = folder.to_str().unwrap();
+        let (mut disk, _) = Disk::open(folder).unwrap();
+        let mut seed = 47;
+        let mut nodes = Nodes::new();
+        assert!(nodes.is_empty());
+        let held = nodes.share().unwrap();
+        let root = add_some(&mut nodes, &EMPTY_ROOT, &mut seed);
+        assert!(nodes.encoded.is_empty() && !nodes.is_empty());
+        let all = sorted_nodes(&nodes);
+        let raw = nodes.raw_once(&root).unwrap();
+        assert_eq!(keccak256(&raw), root);
+
+        // If the disk fails, all of them stay in memory.
+        let values = nodes.write(&mut disk, &root).unwrap();
+        assert_eq!(values.len(), nodes.values().unwrap().len());
+        disk.forget();
+        nodes.end_write(false);
+        assert_eq!(sorted_nodes(&nodes), all);
+
+        // Otherwise they are there, and no longer in memory.
+        assert_eq!(nodes.write(&mut disk, &root).unwrap().len(), values.len());
+        disk.commit(b"").unwrap();
+        nodes.end_write(true);
+        assert!(nodes.is_empty());
+        nodes.set_disk(disk);
+        assert_eq!(all_values(&mut nodes, &root).unwrap().len(), values.len());
+        drop(held);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    fn some_changes(seed: &mut u64) -> Changes {
+        let mut changes = Vec::new();
+        for _ in 0..200 {
+            let key = keccak256(&[(next(seed) % 250) as u8]).to_vec();
+            changes.push((
+                key,
+                vec![(next(seed) % 255) as u8 + 1; 1 + (next(seed) % 60) as usize],
+            ));
+        }
+        changes
+    }
+
+    fn add_some(nodes: &mut Nodes, root: &Hash, seed: &mut u64) -> Hash {
+        nodes.update(root, some_changes(seed)).unwrap()
+    }
+
+    fn sorted_nodes(nodes: &Nodes) -> BTreeMap<Hash, Vec<u8>> {
+        let mut all = BTreeMap::new();
+        for (hash, raw) in nodes.encoded.iter().chain(nodes.late.iter()) {
+            assert_eq!(all.insert(*hash, raw.clone()), None);
+        }
+        all
+    }
+
+    /// The values of all leaves below a root.
+    fn all_values(nodes: &mut Nodes, root: &Hash) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut values = Vec::new();
+        let mut links = vec![link_to(root)];
+        while let Some(link) = links.pop() {
+            match nodes.node(&link)? {
+                None => {}
+                Some(Node::Leaf(_, value)) => values.push(value),
+                Some(Node::Extension(_, next)) => links.push(next),
+                Some(Node::Branch(all)) => links.extend(all),
+            }
+        }
+        Ok(values)
     }
 
     /// Changes a trie at random, and compares it with one that is built anew.
