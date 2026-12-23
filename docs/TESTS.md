@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 38fb636e592f870071d5e72f7518d8693379e0841bdc7b580f74e2d2896bc948
+# 4ffdbf54a5c40c2630964f97c3d9a805bac201df87be83e141f4526de2bce205
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 3a86835832c2c33d40ed1c7fd782ee820c5e99e1647e33bcf83f6024365ad660
-# 6d2846e736e1d3ee7bcb704b4da0ff03cb8862bff7aa8f467000ef78e5767855
-# 15192b63dde8cbced78cd6648362bee8d956b199ee53b0ccf987d37d6b286f32
+# c3aaceb16d9485c0cca5584ae3b24760c8e948bdbcffc3203f2a045b4e593678
+# dbd7ad30064519f452e697f6db3d8be608c77f789fdb0ad750510952d09e0e83
+# a9a745744c544026419478be9ff0c3bc6ab30adc30f765b24d3824648828a987
 sha256sum bazel-bin/bin/client/client
-# 3782dfd1d32f360586a6f3cf6dfeb58eb3d37619095bdbf1a357ccc54ed41238
+# 3177ef9d15c88c02e429026d041902c126cd9508dca7d03a1486c421bf74fc81
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -584,6 +584,25 @@ first. Without that, both versions in the table of the last section would have b
 Making the tries while the transactions still run, as ethrex does, was tried too, with up to 8 more
 threads. This took 2 ms less with all of the state in memory, and 2 of 246 ms with a simulated disk, so
 it was left out.
+
+### Roots beside other work
+
+The root of a block's transactions depends on nothing else, so another thread makes it while they are
+decoded and their signatures checked. The root of the receipts comes beside that of the state. Also, up
+to 16 threads check the signatures, and not 8.
+
+Again two versions took turns on the same 140 blocks, on 23 December 2026. The machine was faster than in
+the last section after a restart, so only the numbers in one row can be compared:
+
+| | Before | Now |
+|---|---|---|
+| 32 processors | 30.7 ms | 28.7 ms |
+| 32 processors and 550,000 more nodes | 32.7 ms | 30.8 ms |
+| 8 processors | 47.3 ms | 46.1 ms |
+| 4 processors | 37.7 ms | 37.7 ms |
+| 2 processors | 55.4 ms | 55.5 ms |
+
+With fewer than 4 processors, no other thread makes these roots, since that took 1 ms more.
 
 ### Beside other clients
 
