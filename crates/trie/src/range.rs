@@ -272,7 +272,8 @@ pub fn check_range(
         check.go(&top, &[], &sorted)?;
     }
     let mut whole = check.whole;
-    for node in check.built.into_encoded() {
+    let built: BTreeMap<Hash, Vec<u8>> = check.built.into_encoded().into_iter().collect();
+    for node in built {
         whole.push(node);
     }
     Ok(Checked {

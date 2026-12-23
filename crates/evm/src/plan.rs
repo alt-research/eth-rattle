@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use hashes::keccak256;
-use trie::{EMPTY_ROOT, Nodes, TrieError};
+use trie::{EMPTY_ROOT, NodeMap, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::{Accesses, Touched, last_before};
@@ -75,7 +75,7 @@ impl Lookup {
 /// This is only right if the list is, so nobody may take it before the block has run.
 pub struct Early {
     pub(crate) root: Hash,
-    pub(crate) nodes: BTreeMap<Hash, Vec<u8>>,
+    pub(crate) nodes: NodeMap,
 }
 
 impl Early {
