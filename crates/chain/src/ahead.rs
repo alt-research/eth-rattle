@@ -2,6 +2,7 @@
 // transactions, finding out who has signed them, and checking the proofs in their
 // frames. That is most of the work for many blocks, so several threads share it.
 
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use evm::Fork;
@@ -27,6 +28,48 @@ pub fn decode_all(raw: &[&[u8]], fork: Fork, most_gas: u64) -> Vec<Decoded> {
         || (),
         |_, index| decode(raw[index], fork, most_gas, &spent),
     )
+}
+
+/// The transactions of a block. Whoever first needs one reads it, so that nobody has to wait
+/// for all of them.
+pub(crate) struct Incoming<'a> {
+    raw: &'a [&'a [u8]],
+    fork: Fork,
+    most_gas: u64,
+    spent: AtomicU64,
+    decoded: Vec<OnceLock<Decoded>>,
+}
+
+impl<'a> Incoming<'a> {
+    /// `most_gas` is as for `decode_all`.
+    pub fn new(raw: &'a [&'a [u8]], fork: Fork, most_gas: u64) -> Incoming<'a> {
+        let mut decoded = Vec::with_capacity(raw.len());
+        for _ in raw {
+            decoded.push(OnceLock::new());
+        }
+        Incoming {
+            raw,
+            fork,
+            most_gas,
+            spent: AtomicU64::new(0),
+            decoded,
+        }
+    }
+
+    /// The same with transactions that somebody has read already.
+    pub fn with(mut self, transactions: Vec<Decoded>) -> Incoming<'a> {
+        self.decoded = transactions.into_iter().map(OnceLock::from).collect();
+        self
+    }
+
+    pub fn len(&self) -> usize {
+        self.decoded.len()
+    }
+
+    pub fn get(&self, index: usize) -> &Decoded {
+        self.decoded[index]
+            .get_or_init(|| decode(self.raw[index], self.fork, self.most_gas, &self.spent))
+    }
 }
 
 /// How many threads are good for so many transactions.

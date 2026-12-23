@@ -16,7 +16,7 @@ use u256::U256;
 
 use hashes::keccak256;
 
-use crate::ahead::decode_all;
+use crate::ahead::{Incoming, decode_all};
 use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
@@ -593,32 +593,34 @@ fn run_block(
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
         && keccak256(extras.access_list) == header.access_list_hash;
-    let mut read = || -> Result<_, Error> {
-        if !is_known || (threads < 2 && !state.has_disk()) || !state.takes_plan() {
-            return Ok((decode_all(raw, rules.fork, header.gas_limit), None));
-        }
+    let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
+    let mut planned = None;
+    let mut warm = Vec::new();
+    let mut are_read = false;
+    if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
-        let (transactions, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
-        let plan = plan.map(|plan| {
+        let (all, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
+        transactions = transactions.with(all);
+        are_read = true;
+        planned = plan.map(|plan| {
             let plan = Arc::new(plan);
             // What comes before and after the transactions reads some of it too.
             state.use_ahead(&plan);
             (list, plan)
         });
-        Ok((transactions, plan))
-    };
-    // The root of the transactions depends on nothing else. If they are few, it comes later.
-    let find_transactions = || ordered_root(to_vectors(raw));
-    let (transactions_root, found) = if has_beside(raw.len()) {
-        beside(find_transactions, read)
-    } else {
-        (None, read())
-    };
-    let (transactions, planned) = found?;
+    }
+    // Without a list, other threads run transactions ahead. What they do counts only if it
+    // turns out that nothing before them matters to them.
+    if planned.is_none() {
+        warm = warmers(state, rules.fork, raw.len());
+        if warm.is_empty() && !are_read {
+            transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
+        }
+    }
     // The state after the block can be made from its list while the block runs. Nobody looks
     // at it before it is clear that the list is right.
     let mut early = None;
@@ -626,12 +628,6 @@ fn run_block(
         if is_early(list) {
             early = state.start_early().ok().map(|start| (start, list, plan));
         }
-    }
-    // Without a list, other threads run transactions ahead. What they do counts only if it
-    // turns out that nothing before them matters to them.
-    let mut warm = Vec::new();
-    if planned.is_none() {
-        warm = warmers(state, rules.fork, transactions.len());
     }
     let turns = Turns::new(if warm.is_empty() {
         0
@@ -646,10 +642,11 @@ fn run_block(
         } else {
             let mut wasted = 0;
             let mut one_by_one = || -> Result<(), Error> {
-                for (index, transaction) in transactions.iter().enumerate() {
+                for index in 0..transactions.len() {
                     let fail = |error: TransactionError| Error::Transaction(index, error);
-                    let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
                     let (finished, has_waited) = turns.take(index, wasted < MOST_WASTED);
+                    let transaction = transactions.get(index);
+                    let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
                     match finished {
                         Some(finished) if can_take && state.could_take(&finished.left) => {
                             run.take(state, transaction, *finished).map_err(fail)?;
@@ -697,9 +694,6 @@ fn run_block(
         if found.used.blob_gas != header.blob_gas_used {
             return Err(Error::BlobGasUsed);
         }
-        if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
-            return Err(Error::TransactionsRoot);
-        }
         let has_listed = match left_out {
             Some(size) => !has_room(&parts.transactions, &found, size),
             None => true,
@@ -715,7 +709,7 @@ fn run_block(
         };
         Ok((traces, found.bloom))
     };
-    let (early, traces) = match early {
+    let run_all = || match early {
         Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
         None if !warm.is_empty() => {
             let block = block_values(config, &header, &rules, hashes);
@@ -724,8 +718,18 @@ fn run_block(
         }
         None => (None, work()),
     };
+    // The root of the transactions depends on nothing else. If they are few, it comes later.
+    let find_transactions = || ordered_root(to_vectors(raw));
+    let (transactions_root, (early, traces)) = if has_beside(raw.len()) {
+        beside(find_transactions, run_all)
+    } else {
+        (None, run_all())
+    };
     state.known = None;
     let (traces, bloom) = traces?;
+    if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
+        return Err(Error::TransactionsRoot);
+    }
     let commit = || match early.flatten() {
         Some(early) if early.root() == header.state_root => state.commit_early(early),
         _ => state.commit(),

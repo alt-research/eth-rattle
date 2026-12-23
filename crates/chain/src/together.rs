@@ -18,7 +18,7 @@ use threads::{processors, share_out};
 use trie::{EMPTY_ROOT, TrieError};
 use u256::U256;
 
-use crate::ahead::{Decoded, decode, threads_to_decode};
+use crate::ahead::{Decoded, Incoming, decode, threads_to_decode};
 use crate::block::Run;
 use crate::config::Rules;
 use crate::error::{Error, TransactionError};
@@ -79,7 +79,7 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
-    transactions: &[Result<Transaction, TransactionError>],
+    transactions: &Incoming,
     list: &Accesses,
     plan: &Arc<Plan>,
     threads: usize,
@@ -102,7 +102,7 @@ pub(crate) fn run_together(
                 last.fetch_min(index, Ordering::Relaxed);
                 outcome
             };
-            let transaction = match &transactions[index] {
+            let transaction = match transactions.get(index) {
                 Ok(transaction) => transaction,
                 Err(error) => return stop(Outcome::Invalid(*error)),
             };
@@ -138,9 +138,9 @@ pub(crate) fn run_together(
             }))
         },
     );
-    for (index, (outcome, transaction)) in results.into_iter().zip(transactions).enumerate() {
+    for (index, outcome) in results.into_iter().enumerate() {
         // If the list is right so far, then this one has begun with the right state.
-        let done = match (outcome, transaction) {
+        let done = match (outcome, transactions.get(index)) {
             (Outcome::Nothing, _) => return Err(Error::GasUsed),
             (_, Err(error)) => Err(Error::Transaction(index, *error)),
             (outcome, Ok(transaction)) => {
@@ -506,10 +506,11 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
 /// Runs transactions on states of their own while the block runs them one after another, so
 /// that what they read comes from the disk at the same time. If nothing that one has seen is
 /// different when its turn comes, the block takes what it has done. Those that the block has
-/// come to already are left out.
+/// come to already are left out. These threads also read the transactions, each just before
+/// it runs.
 pub(crate) fn warm_up(
     states: Vec<State>,
-    transactions: &[Decoded],
+    transactions: &Incoming,
     block: &Block,
     rules: &Rules,
     turns: &Turns,
@@ -518,7 +519,7 @@ pub(crate) fn warm_up(
         for mut own in states {
             scope.spawn(move || {
                 turns.run_all(|index| {
-                    let transaction = transactions[index].as_ref().ok()?;
+                    let transaction = transactions.get(index).as_ref().ok()?;
                     let is_over = Arc::clone(&turns.is_over);
                     let brake = Brake::ahead(is_over, Duration::from_secs(MOST_AHEAD));
                     own.brake = Some(Box::new(brake));
