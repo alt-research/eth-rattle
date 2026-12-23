@@ -128,6 +128,9 @@ pub struct Code {
     fast: OnceLock<Fast>,
 }
 
+/// Codes by their hashes.
+pub(crate) type Shelf = BTreeMap<Hash, Arc<Code>>;
+
 /// A code that the state has. Other threads may have it too.
 #[derive(Clone, Debug)]
 struct Held {
@@ -336,6 +339,9 @@ pub struct State {
     codes: Vec<Held>,
     /// Where each hash is in `codes`.
     places: BTreeMap<Hash, usize>,
+    /// The same codes for states on other threads, and where those are that it lacks.
+    shelf: Arc<Shelf>,
+    off_shelf: Vec<usize>,
 
     // The rest is about the current transaction.
     journal: Vec<Change>,
@@ -517,6 +523,8 @@ impl State {
             problem: None,
             codes: vec![Held::new(Code::new(Vec::new(), EMPTY_CODE_HASH))],
             places,
+            shelf: Arc::new(Shelf::new()),
+            off_shelf: Vec::new(),
             journal: Vec::new(),
             logs: Vec::new(),
             refund: 0,
@@ -1035,6 +1043,8 @@ impl State {
             self.codes.truncate(1);
             self.places.clear();
             self.places.insert(EMPTY_CODE_HASH, EMPTY_CODE);
+            self.shelf = Arc::new(Shelf::new());
+            self.off_shelf.clear();
             self.kept_codes = 1;
         }
         Ok(())
@@ -1116,9 +1126,35 @@ impl State {
         let hash = keccak256(&bytes);
         let place = self.place_of(hash);
         if self.codes[place].code.is_missing {
-            self.codes[place] = Held::new(Code::new(bytes, hash));
+            self.fill(place, Held::new(Code::new(bytes, hash)));
         }
         place
+    }
+
+    /// Puts a code in the place of a missing one.
+    fn fill(&mut self, place: usize, held: Held) {
+        self.codes[place] = held;
+        self.off_shelf.push(place);
+    }
+
+    /// All codes in memory, for states on other threads. There can be thousands, so it only
+    /// adds the new ones.
+    pub(crate) fn shelve(&mut self) -> Arc<Shelf> {
+        // The plan of an earlier block has the shelf too.
+        self.ahead = None;
+        if !self.off_shelf.is_empty() {
+            let shelf = Arc::make_mut(&mut self.shelf);
+            for place in std::mem::take(&mut self.off_shelf) {
+                // Something else can be there by now, also what `hold_code` has stored.
+                if let Some(held) = self.codes.get(place) {
+                    let hash = held.code.hash;
+                    if !held.code.is_missing && hash != [0; 32] {
+                        shelf.insert(hash, Arc::clone(&held.code));
+                    }
+                }
+            }
+        }
+        Arc::clone(&self.shelf)
     }
 
     /// Stores what creates a contract, until `drop_code`. Nobody can look it up, so it
@@ -1234,11 +1270,12 @@ impl State {
     /// Finds the bytes of a code that isn't in memory.
     fn load_code(&mut self, place: usize) {
         let hash = self.codes[place].code.hash;
-        if let Some(plan) = &self.plan {
-            if let Some(code) = plan.codes.get(&hash) {
-                self.codes[place].code = Arc::clone(code);
-                return;
-            }
+        let planned = self.plan.as_ref().and_then(|plan| plan.codes.get(&hash));
+        if let Some(code) = planned.or_else(|| self.shelf.get(&hash)) {
+            // It may not be on the disk yet.
+            let code = Arc::clone(code);
+            self.fill(place, Held { code, is_saved: false });
+            return;
         }
         match read_code(&self.nodes, &hash) {
             Ok(bytes) => {
@@ -1246,10 +1283,7 @@ impl State {
                 if self.plan.is_some() {
                     self.loaded.push(Arc::clone(&code));
                 }
-                self.codes[place] = Held {
-                    code,
-                    is_saved: true,
-                };
+                self.fill(place, Held { code, is_saved: true });
             }
             Err(problem) => self.note(Unknown::Trie(problem)),
         }
@@ -2034,13 +2068,11 @@ impl State {
     }
 
     /// The same state for another thread, if nothing has changed since the last commit.
-    pub fn share(&self) -> Result<State, String> {
+    pub fn share(&mut self) -> Result<State, String> {
         let mut state = State::new();
         state.nodes = self.nodes.share()?;
         state.root = self.root;
-        state.codes = self.codes.clone();
-        state.places = self.places.clone();
-        state.kept_codes = self.kept_codes;
+        state.shelf = self.shelve();
         Ok(state)
     }
 
@@ -2049,6 +2081,7 @@ impl State {
         let mut state = State::new();
         state.nodes = self.nodes.share()?;
         state.root = self.root;
+        state.shelf = Arc::clone(&plan.shelf);
         state.plan = Some(Arc::clone(plan));
         Ok(state)
     }
@@ -2204,7 +2237,7 @@ impl State {
     fn keep_held(&mut self, held: Held) -> usize {
         let place = self.place_of(held.code.hash);
         if self.codes[place].code.is_missing && !held.code.is_missing {
-            self.codes[place] = held;
+            self.fill(place, held);
         }
         place
     }
@@ -2236,10 +2269,7 @@ impl State {
     pub fn keep_loaded(&mut self, code: Arc<Code>) {
         let place = self.place_of(code.hash);
         if self.codes[place].code.is_missing {
-            self.codes[place] = Held {
-                code,
-                is_saved: true,
-            };
+            self.fill(place, Held { code, is_saved: true });
         }
     }
 

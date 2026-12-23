@@ -13,7 +13,9 @@ use trie::{EMPTY_ROOT, NodeMap, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::{Accesses, Touched, last_before};
-use crate::state::{Code, EMPTY_CODE_HASH, Encoded, State, read_account, read_code, read_slot};
+use crate::state::{
+    Code, EMPTY_CODE_HASH, Encoded, Shelf, State, read_account, read_code, read_slot,
+};
 use crate::{Address, Hash};
 
 /// The root of the storage of an account in a plan, which has the slots.
@@ -35,8 +37,9 @@ struct Planned {
 #[derive(Clone, Debug, Default)]
 pub struct Plan {
     accounts: BTreeMap<Address, Planned>,
-    /// Code that is in memory already.
-    pub(crate) codes: BTreeMap<Hash, Arc<Code>>,
+    /// The code that the block adds, and what is in memory already.
+    pub(crate) codes: Shelf,
+    pub(crate) shelf: Arc<Shelf>,
 }
 
 /// Reads the state before a block, for one thread.
@@ -132,15 +135,9 @@ impl Plan {
         }
     }
 
-    /// Takes what the state has of the code that the accounts have now.
-    pub fn add_codes(&mut self, state: &State) {
-        for planned in self.accounts.values() {
-            if let Some(account) = &planned.before {
-                if let Some(code) = state.held_code(&account.code_hash) {
-                    self.codes.insert(account.code_hash, code);
-                }
-            }
-        }
+    /// Takes the code that the state has in memory.
+    pub fn add_codes(&mut self, state: &mut State) {
+        self.shelf = state.shelve();
     }
 
     /// The account as it was before the block.
