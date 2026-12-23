@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# d11a9b17f8b77caf77af7f5a22cbbca4ab88a3c18ace104a9afd2a381c64ed25
+# 38fb636e592f870071d5e72f7518d8693379e0841bdc7b580f74e2d2896bc948
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 56bb342c215304d763e6a3f04211481844d8c121b308c70cd804fc38d757a8ab
-# 7c3691c7f9afdca9d26ee10107ccb7483276cff0228935e5aa9ebd09eac23ab0
-# bb80b56167e3e0d8741a639dbd130f7b53fc4dbafd7fee2eb25f18c66f3746b4
+# 3a86835832c2c33d40ed1c7fd782ee820c5e99e1647e33bcf83f6024365ad660
+# 6d2846e736e1d3ee7bcb704b4da0ff03cb8862bff7aa8f467000ef78e5767855
+# 15192b63dde8cbced78cd6648362bee8d956b199ee53b0ccf987d37d6b286f32
 sha256sum bazel-bin/bin/client/client
-# 5f1139a4671c82ef9cb99e81c605704f26d297d28d143b6cb7d0b3dd7504d787
+# 3782dfd1d32f360586a6f3cf6dfeb58eb3d37619095bdbf1a357ccc54ed41238
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -554,6 +554,36 @@ and such blocks took up to 4% longer with 32 processors, and up to 18% with four
 both ways on 1,499 random blocks, whose transactions often depend on each other. It and
 [ahead.rs](../crates/evm/tests/ahead.rs) also have to fail if any one of the comparisons is left out,
 which was tried with 20 such changes.
+
+### Nodes in memory
+
+A client keeps the nodes of all states since the last one that it has saved. On mainnet, a block adds
+about 7,000 nodes, and a save comes every 64 blocks, so that there are about 500,000 to 1,100,000.
+They used to be in an ordered map. Now they are in a hash map, which finds them and takes new ones
+sooner.
+
+Also, all of them were copied if a block came while another thread still used the state, such as one
+that makes a block or simulates transactions. Now the new nodes go to a second, small map until the
+other thread has ended.
+
+Two versions took turns on the same 140 blocks, on the same machine with 32 processors, on
+23 December 2026. Rattle built both without proofs, since they had clocks added. For the last two rows,
+550,000 more nodes were put into memory, as in a client on mainnet:
+
+| | Before | Now |
+|---|---|---|
+| Only the nodes that the block needs | 40.1 ms | 38.0 ms |
+| 550,000 more nodes | 45.1 ms | 40.2 ms |
+| The same, while another thread uses the state | 165.8 ms | 40.0 ms |
+
+While the hash map grows after a start, single blocks wait for that, up to 0.12 s once.
+
+The program for this measurement had itself kept a copy of the state, which each block had to copy
+first. Without that, both versions in the table of the last section would have been about 2 ms faster.
+
+Making the tries while the transactions still run, as ethrex does, was tried too, with up to 8 more
+threads. This took 2 ms less with all of the state in memory, and 2 of 246 ms with a simulated disk, so
+it was left out.
 
 ### Beside other clients
 
