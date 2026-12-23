@@ -744,14 +744,14 @@ impl Disk {
 
     /// Finds a piece.
     pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
-        match self.find(hash) {
-            Ok(Some(slot)) => match self.read_piece(&slot) {
-                Ok(piece) => Ok(Some(piece)),
-                Err(error) => Err(self.fail(error)),
-            },
-            Ok(None) => Ok(None),
-            Err(error) => Err(self.fail(error)),
-        }
+        let found = match self.fresh.get(hash) {
+            Some(place) => {
+                let key = key_of(hash);
+                self.read_piece(&Slot { key, place: *place }).map(Some)
+            }
+            None => self.look(hash, |slot| self.piece_at(slot, hash)),
+        };
+        found.map_err(|error| self.fail(error))
     }
 
     /// Whether a piece is here.
@@ -768,18 +768,29 @@ impl Disk {
     }
 
     fn find(&self, hash: &Hash) -> Result<Option<Slot>, Error> {
-        let key = key_of(hash);
         if let Some(place) = self.fresh.get(hash) {
+            let key = key_of(hash);
             return Ok(Some(Slot { key, place: *place }));
         }
-        for list in &self.recent.lists {
-            if let Some(slot) = self.find_in(list, key, hash)? {
-                return Ok(Some(slot));
-            }
-        }
-        if let Some((list, _)) = &self.merging {
-            if let Some(slot) = self.find_in(list, key, hash)? {
-                return Ok(Some(slot));
+        self.look(hash, |slot| Ok(self.is_at(slot, hash)?.then_some(*slot)))
+    }
+
+    /// Goes through the places that a hash can have, except for what is fresh, until `take`
+    /// finds something at one.
+    fn look<T>(
+        &self,
+        hash: &Hash,
+        take: impl Fn(&Slot) -> Result<Option<T>, Error>,
+    ) -> Result<Option<T>, Error> {
+        let key = key_of(hash);
+        let merging = self.merging.iter().map(|(list, _)| list);
+        for list in self.recent.lists.iter().chain(merging) {
+            let mut i = first_at(list, key);
+            while i < list.len() && list[i].key == key {
+                if let Some(found) = take(&list[i])? {
+                    return Ok(Some(found));
+                }
+                i += 1;
             }
         }
         let mut bucket = self.table.bucket_of(key);
@@ -793,8 +804,10 @@ impl Disk {
                 if slot.place == 0 {
                     return Ok(None);
                 }
-                if slot.key == key && self.is_at(&slot, hash)? {
-                    return Ok(Some(slot));
+                if slot.key == key {
+                    if let Some(found) = take(&slot)? {
+                        return Ok(Some(found));
+                    }
                 }
                 i += 1;
             }
@@ -804,27 +817,32 @@ impl Disk {
         Ok(None)
     }
 
-    fn find_in(&self, list: &[Slot], key: u64, hash: &Hash) -> Result<Option<Slot>, Error> {
-        let mut i = first_at(list, key);
-        while i < list.len() && list[i].key == key {
-            if self.is_at(&list[i], hash)? {
-                return Ok(Some(list[i]));
-            }
-            i += 1;
-        }
-        Ok(None)
+    /// Whether an older version has left this entry from before a crash.
+    fn is_stale(&self, slot: &Slot) -> bool {
+        slot.start() + (PREFIX + slot.size()) as u64 > self.summary.end
     }
 
     /// Whether the piece at a place has this hash.
     fn is_at(&self, slot: &Slot, hash: &Hash) -> Result<bool, Error> {
-        let start = slot.start();
-        if start + (PREFIX + slot.size()) as u64 > self.summary.end {
-            // An older version has left entries from before a crash.
+        if self.is_stale(slot) {
             return Ok(false);
         }
         let mut bytes = [0; PREFIX];
-        read_at(&self.pieces, start, &mut bytes)?;
+        read_at(&self.pieces, slot.start(), &mut bytes)?;
         Ok(bytes[4..] == hash[..])
+    }
+
+    /// The piece at a place, if it has this hash. This reads both at once.
+    fn piece_at(&self, slot: &Slot, hash: &Hash) -> Result<Option<Vec<u8>>, Error> {
+        if self.is_stale(slot) {
+            return Ok(None);
+        }
+        let mut bytes = vec![0; PREFIX + slot.size()];
+        read_at(&self.pieces, slot.start(), &mut bytes)?;
+        if bytes[4..PREFIX] != hash[..] {
+            return Ok(None);
+        }
+        Ok(Some(bytes.split_off(PREFIX)))
     }
 
     fn read_piece(&self, slot: &Slot) -> Result<Vec<u8>, Error> {
