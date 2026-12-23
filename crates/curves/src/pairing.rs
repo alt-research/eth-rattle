@@ -44,6 +44,9 @@ pub struct Scaled<const N: usize> {
 /// An element of the quadratic extension before its reduction.
 type WidePair<const N: usize> = [Wide<N>; 2];
 
+/// An element of the quadratic extension, and the modulus minus its second part.
+type Signed<const N: usize> = (Pair<N>, [u64; N]);
+
 /// A line's coefficients of x and of one, where that of y is one.
 struct Line<const N: usize> {
     linear: Pair<N>,
@@ -116,47 +119,43 @@ impl<const N: usize> Tower<N> {
         ]
     }
 
-    /// The product of two polynomials of degree two, by Karatsuba's method.
-    fn mul_three(&self, a: &[Pair<N>; 3], b: &[Pair<N>; 3]) -> [WidePair<N>; 5] {
-        let e = &self.ext;
-        let v0 = e.mul_wide(&a[0], &b[0]);
-        let v1 = e.mul_wide(&a[1], &b[1]);
-        let v2 = e.mul_wide(&a[2], &b[2]);
-        let cross = |i: usize, j: usize| e.mul_wide(&e.add(&a[i], &a[j]), &e.add(&b[i], &b[j]));
-        let less = |sum: &WidePair<N>, x: &WidePair<N>, y: &WidePair<N>| {
-            e.sub_wide(&e.sub_wide(sum, x), y)
-        };
+    /// The sum of the products of each of `a` and its one of `b`, which come with the opposite
+    /// of their second part.
+    fn dot<const T: usize, const D: usize>(&self, a: [&Pair<N>; T], b: [&Signed<N>; T]) -> Pair<N> {
+        let f = &self.ext.base;
+        let mut left = [&a[0][0]; D];
+        let mut real = [&b[0].0[0]; D];
+        let mut other = [&b[0].0[1]; D];
+        let mut i = 0;
+        while i < T {
+            left[2 * i] = &a[i][0];
+            left[2 * i + 1] = &a[i][1];
+            real[2 * i] = &b[i].0[0];
+            real[2 * i + 1] = &b[i].1;
+            other[2 * i] = &b[i].0[1];
+            other[2 * i + 1] = &b[i].0[0];
+            i += 1;
+        }
         [
-            v0,
-            less(&cross(0, 1), &v0, &v1),
-            e.add_wide(&less(&cross(0, 2), &v0, &v2), &v1),
-            less(&cross(1, 2), &v1, &v2),
-            v2,
+            f.sum_of_products(&left, &real),
+            f.sum_of_products(&left, &other),
         ]
     }
 
-    /// The same modulo v^3 - xi.
-    fn mul_folded(&self, a: &[Pair<N>; 3], b: &[Pair<N>; 3]) -> [WidePair<N>; 3] {
-        let e = &self.ext;
-        let wide = self.mul_three(a, b);
-        [
-            e.add_wide(&wide[0], &self.times_xi_wide(&wide[3])),
-            e.add_wide(&wide[1], &self.times_xi_wide(&wide[4])),
-            wide[2],
-        ]
+    fn signed(&self, a: &Pair<N>) -> Signed<N> {
+        (*a, self.ext.base.minus(&a[1]))
     }
 
-    /// The product of a polynomial of degree two and `b` + `c` v, modulo v^3 - xi.
-    fn mul_by_two(&self, a: &[Pair<N>; 3], b: &Pair<N>, c: &Pair<N>) -> [Pair<N>; 3] {
-        let e = &self.ext;
-        let first = e.mul_wide(&a[0], b);
-        let second = e.mul_wide(&a[1], c);
-        let cross = e.mul_wide(&e.add(&a[0], &a[1]), &e.add(b, c));
-        let top = self.times_xi_wide(&e.mul_wide(&a[2], c));
+    /// The product of two polynomials of degree two, modulo v^3 - xi.
+    fn mul_three(&self, a: &[Pair<N>; 3], b: &[Pair<N>; 3]) -> [Pair<N>; 3] {
+        let [a0, a1, a2] = a;
+        let [b0, b1, b2] = [self.signed(&b[0]), self.signed(&b[1]), self.signed(&b[2])];
+        let x1 = self.signed(&self.times_xi(&b[1]));
+        let x2 = self.signed(&self.times_xi(&b[2]));
         [
-            e.shrink(&e.add_wide(&first, &top)),
-            e.shrink(&e.sub_wide(&e.sub_wide(&cross, &first), &second)),
-            e.shrink(&e.add_wide(&second, &e.mul_wide(&a[2], b))),
+            self.dot::<3, 6>([a0, a1, a2], [&b0, &x2, &x1]),
+            self.dot::<3, 6>([a0, a1, a2], [&b1, &b0, &x2]),
+            self.dot::<3, 6>([a0, a1, a2], [&b2, &b1, &b0]),
         ]
     }
 
@@ -176,10 +175,6 @@ impl<const N: usize> Tower<N> {
         [self.times_xi(&a[2]), a[0], a[1]]
     }
 
-    fn times_v_wide(&self, a: &[WidePair<N>; 3]) -> [WidePair<N>; 3] {
-        [self.times_xi_wide(&a[2]), a[0], a[1]]
-    }
-
     fn add_three(&self, a: &[Pair<N>; 3], b: &[Pair<N>; 3]) -> [Pair<N>; 3] {
         let e = &self.ext;
         [
@@ -189,46 +184,37 @@ impl<const N: usize> Tower<N> {
         ]
     }
 
-    /// By Karatsuba's method on the halves, and again on their three
-    /// coefficients, which takes 18 products.
-    pub fn mul(&self, a: &Fe12<N>, b: &Fe12<N>) -> Fe12<N> {
+    fn sub_three(&self, a: &[Pair<N>; 3], b: &[Pair<N>; 3]) -> [Pair<N>; 3] {
         let e = &self.ext;
+        [
+            e.sub(&a[0], &b[0]),
+            e.sub(&a[1], &b[1]),
+            e.sub(&a[2], &b[2]),
+        ]
+    }
+
+    /// By Karatsuba's method on the halves.
+    pub fn mul(&self, a: &Fe12<N>, b: &Fe12<N>) -> Fe12<N> {
         let ([a0, a1], [b0, b1]) = (Self::halves(a), Self::halves(b));
-        let low = self.mul_folded(&a0, &b0);
-        let high = self.mul_folded(&a1, &b1);
-        let both = self.mul_folded(&self.add_three(&a0, &a1), &self.add_three(&b0, &b1));
-        let shifted = self.times_v_wide(&high);
-        let mut even = [e.zero(); 3];
-        let mut odd = [e.zero(); 3];
-        let mut i = 0;
-        while i < 3 {
-            even[i] = e.shrink(&e.add_wide(&low[i], &shifted[i]));
-            odd[i] = e.shrink(&e.sub_wide(&e.sub_wide(&both[i], &low[i]), &high[i]));
-            i += 1;
-        }
-        Self::joined(&even, &odd)
+        let low = self.mul_three(&a0, &b0);
+        let high = self.mul_three(&a1, &b1);
+        let both = self.mul_three(&self.add_three(&a0, &a1), &self.add_three(&b0, &b1));
+        Self::joined(
+            &self.add_three(&low, &self.times_v(&high)),
+            &self.sub_three(&self.sub_three(&both, &low), &high),
+        )
     }
 
     /// With v for w^2, this is the square of e + o w for the polynomials e and o
     /// in v of the even and the odd coefficients: e^2 + v o^2 + 2 e o w. The
     /// first part is (e + o) (e + v o) - e o - v e o, so two products do.
     fn square(&self, a: &Fe12<N>) -> Fe12<N> {
-        let e = &self.ext;
         let [a0, a1] = Self::halves(a);
-        let product = self.mul_folded(&a0, &a1);
+        let product = self.mul_three(&a0, &a1);
         let other = self.add_three(&a0, &self.times_v(&a1));
-        let both = self.mul_folded(&self.add_three(&a0, &a1), &other);
-        let shifted = self.times_v_wide(&product);
-        let mut even = [e.zero(); 3];
-        let mut odd = [e.zero(); 3];
-        let mut i = 0;
-        while i < 3 {
-            even[i] = e.shrink(&e.sub_wide(&e.sub_wide(&both[i], &product[i]), &shifted[i]));
-            odd[i] = e.shrink(&product[i]);
-            odd[i] = e.add(&odd[i], &odd[i]);
-            i += 1;
-        }
-        Self::joined(&even, &odd)
+        let both = self.mul_three(&self.add_three(&a0, &a1), &other);
+        let even = self.sub_three(&self.sub_three(&both, &product), &self.times_v(&product));
+        Self::joined(&even, &self.add_three(&product, &product))
     }
 
     /// (a + b y)^2 where y^2 is xi.
@@ -311,27 +297,37 @@ impl<const N: usize> Tower<N> {
 
     /// Multiplies by a line.
     fn mul_line(&self, a: &Fe12<N>, line: &Line<N>) -> Fe12<N> {
-        let [even, odd] = Self::halves(a);
-        match self.twist {
-            // One, and the coefficients of w and of w^3.
-            Twist::Divided => {
-                let first = self.mul_by_two(&odd, &line.linear, &line.constant);
-                let second = self.mul_by_two(&even, &line.linear, &line.constant);
-                Self::joined(
-                    &self.add_three(&even, &self.times_v(&first)),
-                    &self.add_three(&odd, &second),
-                )
-            }
-            // The coefficients of one and of w^2, and w^3.
-            Twist::Multiplied => {
-                let first = self.mul_by_two(&even, &line.constant, &line.linear);
-                let second = self.mul_by_two(&odd, &line.constant, &line.linear);
-                Self::joined(
-                    &self.add_three(&first, &self.times_v(&self.times_v(&odd))),
-                    &self.add_three(&second, &self.times_v(&even)),
-                )
-            }
+        let e = &self.ext;
+        let (linear, constant) = (self.signed(&line.linear), self.signed(&line.constant));
+        let linear_xi = self.signed(&self.times_xi(&line.linear));
+        let constant_xi = self.signed(&self.times_xi(&line.constant));
+        let mut out = [e.zero(); 6];
+        let mut i = 0;
+        while i < 6 {
+            // The coefficients below this one that the line's highest powers of w lift to it.
+            let third = (i + 3) % 6;
+            out[i] = match self.twist {
+                // One, and the coefficients of w and of w^3.
+                Twist::Divided => {
+                    let first = if i < 1 { &linear_xi } else { &linear };
+                    let last = if i < 3 { &constant_xi } else { &constant };
+                    let sum = self.dot::<2, 4>([&a[(i + 5) % 6], &a[third]], [first, last]);
+                    e.add(&a[i], &sum)
+                }
+                // The coefficients of one and of w^2, and w^3.
+                Twist::Multiplied => {
+                    let middle = if i < 2 { &linear_xi } else { &linear };
+                    let sum = self.dot::<2, 4>([&a[i], &a[(i + 4) % 6]], [&constant, middle]);
+                    if i < 3 {
+                        e.add(&sum, &self.times_xi(&a[third]))
+                    } else {
+                        e.add(&sum, &a[third])
+                    }
+                }
+            };
+            i += 1;
         }
+        out
     }
 
     /// The power p^6, which negates w.

@@ -295,6 +295,50 @@ impl<const N: usize> Field<N> {
         self.reduce(&sum, is_over)
     }
 
+    /// The sum of the products of each of `a` and its one of `b`, with a single reduction. There
+    /// may be eight products at most, and all factors may be as large as the modulus.
+    ///
+    /// This is `mul` with more to add in each step. By Longa, "Efficient Algorithms for Large
+    /// Prime Characteristic Fields and Their Application to Bilinear Pairings".
+    pub fn sum_of_products<const T: usize>(
+        &self,
+        a: &[&[u64; N]; T],
+        b: &[&[u64; N]; T],
+    ) -> [u64; N] {
+        let p = &self.modulus;
+        let mut sum = [0u64; N];
+        let mut above = 0u64;
+        let mut i = 0;
+        while i < N {
+            let mut over = 0u64;
+            let mut t = 0;
+            while t < T {
+                let mut carry = 0;
+                let mut j = 0;
+                while j < N {
+                    (sum[j], carry) = a[t][j].carrying_mul_add(b[t][i], sum[j], carry);
+                    j += 1;
+                }
+                let is_over;
+                (above, is_over) = above.carrying_add(carry, false);
+                over = over.wrapping_add(is_over as u64);
+                t += 1;
+            }
+            let scale = sum[0].wrapping_mul(self.factor);
+            let (_, mut carry) = scale.carrying_mul_add(p[0], sum[0], 0);
+            let mut j = 1;
+            while j < N {
+                (sum[j - 1], carry) = scale.carrying_mul_add(p[j], sum[j], carry);
+                j += 1;
+            }
+            let is_over;
+            (sum[N - 1], is_over) = above.carrying_add(carry, false);
+            above = over.wrapping_add(is_over as u64);
+            i += 1;
+        }
+        self.reduce_small(&sum, above)
+    }
+
     /// `a` times a number below 15, plus `b`. Each may be as large as the modulus.
     pub fn times_and_add(&self, a: &[u64; N], times: u64, b: &[u64; N]) -> [u64; N] {
         let (sum, above) = raw_times_and_add(a, times, b, 0);
