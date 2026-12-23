@@ -591,8 +591,9 @@ The root of a block's transactions depends on nothing else, so another thread ma
 decoded and their signatures checked. The root of the receipts comes beside that of the state. Also, up
 to 16 threads check the signatures, and not 8.
 
-Again two versions took turns on the same 140 blocks, on 23 December 2026. The machine was faster than in
-the last section after a restart, so only the numbers in one row can be compared:
+Again two versions took turns on the same 140 blocks, on 23 December 2026. The speed of the machine
+changed between the rows, and was lowest for 8 processors, so only the numbers in one row can be
+compared:
 
 | | Before | Now |
 |---|---|---|
