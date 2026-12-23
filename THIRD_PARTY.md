@@ -16,6 +16,7 @@ into them.
 | The code of two others, in `bin/client/tests/genesis-1.json` | [EIP-8483](https://github.com/ethereum/EIPs/blob/113fd339/EIPS/eip-8483.md) | CC0 |
 | Transactions with their hashes, in `crates/chain/tests/frame-transactions.txt` | The files that belong to [EIP-8141](https://github.com/ethereum/EIPs/tree/c1f411a6/assets/eip-8141) | CC0 |
 | A transaction with two signatures, in `crates/chain/tests/both-signatures.txt` with another form of its claims, and one of the signatures, in `crates/sphincs/tests/signature160.txt` | The same files, as in [pull request 12932](https://github.com/ethereum/EIPs/pull/12932) | CC0 |
+| Two transactions without their proofs, in `crates/chain/tests/without-proofs.txt` | The files that belong to [EIP-8141](https://github.com/ethereum/EIPs/tree/master/assets/eip-8141) | CC0 |
 | A signed list of nodes, in the tests of `crates/p2p/src/lists.rs` | geth's [`p2p/dnsdisc/client_test.go`](https://github.com/ethereum/go-ethereum/blob/07542c4/p2p/dnsdisc/client_test.go) | LGPL 3.0 |
 | The accounts of The DAO, in `crates/chain/src/dao.rs` | [EIP-779](https://eips.ethereum.org/EIPS/eip-779) | CC0 |
 | The picture `docs/images/devnet.png` | Two pages of [Dora](https://github.com/ethpandaops/dora), the explorer of ethPandaOps, as it showed a private network. Some columns are left out, and rows are marked. | GPL 3.0 |
@@ -26,6 +27,10 @@ into them.
   download them yourself, and they keep their own licenses.
 - **Blocks.** [docs/mainnet-blocks.csv](docs/mainnet-blocks.csv) has only numbers and
   hashes of public blocks.
+- **leanVM-rattle**, which `crates/aggregate` uses for the experiment with
+  [EIP-8288](docs/EIPS.md#an-experiment-eip-8288). It ends up in the programs that you build, and
+  is under the
+  [GNU General Public License, version 3](https://github.com/jiayaoqijia/leanVM-rattle/blob/b2f385ebb34f43f796b23c2d1138b095499e382c/LICENSE).
 - **Rattle**, with its standard library, which ends up in the programs that you build.
   It is under the
   [Apache License 2.0](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/LICENSE).

@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Receipt, payload_hash, transaction_hash};
+use chain::{Receipt, leave_out, payload_hash, transaction_hash};
 use chain::{Rules, Transaction, TransactionError, Usage, check_alone, execute_transaction};
 use evm::{Address, Block, FrameError, FrameReceipt, State};
 use hashes::keccak256;
@@ -191,8 +191,8 @@ fn accounts(contracts: &[(Address, Vec<u8>)]) -> State {
     state
 }
 
-fn run_with(rules: &Rules, state: &mut State, raw: &[u8]) -> Result<Receipt, TransactionError> {
-    let block = Block {
+fn block() -> Block {
+    Block {
         chain_id: 1,
         number: 1,
         timestamp: 1000,
@@ -204,9 +204,12 @@ fn run_with(rules: &Rules, state: &mut State, raw: &[u8]) -> Result<Receipt, Tra
         slot_number: 1,
         hashes: Vec::new(),
         has_all_hashes: false,
-    };
+    }
+}
+
+fn run_with(rules: &Rules, state: &mut State, raw: &[u8]) -> Result<Receipt, TransactionError> {
     let transaction = Transaction::decode(raw, rules.fork)?;
-    execute_transaction(state, &block, rules, &transaction, &mut Usage::default())
+    execute_transaction(state, &block(), rules, &transaction, &mut Usage::default())
 }
 
 /// What each frame has done.
@@ -381,6 +384,115 @@ fn takes_both_kinds_of_signatures() {
     // A proof uses all the gas of its frame.
     assert_eq!(done[0].gas, frames[0].gas);
     assert_eq!(done[1].gas, frames[1].gas);
+}
+
+/// With EIP-8288, the block can have one proof instead of a transaction's signature of
+/// leanSPHINCS. Nothing that the transaction does or costs shows that.
+#[test]
+fn does_the_same_without_a_signature() {
+    let rules = Rules::BOGOTA8288;
+    let raw = hex(include_str!("both-signatures.txt").trim());
+    let shorter = leave_out(&raw, rules.fork, |_| true).unwrap();
+    // The size of the signature takes 4 bytes, and two sizes of lists take 2 less.
+    assert!(shorter.len() + 6772 < raw.len() + 8 && shorter.len() + 6772 > raw.len() - 8);
+    assert_eq!(
+        leave_out(&shorter, rules.fork, |_| false),
+        Some(shorter.clone())
+    );
+    assert_eq!(leave_out(&raw, rules.fork, |_| false), None);
+    assert_eq!(leave_out(&raw, Rules::BOGOTA1.fork, |_| true), None);
+    assert!(Transaction::decode(&shorter, rules.fork).is_err());
+    assert!(Transaction::decode_in_block(&shorter, Rules::BOGOTA1.fork).is_err());
+    let hash = transaction_hash(&raw, rules.fork);
+    assert_eq!(hash, transaction_hash(&shorter, rules.fork));
+
+    // This wallet agrees, and then somebody stores what the proof's frame looks like: its
+    // flags, the size of its data and the scope that it may approve.
+    let whole = Transaction::decode(&raw, rules.fork).unwrap();
+    let less = Transaction::decode_in_block(&shorter, rules.fork).unwrap();
+    assert_eq!(check_alone(&rules, &whole), check_alone(&rules, &less));
+    let mut frames = Vec::new();
+    for frame in &whole.frames.as_ref().unwrap().frames[..2] {
+        let to = frame.to.unwrap();
+        frames.push(self::frame(PROOF, 0, &to, &frame.data));
+    }
+    frames.push(approve());
+    let mut looks = Vec::new();
+    for what in 0..9u8 {
+        looks.extend_from_slice(&[0x60, what, 0x60, 1, 0xb3, 0x60, what, 0x55]);
+    }
+    frames.push(call(&ONE, &[]));
+    let start = accounts(&[(ONE, looks)]);
+    let raw = encode(&WALLET, 0, &frames);
+    let shorter = leave_out(&raw, rules.fork, |_| true).unwrap();
+    let mut results = Vec::new();
+    for bytes in [&raw, &shorter] {
+        let mut state = start.clone();
+        let mut transaction = Transaction::decode_in_block(bytes, rules.fork).unwrap();
+        // The signatures are of another transaction.
+        for frame in &mut transaction.frames.as_mut().unwrap().frames[..2] {
+            frame.is_proved = Some(true);
+        }
+        let mut usage = Usage::default();
+        let done = execute_transaction(&mut state, &block(), &rules, &transaction, &mut usage);
+        let slots: Vec<u64> = (0..9).map(|key| slot(&mut state, &ONE, key)).collect();
+        state.finish_transaction(rules.fork);
+        results.push((format!("{done:?}"), slots, state.commit().unwrap()));
+    }
+    assert_eq!(results[0], results[1]);
+    assert!(results[0].0.starts_with("Ok"), "{}", results[0].0);
+    assert!(results[0].1.contains(&(82 + 6772)), "{:?}", results[0].1);
+}
+
+/// Only a whole leanSPHINCS signature with enough gas can be missing.
+#[test]
+fn what_can_be_missing() {
+    let fork = Rules::BOGOTA8288.fork;
+    // EIP-8141 has these, which are no valid transactions. The proofs would be too short.
+    for line in include_str!("without-proofs.txt").lines() {
+        assert!(Transaction::decode(&hex(line), fork).is_err());
+        assert!(Transaction::decode_in_block(&hex(line), fork).is_err());
+    }
+    let mut data = claim(&[1; 40], &[2; 40]);
+    data.extend_from_slice(&6772u32.to_be_bytes());
+    let right = frame(PROOF, 0x40, &protocol_address(0xa3), &data);
+    let is_fine = |frame: &Frame| {
+        let raw = encode(&WALLET, 0, &[frame.clone(), approve()]);
+        assert!(Transaction::decode(&raw, fork).is_err());
+        assert!(Transaction::decode_in_block(&raw, Rules::BOGOTA1.fork).is_err());
+        Transaction::decode_in_block(&raw, fork).is_ok()
+    };
+    assert!(is_fine(&right));
+    let change = |make: &dyn Fn(&mut Frame)| {
+        let mut other = right.clone();
+        make(&mut other);
+        is_fine(&other)
+    };
+    assert!(change(&|frame| frame.gas = 23_600));
+    assert!(!change(&|frame| frame.gas = 23_599));
+    assert!(!change(&|frame| frame.state_gas = 1));
+    assert!(!change(&|frame| frame.value = 1));
+    assert!(!change(&|frame| frame.flags = 0x41));
+    assert!(!change(&|frame| frame.flags = 0x80));
+    for mode in [DEFAULT, VERIFY, SENDER] {
+        assert!(!change(&|frame| frame.mode = mode));
+    }
+    for to in [&protocol_address(0xa1)[..], &TRUSTING, &[]] {
+        assert!(!change(&|frame| frame.to = to.to_vec()));
+    }
+    // Another size, no size, more than that, a key of zeros, and other claims.
+    assert!(!change(&|frame| frame.data[85] ^= 1));
+    assert!(!change(&|frame| frame.data[82] = 1));
+    assert!(!change(&|frame| frame.data.truncate(82)));
+    assert!(!change(&|frame| frame.data.push(0)));
+    assert!(!change(&|frame| frame.data[2..42].fill(0)));
+    for (key, message) in [(32, 40), (40, 32), (41, 40), (40, 41)] {
+        let mut data = claim(&vec![1; key], &vec![2; message]);
+        data.extend_from_slice(&6772u32.to_be_bytes());
+        assert!(!change(&|frame| frame.data = data.clone()));
+    }
+    // A message of zeros stands for the transaction itself.
+    assert!(change(&|frame| frame.data[42..82].fill(0)));
 }
 
 #[test]

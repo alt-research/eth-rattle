@@ -19,8 +19,8 @@ pull request which ones you ran and how many passed.
 
 ## Rules
 
-- No dependencies, no `unsafe`, no axioms, no foreign code and no unproved modules.
-  The claims in the [README](README.md) rest on this.
+- No dependencies but the one of `crates/aggregate`, no `unsafe`, no axioms, no foreign
+  code and no unproved modules. The claims in the [README](README.md) rest on this.
 - A change to Ethereum's rules names the EIP, or the part of the
   [execution specs](https://github.com/ethereum/execution-specs) that it follows. If
   it is a new EIP, add it to [docs/EIPS.md](docs/EIPS.md).
