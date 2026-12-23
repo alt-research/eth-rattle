@@ -168,6 +168,9 @@ const G2_Y: [Fe; 2] = [
     ],
 ];
 
+/// The lines of a point of G2 for the pairing.
+pub(crate) type Lines = Vec<[Fe2; 2]>;
+
 pub struct Bls12381 {
     pub(crate) field: Field<6>,
     ext: Extension<6>,
@@ -511,11 +514,10 @@ impl Bls12381 {
             let p = self.read_g1(&input[at..at + 128])?;
             self.check_order_g1(&self.g1().jacobian(&p))?;
             let q = self.read_g2(&input[at + 128..at + 384])?;
-            self.check_order_g2(&self.g2().jacobian(&q))?;
             pairs.push((p, q));
             at += 384;
         }
-        Ok(self.product_is_one(&pairs))
+        self.product_is_one(&pairs)
     }
 
     pub fn map_to_g1(&self, input: &[u8]) -> Result<Vec<u8>, InvalidInput> {
@@ -550,21 +552,67 @@ impl Bls12381 {
         curve.add(&t3, &self.negative(p))
     }
 
-    /// Whether the product of the pairings is one, for points of the right
-    /// order.
-    pub(crate) fn product_is_one(&self, pairs: &[(Affine<Fe>, Affine<Fe2>)]) -> bool {
-        let tower = Tower::new(self.ext, Twist::Multiplied, 1, BLS12381_GAMMA);
-        let mut both = Vec::with_capacity(pairs.len());
+    /// Whether the product of the pairings is one. The points of the curve must have the
+    /// right order. If one of the twist doesn't, that is an error.
+    pub(crate) fn product_is_one(
+        &self,
+        pairs: &[(Affine<Fe>, Affine<Fe2>)],
+    ) -> Result<bool, InvalidInput> {
+        let e = &self.ext;
+        let tower = self.tower();
+        let mut points = Vec::with_capacity(pairs.len());
+        let mut scaled = Vec::with_capacity(pairs.len());
         for (p, q) in pairs {
-            if let (Some(p), Some(q)) = (p, q) {
-                both.push((*q, *p));
+            match (p, q) {
+                (Some(p), Some(q)) => {
+                    points.push(*q);
+                    scaled.push(tower.scaled(p));
+                }
+                _ => self.check_order_g2(&self.g2().jacobian(q))?,
             }
         }
-        let (product, _) = tower.miller_loop(X as u128, &both);
-        // The loop's count is minus x. That inverts each factor, which
-        // doesn't matter for a comparison with one.
-        hard_power(&tower, &tower.easy_power(&product)) == tower.one()
+        let found = tower.miller_loop(X as u128, &points, &scaled);
+        let (product, ends) = found.ok_or(InvalidInput)?;
+        // The loop has multiplied each point by minus x, so this is what `check_order_g2` does.
+        for (q, end) in points.iter().zip(&ends) {
+            let opposite = (
+                e.mul(&e.conjugate(&q.0), &PSI_X),
+                e.neg(&e.mul(&e.conjugate(&q.1), &PSI_Y)),
+            );
+            if *end != opposite {
+                return Err(InvalidInput);
+            }
+        }
+        Ok(is_one(&tower, &product))
     }
+
+    /// The same for points of G2 whose lines are known.
+    pub(crate) fn product_of_is_one(&self, pairs: &[(Affine<Fe>, &Lines)]) -> bool {
+        let tower = self.tower();
+        let mut both = Vec::with_capacity(pairs.len());
+        for (p, lines) in pairs {
+            if let Some(p) = p {
+                both.push((*lines, *p));
+            }
+        }
+        is_one(&tower, &tower.miller_loop_of(X as u128, &both))
+    }
+
+    /// The lines of a point of the right order.
+    pub(crate) fn lines(&self, point: &(Fe2, Fe2)) -> Lines {
+        self.tower().lines(X as u128, point)
+    }
+
+    fn tower(&self) -> Tower<6> {
+        Tower::new(self.ext, Twist::Multiplied, 1, BLS12381_GAMMA)
+    }
+}
+
+/// Whether the pairings are one of which Miller's loop has given the product.
+fn is_one(tower: &Tower<6>, product: &Fe12<6>) -> bool {
+    // The loop's count is minus x. That inverts each factor, which
+    // doesn't matter for a comparison with one.
+    hard_power(tower, &tower.easy_power(product)) == tower.one()
 }
 
 /// The power 3 (p^4 - p^2 + 1) / r, which is
@@ -572,7 +620,7 @@ impl Bls12381 {
 /// r, so the result is one exactly if it is without the factor.
 fn hard_power(tower: &Tower<6>, f: &Fe12<6>) -> Fe12<6> {
     // On elements like these, conjugation inverts, and x is negative.
-    let to_x = |a: &Fe12<6>| tower.conjugate(&tower.pow_unitary(a, &[X]));
+    let to_x = |a: &Fe12<6>| tower.conjugate(&tower.pow_unitary(a, X, 1));
     let to_x_minus_one = |a: &Fe12<6>| tower.mul(&to_x(a), &tower.conjugate(a));
     let a = to_x_minus_one(&to_x_minus_one(f));
     let b = tower.mul(&to_x(&a), &tower.frobenius(&a));
@@ -587,6 +635,18 @@ mod tests {
     use super::*;
     use crate::constants::G2_H_EFF;
     use hashes::sha256;
+
+    /// The number of points of the twist, divided by the order and by 169.
+    const REST_OF_COFACTOR: [u64; 8] = [
+        0x3336b3150941cfdd,
+        0xedf4046db800a837,
+        0x45e0aef29c5e8629,
+        0x5a5b213dcb710859,
+        0x81be2a9b0c648304,
+        0x60a5f9bdc250555d,
+        0xd5a3c5663541d68b,
+        0x0008d5fc7522f6c4,
+    ];
 
     fn field_bytes(seed: u64) -> Vec<u8> {
         let mut out = vec![0u8; 64];
@@ -646,11 +706,23 @@ mod tests {
             match seed % 4 {
                 0 | 2 => point = curves.clear_cofactor_g2(&point),
                 1 => point = curve.mul(&point, &SCALARS.modulus),
+                _ if seed % 8 == 3 => {
+                    // This one has the order 13, so that the loop would divide by zero.
+                    point = curve.mul(&point, &SCALARS.modulus);
+                    point = curve.mul(&point, &REST_OF_COFACTOR);
+                }
                 _ => {}
             }
             let point = curve.jacobian(&curve.affine(&point));
             let slow = curve.is_infinity(&curve.mul(&point, &SCALARS.modulus));
             assert_eq!(curves.check_order_g2(&point).is_ok(), slow, "{seed}");
+            let q = curve.affine(&point);
+            for p in [None, Some(curves.generator1())] {
+                let found = curves.product_is_one(&[(p, q)]);
+                let is_one = p.is_none() || q.is_none();
+                let expected = if slow { Ok(is_one) } else { Err(InvalidInput) };
+                assert_eq!(found, expected, "{seed}");
+            }
             if slow {
                 inside += 1;
             } else {

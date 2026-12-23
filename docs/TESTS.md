@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# cccb9c52dcad775a7b2f61c78e3374eb78dfdcccc26b786d0f52a5bffc96af7e
+# f55a0212fd88bc48025adc1e1600a998043fdc8515b2a5a2a2b667fed0b16709
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# cb8d1ce5bc4220611e2151a0147384626fddf2254e6f2f6712631d5236386b6e
-# b77e8d4a5f4c5ccefe0264cd160f1c76f652cab25a46660138adfbe397acc9a8
-# ca2c6b1f92f7b493170e1b00dd098a8f6bf5f9edb13de58394fe3c7f1fa0c026
+# 114a3374bcca82774d87a2304d3cd435ff540bc93287a3c3b5e87d808cf989ff
+# db5f60ea71e96402dfb1198fd235da99fb9953d11329926e8606b449994d1077
+# 9d58cfa8b5147506461a4ed760069d30d1e8b6c8e295838513afc48ceede7048
 sha256sum bazel-bin/bin/client/client
-# ed34357ffc65102dcaa59862dd5b063cbd640ec93bc12d80ff55bb6ddd9303a6
+# 760891e817356a968ad7c59840e8b93053f2665bb70988092ea3db8ebb9a7f0c
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -193,7 +193,8 @@ The operations on BLS12-381 and the pairings were 2 to 7 times slower before the
 shorter ways that are usual: numbers split by a map of the curve, tables shared among the points
 of a sum, one loop for all pairs of a pairing, and a last power with fewer steps. The fields are
 still plain code without assembly, which a proof couldn't cover, so clients with hand-written
-fields are faster at these.
+fields are faster at these. Pairings have become faster since: see [the longest
+transactions](#the-longest-transactions).
 
 Loops are another such thing. Code that has jumped often runs in a second form from then on
 ([steps.rs](../crates/evm/src/steps.rs)): it is cut at its jumps, with one check of the gas and
@@ -644,6 +645,52 @@ can be compared:
 With 32 processors, the block had to run 5 of its 267 transactions again, and 24 before. With two,
 the helper threads have less time, and the gain comes mostly from reading each transaction just
 before it runs.
+
+### The longest transactions
+
+After that, a block took about as long as its longest transaction, and those check proofs of
+rollups: a bn254 pairing of four pairs took 4 to 5 ms. Several things made the pairings faster.
+
+- Whether a point of the twist has the right order follows from where the pairing's own loop
+  ends, which it works out anyway. That saves a separate check of about 0.2 ms for each point.
+  For BLS12-381 it is the check of Scott's note. For bn254 it is that the loop ends at
+  -psi^3(q), and only points of the right order do. Only a point whose pair is at infinity still
+  gets a check of its own.
+- The loop works on all pairs at once, with one inversion for all of them in each step.
+- The loop's count and the last power use signed digits.
+- Each coefficient of a product in the tower is a sum of products that is reduced only once.
+- The setup's points of KZG have their lines prepared, multiples of P-256's generator are in a
+  table, and a number for bn254 is cut into two halves.
+
+On one core, the same input each time, on 23 December 2026:
+
+| Precompiled contract | Seconds for 20 million gas, before | Now |
+|---|---|---|
+| bn254 pairing | 0.506 | 0.266 |
+| bn254 multiplication | 0.700 | 0.202 |
+| Point evaluation (KZG) | 1.222 | 0.810 |
+| P-256 signature | 0.661 | 0.351 |
+| BLS12-381 pairing | 0.665 | 0.529 |
+| BLS12-381 multiplication in G2 | 0.537 | 0.429 |
+| BLS12-381 sum of multiples in G2 | 0.624 | 0.545 |
+| BLS12-381 mapping to G2 | 0.556 | 0.519 |
+| BLS12-381 addition in G2 | 0.435 | 0.377 |
+
+The others stayed the same. A state also no longer copies its table of code for every thread
+that runs ahead: all of them share one, and each adds what it reads.
+
+A block with a list now reads, checks and runs its transactions in one round of threads. Before,
+all threads first read what the list says, and only then did transactions start. Whoever first
+needs a value now reads it for all.
+
+The same 140 blocks of mainnet, two versions in turns, and 14 of them made again with Amsterdam's
+rules and a list of what they change:
+
+| | Before | Now | Middle before | Middle now |
+|---|---|---|---|---|
+| 140 blocks without lists | 30.9 ms | 28.9 ms | 27.1 ms | 26.3 ms |
+| The slowest of them | 142.0 ms | 92.9 ms | | |
+| 14 blocks with lists | 36.8 ms | 26.1 ms | 23.4 ms | 18.0 ms |
 
 ### Beside other clients
 

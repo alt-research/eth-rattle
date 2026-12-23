@@ -229,3 +229,36 @@ fn guesses() {
     assert_eq!(found, number(8));
     assert!(state.could_take(&second));
 }
+
+/// The code of an account, as a state finds it.
+fn code_in(state: &mut State, address: &Address) -> Vec<u8> {
+    let place = state.code_of(address);
+    state.code(place).bytes.clone()
+}
+
+#[test]
+fn others_see_all_code() {
+    let mut state = start();
+    let mut first = state.share().unwrap();
+    assert_eq!(code_in(&mut first, &CONTRACT), [0]);
+    assert_eq!(code_in(&mut first, &PLAIN), []);
+
+    // Code that comes later doesn't get to those that are there already.
+    state.set_code(&USED, vec![1, 2]);
+    state.finish_transaction(Fork::Osaka);
+    let root = state.commit().unwrap();
+    let mut second = state.share().unwrap();
+    assert_eq!(code_in(&mut second, &CONTRACT), [0]);
+    assert_eq!(code_in(&mut second, &USED), [1, 2]);
+    assert_eq!(code_in(&mut first, &USED), []);
+
+    // The state forgets this code, and something else takes its place.
+    state.set_code(&PLAIN, vec![3]);
+    state.finish_transaction(Fork::Osaka);
+    state.go_to(root);
+    let place = state.hold_code(vec![4]);
+    let mut third = state.share().unwrap();
+    assert_eq!(code_in(&mut third, &USED), [1, 2]);
+    assert_eq!(code_in(&mut third, &PLAIN), []);
+    state.drop_code(place);
+}

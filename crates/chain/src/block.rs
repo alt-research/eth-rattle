@@ -5,7 +5,8 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use evm::{
-    Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses,
+    Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, Plan, State,
+    Uses,
 };
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
@@ -30,7 +31,7 @@ use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::together::{
-    Finished, Turns, is_early, prepare, run_together, threads_for, warm_up, warmers,
+    Finished, Turns, is_early, run_together, threads_for, threads_to_read, warm_up, warmers,
 };
 use crate::transaction::Transaction;
 
@@ -599,28 +600,23 @@ fn run_block(
     let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
     let mut planned = None;
     let mut warm = Vec::new();
-    let mut are_read = false;
     if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
-        let (all, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
-        transactions = transactions.with(all);
-        are_read = true;
-        planned = plan.map(|plan| {
-            let plan = Arc::new(plan);
-            // What comes before and after the transactions reads some of it too.
-            state.use_ahead(&plan);
-            (list, plan)
-        });
+        threads = threads_to_read(threads, raw.len(), &list);
+        let plan = Arc::new(Plan::new(&list, state));
+        // What comes before and after the transactions reads some of it too.
+        state.use_ahead(&plan);
+        planned = Some((list, plan));
     }
     // Without a list, other threads run transactions ahead. What they do counts only if it
     // turns out that nothing before them matters to them.
     if planned.is_none() {
         warm = warmers(state, rules.fork, raw.len());
-        if warm.is_empty() && !are_read {
+        if warm.is_empty() {
             transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
         }
     }
@@ -640,9 +636,13 @@ fn run_block(
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
-        if let (Some((list, plan)), true) = (&planned, threads > 1) {
-            run_together(&mut run, state, &transactions, list, plan, threads)?;
-        } else {
+        let is_done = match &planned {
+            Some((list, plan)) => {
+                run_together(&mut run, state, &transactions, list, plan, threads)?
+            }
+            None => false,
+        };
+        if !is_done {
             let (mut wasted, mut taken, mut refused) = (0, 0, 0);
             let mut one_by_one = || -> Result<(), Error> {
                 for index in 0..transactions.len() {

@@ -5,7 +5,8 @@ use std::sync::OnceLock;
 
 use crate::base::{Base, Element};
 use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
-use crate::point::{Curve, Jacobian, digit_of};
+use crate::point::{Curve, Jacobian, digits, digits_modulo};
+use crate::split::Split;
 
 /// The numbers modulo the group's order.
 pub(crate) const SCALARS: Field<4> = Field {
@@ -45,44 +46,43 @@ const G: (Element, Element) = (
     ],
 );
 
-// LAMBDA times a point is the point with BETA times its x. So a number can be split
-// in two with half as many bits, where the second one is for that other point. The
-// other constants find the two: they come from a short basis of all pairs (a, b)
-// for which a + LAMBDA b is a multiple of the order.
-const LAMBDA: Short = [
-    0xdf02967c1b23bd72,
-    0x122e22ea20816678,
-    0xa5261c028812645a,
-    0x5363ad4cc05c30e0,
-];
+/// The endomorphism that multiplies the x of a point by BETA.
+const SPLIT: Split = Split {
+    lambda: [
+        0xdf02967c1b23bd72,
+        0x122e22ea20816678,
+        0xa5261c028812645a,
+        0x5363ad4cc05c30e0,
+    ],
+    shares: [
+        [
+            0x3daa8a1471e8ca80,
+            0xe86c90e49284eb15,
+            0x3086d221a7d46bcd,
+            0,
+        ],
+        [
+            0x221208ac9df506c6,
+            0x6f547fa90abfe4c4,
+            0xe4437ed6010e8828,
+            0,
+        ],
+    ],
+    seconds: [
+        [0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0],
+        [
+            0xd765cda83db1562c,
+            0x8a280ac50774346d,
+            0xfffffffffffffffe,
+            0xffffffffffffffff,
+        ],
+    ],
+};
 const BETA: Element = [
     0xc1396c28719501ee,
     0x9cf0497512f58995,
     0x6e64479eac3434e9,
     0x7ae96a2b657c0710,
-];
-const SHARES: [[u64; 4]; 2] = [
-    [
-        0xe893209a45dbb031,
-        0x3daa8a1471e8ca7f,
-        0xe86c90e49284eb15,
-        0x3086d221a7d46bcd,
-    ],
-    [
-        0x1571b4ae8ac47f71,
-        0x221208ac9df506c6,
-        0x6f547fa90abfe4c4,
-        0xe4437ed6010e8828,
-    ],
-];
-const SECONDS: [Short; 2] = [
-    [0x6f547fa90abfe4c3, 0xe4437ed6010e8828, 0, 0],
-    [
-        0xd765cda83db1562c,
-        0x8a280ac50774346d,
-        0xfffffffffffffffe,
-        0xffffffffffffffff,
-    ],
 ];
 
 /// Whether `s` is at most half of the group's order, as a transaction's must
@@ -132,77 +132,6 @@ fn write_point(point: &Jacobian<Element>) -> Option<[u8; 64]> {
     out[..32].copy_from_slice(&Base.write(&x));
     out[32..].copy_from_slice(&Base.write(&y));
     Some(out)
-}
-
-/// The upper half of `a * b`, divided by 2^128 and rounded.
-fn share(a: &Short, b: &[u64; 4]) -> Short {
-    let mut wide = [0u64; 8];
-    let mut i = 0;
-    while i < 4 {
-        let mut carry = 0u64;
-        let mut j = 0;
-        while j < 4 {
-            let term = a[j] as u128 * b[i] as u128 + wide[i + j] as u128 + carry as u128;
-            wide[i + j] = term as u64;
-            carry = (term >> 64) as u64;
-            j += 1;
-        }
-        wide[i + 4] = carry;
-        i += 1;
-    }
-    let rounded = (wide[7] as u128) << 64 | wide[6] as u128;
-    let rounded = rounded.wrapping_add((wide[5] >> 63) as u128);
-    [rounded as u64, (rounded >> 64) as u64, 0, 0]
-}
-
-/// Splits a number into `a + LAMBDA b` with short ones.
-fn split(scalars: &Field<4>, scalar: &Short) -> [Short; 2] {
-    let value = scalars.value(scalar);
-    let mut second = SHORT_ZERO;
-    for (part, factor) in SHARES.iter().zip(&SECONDS) {
-        let part = scalars.reduced(&share(&value, part));
-        second = scalars.add(&second, &scalars.mul(&part, &scalars.reduced(factor)));
-    }
-    let first = scalars.sub(scalar, &scalars.mul(&second, &scalars.reduced(&LAMBDA)));
-    [first, second]
-}
-
-/// The digits of a number with zeros between them. All others are odd, and in absolute value
-/// below 2^(width - 1). The first is the least significant, and one for 2^i is at i.
-struct Digits {
-    digits: [i16; 256],
-    count: usize,
-}
-
-fn digits(value: &Short, is_negative: bool, width: usize) -> Digits {
-    let mut out = Digits {
-        digits: [0; 256],
-        count: 0,
-    };
-    let mut bits = 256;
-    while bits > 0 && value[bits / 64 - 1] == 0 {
-        bits -= 64;
-    }
-    // After a digit below zero, the rest of the number is one more.
-    let mut more = 0;
-    let mut at = 0;
-    // The number is at most half of the order, so nothing is left after 256 bits.
-    while at < 256 && (at < bits || more == 1) {
-        if (value[at / 64] >> (at % 64)) & 1 == more {
-            at += 1;
-            continue;
-        }
-        let mut digit = digit_of(value, at, width) as i16 + more as i16;
-        more = 0;
-        if digit > 1 << (width - 1) {
-            digit -= 1 << width;
-            more = 1;
-        }
-        out.digits[at] = if is_negative { -digit } else { digit };
-        out.count = at + 1;
-        at += width;
-    }
-    out
 }
 
 /// The first odd multiples of a point, as x and y for a z that they share.
@@ -282,7 +211,7 @@ fn add_multiples(
     let (mut multiples, mut others, mut z) = (Vec::new(), Vec::new(), Base.one());
     if !of_point.is_empty() {
         (multiples, z) = odd_multiples(point, 1 << (WIDTH - 2));
-        // The same for LAMBDA times the point.
+        // The same for lambda times the point.
         others = multiples.clone();
         for other in others.iter_mut() {
             other.0 = Base.mul(&other.0, &BETA);
@@ -292,16 +221,12 @@ fn add_multiples(
     // Digits, the multiples that they are for, and whether those have the shared z.
     let mut numbers = Vec::with_capacity(4);
     for scalar in of_point {
-        for (part, table) in split(scalars, scalar).iter().zip([&multiples, &others]) {
-            // The negative of a large number is short.
-            let is_negative = scalars.is_large(part);
-            let part = if is_negative {
-                scalars.neg(part)
-            } else {
-                *part
-            };
-            let number = digits(&scalars.value(&part), is_negative, WIDTH);
-            numbers.push((number, table, true));
+        for (part, table) in SPLIT
+            .apply(scalars, scalar)
+            .iter()
+            .zip([&multiples, &others])
+        {
+            numbers.push((digits_modulo(scalars, part, WIDTH), table, true));
         }
     }
     for scalar in of_g {
@@ -476,7 +401,7 @@ mod tests {
             }
             number
         };
-        let mut numbers = vec![SHORT_ZERO, [1, 0, 0, 0], [16, 0, 0, 0], LAMBDA];
+        let mut numbers = vec![SHORT_ZERO, [1, 0, 0, 0], [16, 0, 0, 0], SPLIT.lambda];
         for change in [1, 2, 16, 17] {
             let mut number = SCALARS.modulus;
             number[0] -= change;
@@ -488,7 +413,7 @@ mod tests {
         for (i, a) in numbers.iter().enumerate() {
             let a = scalars.reduced(a);
             let b = scalars.reduced(&numbers[(i * 7 + 3) % numbers.len()]);
-            for part in split(scalars, &a) {
+            for part in SPLIT.apply(scalars, &a) {
                 let value = scalars.value(&part);
                 let other = scalars.value(&scalars.neg(&part));
                 let is_short = |value: &Short| value[2] < 8 && value[3] == 0;
