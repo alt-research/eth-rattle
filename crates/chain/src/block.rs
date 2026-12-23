@@ -10,7 +10,7 @@ use evm::{
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list};
-use threads::beside;
+use threads::{beside, processors};
 use trie::{Nodes, ordered_root};
 use u256::U256;
 
@@ -42,6 +42,8 @@ const KNOWN_HASHES: usize = 257;
 /// How often a block waits for a transaction that runs ahead, only to have to run it again.
 /// Its transactions may all depend on each other.
 const MOST_WASTED: usize = 4;
+/// With fewer transactions, another thread for their root would cost more than it saves.
+const FEWEST_BESIDE: usize = 16;
 const GWEI: u64 = 1_000_000_000;
 
 /// How much of the block's gas limit each item of its access list takes.
@@ -312,6 +314,12 @@ fn withdraw(state: &mut State, raw: &[u8]) -> Result<(), Error> {
     let amount = U256::from_u128(amount as u128 * GWEI as u128);
     state.add_balance(&address, &amount);
     Ok(())
+}
+
+/// Whether another thread makes the root of so many transactions or receipts. With two
+/// processors, both are busy already.
+fn has_beside(count: usize) -> bool {
+    count >= FEWEST_BESIDE && processors() >= 4
 }
 
 pub(crate) fn to_vectors(items: &[&[u8]]) -> Vec<Vec<u8>> {
@@ -585,24 +593,32 @@ fn run_block(
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
         && keccak256(extras.access_list) == header.access_list_hash;
-    let mut planned = None;
-    let transactions = if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
+    let mut read = || -> Result<_, Error> {
+        if !is_known || (threads < 2 && !state.has_disk()) || !state.takes_plan() {
+            return Ok((decode_all(raw, rules.fork, header.gas_limit), None));
+        }
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
         let (transactions, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
-        if let Some(plan) = plan {
+        let plan = plan.map(|plan| {
             let plan = Arc::new(plan);
             // What comes before and after the transactions reads some of it too.
             state.use_ahead(&plan);
-            planned = Some((list, plan));
-        }
-        transactions
-    } else {
-        decode_all(raw, rules.fork, header.gas_limit)
+            (list, plan)
+        });
+        Ok((transactions, plan))
     };
+    // The root of the transactions depends on nothing else. If they are few, it comes later.
+    let find_transactions = || ordered_root(to_vectors(raw));
+    let (transactions_root, found) = if has_beside(raw.len()) {
+        beside(find_transactions, read)
+    } else {
+        (None, read())
+    };
+    let (transactions, planned) = found?;
     // The state after the block can be made from its list while the block runs. Nobody looks
     // at it before it is clear that the list is right.
     let mut early = None;
@@ -682,20 +698,14 @@ fn run_block(
         if found.used.blob_gas != header.blob_gas_used {
             return Err(Error::BlobGasUsed);
         }
-        if ordered_root(to_vectors(&parts.transactions)) != header.transactions_root {
+        if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
             return Err(Error::TransactionsRoot);
-        }
-        if ordered_root(found.receipts.clone()) != header.receipts_root {
-            return Err(Error::ReceiptsRoot);
-        }
-        if found.bloom != header.logs_bloom {
-            return Err(Error::LogsBloom);
         }
         let has_listed = match left_out {
             Some(size) => !has_room(&parts.transactions, &found, size),
             None => true,
         };
-        Ok(Traces {
+        let traces = Traces {
             receipts: found.receipts,
             access_list: if rules.fork >= Fork::Amsterdam {
                 found.access_list
@@ -703,7 +713,8 @@ fn run_block(
                 Vec::new()
             },
             has_listed,
-        })
+        };
+        Ok((traces, found.bloom))
     };
     let (early, traces) = match early {
         Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
@@ -715,11 +726,24 @@ fn run_block(
         None => (None, work()),
     };
     state.known = None;
-    let traces = traces?;
-    let root = match early.flatten() {
+    let (traces, bloom) = traces?;
+    let commit = || match early.flatten() {
         Some(early) if early.root() == header.state_root => state.commit_early(early),
         _ => state.commit(),
     };
+    // The root of the receipts and that of the state don't depend on each other.
+    let find_receipts = || ordered_root(traces.receipts.clone());
+    let (receipts_root, root) = if has_beside(traces.receipts.len()) {
+        beside(find_receipts, commit)
+    } else {
+        (None, commit())
+    };
+    if receipts_root.unwrap_or_else(find_receipts) != header.receipts_root {
+        return Err(Error::ReceiptsRoot);
+    }
+    if bloom != header.logs_bloom {
+        return Err(Error::LogsBloom);
+    }
     match root {
         Ok(root) if root == header.state_root => Ok((header, ommers, traces)),
         Ok(_) => Err(Error::StateRoot),
