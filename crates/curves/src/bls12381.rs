@@ -168,6 +168,9 @@ const G2_Y: [Fe; 2] = [
     ],
 ];
 
+/// The lines of a point of G2 for the pairing.
+pub(crate) type Lines = Vec<[Fe2; 2]>;
+
 pub struct Bls12381 {
     pub(crate) field: Field<6>,
     ext: Extension<6>,
@@ -553,7 +556,7 @@ impl Bls12381 {
     /// Whether the product of the pairings is one, for points of the right
     /// order.
     pub(crate) fn product_is_one(&self, pairs: &[(Affine<Fe>, Affine<Fe2>)]) -> bool {
-        let tower = Tower::new(self.ext, Twist::Multiplied, 1, BLS12381_GAMMA);
+        let tower = self.tower();
         let mut both = Vec::with_capacity(pairs.len());
         for (p, q) in pairs {
             if let (Some(p), Some(q)) = (p, q) {
@@ -561,10 +564,36 @@ impl Bls12381 {
             }
         }
         let (product, _) = tower.miller_loop(X as u128, &both);
-        // The loop's count is minus x. That inverts each factor, which
-        // doesn't matter for a comparison with one.
-        hard_power(&tower, &tower.easy_power(&product)) == tower.one()
+        is_one(&tower, &product)
     }
+
+    /// The same for points of G2 whose lines are known.
+    pub(crate) fn product_of_is_one(&self, pairs: &[(Affine<Fe>, &Lines)]) -> bool {
+        let tower = self.tower();
+        let mut both = Vec::with_capacity(pairs.len());
+        for (p, lines) in pairs {
+            if let Some(p) = p {
+                both.push((*lines, *p));
+            }
+        }
+        is_one(&tower, &tower.miller_loop_of(X as u128, &both))
+    }
+
+    /// The lines of a point of the right order.
+    pub(crate) fn lines(&self, point: &(Fe2, Fe2)) -> Lines {
+        self.tower().lines(X as u128, point)
+    }
+
+    fn tower(&self) -> Tower<6> {
+        Tower::new(self.ext, Twist::Multiplied, 1, BLS12381_GAMMA)
+    }
+}
+
+/// Whether the pairings are one of which Miller's loop has given the product.
+fn is_one(tower: &Tower<6>, product: &Fe12<6>) -> bool {
+    // The loop's count is minus x. That inverts each factor, which
+    // doesn't matter for a comparison with one.
+    hard_power(tower, &tower.easy_power(product)) == tower.one()
 }
 
 /// The power 3 (p^4 - p^2 + 1) / r, which is

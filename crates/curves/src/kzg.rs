@@ -8,10 +8,12 @@
 // the roots' exponents with their bits reversed, so each cell has the values at h w
 // for one h and all w of order 64.
 
+use std::sync::OnceLock;
+
 use hashes::sha256;
 
 use crate::InvalidInput;
-use crate::bls12381::{Bls12381, SCALARS};
+use crate::bls12381::{Bls12381, Lines, SCALARS};
 use crate::constants::KZG_S_G2;
 use crate::field::{Arithmetic, Fe, Field, SHORT_ZERO, Short, from_be_bytes};
 use crate::point::Affine;
@@ -43,14 +45,34 @@ type Terms = Vec<(Affine<Fe>, Short)>;
 
 /// Whether e(left, power) = e(right, G2), where each side is a sum of points of
 /// G1.
-fn are_equal(curves: &Bls12381, left: &Terms, power: &[[Fe; 2]; 2], right: &Terms) -> bool {
+fn are_equal(curves: &Bls12381, left: &Terms, power: Power, right: &Terms) -> bool {
     let curve = curves.g1();
     let left = curve.affine(&curves.sum_g1(left));
     let right = curve.affine(&curves.sum_g1(right));
-    curves.product_is_one(&[
-        (left, Some(curves.convert(power))),
-        (right, Some(curves.minus_generator2())),
-    ])
+    let [first, many, minus_one] = LINES.get_or_init(find_lines);
+    let power = match power {
+        Power::One => first,
+        Power::Many => many,
+    };
+    curves.product_of_is_one(&[(left, power), (right, minus_one)])
+}
+
+/// The powers of the setup's secret s in G2 that the checks need: s, and s^64.
+#[derive(Clone, Copy)]
+enum Power {
+    One,
+    Many,
+}
+
+/// The lines of those two, and of minus the generator. Each check needs the pairing with two
+/// of them, which takes much less work if they are known.
+static LINES: OnceLock<[Lines; 3]> = OnceLock::new();
+
+fn find_lines() -> [Lines; 3] {
+    let curves = Bls12381::new();
+    let one = curves.lines(&curves.convert(&KZG_S_G2));
+    let many = curves.lines(&curves.convert(&S64_G2));
+    [one, many, curves.lines(&curves.minus_generator2())]
 }
 
 /// Whether the polynomial behind `commitment` takes the value `y` at `z`.
@@ -76,7 +98,7 @@ pub fn verify_kzg_proof(
         (Some(curves.generator1()), f.value(&f.neg(&y))),
         (proof, f.value(&z)),
     ];
-    Ok(are_equal(&curves, &vec![(proof, one)], &KZG_S_G2, &right))
+    Ok(are_equal(&curves, &vec![(proof, one)], Power::One, &right))
 }
 
 struct Kzg {
@@ -280,7 +302,7 @@ impl Kzg {
             i += 1;
         }
         right.push((Some(self.curves.generator1()), f.value(&f.neg(&sum))));
-        Ok(are_equal(&self.curves, &left, &KZG_S_G2, &right))
+        Ok(are_equal(&self.curves, &left, Power::One, &right))
     }
 
     /// The cells of a blob with its extension.
@@ -343,7 +365,7 @@ impl Kzg {
             right.push((point, f.value(&f.neg(&sum[i]))));
             i += 1;
         }
-        Ok(are_equal(&self.curves, &left, &S64_G2, &right))
+        Ok(are_equal(&self.curves, &left, Power::Many, &right))
     }
 
     /// The coefficients of the sum of the polynomials that have the values of
@@ -665,7 +687,7 @@ mod tests {
         assert_eq!(points[0], Some(curves.generator1()));
         for i in 1..CELL_VALUES {
             let (left, right) = (vec![(points[i - 1], one)], vec![(points[i], one)]);
-            assert!(are_equal(&curves, &left, &KZG_S_G2, &right), "power {i}");
+            assert!(are_equal(&curves, &left, Power::One, &right), "power {i}");
         }
         // e([s^63]G1, [s]G2) = e(G1, [s^64]G2).
         let curve = curves.g1();

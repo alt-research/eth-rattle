@@ -102,8 +102,13 @@ pub fn is_at_least<const N: usize>(a: &[u64; N], b: &[u64; N]) -> bool {
 }
 
 pub fn raw_add<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
+    raw_add_with(a, b, false)
+}
+
+/// The sum, and one more if `carry` is set.
+fn raw_add_with<const N: usize>(a: &[u64; N], b: &[u64; N], carry: bool) -> ([u64; N], bool) {
     let mut out = [0; N];
-    let mut carry = false;
+    let mut carry = carry;
     let mut i = 0;
     while i < N {
         (out[i], carry) = a[i].carrying_add(b[i], carry);
@@ -113,14 +118,28 @@ pub fn raw_add<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
 }
 
 pub fn raw_sub<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
+    raw_sub_with(a, b, false)
+}
+
+/// The difference, and one less if `borrow` is set.
+fn raw_sub_with<const N: usize>(a: &[u64; N], b: &[u64; N], borrow: bool) -> ([u64; N], bool) {
     let mut out = [0; N];
-    let mut borrow = false;
+    let mut borrow = borrow;
     let mut i = 0;
     while i < N {
         (out[i], borrow) = a[i].borrowing_sub(b[i], borrow);
         i += 1;
     }
     (out, borrow)
+}
+
+/// A product that isn't reduced yet, or a sum of such, in two halves. It is below the modulus
+/// times 2^(64 N). To add these up and to reduce only the sum is much less work than to reduce
+/// each product.
+#[derive(Clone, Copy)]
+pub struct Wide<const N: usize> {
+    low: [u64; N],
+    high: [u64; N],
 }
 
 /// Half of a number, whose bit above all limbs is `is_over`.
@@ -217,6 +236,78 @@ impl<const N: usize> Field<N> {
         value
     }
 
+    /// `a * b` without the reduction. The factors may be above the modulus, if the product is
+    /// below what a `Wide` can be.
+    pub fn mul_wide(&self, a: &[u64; N], b: &[u64; N]) -> Wide<N> {
+        let mut low = [0; N];
+        let mut high = [0; N];
+        let mut i = 0;
+        while i < N {
+            let mut carry;
+            (low[i], carry) = a[0].carrying_mul_add(b[i], high[0], 0);
+            let mut j = 1;
+            while j < N {
+                (high[j - 1], carry) = a[j].carrying_mul_add(b[i], high[j], carry);
+                j += 1;
+            }
+            high[N - 1] = carry;
+            i += 1;
+        }
+        Wide { low, high }
+    }
+
+    /// The element that `mul` gives for the same product.
+    pub fn shrink(&self, a: &Wide<N>) -> [u64; N] {
+        // For each limb of the lower half, this adds the multiple of the modulus that makes the
+        // lowest limb zero, and drops that limb. What is left is at most the modulus.
+        let p = &self.modulus;
+        let mut rest = a.low;
+        let mut i = 0;
+        while i < N {
+            let scale = rest[0].wrapping_mul(self.factor);
+            let (_, mut carry) = scale.carrying_mul_add(p[0], rest[0], 0);
+            let mut j = 1;
+            while j < N {
+                (rest[j - 1], carry) = scale.carrying_mul_add(p[j], rest[j], carry);
+                j += 1;
+            }
+            rest[N - 1] = carry;
+            i += 1;
+        }
+        let (sum, is_over) = raw_add(&rest, &a.high);
+        self.reduce(&sum, is_over)
+    }
+
+    pub fn add_wide(&self, a: &Wide<N>, b: &Wide<N>) -> Wide<N> {
+        let (low, carry) = raw_add(&a.low, &b.low);
+        let (high, is_over) = raw_add_with(&a.high, &b.high, carry);
+        // To take the modulus away from the upper half changes nothing after the reduction.
+        Wide {
+            low,
+            high: self.reduce(&high, is_over),
+        }
+    }
+
+    pub fn sub_wide(&self, a: &Wide<N>, b: &Wide<N>) -> Wide<N> {
+        let (low, borrow) = raw_sub(&a.low, &b.low);
+        let (high, borrow) = raw_sub_with(&a.high, &b.high, borrow);
+        Wide {
+            low,
+            high: self.lift(&high, borrow),
+        }
+    }
+
+    /// Adds the modulus to what a subtraction has left, if that was below zero.
+    fn lift(&self, a: &[u64; N], is_under: bool) -> [u64; N] {
+        let mut missing = [0; N];
+        let mut i = 0;
+        while i < N {
+            missing[i] = if is_under { self.modulus[i] } else { 0 };
+            i += 1;
+        }
+        raw_add(a, &missing).0
+    }
+
     /// Whether the number is more than half of the modulus.
     pub fn is_large(&self, a: &[u64; N]) -> bool {
         let half = self.exponent(1, 1);
@@ -242,13 +333,7 @@ impl<const N: usize> Arithmetic for Field<N> {
 
     fn sub(&self, a: &[u64; N], b: &[u64; N]) -> [u64; N] {
         let (difference, borrow) = raw_sub(a, b);
-        let mut missing = [0; N];
-        let mut i = 0;
-        while i < N {
-            missing[i] = if borrow { self.modulus[i] } else { 0 };
-            i += 1;
-        }
-        raw_add(&difference, &missing).0
+        self.lift(&difference, borrow)
     }
 
     /// Montgomery multiplication. For each limb of `b`, it adds the product with `a`
@@ -339,7 +424,7 @@ pub fn from_be_bytes<const N: usize>(bytes: &[u8]) -> [u64; N] {
 }
 
 /// The extension of a field whose modulus is 3 modulo 4 by a root of minus
-/// one.
+/// one. Four times the modulus is below 2^(64 N).
 #[derive(Clone, Copy)]
 pub struct Extension<const N: usize> {
     pub base: Field<N>,
@@ -356,6 +441,43 @@ impl<const N: usize> Extension<N> {
 
     pub fn small(&self, c0: u64, c1: u64) -> Pair<N> {
         [self.base.small(c0), self.base.small(c1)]
+    }
+
+    /// `a * b` without the reductions.
+    pub fn mul_wide(&self, a: &Pair<N>, b: &Pair<N>) -> [Wide<N>; 2] {
+        let f = &self.base;
+        let low = f.mul_wide(&a[0], &b[0]);
+        let high = f.mul_wide(&a[1], &b[1]);
+        // Neither sum is reduced, so their product is below four times the modulus squared.
+        let cross = f.mul_wide(&raw_add(&a[0], &a[1]).0, &raw_add(&b[0], &b[1]).0);
+        [
+            f.sub_wide(&low, &high),
+            f.sub_wide(&f.sub_wide(&cross, &low), &high),
+        ]
+    }
+
+    /// The square of `a` without the reductions.
+    pub fn square_wide(&self, a: &Pair<N>) -> [Wide<N>; 2] {
+        // (a0 + a1) (a0 - a1) is a0^2 - a1^2.
+        let f = &self.base;
+        [
+            f.mul_wide(&raw_add(&a[0], &a[1]).0, &f.sub(&a[0], &a[1])),
+            f.mul_wide(&raw_add(&a[0], &a[0]).0, &a[1]),
+        ]
+    }
+
+    pub fn shrink(&self, a: &[Wide<N>; 2]) -> Pair<N> {
+        [self.base.shrink(&a[0]), self.base.shrink(&a[1])]
+    }
+
+    pub fn add_wide(&self, a: &[Wide<N>; 2], b: &[Wide<N>; 2]) -> [Wide<N>; 2] {
+        let f = &self.base;
+        [f.add_wide(&a[0], &b[0]), f.add_wide(&a[1], &b[1])]
+    }
+
+    pub fn sub_wide(&self, a: &[Wide<N>; 2], b: &[Wide<N>; 2]) -> [Wide<N>; 2] {
+        let f = &self.base;
+        [f.sub_wide(&a[0], &b[0]), f.sub_wide(&a[1], &b[1])]
     }
 }
 
@@ -379,21 +501,11 @@ impl<const N: usize> Arithmetic for Extension<N> {
     }
 
     fn mul(&self, a: &Pair<N>, b: &Pair<N>) -> Pair<N> {
-        let f = &self.base;
-        let low = f.mul(&a[0], &b[0]);
-        let high = f.mul(&a[1], &b[1]);
-        let cross = f.mul(&f.add(&a[0], &a[1]), &f.add(&b[0], &b[1]));
-        [f.sub(&low, &high), f.sub(&f.sub(&cross, &low), &high)]
+        self.shrink(&self.mul_wide(a, b))
     }
 
     fn square(&self, a: &Pair<N>) -> Pair<N> {
-        // (a0 + a1) (a0 - a1) is a0^2 - a1^2.
-        let f = &self.base;
-        let product = f.mul(&a[0], &a[1]);
-        [
-            f.mul(&f.add(&a[0], &a[1]), &f.sub(&a[0], &a[1])),
-            f.add(&product, &product),
-        ]
+        self.shrink(&self.square_wide(a))
     }
 
     fn invert(&self, a: &Pair<N>) -> Pair<N> {
@@ -552,6 +664,13 @@ mod tests {
             for b in &numbers {
                 let other = field.element(b).unwrap();
                 let product = field.mul(&wide, &other);
+                let long = field.mul_wide(&wide, &other);
+                assert_eq!(field.shrink(&long), product);
+                let square = field.mul_wide(&other, &other);
+                let sum = field.shrink(&field.add_wide(&long, &square));
+                assert_eq!(sum, field.add(&product, &field.square(&other)));
+                let rest = field.shrink(&field.sub_wide(&long, &square));
+                assert_eq!(rest, field.sub(&product, &field.square(&other)));
                 assert_eq!(field.value(&product), slow_product(a, b, p));
                 let sum = field.add(&wide, &other);
                 assert!(!is_at_least(&sum, p));
