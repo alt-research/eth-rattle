@@ -5,20 +5,20 @@ are tests and not proofs: see [the README](../README.md#formal-verification) for
 is proved.
 
 "Rattle" is the programs built with proofs by Rattle 3237c14, on x86-64 Linux.
-The programs are from the sources with these SHA-256 hashes. They ran all official tests, the
-tests with witnesses, the blocks that take the most time, the blocks of mainnet, the first six
-sets of vectors from other clients, and hive. The rest ran with earlier builds, also the private
-networks and the random blocks in [NETWORKS.md](NETWORKS.md).
+The programs are from the sources with these SHA-256 hashes. They ran the official tests of
+hegota-devnet-0, hegota-devnet-1, v5.4.0 and the older suites, the blockchain tests of v21.0.3, the
+tests with witnesses, 147 blocks of mainnet, and hive. The rest ran with earlier builds, also the
+private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# d815ca145e9f6964836d7e3b92f0cd723a646752913a814215849033918fbcb7
+# d11a9b17f8b77caf77af7f5a22cbbca4ab88a3c18ace104a9afd2a381c64ed25
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 91443f2998548cb5d555a10c0e7871285c2903cc87a8b9b5d565f60ba0d9eb97
-# 0a2a8b7d05c7b3dfb81821734b2a1bc449f2fe8966b20252cf519ca629217c15
-# 5d582137e49d2427bd0a7b91b6e1debc858fc58cf24de3b7729468b28a4f6fb1
+# 56bb342c215304d763e6a3f04211481844d8c121b308c70cd804fc38d757a8ab
+# 7c3691c7f9afdca9d26ee10107ccb7483276cff0228935e5aa9ebd09eac23ab0
+# bb80b56167e3e0d8741a639dbd130f7b53fc4dbafd7fee2eb25f18c66f3746b4
 sha256sum bazel-bin/bin/client/client
-# 36664f5ceb86d34fe535b3936e553af78101507e56e38aaa295d41c61f218f57
+# 5f1139a4671c82ef9cb99e81c605704f26d297d28d143b6cb7d0b3dd7504d787
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
