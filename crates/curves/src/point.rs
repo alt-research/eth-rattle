@@ -1,6 +1,6 @@
 // Points of short Weierstrass curves, y^2 = x^3 + a x + b, over any field.
 
-use crate::field::{Arithmetic, Short};
+use crate::field::{Arithmetic, Field, Short};
 
 /// A point in affine coordinates, or `None` at infinity.
 pub type Affine<E> = Option<(E, E)>;
@@ -16,6 +16,7 @@ pub struct Jacobian<E> {
 
 pub struct Curve<'a, F: Arithmetic> {
     pub field: &'a F,
+    /// To add points, this has to be zero or minus three.
     pub a: F::Element,
     pub b: F::Element,
 }
@@ -50,6 +51,55 @@ pub(crate) fn digit_of(number: &Short, at: usize, count: usize) -> usize {
         value |= number[limb + 1] << (64 - shift);
     }
     value as usize & ((1 << count) - 1)
+}
+
+/// The digits of a number with zeros between them. All others are odd, and in absolute value
+/// below 2^(width - 1). The first is the least significant, and one for 2^i is at i.
+pub(crate) struct Digits {
+    pub digits: [i16; 256],
+    pub count: usize,
+}
+
+pub(crate) fn digits(value: &Short, is_negative: bool, width: usize) -> Digits {
+    let mut out = Digits {
+        digits: [0; 256],
+        count: 0,
+    };
+    let mut bits = 256;
+    while bits > 0 && value[bits / 64 - 1] == 0 {
+        bits -= 64;
+    }
+    // After a digit below zero, the rest of the number is one more.
+    let mut more = 0;
+    let mut at = 0;
+    // The number is at most half of the order, so nothing is left after 256 bits.
+    while at < 256 && (at < bits || more == 1) {
+        if (value[at / 64] >> (at % 64)) & 1 == more {
+            at += 1;
+            continue;
+        }
+        let mut digit = digit_of(value, at, width) as i16 + more as i16;
+        more = 0;
+        if digit > 1 << (width - 1) {
+            digit -= 1 << width;
+            more = 1;
+        }
+        out.digits[at] = if is_negative { -digit } else { digit };
+        out.count = at + 1;
+        at += width;
+    }
+    out
+}
+
+/// The same for a number modulo the order of a group. The negative of a large one is shorter.
+pub(crate) fn digits_modulo(scalars: &Field<4>, scalar: &Short, width: usize) -> Digits {
+    let is_negative = scalars.is_large(scalar);
+    let shorter = if is_negative {
+        scalars.neg(scalar)
+    } else {
+        *scalar
+    };
+    digits(&scalars.value(&shorter), is_negative, width)
 }
 
 impl<'a, F: Arithmetic> Curve<'a, F> {
@@ -104,17 +154,18 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         if self.is_infinity(p) {
             return *p;
         }
-        let xx = f.square(&p.x);
+        // A third of 3 x^2 + a z^4, which for minus three is 3 (x - z^2) (x + z^2).
+        let third = if self.a == f.zero() {
+            f.square(&p.x)
+        } else {
+            let zz = f.square(&p.z);
+            f.mul(&f.sub(&p.x, &zz), &f.add(&p.x, &zz))
+        };
         let yy = f.square(&p.y);
         let yyyy = f.square(&yy);
         let s = f.mul(&p.x, &yy);
-        let mut m = f.add(&f.add(&xx, &xx), &xx);
-        if self.a != f.zero() {
-            let zz = f.square(&p.z);
-            m = f.add(&m, &f.mul(&self.a, &f.square(&zz)));
-        }
         // The slope and z are half of what they usually are, which takes fewer additions.
-        let m = f.half(&m);
+        let m = f.half(&f.add(&f.add(&third, &third), &third));
         let x = f.sub(&f.square(&m), &f.add(&s, &s));
         let y = f.sub(&f.mul(&m, &f.sub(&s, &x)), &yyyy);
         Jacobian {
@@ -338,7 +389,71 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         sum
     }
 
-    /// `p * a + q * b`, for numbers of 256 bits.
+    /// The first odd multiples of a point.
+    pub(crate) fn odd_multiples(
+        &self,
+        point: &(F::Element, F::Element),
+        count: usize,
+    ) -> Vec<(F::Element, F::Element)> {
+        let f = self.field;
+        let step = self.double(&self.jacobian(&Some(*point)));
+        let mut multiple = self.jacobian(&Some(*point));
+        let mut multiples = Vec::with_capacity(count);
+        // The products of all z before each one.
+        let mut before = Vec::with_capacity(count);
+        let mut product = f.one();
+        while multiples.len() < count {
+            if !multiples.is_empty() {
+                multiple = self.add(&multiple, &step);
+            }
+            multiples.push(multiple);
+            before.push(product);
+            product = f.mul(&product, &multiple.z);
+        }
+        // One inversion does for all of them.
+        let mut inverse = f.invert(&product);
+        let mut out = vec![*point; count];
+        let mut at = count;
+        while at > 0 {
+            at -= 1;
+            let multiple = &multiples[at];
+            let of_z = f.mul(&inverse, &before[at]);
+            inverse = f.mul(&inverse, &multiple.z);
+            let square = f.square(&of_z);
+            let x = f.mul(&multiple.x, &square);
+            out[at] = (x, f.mul(&multiple.y, &f.mul(&square, &of_z)));
+        }
+        out
+    }
+
+    /// The sum of two products of points and numbers, each from the number's digits and the
+    /// point's first odd multiples.
+    pub(crate) fn add_two(
+        &self,
+        numbers: [(&Digits, &Vec<(F::Element, F::Element)>); 2],
+    ) -> Jacobian<F::Element> {
+        let mut at = std::cmp::max(numbers[0].0.count, numbers[1].0.count);
+        let mut result = self.infinity();
+        while at > 0 {
+            at -= 1;
+            result = self.double(&result);
+            for (number, multiples) in numbers {
+                let digit = number.digits[at];
+                if digit == 0 {
+                    continue;
+                }
+                let (x, mut y) = multiples[(digit.unsigned_abs() / 2) as usize];
+                if digit < 0 {
+                    y = self.field.neg(&y);
+                }
+                result = self.add_affine(&result, &(x, y));
+            }
+        }
+        result
+    }
+
+    /// `p * a + q * b`, for numbers of 256 bits, bit by bit.
+    #[cfg(test)]
     pub fn mul_two(
         &self,
         p: &Jacobian<F::Element>,

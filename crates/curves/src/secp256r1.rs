@@ -1,7 +1,9 @@
 // Verification of ECDSA signatures on secp256r1, which is also called P-256.
 
+use std::sync::OnceLock;
+
 use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
-use crate::point::Curve;
+use crate::point::{Curve, Jacobian, digits_modulo};
 
 /// The field of the coordinates.
 pub(crate) const FIELD: Field<4> = Field {
@@ -72,6 +74,38 @@ pub fn verify(hash: &[u8], r: &[u8], s: &[u8], x: &[u8], y: &[u8]) -> bool {
     check(hash, r, s, x, y).unwrap_or(false)
 }
 
+/// How many bits the digits have for multiples of the generator, and of the key.
+const G_WIDTH: usize = 10;
+const WIDTH: usize = 5;
+
+/// The first odd multiples of the generator.
+static G_MULTIPLES: OnceLock<Vec<(Short, Short)>> = OnceLock::new();
+
+fn curve(field: &Field<4>) -> Curve<'_, Field<4>> {
+    Curve {
+        field,
+        a: field.neg(&field.small(3)),
+        b: field.reduced(&B),
+    }
+}
+
+fn generator() -> (Short, Short) {
+    (FIELD.reduced(&G_X), FIELD.reduced(&G_Y))
+}
+
+/// The generator times `of_g`, and the key times `of_key`.
+fn add_multiples(of_g: &Short, key: &(Short, Short), of_key: &Short) -> Jacobian<Short> {
+    let field = FIELD;
+    let curve = curve(&field);
+    let find = || curve.odd_multiples(&generator(), 1 << (G_WIDTH - 2));
+    let g_multiples = G_MULTIPLES.get_or_init(find);
+    let key_multiples = curve.odd_multiples(key, 1 << (WIDTH - 2));
+    curve.add_two([
+        (&digits_modulo(&SCALARS, of_g, G_WIDTH), g_multiples),
+        (&digits_modulo(&SCALARS, of_key, WIDTH), &key_multiples),
+    ])
+}
+
 fn check(hash: &[u8], r: &[u8], s: &[u8], x: &[u8], y: &[u8]) -> Option<bool> {
     let scalars = &SCALARS;
     let field = FIELD;
@@ -80,24 +114,75 @@ fn check(hash: &[u8], r: &[u8], s: &[u8], x: &[u8], y: &[u8]) -> Option<bool> {
     if r_scalar == SHORT_ZERO || s_scalar == SHORT_ZERO {
         return None;
     }
-    let curve = Curve {
-        field: &field,
-        a: field.neg(&field.small(3)),
-        b: field.reduced(&B),
-    };
+    let curve = curve(&field);
     // The point at infinity is written as two zeros, which aren't on the
     // curve.
     let key = (field.read(x)?, field.read(y)?);
     if !curve.contains(&key.0, &key.1) {
         return None;
     }
-    let key = curve.jacobian(&Some(key));
-    let generator = curve.jacobian(&Some((field.reduced(&G_X), field.reduced(&G_Y))));
 
     let inverse = scalars.invert(&s_scalar);
     let hash_scalar = scalars.reduced(&from_be_bytes(hash));
-    let u1 = scalars.value(&scalars.mul(&hash_scalar, &inverse));
-    let u2 = scalars.value(&scalars.mul(&r_scalar, &inverse));
-    let (found, _) = curve.affine(&curve.mul_two(&generator, &u1, &key, &u2))?;
+    let of_g = scalars.mul(&hash_scalar, &inverse);
+    let of_key = scalars.mul(&r_scalar, &inverse);
+    let (found, _) = curve.affine(&add_multiples(&of_g, &key, &of_key))?;
     Some(scalars.reduced(&field.value(&found)) == r_scalar)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::field::raw_half;
+
+    /// The tables and digits give what doubling and adding bit by bit gives.
+    #[test]
+    fn multiples_are_right() {
+        let field = FIELD;
+        let curve = curve(&field);
+        let g = curve.jacobian(&Some(generator()));
+        let mut seed = 7u64;
+        let mut random = || {
+            let mut number = SHORT_ZERO;
+            for limb in number.iter_mut().take(4) {
+                seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+                *limb = seed ^ seed >> 31;
+            }
+            number
+        };
+        let mut numbers = vec![SHORT_ZERO, [1, 0, 0, 0], [16, 0, 0, 0], [31, 0, 0, 0]];
+        for change in [1, 2, 16, 17] {
+            let mut number = SCALARS.modulus;
+            number[0] -= change;
+            numbers.push(number);
+        }
+        // Around half of the order, where the digits begin to be of the negative.
+        for change in [0, 1, 2] {
+            let mut number = raw_half(&SCALARS.modulus, false);
+            number[0] += change;
+            numbers.push(number);
+        }
+        for _ in 0..40 {
+            numbers.push(random());
+        }
+        for (i, a) in numbers.iter().enumerate() {
+            let a = SCALARS.reduced(a);
+            let b = SCALARS.reduced(&numbers[(i * 7 + 3) % numbers.len()]);
+            let q = match i % 4 {
+                // The sum has to double the generator, or to end at infinity.
+                0 => g,
+                1 => curve.mul(&g, &SCALARS.value(&SCALARS.neg(&SCALARS.one()))),
+                _ => curve.mul(&g, &random()[..4]),
+            };
+            let key = curve.affine(&q).unwrap();
+            assert!(curve.contains(&key.0, &key.1));
+            let slow = curve.mul_two(&g, &SCALARS.value(&a), &q, &SCALARS.value(&b));
+            let fast = add_multiples(&a, &key, &b);
+            assert_eq!(curve.affine(&fast), curve.affine(&slow), "{i}");
+            // The sum of a point and its opposite.
+            if i % 4 == 1 {
+                assert!(curve.is_infinity(&add_multiples(&a, &key, &a)));
+            }
+        }
+    }
 }

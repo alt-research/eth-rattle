@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use crate::base::{Base, Element};
 use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
-use crate::point::{Curve, Jacobian, digit_of};
+use crate::point::{Curve, Jacobian, digits, digits_modulo};
 
 /// The numbers modulo the group's order.
 pub(crate) const SCALARS: Field<4> = Field {
@@ -167,44 +167,6 @@ fn split(scalars: &Field<4>, scalar: &Short) -> [Short; 2] {
     [first, second]
 }
 
-/// The digits of a number with zeros between them. All others are odd, and in absolute value
-/// below 2^(width - 1). The first is the least significant, and one for 2^i is at i.
-struct Digits {
-    digits: [i16; 256],
-    count: usize,
-}
-
-fn digits(value: &Short, is_negative: bool, width: usize) -> Digits {
-    let mut out = Digits {
-        digits: [0; 256],
-        count: 0,
-    };
-    let mut bits = 256;
-    while bits > 0 && value[bits / 64 - 1] == 0 {
-        bits -= 64;
-    }
-    // After a digit below zero, the rest of the number is one more.
-    let mut more = 0;
-    let mut at = 0;
-    // The number is at most half of the order, so nothing is left after 256 bits.
-    while at < 256 && (at < bits || more == 1) {
-        if (value[at / 64] >> (at % 64)) & 1 == more {
-            at += 1;
-            continue;
-        }
-        let mut digit = digit_of(value, at, width) as i16 + more as i16;
-        more = 0;
-        if digit > 1 << (width - 1) {
-            digit -= 1 << width;
-            more = 1;
-        }
-        out.digits[at] = if is_negative { -digit } else { digit };
-        out.count = at + 1;
-        at += width;
-    }
-    out
-}
-
 /// The first odd multiples of a point, as x and y for a z that they share.
 fn odd_multiples(point: &(Element, Element), count: usize) -> (Vec<(Element, Element)>, Element) {
     let twice = CURVE.double(&CURVE.jacobian(&Some(*point)));
@@ -293,15 +255,7 @@ fn add_multiples(
     let mut numbers = Vec::with_capacity(4);
     for scalar in of_point {
         for (part, table) in split(scalars, scalar).iter().zip([&multiples, &others]) {
-            // The negative of a large number is short.
-            let is_negative = scalars.is_large(part);
-            let part = if is_negative {
-                scalars.neg(part)
-            } else {
-                *part
-            };
-            let number = digits(&scalars.value(&part), is_negative, WIDTH);
-            numbers.push((number, table, true));
+            numbers.push((digits_modulo(scalars, part, WIDTH), table, true));
         }
     }
     for scalar in of_g {
