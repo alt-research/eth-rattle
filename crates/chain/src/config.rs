@@ -241,6 +241,13 @@ pub struct Config {
 }
 
 impl Config {
+    /// Whether blocks can leave out signatures at some time (EIP-8288).
+    pub fn has_combined_proofs(&self) -> bool {
+        self.forks
+            .iter()
+            .any(|(_, rules)| rules.fork >= Fork::Bogota8288)
+    }
+
     pub fn mainnet() -> Config {
         Config {
             chain_id: 1,

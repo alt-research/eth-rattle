@@ -524,7 +524,6 @@ fn make_blocks(shared: &Shared) {
 /// Makes one proof for the signatures of the blocks that `make_blocks` makes (EIP-8288),
 /// with all processors. This doesn't hold the node.
 fn combine(shared: &Shared) {
-    aggregate::prepare(processors());
     loop {
         thread::sleep(Duration::from_millis(20));
         let combiner = shared.node_after_others().start_combine();
@@ -916,6 +915,10 @@ fn run(options: &Options) -> Result<(), String> {
     )]);
 
     let _lock = lock(&options.data)?;
+    if config.has_combined_proofs() {
+        // Otherwise the first block with such a proof would take seconds.
+        thread::spawn(|| aggregate::prepare(processors()));
+    }
     let (mut node, order) = Node::open(config, first, &options.data)?;
     node.is_for_tests = options.is_for_tests;
     let secret = secret(&options.jwt)?;
