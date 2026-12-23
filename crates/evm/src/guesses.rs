@@ -51,25 +51,27 @@ impl Guesses {
         slot.range(..index).next_back().map(|(_, value)| *value)
     }
 
-    /// Puts what a transaction leaves in the place of what it has left when it last ran.
-    pub(crate) fn replace(&self, index: usize, old: &Writes, new: &Writes) {
+    /// Puts what a transaction leaves in the place of what it has left when it last ran. Says
+    /// whether that is something else.
+    pub(crate) fn replace(&self, index: usize, old: &Writes, new: &Writes) -> bool {
+        let mut has_changed = false;
         for (address, key, _) in old {
             if new.iter().any(|(a, k, _)| a == address && k == key) {
                 continue;
             }
             if let Ok(mut part) = self.part(address, key).lock() {
                 if let Some(slot) = part.get_mut(&(*address, *key)) {
-                    slot.remove(&index);
+                    has_changed |= slot.remove(&index).is_some();
                 }
             }
         }
         for (address, key, value) in new {
             if let Ok(mut part) = self.part(address, key).lock() {
-                part.entry((*address, *key))
-                    .or_default()
-                    .insert(index, *value);
+                let slot = part.entry((*address, *key)).or_default();
+                has_changed |= slot.insert(index, *value) != Some(*value);
             }
         }
+        has_changed
     }
 }
 
@@ -97,8 +99,9 @@ mod tests {
         let (address, key, other) = ([1; 20], U256::from_u64(7), U256::from_u64(8));
         let old = vec![(address, key, U256::from_u64(1))];
         let new = vec![(address, other, U256::from_u64(2))];
-        guesses.replace(0, &Vec::new(), &old);
-        guesses.replace(0, &old, &new);
+        assert!(guesses.replace(0, &Vec::new(), &old));
+        assert!(!guesses.replace(0, &old, &old));
+        assert!(guesses.replace(0, &old, &new));
         assert_eq!(guesses.get(1, &address, &key), None);
         assert_eq!(guesses.get(1, &address, &other), Some(U256::from_u64(2)));
     }

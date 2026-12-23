@@ -1,7 +1,7 @@
 // Running a whole block and checking it against its header.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use evm::{
@@ -16,7 +16,7 @@ use u256::U256;
 
 use hashes::keccak256;
 
-use crate::ahead::decode_all;
+use crate::ahead::{Incoming, decode_all};
 use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
@@ -27,7 +27,7 @@ use crate::execute::{
 use crate::header::Header;
 use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
-use crate::receipt::{Receipt, logs_bloom};
+use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::together::{
     Finished, Turns, is_early, prepare, run_together, threads_for, warm_up, warmers,
@@ -42,6 +42,9 @@ const KNOWN_HASHES: usize = 257;
 /// How often a block waits for a transaction that runs ahead, only to have to run it again.
 /// Its transactions may all depend on each other.
 const MOST_WASTED: usize = 4;
+/// After the block had no use for so many more results than it took, no transaction runs ahead
+/// twice.
+const MOST_REFUSED: usize = 16;
 /// With fewer transactions, another thread for their root would cost more than it saves.
 const FEWEST_BESIDE: usize = 16;
 const GWEI: u64 = 1_000_000_000;
@@ -593,32 +596,34 @@ fn run_block(
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
         && keccak256(extras.access_list) == header.access_list_hash;
-    let mut read = || -> Result<_, Error> {
-        if !is_known || (threads < 2 && !state.has_disk()) || !state.takes_plan() {
-            return Ok((decode_all(raw, rules.fork, header.gas_limit), None));
-        }
+    let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
+    let mut planned = None;
+    let mut warm = Vec::new();
+    let mut are_read = false;
+    if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
-        let (transactions, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
-        let plan = plan.map(|plan| {
+        let (all, plan) = prepare(raw, rules.fork, header.gas_limit, state, &list)?;
+        transactions = transactions.with(all);
+        are_read = true;
+        planned = plan.map(|plan| {
             let plan = Arc::new(plan);
             // What comes before and after the transactions reads some of it too.
             state.use_ahead(&plan);
             (list, plan)
         });
-        Ok((transactions, plan))
-    };
-    // The root of the transactions depends on nothing else. If they are few, it comes later.
-    let find_transactions = || ordered_root(to_vectors(raw));
-    let (transactions_root, found) = if has_beside(raw.len()) {
-        beside(find_transactions, read)
-    } else {
-        (None, read())
-    };
-    let (transactions, planned) = found?;
+    }
+    // Without a list, other threads run transactions ahead. What they do counts only if it
+    // turns out that nothing before them matters to them.
+    if planned.is_none() {
+        warm = warmers(state, rules.fork, raw.len());
+        if warm.is_empty() && !are_read {
+            transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
+        }
+    }
     // The state after the block can be made from its list while the block runs. Nobody looks
     // at it before it is clear that the list is right.
     let mut early = None;
@@ -627,38 +632,37 @@ fn run_block(
             early = state.start_early().ok().map(|start| (start, list, plan));
         }
     }
-    // Without a list, other threads run transactions ahead. What they do counts only if it
-    // turns out that nothing before them matters to them.
-    let mut warm = Vec::new();
-    if planned.is_none() {
-        warm = warmers(state, rules.fork, transactions.len());
-    }
     let turns = Turns::new(if warm.is_empty() {
         0
     } else {
         transactions.len()
     });
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
-    let is_over = Arc::new(AtomicUsize::new(0));
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
         if let (Some((list, plan)), true) = (&planned, threads > 1) {
             run_together(&mut run, state, &transactions, list, plan, threads)?;
         } else {
-            let mut wasted = 0;
+            let (mut wasted, mut taken, mut refused) = (0, 0, 0);
             let mut one_by_one = || -> Result<(), Error> {
-                for (index, transaction) in transactions.iter().enumerate() {
+                for index in 0..transactions.len() {
                     let fail = |error: TransactionError| Error::Transaction(index, error);
-                    let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
                     let (finished, has_waited) = turns.take(index, wasted < MOST_WASTED);
+                    let transaction = transactions.get(index);
+                    let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
                     match finished {
                         Some(finished) if can_take && state.could_take(&finished.left) => {
+                            taken += 1;
                             run.take(state, transaction, *finished).map_err(fail)?;
                         }
                         finished => {
                             wasted += has_waited as usize;
                             run.add(state, transaction).map_err(fail)?;
                             if let Some(finished) = finished {
+                                refused += 1;
+                                if refused > taken + MOST_REFUSED {
+                                    turns.run_once();
+                                }
                                 turns.correct(index, &finished.left, state);
                             }
                         }
@@ -667,7 +671,7 @@ fn run_block(
                 Ok(())
             };
             let result = one_by_one();
-            is_over.store(1, Ordering::Relaxed);
+            turns.end();
             result?;
         }
         let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
@@ -698,9 +702,6 @@ fn run_block(
         if found.used.blob_gas != header.blob_gas_used {
             return Err(Error::BlobGasUsed);
         }
-        if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
-            return Err(Error::TransactionsRoot);
-        }
         let has_listed = match left_out {
             Some(size) => !has_room(&parts.transactions, &found, size),
             None => true,
@@ -716,17 +717,27 @@ fn run_block(
         };
         Ok((traces, found.bloom))
     };
-    let (early, traces) = match early {
+    let run_all = || match early {
         Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
         None if !warm.is_empty() => {
             let block = block_values(config, &header, &rules, hashes);
-            let ahead = || warm_up(warm, &transactions, &block, &rules, &turns, &is_over);
+            let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
             (None, beside(ahead, work).1)
         }
         None => (None, work()),
     };
+    // The root of the transactions depends on nothing else. If they are few, it comes later.
+    let find_transactions = || ordered_root(to_vectors(raw));
+    let (transactions_root, (early, traces)) = if has_beside(raw.len()) {
+        beside(find_transactions, run_all)
+    } else {
+        (None, run_all())
+    };
     state.known = None;
     let (traces, bloom) = traces?;
+    if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
+        return Err(Error::TransactionsRoot);
+    }
     let commit = || match early.flatten() {
         Some(early) if early.root() == header.state_root => state.commit_early(early),
         _ => state.commit(),
@@ -836,7 +847,7 @@ impl Run {
     ) -> Result<(), TransactionError> {
         check_block_room(&self.block, &self.rules, transaction, &self.used)?;
         state.take_left(finished.left);
-        self.keep_part(finished.receipt, &finished.used);
+        self.keep_part(finished.receipt, &finished.prepared, &finished.used);
         Ok(())
     }
 
@@ -846,18 +857,21 @@ impl Run {
             // If this fails, the state remembers the problem.
             receipt.state_root = state.commit().ok();
         }
-        logs_bloom(&mut self.bloom, &receipt.logs);
-        self.receipts.push(receipt.encode());
-        self.logs.extend(receipt.logs);
+        let prepared = receipt.prepare();
+        self.keep_receipt(receipt, &prepared);
         state.end_part();
     }
 
     /// Adds what the next transaction has left, which has run by itself.
-    pub(crate) fn keep_part(&mut self, mut receipt: Receipt, used: &Usage) {
+    pub(crate) fn keep_part(&mut self, mut receipt: Receipt, prepared: &Prepared, used: &Usage) {
         self.used.add(used);
         receipt.cumulative_gas = self.used.paid_gas;
-        logs_bloom(&mut self.bloom, &receipt.logs);
-        self.receipts.push(receipt.encode());
+        self.keep_receipt(receipt, prepared);
+    }
+
+    fn keep_receipt(&mut self, receipt: Receipt, prepared: &Prepared) {
+        prepared.add_to(&mut self.bloom);
+        self.receipts.push(receipt.encode_with(prepared));
         self.logs.extend(receipt.logs);
     }
 

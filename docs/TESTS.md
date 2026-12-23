@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 4ffdbf54a5c40c2630964f97c3d9a805bac201df87be83e141f4526de2bce205
+# cccb9c52dcad775a7b2f61c78e3374eb78dfdcccc26b786d0f52a5bffc96af7e
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# c3aaceb16d9485c0cca5584ae3b24760c8e948bdbcffc3203f2a045b4e593678
-# dbd7ad30064519f452e697f6db3d8be608c77f789fdb0ad750510952d09e0e83
-# a9a745744c544026419478be9ff0c3bc6ab30adc30f765b24d3824648828a987
+# cb8d1ce5bc4220611e2151a0147384626fddf2254e6f2f6712631d5236386b6e
+# b77e8d4a5f4c5ccefe0264cd160f1c76f652cab25a46660138adfbe397acc9a8
+# ca2c6b1f92f7b493170e1b00dd098a8f6bf5f9edb13de58394fe3c7f1fa0c026
 sha256sum bazel-bin/bin/client/client
-# 3177ef9d15c88c02e429026d041902c126cd9508dca7d03a1486c421bf74fc81
+# ed34357ffc65102dcaa59862dd5b063cbd640ec93bc12d80ff55bb6ddd9303a6
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -450,6 +450,18 @@ proofs on the live network. Both started from nothing, Lighthouse from a checkpo
 | Other nodes that it was connected to at the end | 16: geth, Reth, Erigon, Nimbus and ethrex |
 | Time for a question of a user during all that, asked again and again | 1 ms in the middle, 0.13 s for 99%, 0.19 s at most, of 5,434 |
 
+On 23 December 2026, the newest version ran the same way, also built with proofs, beside the same
+Lighthouse. The network had grown by then.
+
+| What | Result |
+|---|---|
+| Blocks from other nodes | 64,562 in 1,066 s, with 0 invalid |
+| After that | Lighthouse reports the head as verified for 70 minutes. Of the last 300 new blocks, the one in the middle took 7 ms, and the slowest 20 ms. |
+| Other nodes that it was connected to | 22 |
+
+Lighthouse's only errors came from its own backfill: other consensus clients sent it no old blocks
+for one epoch.
+
 Earlier runs found two faults that the tests above didn't:
 
 - The thread that runs old blocks left the consensus client waiting for over 2 seconds, and
@@ -547,8 +559,9 @@ balances of USDT or USDC as one before them.
 time. In a simulation on 16 of these blocks, in which each part of the state takes about 0.15 ms when a
 block first reads it, a block took 0.25 s instead of 1.5 s. A real disk may give more or less.
 
-A block can be made so that each transaction depends on the one before. Then all of this is for nothing,
-and such blocks took up to 4% longer with 32 processors, and up to 18% with four.
+A block can be made so that each transaction depends on the one before. Then all of this is for
+nothing. With the version of 23 December, such blocks took up to 5% longer than without it with 32
+processors, 30% with four, and 50% with two.
 
 `takes_only_what_would_be_the_same` in [chain/together.rs](../crates/chain/src/together.rs) compares
 both ways on 1,499 random blocks, whose transactions often depend on each other. It and
@@ -604,6 +617,33 @@ compared:
 | 2 processors | 55.4 ms | 55.5 ms |
 
 With fewer than 4 processors, no other thread makes these roots, since that took 1 ms more.
+
+### Until the block has ended
+
+The threads that run transactions ahead went over a block four times and then ended, often long before
+the block did. Now they go on until then: when a guess has changed, they run again what started from
+it. They also read each transaction just before it runs, and prepare its receipt. So nobody waits for
+all signatures any more. If a block has no use for most of what they do, each transaction runs ahead
+only once.
+
+A signature takes less time too. Of the point that it is checked with, only odd multiples are
+prepared, and those of the generator are there from the start. Reading a transaction went from 104 to
+71 µs in the middle. As a comparison, checking the signature alone takes libsecp256k1 (v0.7.0) 55 to
+57 µs on this machine, and this code 66 µs.
+
+Two versions took turns on the same 140 blocks on 23 December 2026. Again, only the numbers in one row
+can be compared:
+
+| | Before | Now | Middle before | Middle now |
+|---|---|---|---|---|
+| 32 processors | 37.7 ms | 30.9 ms | 34.2 ms | 26.3 ms |
+| 8 processors | 38.3 ms | 31.9 ms | 34.9 ms | 28.7 ms |
+| 4 processors | 49.5 ms | 43.2 ms | 48.3 ms | 41.2 ms |
+| 2 processors | 78.6 ms | 73.3 ms | 75.7 ms | 71.7 ms |
+
+With 32 processors, the block had to run 5 of its 267 transactions again, and 24 before. With two,
+the helper threads have less time, and the gain comes mostly from reading each transaction just
+before it runs.
 
 ### Beside other clients
 

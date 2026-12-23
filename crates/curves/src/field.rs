@@ -29,6 +29,8 @@ pub trait Arithmetic {
     fn mul(&self, a: &Self::Element, b: &Self::Element) -> Self::Element;
     fn square(&self, a: &Self::Element) -> Self::Element;
     fn neg(&self, a: &Self::Element) -> Self::Element;
+    /// Half of an element, so that twice that is the element.
+    fn half(&self, a: &Self::Element) -> Self::Element;
     /// The inverse, or zero for zero.
     fn invert(&self, a: &Self::Element) -> Self::Element;
     /// Either square root, if there is one. The modulus has to be 3 modulo 4.
@@ -119,6 +121,19 @@ pub fn raw_sub<const N: usize>(a: &[u64; N], b: &[u64; N]) -> ([u64; N], bool) {
         i += 1;
     }
     (out, borrow)
+}
+
+/// Half of a number, whose bit above all limbs is `is_over`.
+pub fn raw_half<const N: usize>(a: &[u64; N], is_over: bool) -> [u64; N] {
+    let mut out = [0; N];
+    let mut above = is_over as u64;
+    let mut i = N;
+    while i > 0 {
+        i -= 1;
+        out[i] = a[i] >> 1 | above << 63;
+        above = a[i] & 1;
+    }
+    out
 }
 
 impl<const N: usize> Field<N> {
@@ -273,6 +288,19 @@ impl<const N: usize> Arithmetic for Field<N> {
         self.sub(&[0; N], a)
     }
 
+    fn half(&self, a: &[u64; N]) -> [u64; N] {
+        // The modulus is odd, so either the number or its sum with the modulus is even.
+        let is_odd = a[0] & 1 == 1;
+        let mut missing = [0; N];
+        let mut i = 0;
+        while i < N {
+            missing[i] = if is_odd { self.modulus[i] } else { 0 };
+            i += 1;
+        }
+        let (even, is_over) = raw_add(a, &missing);
+        raw_half(&even, is_over)
+    }
+
     fn invert(&self, a: &[u64; N]) -> [u64; N] {
         // The inverse of a R, times R^2, is the inverse of a in Montgomery form.
         inverse(a, &self.modulus, self.factor, &self.radix_squared)
@@ -377,6 +405,10 @@ impl<const N: usize> Arithmetic for Extension<N> {
 
     fn neg(&self, a: &Pair<N>) -> Pair<N> {
         [self.base.neg(&a[0]), self.base.neg(&a[1])]
+    }
+
+    fn half(&self, a: &Pair<N>) -> Pair<N> {
+        [self.base.half(&a[0]), self.base.half(&a[1])]
     }
 
     // A square root, by algorithm 9 of Adj and Rodriguez-Henriquez, "Square
@@ -514,6 +546,9 @@ mod tests {
             assert_eq!(inverse, field.pow(&wide, &field.exponent(-2, 0)));
             assert_eq!(field.mul(&inverse, &wide) == field.one, *a != [0; N]);
             assert_eq!(field.add(&wide, &field.neg(&wide)), [0; N]);
+            let half = field.half(&wide);
+            assert!(!is_at_least(&half, p));
+            assert_eq!(field.add(&half, &half), wide);
             for b in &numbers {
                 let other = field.element(b).unwrap();
                 let product = field.mul(&wide, &other);
