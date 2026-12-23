@@ -261,8 +261,4 @@ fn others_see_all_code() {
     assert_eq!(code_in(&mut third, &USED), [1, 2]);
     assert_eq!(code_in(&mut third, &PLAIN), []);
     state.drop_code(place);
-
-    // What one of them has come to know, it can share too.
-    let mut fourth = third.share().unwrap();
-    assert_eq!(code_in(&mut fourth, &CONTRACT), [0]);
 }

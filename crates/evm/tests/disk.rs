@@ -347,13 +347,14 @@ fn reads_ahead() {
         let touched = list.accounts.entry([number; 20]).or_default();
         touched.slots.insert(key, Vec::new());
     }
-    let mut plan = Plan::new(&list);
-    let mut lookup = state.lookup().unwrap();
-    let mut account = lookup.account(&[7; 20]).unwrap().unwrap();
-    account.balance = U256::from_u64(2000);
-    plan.add_account(&[7; 20], Some(account));
-    plan.add_slots(&[7; 20], &[key], vec![U256::from_u64(78)]);
-    state.use_ahead(&Arc::new(plan));
+    let mut other = State::new();
+    let slots = BTreeMap::from([(key, U256::from_u64(78))]);
+    other.insert_account([7; 20], 1, U256::from_u64(2000), vec![7], slots);
+    other.commit().unwrap();
+    let plan = Arc::new(Plan::new(&list, &mut state));
+    let mut reader = other.follow(&plan).unwrap();
+    reader.read_ahead(&plan.pieces()[0]).unwrap();
+    state.use_ahead(&plan);
     assert_eq!(state.balance(&[7; 20]), U256::from_u64(2000));
     assert_eq!(state.slot(&[7; 20], &key), U256::from_u64(78));
     // Nobody has read this one, although the list has it.
@@ -405,11 +406,8 @@ fn makes_the_state_early() {
     touched.codes = vec![(2, vec![1, 2, 3])];
     touched.slots.insert(number(1), vec![(2, number(3))]);
     list.accounts.entry([3; 20]).or_default();
-    let mut plan = Plan::new(&list);
-    let mut lookup = state.lookup().unwrap();
-    for address in list.accounts.keys() {
-        plan.add_account(address, lookup.account(address).unwrap());
-    }
+    // Nobody has read anything for it yet.
+    let plan = Plan::new(&list, &mut state);
     let early = state.start_early().unwrap().make_early(&list, &plan);
     let early = early.unwrap();
     assert_eq!(state.root(), before);
@@ -446,10 +444,104 @@ fn makes_the_state_early() {
     let code = state.code_of(&[200; 20]);
     assert_eq!(state.code(code).bytes, vec![1, 2, 3]);
     assert_eq!(state.balance(&[3; 20]), number(1000));
-    // A thread can read code too.
-    let lookup = state.lookup().unwrap();
-    let hash = state.code_hash(&[200; 20]);
-    assert_eq!(lookup.code(&hash).unwrap().bytes, vec![1, 2, 3]);
-    assert!(lookup.code(&[1; 32]).is_none());
+    let _ = std::fs::remove_dir_all(&place);
+}
+
+/// Threads that go by a plan find what is on the disk, whether somebody has read it for them
+/// or not, and what they read is there for the others.
+#[test]
+fn reads_for_all_threads() {
+    let place = std::env::temp_dir().join(format!("state-plan-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let number = U256::from_u64;
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    for name in 1..100 {
+        let mut slots = BTreeMap::new();
+        for key in 0..40 {
+            slots.insert(number(key), number(key + 100));
+        }
+        state.insert_account([name; 20], 1, number(1000), vec![name, name], slots);
+    }
+    // This one has nothing but ether and a slot, so it can go away without a word.
+    let slots = BTreeMap::from([(number(1), number(1))]);
+    state.insert_account([100; 20], 0, number(0), Vec::new(), slots);
+    let root = state.commit().unwrap();
+    state.save(&root, b"1").unwrap();
+    drop(state);
+
+    let mut list = Accesses::default();
+    let touched = list.accounts.entry([1; 20]).or_default();
+    for key in 0..40 {
+        touched.slots.insert(number(key), Vec::new());
+    }
+    touched.slots.insert(number(50), Vec::new());
+    touched.slots.insert(number(3), vec![(2, number(7))]);
+    touched.balances = vec![(2, number(5))];
+    list.accounts.entry([2; 20]).or_default();
+    list.accounts.entry([200; 20]).or_default();
+
+    for reads_first in [false, true] {
+        let disk = Disk::open(place.to_str().unwrap()).unwrap().0;
+        let mut state = State::at_root(root, Nodes::on(disk), Vec::new());
+        let plan = Arc::new(Plan::new(&list, &mut state));
+        let pieces = plan.pieces();
+        assert_eq!(pieces.len(), 5);
+        if reads_first {
+            // The last piece first, which lacks its account then.
+            let mut reader = state.follow(&plan).unwrap();
+            for piece in pieces.iter().rev() {
+                reader.read_ahead(piece).unwrap();
+            }
+        }
+        for part in [1, 3] {
+            let mut own = state.follow(&plan).unwrap();
+            own.start_part(part);
+            let is_later = part == 3;
+            assert_eq!(
+                own.balance(&[1; 20]),
+                number(if is_later { 5 } else { 1000 })
+            );
+            assert_eq!(
+                own.slot(&[1; 20], &number(3)),
+                number(if is_later { 7 } else { 103 })
+            );
+            assert_eq!(own.slot(&[1; 20], &number(39)), number(139));
+            assert_eq!(own.slot(&[1; 20], &number(50)), number(0));
+            let code = own.code_of(&[1; 20]);
+            assert_eq!(own.code(code).bytes, vec![1, 1]);
+            assert!(!own.exists(&[200; 20]));
+            assert!(!own.is_off_plan());
+            assert!(own.problem().is_none());
+            // The list doesn't have this slot, nor this account.
+            assert_eq!(own.slot(&[2; 20], &number(4)), number(104));
+            assert!(own.is_off_plan());
+            own.start_part(part);
+            assert_eq!(own.balance(&[3; 20]), number(1000));
+            assert!(own.is_off_plan());
+        }
+        assert!(!plan.is_unusual());
+        let mut codes = Vec::new();
+        for code in plan.take_loaded() {
+            codes.push(code.bytes.clone());
+        }
+        codes.sort();
+        let both = vec![vec![1, 1], vec![2, 2]];
+        assert_eq!(codes, if reads_first { both } else { vec![vec![1, 1]] });
+
+        // The state has read nothing itself, but finds what the others have.
+        state.use_ahead(&plan);
+        assert_eq!(state.balance(&[1; 20]), number(1000));
+        assert_eq!(state.slot(&[1; 20], &number(3)), number(103));
+
+        list.accounts.entry([100; 20]).or_default();
+        let plan = Arc::new(Plan::new(&list, &mut state));
+        let mut own = state.follow(&plan).unwrap();
+        own.start_part(1);
+        assert!(!plan.is_unusual());
+        own.balance(&[100; 20]);
+        assert!(plan.is_unusual());
+        list.accounts.remove(&[100; 20]);
+    }
     let _ = std::fs::remove_dir_all(&place);
 }

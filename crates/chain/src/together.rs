@@ -10,15 +10,11 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use evm::{
-    Accesses, Address, Block, Brake, Code, EMPTY_CODE_HASH, Encoded, Fork, Guesses, Hash, Known,
-    Left, Lookup, Plan, State, Unknown,
-};
+use evm::{Accesses, Block, Brake, Fork, Guesses, Known, Left, Plan, State, Unknown};
 use threads::{processors, share_out};
-use trie::{EMPTY_ROOT, TrieError};
-use u256::U256;
+use trie::TrieError;
 
-use crate::ahead::{Decoded, Incoming, decode, threads_to_decode};
+use crate::ahead::{Incoming, threads_to_decode};
 use crate::block::Run;
 use crate::config::Rules;
 use crate::error::{Error, TransactionError};
@@ -32,10 +28,6 @@ const MOST_READERS: usize = 32;
 /// How much there has to be for each thread, so that starting it is worth it.
 const GAS_PER_THREAD: u64 = 1 << 20;
 const READS_PER_THREAD: usize = 4;
-/// How many slots a thread reads at a time.
-const SLOTS_AT_ONCE: usize = 16;
-/// How many bytes of code are read ahead. A list can name far more than its block can run.
-const MOST_CODE_AHEAD: usize = 16 << 20;
 /// How many threads run transactions ahead. Those that wait for the disk leave room for others.
 const MOST_WARMERS: usize = 16;
 const MOST_ON_DISK: usize = 32;
@@ -47,8 +39,9 @@ const MOST_AHEAD: u64 = 12;
 /// than that, it is better to wait and to use them all.
 const MOST_EARLY: usize = 512;
 
-/// What has come of a transaction.
+/// What has come of a transaction, or of a piece of what is read ahead.
 enum Outcome {
+    Read(Result<(), TrieError>),
     Done(Box<Done>),
     Invalid(TransactionError),
     /// It has read something that the list doesn't have.
@@ -64,7 +57,6 @@ struct Done {
     prepared: Prepared,
     used: Usage,
     accesses: Accesses,
-    codes: Vec<Arc<Code>>,
 }
 
 /// How many threads are good for the transactions of a block that takes so much gas.
@@ -75,7 +67,11 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
 }
 
 /// Runs the transactions by a plan. `run` and `state` are as they would be if they ran one
-/// after another.
+/// after another. Returns whether that has worked. If not, the block can't go by a plan, and
+/// nothing has changed.
+///
+/// The same threads first read what the block needs. Those that find nothing left to read go
+/// on to the transactions, and read what they lack themselves.
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
@@ -83,7 +79,8 @@ pub(crate) fn run_together(
     list: &Accesses,
     plan: &Arc<Plan>,
     threads: usize,
-) -> Result<(), Error> {
+) -> Result<bool, Error> {
+    let pieces = plan.pieces();
     // Once something is wrong with one, those after it don't matter. The same goes for all
     // once they have taken more gas than a block has.
     let last = AtomicUsize::new(usize::MAX);
@@ -91,10 +88,20 @@ pub(crate) fn run_together(
     let (gas, state_gas) = (AtomicU64::new(0), AtomicU64::new(0));
     let (block, rules) = (&run.block, &run.rules);
     let results = share_out(
-        transactions.len(),
+        pieces.len() + transactions.len(),
         threads,
         || state.follow(plan),
         |own, index| {
+            if let Some(piece) = pieces.get(index) {
+                return Outcome::Read(match own {
+                    Ok(own) => own.read_ahead(piece),
+                    Err(_) => Err(TrieError::Disk),
+                });
+            }
+            let index = index - pieces.len();
+            if plan.is_unusual() {
+                return Outcome::Nothing;
+            }
             if is_over.load(Ordering::Relaxed) || index > last.load(Ordering::Relaxed) {
                 return Outcome::Nothing;
             }
@@ -134,11 +141,22 @@ pub(crate) fn run_together(
                 receipt,
                 used,
                 accesses: own.take_accesses(),
-                codes: own.take_loaded(),
             }))
         },
     );
-    for (index, outcome) in results.into_iter().enumerate() {
+    for code in plan.take_loaded() {
+        state.keep_loaded(code);
+    }
+    let mut results = results.into_iter();
+    for outcome in results.by_ref().take(pieces.len()) {
+        if let Outcome::Read(Err(problem)) = outcome {
+            return Err(Error::Unknown(Unknown::Trie(problem)));
+        }
+    }
+    if plan.is_unusual() {
+        return Ok(false);
+    }
+    for (index, outcome) in results.enumerate() {
         // If the list is right so far, then this one has begun with the right state.
         let done = match (outcome, transactions.get(index)) {
             (Outcome::Nothing, _) => return Err(Error::GasUsed),
@@ -170,142 +188,12 @@ pub(crate) fn run_together(
         };
         run.keep_part(done.receipt, &done.prepared, &done.used);
         state.add_part(done.accesses);
-        for code in done.codes {
-            state.keep_loaded(code);
-        }
     }
     if !state.agrees_with(list) {
         return Err(Error::AccessListHash);
     }
     state.change_accounts(plan);
-    Ok(())
-}
-
-/// A piece of the work before a block.
-enum Piece {
-    Transaction(Box<Decoded>),
-    /// An account, the first of its slots, and its code if that wasn't in memory.
-    Account(
-        Result<(Option<Encoded>, Vec<U256>), TrieError>,
-        Option<Arc<Code>>,
-    ),
-}
-
-/// Reads the transactions of a block, and looks up all that its list names. Returns no plan if
-/// the block can't go by one. It costs some time to start threads, so the same ones do both.
-pub(crate) fn prepare(
-    raw: &[&[u8]],
-    fork: Fork,
-    most_gas: u64,
-    state: &mut State,
-    list: &Accesses,
-) -> Result<(Vec<Decoded>, Option<Plan>), Error> {
-    let unknown = |error: TrieError| Error::Unknown(Unknown::Trie(error));
-    let mut wanted: Vec<(&Address, Vec<U256>)> = Vec::with_capacity(list.accounts.len());
-    let mut count = list.accounts.len();
-    for (address, touched) in &list.accounts {
-        count += touched.slots.len();
-        wanted.push((address, touched.slots.keys().copied().collect()));
-    }
-    let spent = AtomicU64::new(0);
-    let loaded = AtomicUsize::new(0);
-    let known = &*state;
-    // Each transaction has a signature, which takes as long as some reads.
-    let threads = std::cmp::max(readers_for(count), threads_to_decode(raw.len()));
-    let mut found = share_out(
-        raw.len() + wanted.len(),
-        threads,
-        || known.lookup(),
-        |own: &mut Result<Lookup, String>, index| {
-            if index < raw.len() {
-                return Piece::Transaction(Box::new(decode(raw[index], fork, most_gas, &spent)));
-            }
-            let (address, keys) = &wanted[index - raw.len()];
-            let own = match own {
-                Ok(own) => own,
-                Err(_) => return Piece::Account(Err(TrieError::Disk), None),
-            };
-            let found = read(own, address, keys);
-            let mut code = None;
-            if let Ok((Some(account), _)) = &found {
-                let hash = &account.code_hash;
-                if *hash != EMPTY_CODE_HASH
-                    && known.held_code(hash).is_none()
-                    && loaded.load(Ordering::Relaxed) < MOST_CODE_AHEAD
-                {
-                    code = own.code(hash);
-                }
-                if let Some(code) = &code {
-                    loaded.fetch_add(code.bytes.len(), Ordering::Relaxed);
-                }
-            }
-            Piece::Account(found, code)
-        },
-    );
-    let accounts = found.split_off(raw.len());
-    let mut transactions = Vec::with_capacity(raw.len());
-    for piece in found {
-        if let Piece::Transaction(transaction) = piece {
-            transactions.push(*transaction);
-        }
-    }
-
-    let mut plan = Plan::new(list);
-    let mut rest: Vec<(&Address, Hash, &[U256])> = Vec::new();
-    let mut count = 0;
-    for ((address, keys), piece) in wanted.iter().zip(accounts) {
-        let (account, values) = match piece {
-            Piece::Account(found, code) => {
-                if let Some(code) = code {
-                    state.keep_loaded(code);
-                }
-                found.map_err(unknown)?
-            }
-            Piece::Transaction(_) => continue,
-        };
-        let root = match &account {
-            Some(account) => account.storage_root,
-            None => EMPTY_ROOT,
-        };
-        if !plan.add_account(address, account) {
-            return Ok((transactions, None));
-        }
-        let (first, others) = keys.split_at(values.len());
-        plan.add_slots(address, first, values);
-        count += others.len();
-        for some in others.chunks(SLOTS_AT_ONCE) {
-            rest.push((address, root, some));
-        }
-    }
-    let found = share_out(
-        rest.len(),
-        readers_for(count),
-        || state.lookup(),
-        |own: &mut Result<Lookup, String>, index| match own {
-            Ok(own) => own.slots(&rest[index].1, rest[index].2),
-            Err(_) => Err(TrieError::Disk),
-        },
-    );
-    for ((address, _, keys), values) in rest.iter().zip(found) {
-        plan.add_slots(address, keys, values.map_err(unknown)?);
-    }
-    plan.add_codes(state);
-    Ok((transactions, Some(plan)))
-}
-
-/// An account and its first slots.
-fn read(
-    own: &mut Lookup,
-    address: &Address,
-    keys: &[U256],
-) -> Result<(Option<Encoded>, Vec<U256>), TrieError> {
-    let account = own.account(address)?;
-    let root = match &account {
-        Some(account) => account.storage_root,
-        None => EMPTY_ROOT,
-    };
-    let values = own.slots(&root, &keys[..std::cmp::min(keys.len(), SLOTS_AT_ONCE)])?;
-    Ok((account, values))
+    Ok(true)
 }
 
 /// What has come of a transaction that runs ahead.
@@ -579,13 +467,22 @@ pub(crate) fn is_early(list: &Accesses) -> bool {
     changes <= MOST_EARLY
 }
 
-fn readers_for(reads: usize) -> usize {
+/// How many threads are good for a block that goes by its list, if its transactions need
+/// `threads`. Each one also has a signature, which takes as long as some reads.
+pub(crate) fn threads_to_read(threads: usize, transactions: usize, list: &Accesses) -> usize {
     let most = std::cmp::min(4 * processors(), MOST_READERS);
-    std::cmp::min(reads / READS_PER_THREAD + 1, most)
+    let readers = std::cmp::min(list.count() as usize / READS_PER_THREAD + 1, most);
+    std::cmp::max(
+        threads,
+        std::cmp::max(readers, threads_to_decode(transactions)),
+    )
 }
 
 #[cfg(test)]
 mod tests {
+    use evm::Address;
+    use u256::U256;
+
     use super::*;
 
     /// All transactions of a sender run ahead at the same time, and not only the first.

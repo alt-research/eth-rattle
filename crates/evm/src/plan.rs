@@ -4,15 +4,19 @@
 // Nothing here has to be right. Whoever uses it has to compare the list with what the parts
 // then really do. If it is the same, then the first part began with the right values, so it
 // has left the right ones for the second, and so on.
+//
+// The list doesn't say what the state holds before the block. Whichever thread first needs
+// some of that reads it for all.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use hashes::keccak256;
 use trie::{EMPTY_ROOT, NodeMap, Nodes, TrieError};
 use u256::U256;
 
-use crate::accesses::{Accesses, Touched, last_before};
+use crate::accesses::{Accesses, last_before};
 use crate::state::{
     Code, EMPTY_CODE_HASH, Encoded, Shelf, State, read_account, read_code, read_slot,
 };
@@ -20,57 +24,47 @@ use crate::{Address, Hash};
 
 /// The root of the storage of an account in a plan, which has the slots.
 pub(crate) const PLANNED_ROOT: Hash = [0xff; 32];
+/// How many slots a thread reads ahead at a time.
+const SLOTS_AT_ONCE: usize = 16;
+/// How many bytes of code are read ahead. A list can name far more than its block can run.
+const MOST_CODE_AHEAD: usize = 16 << 20;
 
 /// An account in a plan.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 struct Planned {
     /// As it is in the state before the block, once somebody has read that.
-    before: Option<Encoded>,
-    is_read: bool,
-    slots: BTreeMap<U256, U256>,
-    changes: Touched,
+    before: OnceLock<Option<Encoded>>,
+    slots: BTreeMap<U256, PlannedSlot>,
+    balances: Vec<(u64, U256)>,
+    nonces: Vec<(u64, u64)>,
     /// The hash of each new code.
     codes: Vec<(u64, Hash)>,
 }
 
+#[derive(Debug, Default)]
+struct PlannedSlot {
+    before: OnceLock<U256>,
+    changes: Vec<(u64, U256)>,
+}
+
 /// What the accounts hold before each part of a block.
-#[derive(Clone, Debug, Default)]
+#[derive(Debug, Default)]
 pub struct Plan {
     accounts: BTreeMap<Address, Planned>,
-    /// The code that the block adds, and what is in memory already.
-    pub(crate) codes: Shelf,
-    pub(crate) shelf: Arc<Shelf>,
+    /// The code that the block adds, and what was in memory already.
+    codes: Shelf,
+    shelf: Arc<Shelf>,
+    /// The code that has come from the disk since.
+    loaded: Mutex<Shelf>,
+    loaded_size: AtomicUsize,
+    is_unusual: AtomicBool,
 }
 
-/// Reads the state before a block, for one thread.
-pub struct Lookup {
-    nodes: Nodes,
-    root: Hash,
-}
-
-impl Lookup {
-    pub(crate) fn new(nodes: Nodes, root: Hash) -> Lookup {
-        Lookup { nodes, root }
-    }
-
-    pub fn account(&mut self, address: &Address) -> Result<Option<Encoded>, TrieError> {
-        read_account(&mut self.nodes, &self.root, address)
-    }
-
-    /// The slots of an account in this order.
-    pub fn slots(&mut self, root: &Hash, keys: &[U256]) -> Result<Vec<U256>, TrieError> {
-        let mut out = Vec::with_capacity(keys.len());
-        for key in keys {
-            out.push(read_slot(&mut self.nodes, root, key)?);
-        }
-        Ok(out)
-    }
-
-    /// Some code, if it is on the disk.
-    pub fn code(&self, hash: &Hash) -> Option<Arc<Code>> {
-        let bytes = read_code(&self.nodes, hash).ok()?;
-        Some(Arc::new(Code::new(bytes, *hash)))
-    }
+/// Some of what a plan reads ahead: an account with some of its slots.
+pub struct Piece<'a> {
+    address: &'a Address,
+    planned: &'a Planned,
+    slots: Vec<(&'a U256, &'a PlannedSlot)>,
 }
 
 /// The state after a block, made from its access list.
@@ -87,96 +81,217 @@ impl Early {
     }
 }
 
+impl Planned {
+    /// The account before the block, in the state with this root.
+    fn first(
+        &self,
+        address: &Address,
+        nodes: &mut Nodes,
+        root: &Hash,
+        is_unusual: &AtomicBool,
+    ) -> Result<&Option<Encoded>, TrieError> {
+        if let Some(before) = self.before.get() {
+            return Ok(before);
+        }
+        let before = read_account(nodes, root, address)?;
+        if !is_usual(&before) {
+            is_unusual.store(true, Ordering::Relaxed);
+        }
+        Ok(self.before.get_or_init(|| before))
+    }
+}
+
+/// An empty account and one with nothing but storage can go away without a word about it in
+/// the list.
+fn is_usual(before: &Option<Encoded>) -> bool {
+    match before {
+        Some(account) => {
+            let has_code = account.code_hash != EMPTY_CODE_HASH;
+            let has_slots = account.storage_root != EMPTY_ROOT;
+            account.nonce != 0 || has_code || (!account.balance.is_zero() && !has_slots)
+        }
+        None => true,
+    }
+}
+
+fn storage_root(account: &Option<Encoded>) -> Hash {
+    match account {
+        Some(account) => account.storage_root,
+        None => EMPTY_ROOT,
+    }
+}
+
 impl Plan {
-    /// Starts with what the list says.
-    pub fn new(list: &Accesses) -> Plan {
-        let mut plan = Plan::default();
+    /// Starts with what the list says, and with the code that the state has in memory.
+    pub fn new(list: &Accesses, state: &mut State) -> Plan {
+        let mut plan = Plan {
+            shelf: state.shelve(),
+            ..Plan::default()
+        };
         for (address, touched) in &list.accounts {
             let mut planned = Planned {
-                changes: touched.clone(),
+                balances: touched.balances.clone(),
+                nonces: touched.nonces.clone(),
                 ..Planned::default()
             };
-            for (part, bytes) in std::mem::take(&mut planned.changes.codes) {
-                let hash = keccak256(&bytes);
-                let code = Arc::new(Code::new(bytes, hash));
+            for (key, changes) in &touched.slots {
+                let slot = PlannedSlot {
+                    before: OnceLock::new(),
+                    changes: changes.clone(),
+                };
+                planned.slots.insert(*key, slot);
+            }
+            for (part, bytes) in &touched.codes {
+                let hash = keccak256(bytes);
+                let code = Arc::new(Code::new(bytes.clone(), hash));
                 plan.codes.insert(hash, code);
-                planned.codes.push((part, hash));
+                planned.codes.push((*part, hash));
             }
             plan.accounts.insert(*address, planned);
         }
         plan
     }
 
-    /// Adds an account as it is before the block. Returns whether the block can go by a
-    /// plan. An empty account and one with nothing but storage can go away without a word
-    /// about it in the list.
-    pub fn add_account(&mut self, address: &Address, before: Option<Encoded>) -> bool {
-        let is_usual = match &before {
-            Some(account) => {
-                let has_code = account.code_hash != EMPTY_CODE_HASH;
-                let has_slots = account.storage_root != EMPTY_ROOT;
-                account.nonce != 0 || has_code || (!account.balance.is_zero() && !has_slots)
+    /// All that the block reads of the state before it.
+    pub fn pieces(&self) -> Vec<Piece<'_>> {
+        let mut pieces = Vec::with_capacity(self.accounts.len());
+        for (address, planned) in &self.accounts {
+            let mut piece = Piece {
+                address,
+                planned,
+                slots: Vec::new(),
+            };
+            for slot in &planned.slots {
+                if piece.slots.len() == SLOTS_AT_ONCE {
+                    pieces.push(piece);
+                    piece = Piece {
+                        address,
+                        planned,
+                        slots: Vec::new(),
+                    };
+                }
+                piece.slots.push(slot);
             }
-            None => true,
-        };
-        if let Some(planned) = self.accounts.get_mut(address) {
-            planned.before = before;
-            planned.is_read = true;
+            pieces.push(piece);
         }
-        is_usual
+        pieces
     }
 
-    /// Adds slots as they are before the block.
-    pub fn add_slots(&mut self, address: &Address, keys: &[U256], values: Vec<U256>) {
-        if let Some(planned) = self.accounts.get_mut(address) {
-            for (key, value) in keys.iter().zip(values) {
-                planned.slots.insert(*key, value);
+    /// Reads a piece of the state with this root, and the account's code.
+    pub(crate) fn read(
+        &self,
+        piece: &Piece,
+        nodes: &mut Nodes,
+        root: &Hash,
+    ) -> Result<(), TrieError> {
+        let planned = piece.planned;
+        let before = planned.first(piece.address, nodes, root, &self.is_unusual)?;
+        let storage = storage_root(before);
+        for (key, slot) in &piece.slots {
+            if slot.before.get().is_none() {
+                let value = read_slot(nodes, &storage, key)?;
+                slot.before.get_or_init(|| value);
             }
         }
-    }
-
-    /// Takes the code that the state has in memory.
-    pub fn add_codes(&mut self, state: &mut State) {
-        self.shelf = state.shelve();
-    }
-
-    /// The account as it was before the block.
-    pub(crate) fn first(&self, address: &Address) -> Option<&Encoded> {
-        self.accounts.get(address)?.before.as_ref()
-    }
-
-    /// The account as it was before the block, or nothing if nobody has read that.
-    pub(crate) fn read_account(&self, address: &Address) -> Option<Option<Encoded>> {
-        let planned = self.accounts.get(address)?;
-        if planned.is_read {
-            Some(planned.before.clone())
-        } else {
-            None
+        if let Some(account) = before {
+            let hash = &account.code_hash;
+            if *hash != EMPTY_CODE_HASH
+                && self.held_code(hash).is_none()
+                && self.loaded_size.load(Ordering::Relaxed) < MOST_CODE_AHEAD
+            {
+                // If it isn't there, whoever really needs it finds that out.
+                let _ = self.load_code(hash, nodes);
+            }
         }
+        Ok(())
+    }
+
+    /// Whether the block can't go by a plan, as far as somebody has read what it needs.
+    pub fn is_unusual(&self) -> bool {
+        self.is_unusual.load(Ordering::Relaxed)
+    }
+
+    fn held_code(&self, hash: &Hash) -> Option<Arc<Code>> {
+        if let Some(code) = self.codes.get(hash).or_else(|| self.shelf.get(hash)) {
+            return Some(Arc::clone(code));
+        }
+        self.loaded.lock().ok()?.get(hash).cloned()
+    }
+
+    /// The code with this hash, from the disk if nobody has it yet.
+    pub(crate) fn load_code(&self, hash: &Hash, nodes: &Nodes) -> Result<Arc<Code>, TrieError> {
+        if let Some(code) = self.held_code(hash) {
+            return Ok(code);
+        }
+        let code = Arc::new(Code::new(read_code(nodes, hash)?, *hash));
+        self.loaded_size
+            .fetch_add(code.bytes.len(), Ordering::Relaxed);
+        if let Ok(mut loaded) = self.loaded.lock() {
+            loaded.insert(*hash, Arc::clone(&code));
+        }
+        Ok(code)
+    }
+
+    /// The codes that have come from the disk.
+    pub fn take_loaded(&self) -> Vec<Arc<Code>> {
+        match self.loaded.lock() {
+            Ok(mut loaded) => std::mem::take(&mut *loaded).into_values().collect(),
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// The account before the block, or nothing if it isn't in the plan.
+    pub(crate) fn first(
+        &self,
+        address: &Address,
+        nodes: &mut Nodes,
+        root: &Hash,
+    ) -> Result<Option<&Option<Encoded>>, TrieError> {
+        match self.accounts.get(address) {
+            Some(planned) => planned
+                .first(address, nodes, root, &self.is_unusual)
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// The same, or nothing if nobody has read that.
+    pub(crate) fn read_account(&self, address: &Address) -> Option<&Option<Encoded>> {
+        self.accounts.get(address)?.before.get()
     }
 
     /// The same for a slot in the storage with this root.
     pub(crate) fn read_slot(&self, address: &Address, root: &Hash, key: &U256) -> Option<U256> {
         let planned = self.accounts.get(address)?;
-        match &planned.before {
-            Some(before) if before.storage_root == *root => planned.slots.get(key).copied(),
+        match planned.before.get()? {
+            Some(before) if before.storage_root == *root => {
+                planned.slots.get(key)?.before.get().copied()
+            }
             _ => None,
         }
     }
 
     /// The account before a part, or nothing if it isn't in the plan. It can also be there
     /// and say that the account doesn't exist.
-    pub(crate) fn account(&self, address: &Address, part: u64) -> Option<Option<Encoded>> {
-        let planned = self.accounts.get(address)?;
-        let mut account = match &planned.before {
+    pub(crate) fn account(
+        &self,
+        address: &Address,
+        part: u64,
+        nodes: &mut Nodes,
+        root: &Hash,
+    ) -> Result<Option<Option<Encoded>>, TrieError> {
+        let Some(planned) = self.accounts.get(address) else {
+            return Ok(None);
+        };
+        let mut account = match planned.first(address, nodes, root, &self.is_unusual)? {
             Some(before) => before.clone(),
             None => Encoded::new(),
         };
         account.storage_root = PLANNED_ROOT;
-        if let Some(balance) = last_before(&planned.changes.balances, part) {
+        if let Some(balance) = last_before(&planned.balances, part) {
             account.balance = *balance;
         }
-        if let Some(nonce) = last_before(&planned.changes.nonces, part) {
+        if let Some(nonce) = last_before(&planned.nonces, part) {
             account.nonce = *nonce;
         }
         if let Some(hash) = last_before(&planned.codes, part) {
@@ -185,17 +300,32 @@ impl Plan {
         // An empty account goes away once something touches it, and none was there before.
         let is_empty =
             account.nonce == 0 && account.balance.is_zero() && account.code_hash == EMPTY_CODE_HASH;
-        Some(if is_empty { None } else { Some(account) })
+        Ok(Some(if is_empty { None } else { Some(account) }))
     }
 
     /// The slot before a part, or nothing if it isn't in the plan.
-    pub(crate) fn slot(&self, address: &Address, key: &U256, part: u64) -> Option<U256> {
-        let planned = self.accounts.get(address)?;
-        if let Some(changes) = planned.changes.slots.get(key) {
-            if let Some(value) = last_before(changes, part) {
-                return Some(*value);
-            }
+    pub(crate) fn slot(
+        &self,
+        address: &Address,
+        key: &U256,
+        part: u64,
+        nodes: &mut Nodes,
+        root: &Hash,
+    ) -> Result<Option<U256>, TrieError> {
+        let Some(planned) = self.accounts.get(address) else {
+            return Ok(None);
+        };
+        let Some(slot) = planned.slots.get(key) else {
+            return Ok(None);
+        };
+        if let Some(value) = last_before(&slot.changes, part) {
+            return Ok(Some(*value));
         }
-        planned.slots.get(key).copied()
+        if let Some(value) = slot.before.get() {
+            return Ok(Some(*value));
+        }
+        let before = planned.first(address, nodes, root, &self.is_unusual)?;
+        let value = read_slot(nodes, &storage_root(before), key)?;
+        Ok(Some(*slot.before.get_or_init(|| value)))
     }
 }

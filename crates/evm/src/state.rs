@@ -21,7 +21,7 @@ use crate::brake::Brake;
 use crate::guesses::{Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
-use crate::plan::{Early, Lookup, PLANNED_ROOT, Plan};
+use crate::plan::{Early, PLANNED_ROOT, Piece, Plan};
 use crate::precompiles::is_precompile;
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
@@ -409,8 +409,6 @@ pub struct State {
     /// What somebody has read of the state with this root already. Unlike a plan, it says
     /// nothing about what comes later.
     ahead: Option<(Hash, Arc<Plan>)>,
-    /// The codes that have come from the disk since somebody asked.
-    loaded: Vec<Arc<Code>>,
     /// What the transaction under way has found, if it runs ahead of its block.
     starts: Option<Starts>,
     /// What precompiled contracts have given in the block, if several threads run it. This is
@@ -556,7 +554,6 @@ impl State {
             is_off_plan: false,
             ahead: None,
             saving: Vec::new(),
-            loaded: Vec::new(),
             starts: None,
             known: None,
         }
@@ -611,7 +608,7 @@ impl State {
             return Ok(None);
         }
         let planned = match &self.plan {
-            Some(plan) => plan.account(address, self.part),
+            Some(plan) => plan.account(address, self.part, &mut self.nodes, &self.root)?,
             None => None,
         };
         let found = match planned {
@@ -619,7 +616,7 @@ impl State {
             None => {
                 self.is_off_plan |= self.plan.is_some();
                 match self.ahead().and_then(|ahead| ahead.read_account(address)) {
-                    Some(found) => found,
+                    Some(found) => found.clone(),
                     None => read_account(&mut self.nodes, &self.root, address)?,
                 }
             }
@@ -646,13 +643,14 @@ impl State {
         let mut root = *root;
         if root == PLANNED_ROOT {
             if let Some(plan) = &self.plan {
-                if let Some(value) = plan.slot(address, key, self.part) {
+                let (nodes, before) = (&mut self.nodes, &self.root);
+                if let Some(value) = plan.slot(address, key, self.part, nodes, before)? {
                     return Ok(value);
                 }
                 self.is_off_plan = true;
-                root = match plan.first(address) {
-                    Some(account) => account.storage_root,
-                    None => EMPTY_ROOT,
+                root = match plan.first(address, nodes, before)? {
+                    Some(Some(account)) => account.storage_root,
+                    _ => EMPTY_ROOT,
                 };
             }
         }
@@ -1270,21 +1268,30 @@ impl State {
     /// Finds the bytes of a code that isn't in memory.
     fn load_code(&mut self, place: usize) {
         let hash = self.codes[place].code.hash;
-        let planned = self.plan.as_ref().and_then(|plan| plan.codes.get(&hash));
-        if let Some(code) = planned.or_else(|| self.shelf.get(&hash)) {
+        if let Some(code) = self.shelf.get(&hash) {
             // It may not be on the disk yet.
             let code = Arc::clone(code);
-            self.fill(place, Held { code, is_saved: false });
+            self.fill(
+                place,
+                Held {
+                    code,
+                    is_saved: false,
+                },
+            );
             return;
         }
-        match read_code(&self.nodes, &hash) {
-            Ok(bytes) => {
-                let code = Arc::new(Code::new(bytes, hash));
-                if self.plan.is_some() {
-                    self.loaded.push(Arc::clone(&code));
-                }
-                self.fill(place, Held { code, is_saved: true });
-            }
+        let code = match &self.plan {
+            Some(plan) => plan.load_code(&hash, &self.nodes),
+            None => read_code(&self.nodes, &hash).map(|bytes| Arc::new(Code::new(bytes, hash))),
+        };
+        match code {
+            Ok(code) => self.fill(
+                place,
+                Held {
+                    code,
+                    is_saved: true,
+                },
+            ),
             Err(problem) => self.note(Unknown::Trie(problem)),
         }
     }
@@ -2062,11 +2069,6 @@ impl State {
         self.nodes.has_disk()
     }
 
-    /// The state as of the last commit, for a thread that looks things up.
-    pub fn lookup(&self) -> Result<Lookup, String> {
-        Ok(Lookup::new(self.nodes.share()?, self.root))
-    }
-
     /// The same state for another thread, if nothing has changed since the last commit.
     pub fn share(&mut self) -> Result<State, String> {
         let mut state = State::new();
@@ -2081,9 +2083,16 @@ impl State {
         let mut state = State::new();
         state.nodes = self.nodes.share()?;
         state.root = self.root;
-        state.shelf = Arc::clone(&plan.shelf);
         state.plan = Some(Arc::clone(plan));
         Ok(state)
+    }
+
+    /// Reads what a piece of the plan needs, for all that follow it.
+    pub fn read_ahead(&mut self, piece: &Piece) -> Result<(), TrieError> {
+        match &self.plan {
+            Some(plan) => plan.read(piece, &mut self.nodes, &self.root),
+            None => Ok(()),
+        }
     }
 
     /// A state as of the last commit, for a thread that makes the next one from a list.
@@ -2260,16 +2269,17 @@ impl State {
         self.accesses = Some(accesses);
     }
 
-    /// The codes that have come from the disk since the last time.
-    pub fn take_loaded(&mut self) -> Vec<Arc<Code>> {
-        std::mem::take(&mut self.loaded)
-    }
-
     /// Keeps a code that has come from the disk.
     pub fn keep_loaded(&mut self, code: Arc<Code>) {
         let place = self.place_of(code.hash);
         if self.codes[place].code.is_missing {
-            self.fill(place, Held { code, is_saved: true });
+            self.fill(
+                place,
+                Held {
+                    code,
+                    is_saved: true,
+                },
+            );
         }
     }
 
@@ -2314,7 +2324,15 @@ impl State {
                 continue;
             }
             if !self.accounts.contains_key(address) {
-                let account = plan.first(address).map(|before| Account {
+                let before = match plan.first(address, &mut self.nodes, &self.root) {
+                    Ok(Some(Some(before))) => Some(before),
+                    Ok(_) => None,
+                    Err(problem) => {
+                        self.note(Unknown::Trie(problem));
+                        None
+                    }
+                };
+                let account = before.map(|before| Account {
                     nonce: before.nonce,
                     balance: before.balance,
                     code: self.place_of(before.code_hash),
