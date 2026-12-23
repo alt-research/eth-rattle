@@ -438,12 +438,14 @@ impl Left {
         writes
     }
 
-    /// Shows what this leaves to the transactions after it, instead of what `old` does.
-    pub fn show(&self, old: Option<&Left>) {
-        if let Some((guesses, index)) = &self.starts.guesses {
-            let old = old.map(Left::writes).unwrap_or_default();
-            guesses.replace(*index, &old, &self.writes());
-        }
+    /// Shows what this leaves to the transactions after it, instead of what `old` does. Says
+    /// whether that is something else.
+    pub fn show(&self, old: Option<&Left>) -> bool {
+        let Some((guesses, index)) = &self.starts.guesses else {
+            return false;
+        };
+        let old = old.map(Left::writes).unwrap_or_default();
+        guesses.replace(*index, &old, &self.writes())
     }
 
     /// Whether others have since shown that a slot will hold something else than this has
@@ -2116,8 +2118,8 @@ impl State {
     }
 
     /// What the state holds in the slots that a transaction has written when it ran ahead,
-    /// for those after it. It has now run here.
-    pub fn correct(&self, left: &Left, guesses: &Guesses, index: usize) {
+    /// for those after it. It has now run here. Says whether that is something else.
+    pub fn correct(&self, left: &Left, guesses: &Guesses, index: usize) -> bool {
         let old = left.writes();
         let mut new = Vec::with_capacity(old.len());
         for (address, key, _) in &old {
@@ -2127,7 +2129,7 @@ impl State {
                 }
             }
         }
-        guesses.replace(index, &old, &new);
+        guesses.replace(index, &old, &new)
     }
 
     /// Whether the transaction would do the same now.

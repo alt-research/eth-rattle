@@ -7,7 +7,7 @@
 // each has run as it would have after the others.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use evm::{
@@ -23,7 +23,7 @@ use crate::block::Run;
 use crate::config::Rules;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Usage, check_block_room, execute_transaction};
-use crate::receipt::Receipt;
+use crate::receipt::{Prepared, Receipt};
 use crate::transaction::Transaction;
 
 const MOST_THREADS: usize = 32;
@@ -39,8 +39,8 @@ const MOST_CODE_AHEAD: usize = 16 << 20;
 /// How many threads run transactions ahead. Those that wait for the disk leave room for others.
 const MOST_WARMERS: usize = 16;
 const MOST_ON_DISK: usize = 32;
-/// How often to go over a block's transactions ahead of it.
-const TIMES_AHEAD: usize = 4;
+/// How often a transaction may run ahead.
+const TIMES_AHEAD: usize = 8;
 /// How many seconds a transaction may run ahead. That is a whole slot.
 const MOST_AHEAD: u64 = 12;
 /// How many changes one thread can make to the state while others run the block. For more
@@ -61,6 +61,7 @@ enum Outcome {
 /// What a transaction has done.
 struct Done {
     receipt: Receipt,
+    prepared: Prepared,
     used: Usage,
     accesses: Accesses,
     codes: Vec<Arc<Code>>,
@@ -129,6 +130,7 @@ pub(crate) fn run_together(
                 is_over.store(true, Ordering::Relaxed);
             }
             Outcome::Done(Box::new(Done {
+                prepared: receipt.prepare(),
                 receipt,
                 used,
                 accesses: own.take_accesses(),
@@ -166,7 +168,7 @@ pub(crate) fn run_together(
             Err(_) if !state.agrees_with(list) => return Err(Error::AccessListHash),
             Err(error) => return Err(error),
         };
-        run.keep_part(done.receipt, &done.used);
+        run.keep_part(done.receipt, &done.prepared, &done.used);
         state.add_part(done.accesses);
         for code in done.codes {
             state.keep_loaded(code);
@@ -307,17 +309,18 @@ fn read(
 }
 
 /// What has come of a transaction that runs ahead.
-#[derive(Default)]
 enum Turn {
-    #[default]
     Waiting,
-    /// The block has come to it, so nobody needs to run it ahead any more.
+    /// Nobody needs to run it ahead any more, since the block has come to it, or that was of
+    /// no use.
     Taken,
-    Done(Box<Finished>),
+    /// Also how often it has run.
+    Done(Box<Finished>, usize),
 }
 
 pub(crate) struct Finished {
     pub receipt: Receipt,
+    pub prepared: Prepared,
     pub used: Usage,
     pub left: Left,
 }
@@ -326,25 +329,64 @@ pub(crate) struct Finished {
 /// that runs one holds its lock.
 pub(crate) struct Turns {
     turns: Vec<Mutex<Turn>>,
+    is_under_way: Vec<AtomicBool>,
+    /// The first one that the block hasn't come to.
+    next: AtomicUsize,
     guesses: Arc<Guesses>,
+    /// How often a guess has changed. Threads with nothing to do wait for the next time.
+    changes: Mutex<usize>,
+    has_changed: Condvar,
+    /// Not 0 once the block needs no more of them.
+    is_over: Arc<AtomicUsize>,
 }
 
 impl Turns {
     pub fn new(transactions: usize) -> Turns {
         let mut turns = Vec::with_capacity(transactions);
+        let mut is_under_way = Vec::with_capacity(transactions);
         for _ in 0..transactions {
             turns.push(Mutex::new(Turn::Waiting));
+            is_under_way.push(AtomicBool::new(false));
         }
         Turns {
             turns,
+            is_under_way,
+            next: AtomicUsize::new(0),
             guesses: Arc::new(Guesses::new()),
+            changes: Mutex::new(0),
+            has_changed: Condvar::new(),
+            is_over: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// Says that some guesses have changed. One thread looks for what that makes old, and
+    /// calls another if it finds something.
+    fn tell(&self) {
+        if let Ok(mut changes) = self.changes.lock() {
+            *changes += 1;
+        }
+        self.has_changed.notify_one();
+    }
+
+    /// Ends all threads that run transactions ahead.
+    pub fn end(&self) {
+        // With the lock, no thread is between looking at this and waiting.
+        let changes = self.changes.lock();
+        self.is_over.store(1, Ordering::Relaxed);
+        drop(changes);
+        self.has_changed.notify_all();
+    }
+
+    fn has_ended(&self) -> bool {
+        self.is_over.load(Ordering::Relaxed) > 0
     }
 
     /// Shows to the others what a transaction has written now that the block itself had to
     /// run it, after what it did ahead was of no use.
     pub fn correct(&self, index: usize, left: &Left, state: &State) {
-        state.correct(left, &self.guesses, index);
+        if state.correct(left, &self.guesses, index) {
+            self.tell();
+        }
     }
 
     /// Takes what a transaction has done. If it is under way and `waits` is set, this waits
@@ -353,32 +395,80 @@ impl Turns {
         let Some(turn) = self.turns.get(index) else {
             return (None, false);
         };
-        let (mut turn, has_waited) = match turn.try_lock() {
-            Ok(turn) => (turn, false),
-            Err(_) if !waits => return (None, false),
-            Err(_) => match turn.lock() {
-                Ok(turn) => (turn, true),
-                Err(_) => return (None, true),
-            },
+        self.next.store(index + 1, Ordering::Relaxed);
+        let has_waited = self.is_under_way[index].load(Ordering::Relaxed);
+        if has_waited && !waits {
+            return (None, false);
+        }
+        let Ok(mut turn) = turn.lock() else {
+            return (None, has_waited);
         };
         match std::mem::replace(&mut *turn, Turn::Taken) {
-            Turn::Done(finished) => (Some(finished), has_waited),
+            Turn::Done(finished, _) => (Some(finished), has_waited),
             _ => (None, has_waited),
         }
     }
 
     /// Runs a transaction ahead, unless the block has come to it. It runs again only if it
-    /// would find something else now.
-    fn run(&self, index: usize, work: impl FnOnce() -> Option<Finished>) {
-        if let Ok(mut turn) = self.turns[index].try_lock() {
-            let old = match &*turn {
-                Turn::Waiting => None,
-                Turn::Done(old) if old.left.is_old() => Some(&old.left),
-                _ => return,
+    /// would find something else now. Says whether it has run.
+    fn run(&self, index: usize, work: impl FnOnce() -> Option<Finished>) -> bool {
+        let Ok(mut turn) = self.turns[index].try_lock() else {
+            return false;
+        };
+        let (old, times) = match &*turn {
+            Turn::Waiting => (None, 0),
+            Turn::Done(old, times) if *times < TIMES_AHEAD && old.left.is_old() => {
+                (Some(&old.left), *times)
+            }
+            _ => return false,
+        };
+        self.is_under_way[index].store(true, Ordering::Relaxed);
+        if old.is_some() {
+            self.has_changed.notify_one();
+        }
+        let finished = work();
+        let has_changed = finished.as_ref().is_some_and(|new| new.left.show(old));
+        *turn = match finished {
+            Some(finished) => Turn::Done(Box::new(finished), times + 1),
+            None => Turn::Taken,
+        };
+        self.is_under_way[index].store(false, Ordering::Relaxed);
+        drop(turn);
+        if has_changed {
+            self.tell();
+        }
+        true
+    }
+
+    /// Runs each transaction ahead once, and again whenever its guesses have changed, until
+    /// the block has ended.
+    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>) {
+        loop {
+            let before = match self.changes.lock() {
+                Ok(changes) => *changes,
+                Err(_) => return,
             };
-            if let Some(finished) = work() {
-                finished.left.show(old);
-                *turn = Turn::Done(Box::new(finished));
+            let mut has_run = false;
+            for index in self.next.load(Ordering::Relaxed)..self.turns.len() {
+                if self.has_ended() {
+                    return;
+                }
+                has_run |= self.run(index, || work(index));
+            }
+            if has_run {
+                continue;
+            }
+            let Ok(mut changes) = self.changes.lock() else {
+                return;
+            };
+            while *changes == before && !self.has_ended() {
+                changes = match self.has_changed.wait(changes) {
+                    Ok(changes) => changes,
+                    Err(_) => return,
+                };
+            }
+            if self.has_ended() {
+                return;
             }
         }
     }
@@ -416,40 +506,28 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
 /// Runs transactions on states of their own while the block runs them one after another, so
 /// that what they read comes from the disk at the same time. If nothing that one has seen is
 /// different when its turn comes, the block takes what it has done. Those that the block has
-/// come to already are left out, and once `is_over` isn't 0, all end.
+/// come to already are left out.
 pub(crate) fn warm_up(
     states: Vec<State>,
     transactions: &[Decoded],
     block: &Block,
     rules: &Rules,
     turns: &Turns,
-    is_over: &Arc<AtomicUsize>,
 ) {
-    let count = states.len();
-    let states = Mutex::new(states);
-    // After the first time, only those run whose guesses have changed.
-    share_out(
-        transactions.len() * TIMES_AHEAD,
-        count,
-        || match states.lock() {
-            Ok(mut states) => states.pop(),
-            Err(_) => None,
-        },
-        |own: &mut Option<State>, index| {
-            if is_over.load(Ordering::Relaxed) > 0 {
-                return;
-            }
-            let index = index % transactions.len();
-            if let (Some(own), Ok(transaction)) = (own, &transactions[index]) {
-                turns.run(index, || {
-                    let brake = Brake::ahead(Arc::clone(is_over), Duration::from_secs(MOST_AHEAD));
+    std::thread::scope(|scope| {
+        for mut own in states {
+            scope.spawn(move || {
+                turns.run_all(|index| {
+                    let transaction = transactions[index].as_ref().ok()?;
+                    let is_over = Arc::clone(&turns.is_over);
+                    let brake = Brake::ahead(is_over, Duration::from_secs(MOST_AHEAD));
                     own.brake = Some(Box::new(brake));
                     let guesses = Arc::clone(&turns.guesses);
-                    run_ahead(own, block, rules, transaction, Some((guesses, index)))
+                    run_ahead(&mut own, block, rules, transaction, Some((guesses, index)))
                 });
-            }
-        },
-    );
+            });
+        }
+    });
 }
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
@@ -465,8 +543,10 @@ fn run_ahead(
     state.start_ahead(&transaction.sender, transaction.nonce, guesses);
     let result = execute_transaction(state, block, rules, transaction, &mut used);
     let left = state.end_ahead();
+    let receipt = result.ok()?;
     Some(Finished {
-        receipt: result.ok()?,
+        prepared: receipt.prepare(),
+        receipt,
         used,
         left: left?,
     })

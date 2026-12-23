@@ -1,7 +1,7 @@
 // Running a whole block and checking it against its header.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use evm::{
@@ -27,7 +27,7 @@ use crate::execute::{
 use crate::header::Header;
 use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
-use crate::receipt::{Receipt, logs_bloom};
+use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::together::{
     Finished, Turns, is_early, prepare, run_together, threads_for, warm_up, warmers,
@@ -639,7 +639,6 @@ fn run_block(
         transactions.len()
     });
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
-    let is_over = Arc::new(AtomicUsize::new(0));
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
         if let (Some((list, plan)), true) = (&planned, threads > 1) {
@@ -667,7 +666,7 @@ fn run_block(
                 Ok(())
             };
             let result = one_by_one();
-            is_over.store(1, Ordering::Relaxed);
+            turns.end();
             result?;
         }
         let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
@@ -720,7 +719,7 @@ fn run_block(
         Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
         None if !warm.is_empty() => {
             let block = block_values(config, &header, &rules, hashes);
-            let ahead = || warm_up(warm, &transactions, &block, &rules, &turns, &is_over);
+            let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
             (None, beside(ahead, work).1)
         }
         None => (None, work()),
@@ -836,7 +835,7 @@ impl Run {
     ) -> Result<(), TransactionError> {
         check_block_room(&self.block, &self.rules, transaction, &self.used)?;
         state.take_left(finished.left);
-        self.keep_part(finished.receipt, &finished.used);
+        self.keep_part(finished.receipt, &finished.prepared, &finished.used);
         Ok(())
     }
 
@@ -846,18 +845,21 @@ impl Run {
             // If this fails, the state remembers the problem.
             receipt.state_root = state.commit().ok();
         }
-        logs_bloom(&mut self.bloom, &receipt.logs);
-        self.receipts.push(receipt.encode());
-        self.logs.extend(receipt.logs);
+        let prepared = receipt.prepare();
+        self.keep_receipt(receipt, &prepared);
         state.end_part();
     }
 
     /// Adds what the next transaction has left, which has run by itself.
-    pub(crate) fn keep_part(&mut self, mut receipt: Receipt, used: &Usage) {
+    pub(crate) fn keep_part(&mut self, mut receipt: Receipt, prepared: &Prepared, used: &Usage) {
         self.used.add(used);
         receipt.cumulative_gas = self.used.paid_gas;
-        logs_bloom(&mut self.bloom, &receipt.logs);
-        self.receipts.push(receipt.encode());
+        self.keep_receipt(receipt, prepared);
+    }
+
+    fn keep_receipt(&mut self, receipt: Receipt, prepared: &Prepared) {
+        prepared.add_to(&mut self.bloom);
+        self.receipts.push(receipt.encode_with(prepared));
         self.logs.extend(receipt.logs);
     }
 
