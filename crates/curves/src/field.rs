@@ -694,6 +694,7 @@ mod tests {
         check(&bls12381::FIELD);
         check(&bls12381::SCALARS);
         check(&bn254::FIELD);
+        check(&bn254::SCALARS);
         check(&secp256k1::SCALARS);
         check(&secp256r1::FIELD);
         check(&secp256r1::SCALARS);

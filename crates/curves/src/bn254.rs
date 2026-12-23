@@ -5,7 +5,8 @@ use crate::InvalidInput;
 use crate::constants::BN254_GAMMA;
 use crate::field::{Arithmetic, Extension, Field, Pair, SHORT_ZERO, Short, from_be_bytes};
 use crate::pairing::{Fe12, Tower, Twist};
-use crate::point::{Affine, Curve};
+use crate::point::{Affine, Curve, Jacobian, digits_modulo};
+use crate::split::Split;
 
 /// The field of the coordinates.
 pub(crate) const FIELD: Field<4> = Field {
@@ -29,13 +30,65 @@ pub(crate) const FIELD: Field<4> = Field {
         0x06d89f71cab8351f,
     ],
 };
-#[cfg(test)]
-const ORDER: [u64; 4] = [
-    0x43e1f593f0000001,
-    0x2833e84879b97091,
-    0xb85045b68181585d,
-    0x30644e72e131a029,
+/// The numbers modulo the group's order.
+pub(crate) const SCALARS: Field<4> = Field {
+    modulus: [
+        0x43e1f593f0000001,
+        0x2833e84879b97091,
+        0xb85045b68181585d,
+        0x30644e72e131a029,
+    ],
+    factor: 0xc2e1f593efffffff,
+    one: [
+        0xac96341c4ffffffb,
+        0x36fc76959f60cd29,
+        0x666ea36f7879462e,
+        0x0e0a77c19a07df2f,
+    ],
+    radix_squared: [
+        0x1bb8e645ae216da7,
+        0x53fe3ab1e35c59e3,
+        0x8c49833d53bb8085,
+        0x0216d0b17f4e44a5,
+    ],
+};
+
+/// The endomorphism that multiplies the x of a point by BETA.
+const SPLIT: Split = Split {
+    lambda: [
+        0x8b17ea66b99c90dd,
+        0x5bfc41088d8daaa7,
+        0xb3c4d79d41a91758,
+        0x0000000000000000,
+    ],
+    shares: [
+        [0x6eb9c714773a6ef3, 0xd91d232ec7e0b3d7, 2, 0],
+        [
+            0xa5e38cfb5eaa26da,
+            0x7a7bd9d4391eb18d,
+            0x4ccef014a773d2cf,
+            2,
+        ],
+    ],
+    seconds: [
+        [0x8211bbeb7d4f1128, 0x6f4d8248eeb859fc, 0, 0],
+        [
+            0xba0ed02b5b2dec1e,
+            0x2833e84879b97090,
+            0xb85045b68181585d,
+            0x30644e72e131a029,
+        ],
+    ],
+};
+/// In Montgomery form.
+const BETA: Short = [
+    0x71930c11d782e155,
+    0xa6bb947cffbe3323,
+    0xaa303344d4741444,
+    0x2c3b3f0d26594943,
 ];
+/// How many bits the digits of a number have.
+const WIDTH: usize = 5;
 
 /// The curve's parameter x.
 const X: u64 = 4965661367192848881;
@@ -185,10 +238,27 @@ impl Bn254 {
     /// Multiplies the point in the first 64 bytes by the number in the next
     /// 32.
     pub fn mul(&self, input: &[u8]) -> Result<[u8; 64], InvalidInput> {
+        let Some(point) = self.read_g1(&input[..64])? else {
+            return Ok([0; 64]);
+        };
+        // All points of the curve have the group's order.
+        let number = SCALARS.reduced(&from_be_bytes(&input[64..96]));
         let curve = self.g1();
-        let p = curve.jacobian(&self.read_g1(&input[..64])?);
-        let scalar: Short = from_be_bytes(&input[64..96]);
-        Ok(self.write_g1(&curve.affine(&curve.mul(&p, &scalar))))
+        Ok(self.write_g1(&curve.affine(&self.multiple(&point, &number))))
+    }
+
+    fn multiple(&self, point: &(Short, Short), number: &Short) -> Jacobian<Short> {
+        let curve = self.g1();
+        let multiples = curve.odd_multiples(point, 1 << (WIDTH - 2));
+        let mut others = multiples.clone();
+        for other in others.iter_mut() {
+            other.0 = self.field.mul(&other.0, &BETA);
+        }
+        let [first, second] = SPLIT.apply(&SCALARS, number);
+        curve.add_two([
+            (&digits_modulo(&SCALARS, &first, WIDTH), &multiples),
+            (&digits_modulo(&SCALARS, &second, WIDTH), &others),
+        ])
     }
 
     /// Whether the product of the pairings of all pairs is one. Each pair has
@@ -283,25 +353,60 @@ mod tests {
         assert!(Tower::powers(&curves.ext, 9) == BN254_GAMMA);
     }
 
+    /// The split and the digits give what doubling and adding bit by bit gives.
+    #[test]
+    fn multiples_are_right() {
+        let curves = Bn254::new();
+        let curve = curves.g1();
+        let mut numbers = vec![SHORT_ZERO, [1, 0, 0, 0], [16, 0, 0, 0], SPLIT.lambda];
+        for change in [1, 2, 16, 17] {
+            let mut number = SCALARS.modulus;
+            number[0] -= change;
+            numbers.push(number);
+        }
+        // Above the order.
+        numbers.push([u64::MAX; 4]);
+        for seed in 0..40u64 {
+            numbers.push(from_be_bytes(&sha256(&seed.to_be_bytes())));
+        }
+        let g = (curves.field.small(1), curves.field.small(2));
+        let mut point = g;
+        for (i, number) in numbers.iter().enumerate() {
+            let scalar = SCALARS.reduced(number);
+            for part in SPLIT.apply(&SCALARS, &scalar) {
+                let is_short = |part: &Short| SCALARS.value(part)[2..] == [0, 0];
+                assert!(is_short(&part) || is_short(&SCALARS.neg(&part)));
+            }
+            let slow = curve.affine(&curve.mul(&curve.jacobian(&Some(point)), number));
+            let mut input = curves.write_g1(&Some(point)).to_vec();
+            for limb in number.iter().rev() {
+                input.extend_from_slice(&limb.to_be_bytes());
+            }
+            assert_eq!(curves.mul(&input), Ok(curves.write_g1(&slow)), "{i}");
+            point = slow.unwrap_or(g);
+        }
+        assert_eq!(curves.mul(&[0; 96]), Ok([0; 64]));
+    }
+
     #[test]
     fn checks_the_order_as_the_long_way() {
         let curves = Bn254::new();
         let curve = curves.g2();
         // The number of points of the twist is r (2 p - r).
         let (twice, _) = crate::field::raw_add(&FIELD.modulus, &FIELD.modulus);
-        let (cofactor, _) = crate::field::raw_sub(&twice, &ORDER);
+        let (cofactor, _) = crate::field::raw_sub(&twice, &SCALARS.modulus);
         let (mut inside, mut outside) = (0, 0);
         for seed in 0..40 {
             let mut point = curve.jacobian(&Some(twist_point(&curves, seed)));
             match seed % 4 {
                 0 | 2 => point = curve.mul(&point, &cofactor),
-                1 => point = curve.mul(&point, &ORDER),
+                1 => point = curve.mul(&point, &SCALARS.modulus),
                 _ => {}
             }
             let Some(point) = curve.affine(&point) else {
                 continue;
             };
-            let long = curve.mul(&curve.jacobian(&Some(point)), &ORDER);
+            let long = curve.mul(&curve.jacobian(&Some(point)), &SCALARS.modulus);
             let slow = curve.is_infinity(&long);
             assert_eq!(curves.has_order(&point), slow, "{seed}");
             if slow {
