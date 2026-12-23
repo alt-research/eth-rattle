@@ -97,23 +97,23 @@ pub(crate) fn check_left_out(
     if hash_of_signed(&all) != header.left_out_hash {
         return Err(Error::LeftOutHash);
     }
-    // Then nobody needs to see the proof.
+    if let CombinedProof::Given(proof) = proof {
+        if proof.len() > MOST_PROOF_SIZE {
+            return Err(Error::CombinedProofSize);
+        }
+        if keccak256(proof) != header.combined_proof_hash {
+            return Err(Error::CombinedProofHash);
+        }
+    }
+    // To see this, nobody needs the proof.
     if all.is_empty() != (header.combined_proof_hash == NO_BYTES) {
         return Err(Error::CombinedProof);
     }
     match proof {
+        _ if all.is_empty() => Ok(None),
         CombinedProof::Checked => Ok(None),
-        CombinedProof::Missing if all.is_empty() => Ok(None),
         CombinedProof::Missing => Err(Error::MissingProof),
-        CombinedProof::Given(proof) => {
-            if proof.len() > MOST_PROOF_SIZE {
-                return Err(Error::CombinedProofSize);
-            }
-            if keccak256(proof) != header.combined_proof_hash {
-                return Err(Error::CombinedProofHash);
-            }
-            Ok((!all.is_empty()).then(|| Check::start(proof.to_vec(), all)))
-        }
+        CombinedProof::Given(proof) => Ok(Some(Check::start(proof.to_vec(), all))),
     }
 }
 

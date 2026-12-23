@@ -191,10 +191,12 @@ fn of_block(error: &Error) -> &'static [&'static str] {
         Error::AccessListSize => &["BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"],
         Error::StateRoot => &["BlockException.INVALID_STATE_ROOT"],
         Error::LeftOutHash => &["BlockException.INVALID_BLOCK_DEPS_HASH"],
-        Error::TooManyLeftOut => &["BlockException.TOO_MANY_DEPENDENCIES"],
-        Error::CombinedProofSize => &["BlockException.DEPENDENCY_PROOF_TOO_LARGE"],
         Error::CombinedProofHash => &["BlockException.INVALID_DEPENDENCY_PROOF_HASH"],
-        Error::CombinedProof => &["BlockException.INVALID_DEPENDENCY_PROOF"],
+        Error::CombinedProof | Error::CombinedProofSize => {
+            &["BlockException.INVALID_DEPENDENCY_PROOF"]
+        }
+        // No block that is small enough can have so many.
+        Error::TooManyLeftOut => &[],
         Error::Unknown(_) | Error::Slow(_) | Error::Stopped | Error::MissingProof => &[],
     }
 }
