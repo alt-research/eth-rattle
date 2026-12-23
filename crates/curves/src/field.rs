@@ -142,6 +142,23 @@ pub struct Wide<const N: usize> {
     high: [u64; N],
 }
 
+/// `a` times a number, plus `b` and `carry`, and the limb above that.
+fn raw_times_and_add<const N: usize>(
+    a: &[u64; N],
+    times: u64,
+    b: &[u64; N],
+    carry: u64,
+) -> ([u64; N], u64) {
+    let mut out = [0; N];
+    let mut carry = carry;
+    let mut i = 0;
+    while i < N {
+        (out[i], carry) = a[i].carrying_mul_add(times, b[i], carry);
+        i += 1;
+    }
+    (out, carry)
+}
+
 /// Half of a number, whose bit above all limbs is `is_over`.
 pub fn raw_half<const N: usize>(a: &[u64; N], is_over: bool) -> [u64; N] {
     let mut out = [0; N];
@@ -276,6 +293,60 @@ impl<const N: usize> Field<N> {
         }
         let (sum, is_over) = raw_add(&rest, &a.high);
         self.reduce(&sum, is_over)
+    }
+
+    /// `a` times a number below 15, plus `b`. Each may be as large as the modulus.
+    pub fn times_and_add(&self, a: &[u64; N], times: u64, b: &[u64; N]) -> [u64; N] {
+        let (sum, above) = raw_times_and_add(a, times, b, 0);
+        self.reduce_small(&sum, above)
+    }
+
+    /// The same before the reduction.
+    pub fn times_and_add_wide(&self, a: &Wide<N>, times: u64, b: &Wide<N>) -> Wide<N> {
+        let (low, carry) = raw_times_and_add(&a.low, times, &b.low, 0);
+        let (high, above) = raw_times_and_add(&a.high, times, &b.high, carry);
+        Wide {
+            low,
+            high: self.reduce_small(&high, above),
+        }
+    }
+
+    /// Takes the modulus away from a number as often as it fits. The number has another limb
+    /// `above`, and is at most 16 times the modulus.
+    fn reduce_small(&self, a: &[u64; N], above: u64) -> [u64; N] {
+        // With only the highest bits of both, where those of the modulus are rounded up, this is
+        // never too often. It is at most once too few, for a modulus whose first byte is above
+        // 24, as each one here has.
+        let top = above << 8 | a[N - 1] >> 56;
+        let often = top.wrapping_mul(self.top_inverse()) >> 16;
+        let mut out = [0; N];
+        let (mut carry, mut borrow) = (0, false);
+        let mut i = 0;
+        while i < N {
+            let limb;
+            (limb, carry) = self.modulus[i].carrying_mul_add(often, carry, 0);
+            (out[i], borrow) = a[i].borrowing_sub(limb, borrow);
+            i += 1;
+        }
+        self.reduce(&out, false)
+    }
+
+    /// 2^16 divided by one more than the first byte of the modulus.
+    fn top_inverse(&self) -> u64 {
+        (1 << 16) / ((self.modulus[N - 1] >> 56) + 1)
+    }
+
+    /// The modulus minus an element. For zero, that is the modulus.
+    pub fn minus(&self, a: &[u64; N]) -> [u64; N] {
+        raw_sub(&self.modulus, a).0
+    }
+
+    pub fn minus_wide(&self, a: &Wide<N>) -> Wide<N> {
+        let (low, borrow) = raw_sub(&[0; N], &a.low);
+        Wide {
+            low,
+            high: raw_sub_with(&self.modulus, &a.high, borrow).0,
+        }
     }
 
     pub fn add_wide(&self, a: &Wide<N>, b: &Wide<N>) -> Wide<N> {

@@ -4,7 +4,7 @@
 use crate::InvalidInput;
 use crate::constants::BN254_GAMMA;
 use crate::field::{Arithmetic, Extension, Field, Pair, SHORT_ZERO, Short, from_be_bytes};
-use crate::pairing::{Fe12, Tower, Twist};
+use crate::pairing::{Fe12, Scaled, Tower, Twist};
 use crate::point::{Affine, Curve, Jacobian, digits_modulo};
 use crate::split::Split;
 
@@ -113,6 +113,22 @@ const HARD_EXPONENT: [u64; 12] = [
     0x01baaa710b0759ad,
 ];
 
+/// The twist's b, which is 3 / (9 + u).
+const TWIST_B: Pair<4> = [
+    [
+        0x3bf938e377b802a8,
+        0x020b1b273633535d,
+        0x26b7edf049755260,
+        0x2514c6324384a86d,
+    ],
+    [
+        0x38e7ecccd1dcff67,
+        0x65f0b37d93ce0d3e,
+        0xd749d0dd22ac00aa,
+        0x0141b9ce4a688d4d,
+    ],
+];
+
 pub struct Bn254 {
     field: Field<4>,
     ext: Extension<4>,
@@ -141,13 +157,11 @@ impl Bn254 {
         }
     }
 
-    /// The twist, with b = 3 / (9 + u).
     fn g2(&self) -> Curve<'_, Extension<4>> {
-        let e = &self.ext;
         Curve {
-            field: e,
-            a: e.zero(),
-            b: e.mul(&e.small(3, 0), &e.invert(&e.small(9, 1))),
+            field: &self.ext,
+            a: self.ext.zero(),
+            b: TWIST_B,
         }
     }
 
@@ -171,7 +185,7 @@ impl Bn254 {
         Ok([c0, c1])
     }
 
-    /// Reads 128 bytes, and checks that the point has the right order.
+    /// Reads a point of the twist from 128 bytes. It may have another order.
     fn read_g2(&self, input: &[u8]) -> Result<Affine<Pair<4>>, InvalidInput> {
         let x = self.read_extension(&input[..64])?;
         let y = self.read_extension(&input[64..128])?;
@@ -180,9 +194,6 @@ impl Bn254 {
         }
         let curve = self.g2();
         if !curve.contains(&x, &y) {
-            return Err(InvalidInput);
-        }
-        if !self.has_order(&(x, y)) {
             return Err(InvalidInput);
         }
         Ok(Some((x, y)))
@@ -264,30 +275,59 @@ impl Bn254 {
     /// Whether the product of the pairings of all pairs is one. Each pair has
     /// 192 bytes.
     pub fn pairing(&self, input: &[u8]) -> Result<bool, InvalidInput> {
-        let e = &self.ext;
         let tower = Tower::new(self.ext, Twist::Divided, 9, BN254_GAMMA);
-        let mut pairs = Vec::with_capacity(input.len() / 192);
+        let mut points = Vec::with_capacity(input.len() / 192);
+        let mut scaled = Vec::with_capacity(input.len() / 192);
         let mut at = 0;
         while at < input.len() {
             let p = self.read_g1(&input[at..at + 64])?;
             let q = self.read_g2(&input[at + 64..at + 192])?;
             at += 192;
-            if let (Some(p), Some(q)) = (p, q) {
-                pairs.push((q, p));
+            match (p, q) {
+                (Some(p), Some(q)) => {
+                    scaled.push(tower.scaled(&p));
+                    points.push(q);
+                }
+                (None, Some(q)) if !self.has_order(&q) => return Err(InvalidInput),
+                _ => {}
             }
         }
-        let (mut f, ends) = tower.miller_loop(LOOP_COUNT, &pairs);
-        for (end, (q, p)) in ends.iter().zip(&pairs) {
-            // Two more steps, with q to the powers p and -p^2.
-            let mut t = *end;
+        let f = self.product(&tower, &points, &scaled).ok_or(InvalidInput)?;
+        Ok(hard_power(&tower, &tower.easy_power(&f)) == tower.one())
+    }
+
+    /// The product of the pairings before the last power, or nothing if some point of the twist
+    /// doesn't have the right order.
+    ///
+    /// What this works out shows that too. In the end it has
+    ///   (6 x + 2) q + psi(q) - psi^2(q)
+    /// for each point q. On the points of order r, `psi` multiplies by p, and r divides
+    /// 6 x + 2 + p - p^2 + p^3. So this is -psi^3(q) for them. For any other point where it is
+    /// so, 6 x + 2 + psi - psi^2 + psi^3 gives zero, and then the order divides the norm of
+    /// that. But the norm and the number of points of the twist have only r in common.
+    fn product(
+        &self,
+        tower: &Tower<4>,
+        points: &[(Pair<4>, Pair<4>)],
+        scaled: &[Scaled<4>],
+    ) -> Option<Fe12<4>> {
+        let e = &self.ext;
+        let (f, mut ends) = tower.miller_loop(LOOP_COUNT, points, scaled)?;
+        // Two more steps, with q to the powers p and -p^2.
+        let mut first = Vec::with_capacity(points.len());
+        let mut second = Vec::with_capacity(points.len());
+        let mut wanted = Vec::with_capacity(points.len());
+        for q in points {
             let q1 = self.psi(q);
             let q2 = self.psi(&q1);
-            let minus_q2 = (q2.0, e.neg(&q2.1));
-            let p = tower.scaled(p);
-            f = tower.add_step(&f, &mut t, &q1, &p);
-            f = tower.add_step(&f, &mut t, &minus_q2, &p);
+            let q3 = self.psi(&q2);
+            first.push(q1);
+            second.push((q2.0, e.neg(&q2.1)));
+            wanted.push((q3.0, e.neg(&q3.1)));
         }
-        Ok(hard_power(&tower, &tower.easy_power(&f)) == tower.one())
+        let f = tower.add_all(&f, &mut ends, &first, scaled)?;
+        let f = tower.add_all(&f, &mut ends, &second, scaled)?;
+        if ends == wanted { Some(f) } else { None }
     }
 }
 
@@ -299,7 +339,7 @@ fn hard_power(tower: &Tower<4>, f: &Fe12<4>) -> Fe12<4> {
     let mul = |a: &Fe12<4>, b: &Fe12<4>| tower.mul(a, b);
     let square = |a: &Fe12<4>| tower.square_unitary(a);
     let to_p = |a: &Fe12<4>| tower.frobenius(a);
-    let to_x = |a: &Fe12<4>| tower.pow_unitary(a, &[X]);
+    let to_x = |a: &Fe12<4>| tower.pow_unitary(a, X, 4);
     let fp = to_p(f);
     let fp2 = to_p(&fp);
     let fp3 = to_p(&fp2);
@@ -347,10 +387,33 @@ mod tests {
         }
     }
 
+    fn divided(number: &Short, by: u64) -> Short {
+        let mut out = SHORT_ZERO;
+        let mut rest = 0;
+        for i in (0..4).rev() {
+            let current = (rest as u128) << 64 | number[i] as u128;
+            out[i] = (current / by as u128) as u64;
+            rest = (current % by as u128) as u64;
+        }
+        assert_eq!(rest, 0);
+        out
+    }
+
+    fn write_g2(curves: &Bn254, point: &(Pair<4>, Pair<4>)) -> Vec<u8> {
+        let mut out = vec![0; 128];
+        let parts = [point.0[1], point.0[0], point.1[1], point.1[0]];
+        for (part, place) in parts.iter().zip(out.chunks_mut(32)) {
+            curves.field.write(part, place);
+        }
+        out
+    }
+
     #[test]
     fn has_the_constants_of_the_tower() {
         let curves = Bn254::new();
         assert!(Tower::powers(&curves.ext, 9) == BN254_GAMMA);
+        let e = &curves.ext;
+        assert!(e.mul(&TWIST_B, &e.small(9, 1)) == e.small(3, 0));
     }
 
     /// The split and the digits give what doubling and adding bit by bit gives.
@@ -401,6 +464,11 @@ mod tests {
             match seed % 4 {
                 0 | 2 => point = curve.mul(&point, &cofactor),
                 1 => point = curve.mul(&point, &SCALARS.modulus),
+                _ if seed % 8 == 3 => {
+                    // This one has the smallest order that there is, 10069.
+                    point = curve.mul(&point, &SCALARS.modulus);
+                    point = curve.mul(&point, &divided(&cofactor, 10069));
+                }
                 _ => {}
             }
             let Some(point) = curve.affine(&point) else {
@@ -409,6 +477,23 @@ mod tests {
             let long = curve.mul(&curve.jacobian(&Some(point)), &SCALARS.modulus);
             let slow = curve.is_infinity(&long);
             assert_eq!(curves.has_order(&point), slow, "{seed}");
+            let g = (curves.field.small(1), curves.field.small(2));
+            for p in [None, Some(g)] {
+                let mut input = curves.write_g1(&p).to_vec();
+                input.extend(write_g2(&curves, &point));
+                let found = curves.pairing(&input);
+                let expected = if slow {
+                    Ok(p.is_none())
+                } else {
+                    Err(InvalidInput)
+                };
+                assert_eq!(found, expected, "{seed}");
+                // Together with a right one, and with its opposite.
+                input.extend(curves.write_g1(&p));
+                input.extend(write_g2(&curves, &(point.0, curves.ext.neg(&point.1))));
+                let expected = if slow { Ok(true) } else { Err(InvalidInput) };
+                assert_eq!(curves.pairing(&input), expected, "{seed}");
+            }
             if slow {
                 inside += 1;
             } else {
@@ -431,7 +516,12 @@ mod tests {
             let slow = tower.pow(&unitary, &HARD_EXPONENT);
             assert!(hard_power(&tower, &unitary) == slow, "{seed}");
             assert!(tower.square_unitary(&unitary) == tower.mul(&unitary, &unitary));
-            assert!(tower.pow_unitary(&unitary, &[X]) == tower.pow(&unitary, &[X]));
+            for width in 1..6 {
+                for power in [0, 1, 2, 3, 77, X, u64::MAX] {
+                    let slow = tower.pow(&unitary, &[power]);
+                    assert!(tower.pow_unitary(&unitary, power, width) == slow, "{width}");
+                }
+            }
         }
     }
 }

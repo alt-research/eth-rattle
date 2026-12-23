@@ -694,10 +694,11 @@ mod tests {
         let minus_one = curves.field.neg(&curves.field.one());
         let minus_g1 = points[0].map(|(x, y)| (x, curves.field.mul(&y, &minus_one)));
         assert!(curve.contains(&minus_g1.unwrap().0, &minus_g1.unwrap().1));
-        assert!(curves.product_is_one(&[
+        let found = curves.product_is_one(&[
             (points[63], Some(curves.convert(&KZG_S_G2))),
             (minus_g1, Some(curves.convert(&S64_G2))),
-        ]));
+        ]);
+        assert_eq!(found, Ok(true));
     }
 
     #[test]
