@@ -646,12 +646,13 @@ mod tests {
 
     fn multiplies_right<const N: usize>(base: Field<N>, xi_real: u64, is_field: bool) {
         let ext = Extension { base };
-        let tower = Tower::new(
-            ext,
-            Twist::Multiplied,
-            xi_real,
-            Tower::powers(&ext, xi_real),
-        );
+        for twist in [Twist::Multiplied, Twist::Divided] {
+            let tower = Tower::new(ext, twist, xi_real, Tower::powers(&ext, xi_real));
+            multiplies_right_in(&tower, xi_real, is_field);
+        }
+    }
+
+    fn multiplies_right_in<const N: usize>(tower: &Tower<N>, xi_real: u64, is_field: bool) {
         let e = &tower.ext;
         let xi = e.small(xi_real, 1);
         let element = |seed: u64| {
@@ -681,6 +682,20 @@ mod tests {
                 }
             }
             assert!(tower.mul(&a, &b) == slow, "{seed}");
+            // A line is an element with only three coefficients.
+            let line = Line {
+                linear: b[1],
+                constant: b[4],
+            };
+            let mut sparse = [e.zero(); 6];
+            match tower.twist {
+                Twist::Divided => [sparse[0], sparse[1], sparse[3]] = [e.one(), b[1], b[4]],
+                Twist::Multiplied => [sparse[0], sparse[2], sparse[3]] = [b[4], b[1], e.one()],
+            }
+            assert!(
+                tower.mul_line(&a, &line) == tower.mul(&a, &sparse),
+                "{seed}"
+            );
             assert!(tower.square(&a) == tower.mul(&a, &a));
             // Also of the smallest and the largest numbers.
             let largest = e.neg(&[e.base.value(&e.base.small(1)); 2]);

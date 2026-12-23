@@ -495,6 +495,18 @@ mod tests {
                 assert_eq!(curves.pairing(&input), expected, "{seed}");
             }
             if slow {
+                // e(2 g, q) e(-g, 2 q) is one, and e(2 g, q) e(-g, q) isn't.
+                let g1 = curves.g1();
+                let twice_q = curve.affine(&curve.double(&curve.jacobian(&Some(point))));
+                let twice_g = g1.affine(&g1.double(&g1.jacobian(&Some(g))));
+                let minus_g = Some((g.0, curves.field.neg(&g.1)));
+                for (other, expected) in [(twice_q.unwrap(), true), (point, false)] {
+                    let mut input = curves.write_g1(&twice_g).to_vec();
+                    input.extend(write_g2(&curves, &point));
+                    input.extend(curves.write_g1(&minus_g));
+                    input.extend(write_g2(&curves, &other));
+                    assert_eq!(curves.pairing(&input), Ok(expected), "{seed}");
+                }
                 inside += 1;
             } else {
                 outside += 1;
