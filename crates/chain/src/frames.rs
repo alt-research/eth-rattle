@@ -106,7 +106,7 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         if frame.mode != SENDER && !frame.value.is_zero() {
             return wrong("value");
         }
-        let mut proof_size = 0;
+        let mut claim = frame.data.as_slice();
         if frame.mode == PROOF {
             if i > 0 && frames[i - 1].mode != PROOF {
                 return wrong("a proof after another frame");
@@ -114,8 +114,8 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
             if frame.flags != 0 || frame.state_gas != 0 {
                 return wrong("flags or state gas of a proof");
             }
-            proof_size = match claim_size(fork, &frame.data) {
-                Some(size) => frame.data.len() - size,
+            claim = match claim_size(fork, &frame.data) {
+                Some(size) => &frame.data[..size],
                 None => return wrong("the claim of a proof"),
             };
         }
@@ -148,7 +148,7 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         }
 
         // The signature hash has only the length of a proof.
-        let claim = &frame.data[..frame.data.len() - proof_size];
+        let proof_size = frame.size() - claim.len();
         intrinsic += TOKEN_GAS * (count_tokens(claim) + 4 * proof_size as u64);
         if let Some(to) = &frame.to {
             if is_signature_verifier(to) && fork >= Fork::Bogota1 {

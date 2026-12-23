@@ -4,7 +4,7 @@
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
-//            [--testing on|off]
+//            [--testing on|off] [--combine SIGNATURES]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -20,6 +20,10 @@
 //
 // With `--testing on`, users can make any block the head, which only a network for tests
 // should allow.
+//
+// With `--combine`, blocks that the client makes get one proof for all their signatures of
+// leanSPHINCS, from so many on (EIP-8288). This takes all processors for seconds, and only
+// a test network whose genesis file has `eip8288` allows such blocks.
 
 mod announced;
 mod discovery;
@@ -49,6 +53,7 @@ use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
 use socket::{Look, Socket};
+use threads::processors;
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
@@ -100,6 +105,7 @@ struct Options {
     is_for_tests: bool,
     /// How many blocks before that state it gets.
     history: usize,
+    combine_from: Option<usize>,
 }
 
 /// What all connections use.
@@ -515,6 +521,22 @@ fn make_blocks(shared: &Shared) {
     }
 }
 
+/// Makes one proof for the signatures of the blocks that `make_blocks` makes (EIP-8288),
+/// with all processors. This doesn't hold the node.
+fn combine(shared: &Shared) {
+    aggregate::prepare(processors());
+    loop {
+        thread::sleep(Duration::from_millis(20));
+        let combiner = shared.node_after_others().start_combine();
+        if let Some(combiner) = combiner {
+            match combiner.run() {
+                Ok(combined) => shared.node().end_combine(&combiner, combined),
+                Err(problem) => tell(&[problem]),
+            }
+        }
+    }
+}
+
 /// Makes new tables of what is on the disk when it is time. That takes long if there is
 /// much, so it doesn't hold the node.
 fn tidy(shared: &Shared) {
@@ -649,6 +671,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         is_snap: false,
         is_for_tests: false,
         history: usize::MAX,
+        combine_from: None,
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -679,6 +702,7 @@ fn options(arguments: &[String]) -> Option<Options> {
                 }
             }
             "--history" => options.history = value.parse().ok()?,
+            "--combine" => options.combine_from = Some(value.parse().ok()?),
             _ => return None,
         }
         i += 2;
@@ -961,6 +985,11 @@ fn run(options: &Options) -> Result<(), String> {
     thread::spawn(move || save(&other));
     let other = Arc::clone(&shared);
     thread::spawn(move || make_blocks(&other));
+    if options.combine_from.is_some() {
+        shared.node().combine_from = options.combine_from;
+        let other = Arc::clone(&shared);
+        thread::spawn(move || combine(&other));
+    }
     let other = Arc::clone(&shared);
     thread::spawn(move || copy(&other));
     work(&shared);
@@ -979,7 +1008,7 @@ fn main() {
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
                  \x20             [--sync full|snap] [--history BLOCKS]\n\
-                 \x20             [--testing on|off]"
+                 \x20             [--testing on|off] [--combine SIGNATURES]"
             );
             std::process::exit(2);
         }

@@ -133,6 +133,9 @@ pub fn payload(version: u64, built: &Built, blobs: &Sidecar) -> Json {
         payload.push(("blockAccessList", data(&built.access_list)));
         payload.push(("slotNumber", quantity(header.slot_number)));
     }
+    if built.fork >= Fork::Bogota8288 {
+        payload.push(("dependencyProof", data(&built.combined_proof)));
+    }
     if version == 1 {
         return object(payload);
     }
@@ -180,7 +183,7 @@ pub fn blob(version: u64, blobs: &Sidecar, index: usize, columns: &[usize]) -> J
 }
 
 /// One of the things that `engine_getPayloadBodies` returns.
-pub fn body(version: u64, body: &Body, access_list: &[u8]) -> Json {
+pub fn body(version: u64, body: &Body, access_list: &[u8], proof: Option<&[u8]>) -> Json {
     let mut out = vec![
         ("transactions", list_of_data(&body.transactions)),
         (
@@ -198,6 +201,9 @@ pub fn body(version: u64, body: &Body, access_list: &[u8]) -> Json {
             data(access_list)
         };
         out.push(("blockAccessList", list));
+    }
+    if version >= 3 {
+        out.push(("dependencyProof", proof.map_or(Json::Null, data)));
     }
     object(out)
 }
@@ -260,6 +266,10 @@ pub fn header(block: View) -> Vec<(&'static str, Json)> {
     if fork >= Fork::Amsterdam {
         out.push(("blockAccessListHash", data(&header.access_list_hash)));
         out.push(("slotNumber", quantity(header.slot_number)));
+    }
+    if fork >= Fork::Bogota8288 {
+        out.push(("dependencyProofHash", data(&header.combined_proof_hash)));
+        out.push(("blockDepsHash", data(&header.left_out_hash)));
     }
     out
 }
@@ -359,9 +369,10 @@ fn authorizations(transaction: &Transaction) -> Json {
 fn frames(all: &[TransactionFrame]) -> Json {
     let mut out = Vec::with_capacity(all.len());
     for frame in all {
+        let (flags, bytes) = frame.as_encoded();
         out.push(object(vec![
             ("mode", small(frame.mode)),
-            ("flags", small(frame.flags)),
+            ("flags", small(flags)),
             (
                 "target",
                 match &frame.to {
@@ -372,7 +383,7 @@ fn frames(all: &[TransactionFrame]) -> Json {
             ("executionGas", quantity(frame.gas)),
             ("stateGas", quantity(frame.state_gas)),
             ("value", wide(&frame.value)),
-            ("data", data(&frame.data)),
+            ("data", data(&bytes)),
         ]));
     }
     Json::List(out)
@@ -414,7 +425,7 @@ fn gas_price(
 pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Option<U256> {
     gas_price(
         fork,
-        &Transaction::decode(raw, fork).ok()?,
+        &Transaction::decode_in_block(raw, fork).ok()?,
         prices,
         Some(gas_used),
     )
@@ -423,7 +434,7 @@ pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Optio
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
 pub fn transaction(raw: &[u8], fork: Fork, place: Option<(View, usize)>) -> Option<Json> {
-    let transaction = Transaction::decode(raw, fork).ok()?;
+    let transaction = Transaction::decode_in_block(raw, fork).ok()?;
     let signature = match transaction.frames {
         Some(_) => [u256::ZERO; 3],
         None => signature(raw).ok()?,
@@ -543,7 +554,7 @@ pub fn log(log: &Log, place: &LogPlace, index: usize, is_removed: bool) -> Json 
 /// The receipt of a transaction as users see it. `gas_before` is what the
 /// transactions before it have used.
 pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64) -> Option<Json> {
-    let transaction = Transaction::decode(raw, place.block.fork).ok()?;
+    let transaction = Transaction::decode_in_block(raw, place.block.fork).ok()?;
     let header = place.block.header;
     let mut logs = Vec::with_capacity(receipt.logs.len());
     for (index, item) in receipt.logs.iter().enumerate() {

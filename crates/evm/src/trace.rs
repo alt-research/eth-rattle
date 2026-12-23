@@ -1059,6 +1059,7 @@ mod tests {
             Fork::Amsterdam,
             Fork::Bogota,
             Fork::Bogota1,
+            Fork::Bogota8288,
         ] {
             for op in 0..=255 {
                 // These need a delegation or a transaction with frames, or reach

@@ -1,0 +1,13 @@
+[package]
+name = "aggregate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The same commit as in MODULE.bazel. Its proofs are those of leanVM's packages 0.26.0.
+lean_vm = { git = "https://github.com/jiayaoqijia/leanVM-rattle", rev = "b2f385ebb34f43f796b23c2d1138b095499e382c" }

@@ -136,6 +136,11 @@ impl Rules {
         fork: Fork::Bogota1,
         ..Rules::BPO2
     };
+    /// The same with EIP-8288. No network has this.
+    pub const BOGOTA8288: Rules = Rules {
+        fork: Fork::Bogota8288,
+        ..Rules::BPO2
+    };
 
     /// The version of Bogota in a network with this first state. It shows in the
     /// contracts for the keys of validators and builders. One of them is enough,

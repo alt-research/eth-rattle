@@ -361,6 +361,8 @@ impl<'a> Input<'a> {
             requests_hash: requests_hash(&requests),
             access_list_hash: keccak256(payload[17]),
             slot_number: small(payload[18]),
+            combined_proof_hash: [0; 32],
+            left_out_hash: [0; 32],
         };
         let fork = config.rules_at(header.timestamp)?.fork;
         if fork != Fork::Amsterdam {

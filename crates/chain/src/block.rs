@@ -18,6 +18,7 @@ use hashes::keccak256;
 
 use crate::ahead::decode_all;
 use crate::changes::{Changes, change_accounts, change_block};
+use crate::combined::{CombinedProof, NO_BYTES, check_left_out};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
 use crate::error::{Error, TransactionError};
@@ -385,6 +386,8 @@ pub struct Extras<'a> {
     pub access_list: &'a [u8],
     /// How many threads to use then at least, even if the block isn't worth so many.
     pub threads: usize,
+    /// The proof for the signatures that the block leaves out (EIP-8288).
+    pub proof: CombinedProof<'a>,
 }
 
 /// Runs an encoded block on top of `parent`, and checks everything that its
@@ -439,7 +442,12 @@ impl Head {
     pub fn witness(&mut self, config: &Config, bytes: &[u8]) -> Result<Witness, Error> {
         self.state.start_trial();
         self.state.start_witness();
-        let result = run_block(config, self, bytes, Extras::default());
+        let extras = Extras {
+            // Whoever runs the block again has to check it.
+            proof: CombinedProof::Checked,
+            ..Extras::default()
+        };
+        let result = run_block(config, self, bytes, extras);
         let problem = self.state.problem();
         let witness = self.state.take_witness();
         self.state.end_trial(self.header.state_root);
@@ -619,6 +627,7 @@ fn run_block(
         (None, read())
     };
     let (transactions, planned) = found?;
+    let check = check_left_out(&header, rules.fork, &transactions, extras.proof)?;
     // The state after the block can be made from its list while the block runs. Nobody looks
     // at it before it is clear that the list is right.
     let mut early = None;
@@ -745,10 +754,18 @@ fn run_block(
         return Err(Error::LogsBloom);
     }
     match root {
-        Ok(root) if root == header.state_root => Ok((header, ommers, traces)),
-        Ok(_) => Err(Error::StateRoot),
-        Err(problem) => Err(Error::Unknown(problem)),
+        Ok(root) if root == header.state_root => (),
+        Ok(_) => return Err(Error::StateRoot),
+        Err(problem) => return Err(Error::Unknown(problem)),
     }
+    if let Some(check) = check {
+        match check.wait() {
+            Some(true) => (),
+            Some(false) => return Err(Error::CombinedProof),
+            None => return Err(Error::MissingProof),
+        }
+    }
+    Ok((header, ommers, traces))
 }
 
 /// What running a block gives, besides its state.
@@ -917,6 +934,8 @@ pub struct Built {
     /// Those that aren't empty.
     pub requests: Vec<Vec<u8>>,
     pub access_list: Vec<u8>,
+    /// The proof for the signatures that the transactions lack. A new block has them all.
+    pub combined_proof: Vec<u8>,
     /// What the transactions pay to the block's coinbase.
     pub fees: U256,
     /// Those that take too long, and so aren't in there.
@@ -1112,6 +1131,7 @@ fn build_block(
         withdrawals: wanted.withdrawals.clone(),
         requests,
         access_list: found.access_list,
+        combined_proof: Vec::new(),
         fees: found.used.fees,
         slow: Vec::new(),
         is_cut,
@@ -1182,6 +1202,10 @@ pub(crate) fn finish_header(
     }
     if rules.fork >= Fork::Amsterdam {
         header.access_list_hash = keccak256(&found.access_list);
+    }
+    if rules.fork >= Fork::Bogota8288 {
+        header.combined_proof_hash = NO_BYTES;
+        header.left_out_hash = NO_BYTES;
     }
     header.state_root = state.commit().map_err(Error::Unknown)?;
     header.hash = keccak256(&header.encode(rules.fork));

@@ -28,6 +28,10 @@ pub const APPROVE_SCOPE: u8 = 3;
 /// any effect.
 pub const ATOMIC_BATCH: u8 = 4;
 
+/// The flag of a frame whose proof isn't there, as in the message that the proofs
+/// are about. Only a transaction in a block may have it, with EIP-8288.
+pub const ELIDED: u8 = 0x40;
+
 // How a frame ended.
 pub const FAILURE: u8 = 0;
 pub const SUCCESS: u8 = 1;
@@ -83,9 +87,34 @@ pub struct TransactionFrame {
     pub state_gas: u64,
     pub value: U256,
     pub data: Vec<u8>,
+    /// How many bytes of a proof come after the data in the transaction, but aren't here.
+    /// The block that this one is in has a proof for all such frames (EIP-8288).
+    pub left_out: usize,
     /// Whether its proof holds, if that was checked before the transaction runs.
     pub is_proved: Option<bool>,
 }
+
+impl TransactionFrame {
+    /// Its flags and its data as they are in the transaction.
+    pub fn as_encoded(&self) -> (u8, Vec<u8>) {
+        let mut data = self.data.clone();
+        if self.left_out == 0 {
+            return (self.flags, data);
+        }
+        data.extend_from_slice(&(self.left_out as u32).to_be_bytes());
+        (self.flags | ELIDED, data)
+    }
+
+    /// How many bytes of data it has, with a proof that isn't here.
+    pub fn size(&self) -> usize {
+        self.data.len() + self.left_out
+    }
+}
+
+/// How many bytes a message and a key of leanSPHINCS have together.
+pub const SIGNED: usize = 80;
+/// A message and then the key that has signed it, in the order that EIP-8288 sorts them.
+pub type Signed = [u8; SIGNED];
 
 /// What a frame transaction has besides the fields that other types have too.
 #[derive(Clone, Debug)]
@@ -218,7 +247,7 @@ impl FrameTransaction {
         let mut i = 0;
         while i < self.frames.len() {
             let frame = &self.frames[i];
-            if frame.mode == PROOF {
+            if frame.mode == PROOF && frame.is_proved.is_none() {
                 let verifier = self.target(frame);
                 let gas = verifier_gas(fork, &verifier);
                 if let Some(claim) = self.resolve(fork, &frame.data) {
@@ -230,6 +259,42 @@ impl FrameTransaction {
             }
             i += 1;
         }
+    }
+
+    /// Whether the proof of a frame can be a part of a block's one proof, by EIP-8288. That
+    /// needs a signature of leanSPHINCS with a claim of the right form.
+    pub fn can_leave_out(&self, fork: Fork, frame: &TransactionFrame) -> bool {
+        if fork < Fork::Bogota8288 || frame.mode != PROOF {
+            return false;
+        }
+        if frame.flags != 0 || frame.state_gas != 0 || !frame.value.is_zero() {
+            return false;
+        }
+        let scheme = sphincs::BITS_160;
+        let is_whole = match claim_parts(fork, &frame.data) {
+            Some((key, message, end)) => {
+                message - key == scheme.key_size()
+                    && end - message == scheme.message_size()
+                    && frame.size() - end == scheme.signature_size()
+            }
+            None => false,
+        };
+        let gas = gas::WARM_ACCESS + sphincs_verifier_gas(fork);
+        is_whole && self.target(frame) == SPHINCS_VERIFIER && frame.gas >= gas
+    }
+
+    /// What the signature of such a frame says: a message and the key that has signed it.
+    pub fn signed_by(&self, fork: Fork, frame: &TransactionFrame) -> Option<Signed> {
+        if !self.can_leave_out(fork, frame) {
+            return None;
+        }
+        let claim = self.resolve(fork, &frame.data)?;
+        let (key, message, end) = claim_parts(fork, &claim)?;
+        let mut out = [0u8; SIGNED];
+        let size = end - message;
+        out[..size].copy_from_slice(&claim[message..end]);
+        out[size..].copy_from_slice(&claim[key..message]);
+        Some(out)
     }
 
     /// What all proof frames prove. Each of them has to be valid.
@@ -1017,7 +1082,7 @@ impl<'a> Evm<'a> {
             0x01 => U256::from_u64(frame.gas),
             0x02 => U256::from_u64(frame.mode as u64),
             0x03 => U256::from_u64(frame.flags as u64),
-            0x04 => U256::from_u64(frame.data.len() as u64),
+            0x04 => U256::from_u64(frame.size() as u64),
             0x05 => U256::from_u64(run.receipts[index].status as u64),
             0x06 => U256::from_u64((frame.flags & APPROVE_SCOPE) as u64),
             0x07 => U256::from_bool(frame.flags & ATOMIC_BATCH != 0),

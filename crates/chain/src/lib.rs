@@ -3,6 +3,7 @@
 mod ahead;
 mod block;
 mod changes;
+mod combined;
 mod config;
 mod dao;
 mod error;
@@ -21,6 +22,7 @@ mod transaction;
 pub use block::{Attributes, Body, Built, Choosing, Extras, Head, TimeLimits, Traces};
 pub use block::{decode_block, encode_block, execute_block, has_enough_headers, system_contracts};
 pub use changes::{AccountChange, BlockChange, Changes};
+pub use combined::{CombinedProof, MOST_PROOF_SIZE, NO_BYTES, hash_of_signed, left_out};
 pub use config::{BLOB_GAS, Config, MAINNET_DEPOSIT_CONTRACT, Rules};
 pub use error::{ChangeError, Error, TransactionError};
 pub use execute::{

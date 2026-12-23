@@ -1756,6 +1756,7 @@ impl Network {
                 block: encode_block(header, &body.transactions, withdrawals),
                 access_list: Vec::new(),
                 listed: Vec::new(),
+                combined_proof: None,
             });
         }
         let got = (payloads.len() - before) as u64;

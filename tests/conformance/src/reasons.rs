@@ -190,7 +190,12 @@ fn of_block(error: &Error) -> &'static [&'static str] {
         ],
         Error::AccessListSize => &["BlockException.BLOCK_ACCESS_LIST_GAS_LIMIT_EXCEEDED"],
         Error::StateRoot => &["BlockException.INVALID_STATE_ROOT"],
-        Error::Unknown(_) | Error::Slow(_) | Error::Stopped => &[],
+        Error::LeftOutHash => &["BlockException.INVALID_BLOCK_DEPS_HASH"],
+        Error::TooManyLeftOut => &["BlockException.TOO_MANY_DEPENDENCIES"],
+        Error::CombinedProofSize => &["BlockException.DEPENDENCY_PROOF_TOO_LARGE"],
+        Error::CombinedProofHash => &["BlockException.INVALID_DEPENDENCY_PROOF_HASH"],
+        Error::CombinedProof => &["BlockException.INVALID_DEPENDENCY_PROOF"],
+        Error::Unknown(_) | Error::Slow(_) | Error::Stopped | Error::MissingProof => &[],
     }
 }
 
@@ -295,6 +300,7 @@ pub fn check_payload(expected: &str, error: &PayloadError) -> Result<(), String>
     let names: &[&str] = match error {
         PayloadError::BlockHash => &["BlockException.INVALID_BLOCK_HASH"],
         PayloadError::VersionedHashes => &["BlockException.INVALID_VERSIONED_HASHES"],
+        PayloadError::Block(error) => of_block(error),
         PayloadError::Parameters(_)
         | PayloadError::Attributes(_)
         | PayloadError::UnsupportedFork => &[],

@@ -236,6 +236,8 @@ fn start_header(
         } else {
             0
         },
+        combined_proof_hash: [0; 32],
+        left_out_hash: [0; 32],
     };
     Ok((header, rules))
 }

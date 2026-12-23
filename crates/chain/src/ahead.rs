@@ -39,7 +39,7 @@ pub(crate) fn threads_to_decode(transactions: usize) -> usize {
 }
 
 pub(crate) fn decode(bytes: &[u8], fork: Fork, most_gas: u64, spent: &AtomicU64) -> Decoded {
-    let mut transaction = Transaction::decode(bytes, fork)?;
+    let mut transaction = Transaction::decode_in_block(bytes, fork)?;
     if fork >= Fork::Bogota {
         if let Some(frames) = &mut transaction.frames {
             frames.check_proofs(fork, |gas| {

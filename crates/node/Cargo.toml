@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+aggregate = { path = "../aggregate" }
 chain = { path = "../chain" }
 curves = { path = "../curves" }
 disk = { path = "../disk" }
@@ -22,4 +23,5 @@ trie = { path = "../trie" }
 u256 = { path = "../u256" }
 
 [dev-dependencies]
+lean_vm = { git = "https://github.com/jiayaoqijia/leanVM-rattle", rev = "b2f385ebb34f43f796b23c2d1138b095499e382c" }
 genesis = { path = "../genesis" }
