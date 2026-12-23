@@ -178,7 +178,7 @@ fn trace_transactions(
     let mut out = Vec::new();
     for (index, raw) in parts.transactions.iter().enumerate() {
         let fail = |error: TransactionError| Error::Transaction(index, error);
-        let transaction = Transaction::decode(raw, fork).map_err(fail)?;
+        let transaction = Transaction::decode_in_block(raw, fork).map_err(fail)?;
         if only.is_some_and(|wanted| wanted != index) {
             run.add(state, &transaction).map_err(fail)?;
             continue;

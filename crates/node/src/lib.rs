@@ -5,6 +5,7 @@
 mod answer;
 mod blobs;
 mod calls;
+mod combine;
 mod events;
 mod forks;
 mod heal;
@@ -24,6 +25,7 @@ mod users;
 
 pub use answer::{MOST_IN_BATCH, client_name, respond, respond_to};
 pub use blobs::has_right_proofs;
+pub use combine::Combiner;
 pub use events::Subscriptions;
 pub use evm::Copier;
 pub use forks::Forks;

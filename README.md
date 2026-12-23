@@ -17,7 +17,7 @@
   <a href="docs/TESTS.md"><img src="https://img.shields.io/badge/official_tests-1.2_million_passed-brightgreen.svg?logo=ethereum&logoColor=white" alt="Official tests: 1.2 million passed"></a>
   <a href="#quickstart"><img src="https://img.shields.io/badge/builds_with-stable_Rust-b7410e.svg?logo=rust&logoColor=white" alt="Builds with stable Rust"></a>
   <a href="#checking-the-proofs"><img src="https://img.shields.io/badge/proofs-x86--64_Linux-333333.svg?logo=linux&logoColor=white" alt="Proofs: x86-64 Linux"></a>
-  <a href="#design"><img src="https://img.shields.io/badge/dependencies-none-lightgrey.svg" alt="Dependencies: none"></a>
+  <a href="#design"><img src="https://img.shields.io/badge/dependencies-leanVM--rattle-lightgrey.svg" alt="Dependencies: leanVM-rattle"></a>
 </p>
 
 <p align="center">
@@ -64,8 +64,10 @@ with a client that runs beside a consensus client. It is written in the Rust dia
 - 💬 **JSON-RPC** over HTTP and WebSocket, with traces as from geth and from Parity's client.
 - 🔐 **Its own cryptography**: secp256k1, P-256, BN254, BLS12-381 with pairings, KZG
   proofs, leanSPHINCS, and all hashes.
-- 🛡️ **No dependencies, `unsafe`, axioms or foreign code**: the proofs rest on Rattle
-  alone.
+- 🛡️ **No `unsafe`, axioms or foreign code**: the proofs rest on Rattle alone. The only
+  dependency, for [an experiment](docs/EIPS.md#an-experiment-eip-8288), is
+  [leanVM-rattle](https://github.com/jiayaoqijia/leanVM-rattle), which is proved together with
+  the rest.
 
 ## Quickstart
 
@@ -388,8 +390,8 @@ flowchart TD
     evm --> u256["u256"]
 ```
 
-The arrows show the main dependencies. Outside this repository there is only Rattle's
-standard library.
+The arrows show the main dependencies. Outside this repository there are only Rattle's
+standard library and leanVM-rattle, which `crates/aggregate` uses.
 
 | Path | Contents |
 |---|---|
@@ -403,6 +405,7 @@ standard library.
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
 | [`crates/sphincs`](crates/sphincs) | leanSPHINCS signatures, which quantum computers aren't known to break |
+| [`crates/aggregate`](crates/aggregate) | One proof for many of those signatures, with leanVM-rattle |
 | [`crates/hashes`](crates/hashes), [`crates/u256`](crates/u256) | Keccak-256, SHA-256, RIPEMD-160, BLAKE2b's compression, and 256-bit integers |
 | [`crates/json`](crates/json), [`crates/genesis`](crates/genesis) | JSON, and genesis files in geth's format |
 | [`bin/`](bin) | `stateless`, `import` and `client` |

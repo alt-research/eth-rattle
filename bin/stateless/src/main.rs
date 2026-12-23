@@ -88,12 +88,18 @@ fn header(value: &Json, config: &Config) -> Result<Header, String> {
         requests_hash: hash("requestsHash")?,
         access_list_hash: [0; 32],
         slot_number: 0,
+        combined_proof_hash: [0; 32],
+        left_out_hash: [0; 32],
     };
     let rules = config.rules_of(header.number, header.timestamp, &header.difficulty);
     let rules = rules.ok_or("a header is from an unsupported fork")?;
     if rules.fork >= Fork::Amsterdam {
         header.access_list_hash = hash("blockAccessListHash")?;
         header.slot_number = small(value, "slotNumber")?;
+    }
+    if rules.fork >= Fork::Bogota8288 {
+        header.combined_proof_hash = hash("dependencyProofHash")?;
+        header.left_out_hash = hash("blockDepsHash")?;
     }
     header.hash = keccak256(&header.encode(rules.fork));
     Ok(header)

@@ -5,7 +5,8 @@ mod guest;
 
 pub use guest::run_guest;
 
-use chain::{Attributes, Config, Header, NO_OMMERS, Transaction, encode_block, requests_hash};
+use chain::{Attributes, Config, Header, MOST_PROOF_SIZE, NO_OMMERS, Transaction};
+use chain::{encode_block, hash_of_signed, left_out, requests_hash};
 use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
@@ -26,6 +27,8 @@ pub enum PayloadError {
     BlockHash,
     /// The blobs aren't those that the consensus layer expects.
     VersionedHashes,
+    /// Something in the block makes it invalid, whatever its header says.
+    Block(chain::Error),
 }
 
 impl PayloadError {
@@ -36,7 +39,9 @@ impl PayloadError {
             PayloadError::Parameters(_) => Some(-32602),
             PayloadError::UnsupportedFork => Some(-38005),
             PayloadError::Attributes(_) => Some(-38003),
-            PayloadError::BlockHash | PayloadError::VersionedHashes => None,
+            PayloadError::BlockHash | PayloadError::VersionedHashes | PayloadError::Block(_) => {
+                None
+            }
         }
     }
 }
@@ -53,6 +58,17 @@ pub struct Payload {
     pub access_list: Vec<u8>,
     /// Transactions that the consensus layer wants to see in there (EIP-7805).
     pub listed: Vec<Vec<u8>>,
+    /// The proof for the signatures that the block leaves out (EIP-8288), if somebody has
+    /// sent one. It can be empty.
+    pub combined_proof: Option<Vec<u8>>,
+}
+
+impl Payload {
+    /// How many bytes it has.
+    pub fn size(&self) -> usize {
+        let proof = self.combined_proof.as_ref().map_or(0, Vec::len);
+        self.block.len() + self.access_list.len() + proof
+    }
 }
 
 /// A member, where null is the same as missing.
@@ -167,7 +183,7 @@ fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<
         if bytes.is_empty() || (bytes[0] != 3 && bytes[0] != 6) {
             continue;
         }
-        match Transaction::decode(bytes, fork) {
+        match Transaction::decode_in_block(bytes, fork) {
             Ok(transaction) => found.extend_from_slice(&transaction.blob_hashes),
             Err(_) => return Ok(()),
         }
@@ -188,12 +204,13 @@ fn is_for(version: u64, fork: Fork) -> bool {
         Fork::Amsterdam => version == 5,
         // The test networks of this fork have no lists of transactions, and use version 5.
         Fork::Bogota | Fork::Bogota1 => version == 5 || version == 6,
+        Fork::Bogota8288 => version == 7,
         // Blocks from before the merge come from no consensus layer.
         _ => false,
     }
 }
 
-/// Reads the parameters of a version of `engine_newPayload`, from 1 to 6, and
+/// Reads the parameters of a version of `engine_newPayload`, from 1 to 7, and
 /// checks what can be checked without the parent.
 pub fn read_payload(
     config: &Config,
@@ -203,7 +220,7 @@ pub fn read_payload(
     let count = match version {
         1 | 2 => 1,
         3 => 3,
-        4 | 5 => 4,
+        4 | 5 | 7 => 4,
         6 => 5,
         _ => return Err(PayloadError::UnsupportedFork),
     };
@@ -223,6 +240,9 @@ pub fn read_payload(
         || member(payload, "blockAccessList").is_some() != (version >= 5)
     {
         return Err(PayloadError::Parameters("slotNumber or blockAccessList"));
+    }
+    if member(payload, "dependencyProof").is_some() != (version >= 7) {
+        return Err(PayloadError::Parameters("dependencyProof"));
     }
 
     let transactions = list_of_bytes(member(payload, "transactions"), "transactions")?;
@@ -251,6 +271,8 @@ pub fn read_payload(
         requests_hash: [0; 32],
         access_list_hash: [0; 32],
         slot_number: 0,
+        combined_proof_hash: [0; 32],
+        left_out_hash: [0; 32],
     };
     header
         .coinbase
@@ -276,6 +298,10 @@ pub fn read_payload(
         header.access_list_hash = keccak256(&access_list);
         header.slot_number = small(payload, "slotNumber")?;
     }
+    let mut combined_proof = None;
+    if version >= 7 {
+        combined_proof = Some(bytes(payload, "dependencyProof")?);
+    }
 
     let fork = match config.rules_at(header.timestamp) {
         Some(rules) if is_for(version, rules.fork) => rules.fork,
@@ -283,6 +309,14 @@ pub fn read_payload(
     };
     if has_withdrawals != (fork >= Fork::Shanghai) {
         return Err(PayloadError::Parameters("withdrawals"));
+    }
+    if let Some(proof) = &combined_proof {
+        if proof.len() > MOST_PROOF_SIZE {
+            return Err(PayloadError::Block(chain::Error::CombinedProofSize));
+        }
+        let all = left_out(&transactions, fork).map_err(PayloadError::Block)?;
+        header.combined_proof_hash = keccak256(proof);
+        header.left_out_hash = hash_of_signed(&all);
     }
     let encoded = check_hash(&header, fork)?;
     if version >= 3 {
@@ -293,7 +327,7 @@ pub fn read_payload(
         check_blobs(fork, &transactions, &wanted)?;
     }
     let mut listed = Vec::new();
-    if version >= 6 {
+    if version == 6 {
         listed = list_of_bytes(Some(&parameters[4]), "inclusionListTransactions")?;
     }
     let mut withdrawals = None;
@@ -307,6 +341,7 @@ pub fn read_payload(
         block: encode_block(&encoded, &transactions, withdrawals),
         access_list,
         listed,
+        combined_proof,
     })
 }
 
@@ -343,7 +378,7 @@ fn can_ask_for(version: u64, fork: Fork) -> bool {
         Fork::Shanghai => version == 2,
         Fork::Cancun | Fork::Prague | Fork::Osaka => version == 3,
         Fork::Amsterdam => version == 4,
-        Fork::Bogota | Fork::Bogota1 => version == 4 || version == 5,
+        Fork::Bogota | Fork::Bogota1 | Fork::Bogota8288 => version == 4 || version == 5,
         _ => false,
     }
 }
@@ -429,6 +464,7 @@ pub fn gives(version: u64, fork: Fork) -> bool {
         Fork::Prague => version == 4,
         Fork::Osaka => version == 5,
         Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 6,
+        Fork::Bogota8288 => version == 8,
         _ => false,
     }
 }

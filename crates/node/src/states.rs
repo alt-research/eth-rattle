@@ -129,7 +129,8 @@ impl Node {
         self.receipts_from = 0;
         let known = &self.blocks[&first];
         let header = known.header.encode(known.fork);
-        self.store.add(&header, known.fork, &[], &[], Some(&[]))?;
+        self.store
+            .add(&header, known.fork, &[], &[], Some(&[]), &[])?;
         Ok(true)
     }
 
@@ -215,7 +216,7 @@ impl Node {
         let fork = fork_of(&self.config, header)?;
         let (place, hashes) =
             self.store
-                .add(&header.encode(fork), fork, &payload.block, &[], None)?;
+                .add(&header.encode(fork), fork, &payload.block, &[], None, &[])?;
         self.places.add(header.number, &hashes);
         self.add_known(header.clone(), fork, Some(place), false);
         Ok(())

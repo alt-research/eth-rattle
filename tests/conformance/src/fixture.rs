@@ -79,6 +79,8 @@ pub fn header(fields: &Json, config: &Config) -> Result<Header, String> {
         requests_hash: optional("requestsHash")?.to_be_bytes(),
         access_list_hash: optional("blockAccessListHash")?.to_be_bytes(),
         slot_number: to_small(optional("slotNumber")?)?,
+        combined_proof_hash: optional("dependencyProofHash")?.to_be_bytes(),
+        left_out_hash: optional("blockDepsHash")?.to_be_bytes(),
     };
     let rules = config.rules_of(header.number, header.timestamp, &header.difficulty);
     let rules = rules.ok_or("no first fork")?;

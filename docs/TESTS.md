@@ -21,6 +21,9 @@ sha256sum bazel-bin/bin/client/client
 # 3177ef9d15c88c02e429026d041902c126cd9508dca7d03a1486c421bf74fc81
 ```
 
+With [the experiment with EIP-8288](#an-experiment-with-eip-8288), there are other sources and
+programs, which are named there.
+
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
 mode with overflow checks. For every file of the Hegotá archive below, that program
 printed the same as the proved one.
@@ -820,6 +823,56 @@ places:
   it stands for the signature hash.
 - Some had the earlier transaction hash or the
   smaller leanSPHINCS signatures of hegota-devnet-0.
+
+## An experiment with EIP-8288
+
+[EIPS.md](EIPS.md#an-experiment-eip-8288) says what this is. These are its sources and programs, all
+with proofs, and leanVM-rattle at b2f385e is in the programs:
+
+```sh
+find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
+# ee9eea9ab57145e6dfe41f6b155008bc1f3061dc0c7ce0655723b255006cb4c3
+sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
+# dfb49389a90a6604d49675cef1fa84a91aa7eadf21f4d8b91a99da94fbdc2b8c
+# aee563cc5a6511913aeb6194ee79b42c252a8fa5a57141039fc787b5a977baaf
+# 7f8fed342be7296099ca13f4f0d62152d7c34b7abdbee3d1f248de66542554d2
+sha256sum bazel-bin/bin/client/client
+# 86024f96e28ac9df38013bb1205f3e872ad055b182134ee9494ae9717b0e8e53
+```
+
+**Nothing changes for other networks.** The official tests of hegota-devnet-0, v5.4.0 and the older
+suites, 928,059 in all, passed with a build from just before the last change, which only touches
+blocks with this EIP. The last build took all 147 blocks of mainnet, and 251 of 251 own tests passed.
+
+**Tests of the rules.** There are no official ones yet. The draft of the execution specs,
+[#4052](https://github.com/ethereum/execution-specs/pull/4052) at 0e66b1a, was put on top of
+`tests-hegota-devnet@v1.0.0` for this, with more tests than the draft has. The specs then made
+the tests, so the expected results aren't from this client.
+
+| Tests | About EIP-8288 | All of Bogota with it |
+|---|---|---|
+| Blockchain | 171 of 171 | 6,577 of 6,577 |
+| Engine API | 180 of 180 | 6,585 of 6,586 |
+| State | | 5,927 of 5,927 |
+| Transaction | | 116 of 116 |
+
+Two things were changed after a first run. This client had refused some wrong proofs for another
+reason than the specs, and now has their order. And one test wanted an error for header fields
+before the fork that a payload can't show, so only its hash is wrong. The test now allows that
+answer: the left column has the new version, and the one failure on the right is the old one.
+
+**The proofs fit leanVM's own.** The package `py-lean-pq` 0.26.0 accepted proofs from here for 1, 4
+and 16 signatures. It refused each with one bit changed, and with one signature fewer.
+
+**Two clients.** Two of the proved clients ran on one machine with 32 threads, the first with
+`--combine 20`. A script in place of the consensus clients sent 64 transactions to it, each with one
+signature, had it make a block, and gave the block to both.
+
+| | Fetched after 14 seconds | Fetched after 1 second |
+|---|---|---|
+| Transactions | 11,008 bytes | 444,416 bytes |
+| Proof | 332,664 bytes | None yet |
+| The second client runs the block | 45 ms | 63 ms |
 
 ## The client
 

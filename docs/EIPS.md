@@ -137,6 +137,56 @@ EIP-8141 also has rules for which transactions with frames nodes pass on to each
 only checks the signatures among them, up to 100,000 gas. It passes on all that its pool
 takes.
 
+### An experiment: EIP-8288
+
+[EIP-8288](https://eips.ethereum.org/EIPS/eip-8288) lets a block leave out the leanSPHINCS
+signatures of its transactions, 6,772 bytes each, and come with one proof for all of them. It
+isn't planned for any fork, and may still change a lot. No network and no consensus client has it.
+What is here follows two drafts of December 2026,
+[EIPs #12787](https://github.com/ethereum/EIPs/pull/12787) and
+[execution specs #4052](https://github.com/ethereum/execution-specs/pull/4052), on top of the
+rules of hegota-devnet-1. The names in the Engine API are from
+[execution APIs #1028](https://github.com/ethereum/execution-apis/pull/1028).
+
+A network has these rules if `config` in its genesis file has `"eip8288": true`, from its
+`bogotaTime` on. All other networks run as before.
+
+| What | Where |
+|---|---|
+| A transaction without its signatures. Its hash, its gas and all that it does stay the same. | `decode_in_block` and `leave_out` in [chain/transaction.rs](../crates/chain/src/transaction.rs) |
+| Which signatures can be missing, two more hashes in the header, and the check of the proof beside the transactions | [chain/combined.rs](../crates/chain/src/combined.rs) |
+| Making and checking the proof | [aggregate](../crates/aggregate/src/lib.rs), with [leanVM-rattle](https://github.com/jiayaoqijia/leanVM-rattle) |
+| `engine_newPayloadV7`, `engine_getPayloadV8` and `engine_getPayloadBodies…V3` with `dependencyProof` | [engine/lib.rs](../crates/engine/src/lib.rs), [node/answer.rs](../crates/node/src/answer.rs) |
+| One proof for the blocks that this client makes, if it runs with `--combine SIGNATURES` | [node/combine.rs](../crates/node/src/combine.rs) |
+
+With 32 threads of a virtual machine, one proof takes this long. The check takes 34 to 42 ms,
+however many signatures there are.
+
+| Signatures | Their size | Fast proof | Small proof |
+|---|---|---|---|
+| 1 | 7 kB | 1.2 s, 272 kB | 1.5 s, 151 kB |
+| 16 | 108 kB | 3.1 s, 260 kB | 5.7 s, 155 kB |
+| 32 | 217 kB | 5.0 s, 316 kB | 7.9 s, 170 kB |
+| 64 | 433 kB | 8.4 s, 332 kB | 14.2 s, 185 kB |
+| 128, from four proofs of 32 | 867 kB | 13.4 s, 352 kB | 25.9 s, 193 kB |
+
+So a block gets smaller from about 25 signatures on with a small proof, and from about 50 with a
+fast one. The client makes small ones up to 40 signatures. Until the proof is ready, whoever
+fetches the block gets it with all signatures.
+
+The proofs of this repository say that leanVM-rattle has no undefined behavior either. They don't
+say that nobody can make leanVM accept a wrong proof. That rests on leanVM's design, which is
+still under review.
+
+What is missing:
+
+- Other nodes can't ask for the proof, since no message between them has it. A block without its
+  proof isn't invalid, but it waits until the consensus client brings the proof.
+- If a block leaves the chain, its transactions without signatures don't go back to the pool.
+- The rule for a proof from another version of leanVM. This takes only those of its protocol
+  version 13, as in the package `py-lean-pq` 0.26.0.
+- Shared proofs in the pool, which the EIP allows (eth/75).
+
 ## Before the merge
 
 The rules of mainnet from its first block on, for networks that have had these forks. All

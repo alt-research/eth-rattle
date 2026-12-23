@@ -42,6 +42,16 @@ pub enum Error {
     /// More items in the access list than the gas limit allows.
     AccessListSize,
     StateRoot,
+    /// The hash of what the signatures say that the block leaves out (EIP-8288).
+    LeftOutHash,
+    /// More of them than one proof can be about.
+    TooManyLeftOut,
+    CombinedProofSize,
+    CombinedProofHash,
+    /// The proof for them doesn't hold, or there is one without them or none with them.
+    CombinedProof,
+    /// Not about the block: that proof isn't here, or nobody could check it.
+    MissingProof,
     /// Not about the block: too little is known to run it.
     Unknown(Unknown),
     /// Not about the block: an account can't be changed before a call.

@@ -1,7 +1,7 @@
 // Runs blocks by their access lists, so that their transactions run at the same time, and
 // compares that with running them one after another.
 
-use chain::{Config, Error, Extras, Head, Header, decode_block, encode_block};
+use chain::{CombinedProof, Config, Error, Extras, Head, Header, decode_block, encode_block};
 use evm::Accesses;
 use hashes::keccak256;
 use u256::ONE;
@@ -101,7 +101,14 @@ const WAYS: usize = 10;
 pub fn check(config: &Config, parent: &Head, block: &[u8]) -> Result<(), String> {
     let mut one_by_one = parent.clone();
     let wanted = one_by_one
-        .advance(config, block, Extras::default())
+        .advance(
+            config,
+            block,
+            Extras {
+                proof: CombinedProof::Checked,
+                ..Extras::default()
+            },
+        )
         .map_err(|error| format!("{error:?}"))?;
     if wanted.access_list.is_empty() {
         return Ok(());
@@ -110,6 +117,7 @@ pub fn check(config: &Config, parent: &Head, block: &[u8]) -> Result<(), String>
         let mut next = parent.clone();
         let extras = Extras {
             access_list: list,
+            proof: CombinedProof::Checked,
             threads: THREADS,
             ..Extras::default()
         };

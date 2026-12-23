@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, Error, Extras, Head, Rules};
+use chain::{CombinedProof, Config, Error, Extras, Head, Rules};
 use engine::read_payload;
 use evm::Hash;
 use json::Json;
@@ -54,6 +54,10 @@ fn take(
             let extras = Extras {
                 access_list: &payload.access_list,
                 threads: 2,
+                proof: match &payload.combined_proof {
+                    Some(proof) => CombinedProof::Given(proof),
+                    None => CombinedProof::Missing,
+                },
                 ..Extras::default()
             };
             next.advance(config, &payload.block, extras).map(|_| next)

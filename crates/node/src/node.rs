@@ -9,8 +9,13 @@ use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{BLOB_GAS, Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
-use chain::{MAX_AGE, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers};
+use chain::{
+    BLOB_GAS, Changes, Choosing, CombinedProof, Extras, Limits, Simulated, Simulation,
+    SimulationError,
+};
+use chain::{
+    MAX_AGE, NO_BYTES, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers,
+};
 use disk::{Disk, Saving};
 use engine::{Forkchoice, Payload};
 use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
@@ -19,6 +24,7 @@ use rlp::Reader;
 use u256::U256;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
+use crate::combine::Combining;
 use crate::events::{Event, Events, Filters};
 use crate::metrics::Counts;
 use crate::offer::Offer;
@@ -134,14 +140,16 @@ pub struct Neighbor {
 }
 
 /// A block that the consensus layer has asked for.
-struct Job {
-    id: [u8; 8],
-    parent: Hash,
+pub(crate) struct Job {
+    pub id: [u8; 8],
+    pub parent: Hash,
     wanted: Attributes,
     /// The best block so far, and the blobs of its transactions.
-    built: Option<(Built, Sidecar)>,
+    pub built: Option<(Built, Sidecar)>,
+    /// The one proof for its signatures.
+    pub combining: Combining,
     /// Whether the consensus layer has it. Then it stays the same.
-    is_fetched: bool,
+    pub is_fetched: bool,
     since: Instant,
     /// When somebody last began to make a better one, and how many transactions the pool
     /// had taken until then.
@@ -246,7 +254,10 @@ pub struct Node {
     pub highest: u64,
     pub counts: Counts,
     pool: Pool,
-    jobs: Vec<Job>,
+    pub(crate) jobs: Vec<Job>,
+    /// From how many signatures on a block of this node's own gets one proof for them. Never,
+    /// if this is nothing.
+    pub combine_from: Option<usize>,
     /// Whether somebody calls `start_build` all the time.
     pub has_builder: bool,
     /// Transactions that take too long for a block of this node's own.
@@ -288,6 +299,10 @@ fn extras_of(payload: &Payload) -> Extras<'_> {
     Extras {
         listed: &payload.listed,
         access_list: &payload.access_list,
+        proof: match &payload.combined_proof {
+            Some(proof) => CombinedProof::Given(proof),
+            None => CombinedProof::Missing,
+        },
         ..Extras::default()
     }
 }
@@ -331,7 +346,7 @@ impl Node {
         let fork = fork_of(&config, &first.header)?;
         let first_bytes = first.header.encode(fork);
         if records.is_empty() {
-            store.add(&first_bytes, fork, &[], &[], Some(&[]))?;
+            store.add(&first_bytes, fork, &[], &[], Some(&[]), &[])?;
         } else if records.remove(0).header != first_bytes {
             return Err(format!("{folder} has the blocks of another chain"));
         }
@@ -375,6 +390,7 @@ impl Node {
             counts: Counts::new(),
             pool: Pool::new(),
             jobs: Vec::new(),
+            combine_from: None,
             has_builder: false,
             slow: BTreeSet::new(),
             store,
@@ -541,6 +557,7 @@ impl Node {
                 &stored.block,
                 Extras {
                     access_list: &stored.access_list,
+                    proof: CombinedProof::Checked,
                     ..Extras::default()
                 },
             )
@@ -652,6 +669,22 @@ impl Node {
             }
             _ => Ok(None),
         }
+    }
+
+    /// The proof for the signatures that a block leaves out, or nothing if it isn't here or
+    /// the block's fork has none. It is empty if the block leaves out nothing.
+    pub fn combined_proof(&mut self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
+        let (place, needs_one) = match self.blocks.get(hash) {
+            Some(known) if known.fork >= Fork::Bogota8288 => {
+                (known.place, known.header.combined_proof_hash != NO_BYTES)
+            }
+            _ => return Ok(None),
+        };
+        let proof = match place {
+            Some(place) => self.store.combined_proof(&place)?,
+            None => Vec::new(),
+        };
+        Ok((!needs_one || !proof.is_empty()).then_some(proof))
     }
 
     /// The access list of a block, without the rest of it. One that has none gives nothing.
@@ -826,7 +859,7 @@ impl Node {
             &built.transactions,
             has_withdrawals.then_some(withdrawals),
         );
-        let hash = self.add_block(&block)?;
+        let hash = self.add_block_with(&block, Some(&built.combined_proof))?;
         self.set_head(hash);
         self.clean_pool();
         Ok(hash)
@@ -1172,7 +1205,7 @@ impl Node {
         let mut found = vec![hash];
         while let Some(parent) = found.pop() {
             for payload in self.waiting.remove(&parent).unwrap_or_default() {
-                self.waiting_size -= payload.block.len() + payload.access_list.len();
+                self.waiting_size -= payload.size();
                 self.invalid.insert(payload.hash, last_valid);
                 found.push(payload.hash);
             }
@@ -1193,7 +1226,7 @@ impl Node {
     }
 
     fn wait(&mut self, payload: Payload) {
-        let size = payload.block.len() + payload.access_list.len();
+        let size = payload.size();
         if self.waiting_size + size > MOST_WAITING {
             return;
         }
@@ -1218,7 +1251,7 @@ impl Node {
             payloads.retain(|payload| {
                 let stays = payload.number > least;
                 if !stays {
-                    size += payload.block.len() + payload.access_list.len();
+                    size += payload.size();
                 }
                 stays
             });
@@ -1245,6 +1278,8 @@ impl Node {
             Err(Error::Unknown(problem)) => {
                 return Status::Failed(format!("the state is damaged: {problem:?}"));
             }
+            // The block can come again with it.
+            Err(Error::MissingProof) => return Status::Waiting,
             Err(error) => {
                 self.counts.invalid += 1;
                 self.add_invalid(payload.hash, payload.parent_hash);
@@ -1263,7 +1298,8 @@ impl Node {
                 };
             }
         };
-        match self.keep_block(&payload.block, &traces) {
+        let proof = payload.combined_proof.as_deref().unwrap_or_default();
+        match self.keep_block(&payload.block, &traces, proof) {
             Ok(()) => Status::Valid,
             Err(problem) => Status::Failed(problem),
         }
@@ -1273,6 +1309,12 @@ impl Node {
     /// runs it on top of its parent. Returns its hash. If it isn't valid, this
     /// says why.
     pub fn add_block(&mut self, block: &[u8]) -> Result<Hash, String> {
+        self.add_block_with(block, None)
+    }
+
+    /// The same with the proof for the signatures that the block leaves out, if somebody
+    /// has it.
+    pub fn add_block_with(&mut self, block: &[u8], proof: Option<&[u8]>) -> Result<Hash, String> {
         let body = decode_block(block).map_err(|error| format!("{error:?}"))?;
         let hash = keccak256(&body.header);
         if self.blocks.contains_key(&hash) {
@@ -1285,9 +1327,16 @@ impl Node {
         }
         let traces = self
             .runner
-            .advance(&self.config, block, Extras::default())
+            .advance(
+                &self.config,
+                block,
+                Extras {
+                    proof: proof.map_or(CombinedProof::Missing, CombinedProof::Given),
+                    ..Extras::default()
+                },
+            )
             .map_err(|error| format!("{error:?}"))?;
-        self.keep_block(block, &traces)?;
+        self.keep_block(block, &traces, proof.unwrap_or_default())?;
         Ok(hash)
     }
 
@@ -1314,7 +1363,12 @@ impl Node {
     }
 
     /// Keeps the block that has just been run.
-    fn keep_block(&mut self, block: &[u8], traces: &Traces) -> Result<(), String> {
+    fn keep_block(
+        &mut self,
+        block: &[u8],
+        traces: &Traces,
+        combined_proof: &[u8],
+    ) -> Result<(), String> {
         let header = self.runner.header.clone();
         let hash = header.hash;
         let fork = fork_of(&self.config, &header)?;
@@ -1324,6 +1378,7 @@ impl Node {
             block,
             &traces.access_list,
             Some(&traces.receipts),
+            combined_proof,
         )?;
         self.places.add(header.number, &hashes);
         self.add_known(header, fork, Some(place), true);
@@ -1342,7 +1397,7 @@ impl Node {
         let parent = self.ready.pop()?;
         let mut payloads = self.waiting.remove(&parent)?;
         let payload = payloads.pop()?;
-        self.waiting_size -= payload.block.len() + payload.access_list.len();
+        self.waiting_size -= payload.size();
         if !payloads.is_empty() {
             self.waiting.insert(parent, payloads);
             self.ready.push(parent);
@@ -1741,6 +1796,7 @@ impl Node {
             parent: self.head,
             wanted,
             built: None,
+            combining: Combining::default(),
             is_fetched: false,
             since: Instant::now(),
             begun: None,
@@ -1824,6 +1880,7 @@ impl Node {
                 None => true,
             };
             if is_better {
+                job.combining.shorten(&built);
                 job.built = Some((built, blobs));
             }
             return;
@@ -1843,7 +1900,7 @@ impl Node {
     /// The block with this name and its blobs. If nobody makes them in advance, it is made
     /// now. If somebody should have and it isn't ready, it has no transactions, since the
     /// consensus layer doesn't wait long.
-    pub fn build(&mut self, id: &[u8]) -> Result<Option<&(Built, Sidecar)>, String> {
+    pub fn build(&mut self, id: &[u8]) -> Result<Option<(&Built, &Sidecar)>, String> {
         let mut at = 0;
         while at < self.jobs.len() && self.jobs[at].id != id {
             at += 1;
@@ -1860,7 +1917,11 @@ impl Node {
             let made = made.map_err(|error| format!("no block can be made: {error:?}"))?;
             self.jobs[at].built = Some(made);
         }
-        Ok(self.jobs[at].built.as_ref())
+        let job = &self.jobs[at];
+        Ok(match &job.built {
+            Some((built, blobs)) => Some((job.combining.shorter.as_ref().unwrap_or(built), blobs)),
+            None => None,
+        })
     }
 
     /// Makes the block for a job now.

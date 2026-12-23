@@ -12,3 +12,12 @@ local_path_override(
     module_name = "rattle",
     path = "../rattle/rattle",
 )
+
+# leanVM in Rattle, for the experiment with EIP-8288. `crates/aggregate/Cargo.toml` has the
+# same commit.
+bazel_dep(name = "leanvm_rattle")
+git_override(
+    module_name = "leanvm_rattle",
+    commit = "b2f385ebb34f43f796b23c2d1138b095499e382c",
+    remote = "https://github.com/jiayaoqijia/leanVM-rattle.git",
+)

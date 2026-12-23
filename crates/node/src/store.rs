@@ -1,7 +1,7 @@
 // What a node keeps in its folder:
 //
-// - `blocks` has each block, its access list and then its receipts, one block
-//   after another.
+// - `blocks` has each block, its access list, its receipts and then the proof for the
+//   signatures that it leaves out, one block after another.
 // - `index` has, for each of them in the same order, the header, where the block
 //   is, the hashes of its transactions, and a sum of what `blocks` has.
 // - `tries` is a folder with the state after a finalized block, and what is left of
@@ -36,6 +36,7 @@ pub struct Place {
     /// Nothing for a block that this node hasn't run, or that an older version has
     /// written, which didn't keep the receipts.
     receipts_size: Option<usize>,
+    proof_size: usize,
 }
 
 impl Place {
@@ -46,7 +47,7 @@ impl Place {
     /// How many bytes there are in all.
     fn size(&self) -> u64 {
         let receipts = self.receipts_size.unwrap_or(0) as u64;
-        self.block_size as u64 + self.access_list_size as u64 + receipts
+        self.block_size as u64 + self.access_list_size as u64 + receipts + self.proof_size as u64
     }
 }
 
@@ -112,11 +113,24 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         block_size: fields.u64()? as usize,
         access_list_size: fields.u64()? as usize,
         receipts_size: None,
+        proof_size: 0,
     };
-    // The size of the receipts, if there are any, the hashes, and the sum.
+    // The size of the receipts, if there are any, the hashes, the sum, and the size of the
+    // proof if there is one.
     let mut rest = Vec::new();
     while !fields.is_empty() {
         rest.push(fields.raw()?);
+    }
+    if let Some(last) = rest.last() {
+        // Nothing else has so few bytes, unless it has none.
+        let mut last = Reader::new(last);
+        let bytes = last.bytes()?;
+        if !bytes.is_empty() && bytes.len() < SUM_SIZE {
+            for byte in bytes {
+                place.proof_size = place.proof_size << 8 | *byte as usize;
+            }
+            rest.pop();
+        }
     }
     let mut sum = None;
     if let Some(last) = rest.last() {
@@ -337,6 +351,7 @@ impl Store {
         block: &[u8],
         access_list: &[u8],
         receipts: Option<&[Vec<u8>]>,
+        combined_proof: &[u8],
     ) -> Result<(Place, Vec<u8>), String> {
         let hashes = hashes_of(block, fork);
         let mut encoded = Vec::new();
@@ -348,6 +363,7 @@ impl Store {
             block_size: block.len(),
             access_list_size: access_list.len(),
             receipts_size: receipts.map(|_| encoded.len()),
+            proof_size: combined_proof.len(),
         };
         let mut fields = header.to_vec();
         put_u64(&mut fields, place.start);
@@ -360,7 +376,11 @@ impl Store {
         let mut bytes = block.to_vec();
         bytes.extend_from_slice(access_list);
         bytes.extend_from_slice(&encoded);
+        bytes.extend_from_slice(combined_proof);
         put_bytes(&mut fields, &keccak256(&bytes)[..SUM_SIZE]);
+        if !combined_proof.is_empty() {
+            put_u64(&mut fields, combined_proof.len() as u64);
+        }
         let mut line = Vec::new();
         put_list(&mut line, &fields);
         self.append(&bytes, &line)
@@ -399,6 +419,20 @@ impl Store {
         if !bytes.is_empty() {
             self.blocks
                 .seek(SeekFrom::Start(place.start + place.block_size as u64))
+                .and_then(|_| self.blocks.read_exact(&mut bytes))
+                .map_err(|error| format!("{}: {error}", self.folder))?;
+        }
+        Ok(bytes)
+    }
+
+    /// The proof for the signatures that a block leaves out. If there is none, this reads
+    /// nothing.
+    pub fn combined_proof(&mut self, place: &Place) -> Result<Vec<u8>, String> {
+        let mut bytes = vec![0; place.proof_size];
+        if !bytes.is_empty() {
+            let start = place.start + place.size() - place.proof_size as u64;
+            self.blocks
+                .seek(SeekFrom::Start(start))
                 .and_then(|_| self.blocks.read_exact(&mut bytes))
                 .map_err(|error| format!("{}: {error}", self.folder))?;
         }
@@ -451,8 +485,11 @@ mod tests {
         let (mut store, records) = Store::open(folder).unwrap();
         assert!(records.is_empty());
         let mut places = Vec::new();
+        let proofs = [0, 5, 70_000];
         for receipts in [Some(&receipts[..]), None, Some(&receipts[..])] {
-            let added = store.add(&header, Fork::Osaka, &block, &[7; 5], receipts);
+            // The proof can be as long as a block's access list or its receipts.
+            let proof = vec![9; proofs[places.len()]];
+            let added = store.add(&header, Fork::Osaka, &block, &[7; 5], receipts, &proof);
             places.push(added.unwrap());
         }
         // The old form has neither the receipts nor the hashes.
@@ -467,7 +504,9 @@ mod tests {
 
         let (mut store, records) = Store::open(folder).unwrap();
         assert_eq!(records.len(), 4);
-        for (record, (place, hashes)) in records.iter().zip(&places) {
+        for (index, (record, (place, hashes))) in records.iter().zip(&places).enumerate() {
+            let proof = store.combined_proof(&record.place).unwrap();
+            assert_eq!(proof, vec![9; proofs[index]]);
             assert_eq!(hashes.len(), 64);
             assert_eq!(record.hashes.as_ref(), Some(hashes));
             assert_eq!(record.place.has_receipts(), place.has_receipts());
@@ -502,7 +541,7 @@ mod tests {
         let block = chain::encode_block(&header, &[vec![0x02, 0xc1, number]], None);
         let receipts = [vec![number; 300]];
         store
-            .add(&header, Fork::Osaka, &block, &[7; 5], Some(&receipts))
+            .add(&header, Fork::Osaka, &block, &[7; 5], Some(&receipts), &[])
             .unwrap();
     }
 
@@ -521,6 +560,7 @@ mod tests {
             block: vec![index],
             access_list: Vec::new(),
             listed: Vec::new(),
+            combined_proof: None,
         };
         let most = MOST_BAD as u8;
         for index in 0..most + 5 {

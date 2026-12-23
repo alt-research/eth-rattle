@@ -57,6 +57,10 @@ pub struct Header {
     pub access_list_hash: Hash,
     /// The number of the consensus layer's slot, from EIP-7843.
     pub slot_number: u64,
+    /// The hash of the proof for the signatures that the block leaves out, from EIP-8288.
+    pub combined_proof_hash: Hash,
+    /// The hash of what those signatures say.
+    pub left_out_hash: Hash,
 }
 
 fn sized(reader: &mut Reader, size: usize) -> Result<Vec<u8>, RlpError> {
@@ -96,6 +100,8 @@ impl Header {
             requests_hash: [0; 32],
             access_list_hash: [0; 32],
             slot_number: 0,
+            combined_proof_hash: [0; 32],
+            left_out_hash: [0; 32],
         };
         let rules = config.rules_of(header.number, header.timestamp, &header.difficulty);
         let rules = match rules {
@@ -119,6 +125,10 @@ impl Header {
         if rules.fork >= Fork::Amsterdam {
             header.access_list_hash = reader.hash()?;
             header.slot_number = reader.u64()?;
+        }
+        if rules.fork >= Fork::Bogota8288 {
+            header.combined_proof_hash = reader.hash()?;
+            header.left_out_hash = reader.hash()?;
         }
         reader.finish()?;
         Ok((header, rules))
@@ -159,6 +169,10 @@ impl Header {
         if fork >= Fork::Amsterdam {
             put_bytes(&mut fields, &self.access_list_hash);
             put_u64(&mut fields, self.slot_number);
+        }
+        if fork >= Fork::Bogota8288 {
+            put_bytes(&mut fields, &self.combined_proof_hash);
+            put_bytes(&mut fields, &self.left_out_hash);
         }
         let mut out = Vec::new();
         put_list(&mut out, &fields);
@@ -205,6 +219,8 @@ impl Header {
             requests_hash: [0; 32],
             access_list_hash: [0; 32],
             slot_number: wanted.slot_number,
+            combined_proof_hash: [0; 32],
+            left_out_hash: [0; 32],
         })
     }
 

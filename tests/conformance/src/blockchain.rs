@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
-use chain::{Attributes, Choosing, TimeLimits, decode_block};
-use chain::{Config, Error, Head, Header, Rules, execute_block, has_enough_headers};
+use chain::{Attributes, Choosing, CombinedProof, Extras, TimeLimits, decode_block, left_out};
+use chain::{Config, Error, Head, Header, Rules, has_enough_headers};
 use evm::{Fork, Hash, Witness};
 use json::Json;
 use rlp::Reader;
@@ -22,9 +22,31 @@ fn parent_of(block: &[u8]) -> Result<Hash, Error> {
     Ok(header.hash()?)
 }
 
-fn import(config: &Config, heads: &BTreeMap<Hash, Head>, block: &[u8]) -> Result<Head, Error> {
+/// Runs a block after its parent.
+fn run_after(
+    config: &Config,
+    parent: &Head,
+    block: &[u8],
+    proof: CombinedProof,
+) -> Result<Head, Error> {
+    let mut next = parent.clone();
+    let extras = Extras {
+        proof,
+        ..Extras::default()
+    };
+    next.advance(config, block, extras)?;
+    Ok(next)
+}
+
+fn import(
+    config: &Config,
+    heads: &BTreeMap<Hash, Head>,
+    block: &[u8],
+    proof: Option<&[u8]>,
+) -> Result<Head, Error> {
+    let proof = proof.map_or(CombinedProof::Missing, CombinedProof::Given);
     match heads.get(&parent_of(block)?) {
-        Some(parent) => execute_block(config, parent, block),
+        Some(parent) => run_after(config, parent, block, proof),
         None => Err(Error::ParentHash),
     }
 }
@@ -117,7 +139,7 @@ fn check_witness(
     let run = |nodes: &[Vec<u8>]| {
         let codes = witness.codes.clone();
         match Head::from_witness(headers.clone(), nodes.to_vec(), codes) {
-            Some(parent) => execute_block(config, &parent, block),
+            Some(parent) => run_after(config, &parent, block, CombinedProof::Checked),
             None => Err(Error::ParentHash),
         }
     };
@@ -162,6 +184,11 @@ fn check_build(
         return Ok(false);
     }
     let body = decode_block(block).map_err(|error| format!("{error:?}"))?;
+    let rules = rules.map_or(Fork::Paris, |rules| rules.fork);
+    if left_out(&body.transactions, rules).is_ok_and(|all| !all.is_empty()) {
+        // Nobody can make it without the signatures.
+        return Ok(false);
+    }
     let attributes = Attributes {
         timestamp: wanted.timestamp,
         prev_randao: wanted.prev_randao,
@@ -283,7 +310,11 @@ fn run_one(
         let expected = reason(entry, network);
         // Old tests don't say why a block isn't valid, only leave out what it has.
         let is_valid = expected.is_none() && entry.get("blockHeader").is_some();
-        match (import(&config, &heads, &block), expected) {
+        let proof = match entry.get("dependencyProof") {
+            Some(_) => Some(bytes(entry, "dependencyProof")?),
+            None => None,
+        };
+        match (import(&config, &heads, &block, proof.as_deref()), expected) {
             (Ok(_), _) if !is_valid => {
                 let reason = expected.unwrap_or("that it isn't");
                 return Err(format!("block {i} is valid, but expected {reason}"));

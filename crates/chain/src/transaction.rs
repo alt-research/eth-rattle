@@ -1,7 +1,8 @@
 // Signed transactions, as they are in a block.
 
 use curves::{is_low_s, recover};
-use evm::{Address, Fork, FrameTransaction, Hash, PROOF, TransactionFrame, claim_size};
+use evm::claim_size;
+use evm::{Address, ELIDED, Fork, FrameTransaction, Hash, PROOF, Signed, TransactionFrame};
 use hashes::{keccak256, shake256};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
@@ -93,7 +94,7 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     if raw.is_empty() || raw[0] != 6 {
         return keccak256(raw);
     }
-    let frames = match Transaction::decode(raw, fork) {
+    let frames = match Transaction::decode_in_block(raw, fork) {
         Ok(Transaction {
             frames: Some(frames),
             ..
@@ -148,15 +149,25 @@ pub fn has_type(fork: Fork, kind: u8) -> bool {
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
     pub fn decode(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
-        if bytes.is_empty() {
-            return Err(TransactionError::Type);
-        }
-        match bytes[0] {
-            0xc0..=0xff => decode_legacy(bytes, fork),
-            kind if !has_type(fork, kind) => Err(TransactionError::Type),
-            6 => decode_frames(&bytes[1..], fork),
-            kind => decode_typed(kind, &bytes[1..]),
-        }
+        decode(bytes, fork, false)
+    }
+
+    /// Reads a transaction of a block, which may lack proofs that the block has one proof
+    /// for (EIP-8288). Whoever runs it has to check that one.
+    pub fn decode_in_block(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
+        decode(bytes, fork, fork >= Fork::Bogota8288)
+    }
+}
+
+fn decode(bytes: &[u8], fork: Fork, can_lack: bool) -> Result<Transaction, TransactionError> {
+    if bytes.is_empty() {
+        return Err(TransactionError::Type);
+    }
+    match bytes[0] {
+        0xc0..=0xff => decode_legacy(bytes, fork),
+        kind if !has_type(fork, kind) => Err(TransactionError::Type),
+        6 => decode_frames(&bytes[1..], fork, can_lack),
+        kind => decode_typed(kind, &bytes[1..]),
     }
 }
 
@@ -317,8 +328,13 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
     })
 }
 
-/// Reads a transaction of EIP-8141, whose proofs aren't checked here.
-fn decode_frames(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
+/// Reads a transaction of EIP-8141, which may lack proofs if `can_lack`. Those that it has
+/// aren't checked here.
+fn decode_frames(
+    bytes: &[u8],
+    fork: Fork,
+    can_lack: bool,
+) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let chain_id = reader.u64()?;
     if !reader.list()?.is_empty() {
@@ -329,7 +345,7 @@ fn decode_frames(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
     let mut items = reader.list()?;
     let mut frames = Vec::new();
     while !items.is_empty() {
-        frames.push(decode_frame(items.list()?)?);
+        frames.push(decode_frame(items.list()?, fork, can_lack)?);
     }
     let mut fees = reader.list()?;
     let max_fee = fees.u256()?;
@@ -350,6 +366,12 @@ fn decode_frames(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
         signature_hash: [0; 40],
         frames,
     };
+    for frame in &transaction.frames {
+        // Until now, only those without their proofs count as proved.
+        if frame.is_proved.is_some() && !transaction.can_leave_out(fork, frame) {
+            return Err(TransactionError::Frames("a frame without its proof"));
+        }
+    }
     transaction.signature_hash = signature_hash(fork, chain_id, &transaction, &blob_hashes);
     Ok(Transaction {
         kind: 6,
@@ -370,9 +392,17 @@ fn decode_frames(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
     })
 }
 
-fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> {
+fn decode_frame(
+    mut item: Reader,
+    fork: Fork,
+    can_lack: bool,
+) -> Result<TransactionFrame, TransactionError> {
     let mode = item.u64()?;
-    let flags = item.u64()?;
+    let mut flags = item.u64()?;
+    let lacks_proof = can_lack && mode == PROOF as u64 && flags == ELIDED as u64;
+    if lacks_proof {
+        flags = 0;
+    }
     if mode > PROOF as u64 || flags > 7 {
         return Err(TransactionError::Frames("mode or flags"));
     }
@@ -382,8 +412,20 @@ fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> 
     let state_gas = limits.u64()?;
     limits.finish()?;
     let value = item.u256()?;
-    let data = item.bytes()?.to_vec();
+    let mut data = item.bytes()?.to_vec();
     item.finish()?;
+    let mut left_out = 0;
+    if lacks_proof {
+        // The claim, and then the size of the proof.
+        left_out = match claim_size(fork, &data) {
+            Some(size) if data.len() == size + 4 => {
+                let bytes = [data[size], data[size + 1], data[size + 2], data[size + 3]];
+                data.truncate(size);
+                u32::from_be_bytes(bytes) as usize
+            }
+            _ => return Err(TransactionError::Frames("a frame without its proof")),
+        };
+    }
     Ok(TransactionFrame {
         mode: mode as u8,
         flags: flags as u8,
@@ -392,13 +434,10 @@ fn decode_frame(mut item: Reader) -> Result<TransactionFrame, TransactionError> 
         state_gas,
         value,
         data,
-        is_proved: None,
+        left_out,
+        is_proved: lacks_proof.then_some(true),
     })
 }
-
-/// The flag of a frame whose proof isn't there, as in the message that the proofs
-/// are about. No transaction may have it.
-const ELIDED: u8 = 0x40;
 
 /// Adds a frame's fields up to its data.
 fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame, flags: u8) {
@@ -415,11 +454,22 @@ fn put_frame_start(out: &mut Vec<u8>, frame: &TransactionFrame, flags: u8) {
     put_u256(out, &frame.value);
 }
 
-/// How many bytes a frame takes in its transaction.
+/// Adds a frame's fields with only the size of its proof, in the form since
+/// hegota-devnet-1. The claim is the first `start` bytes of the data.
+fn put_without_proof(out: &mut Vec<u8>, frame: &TransactionFrame, start: usize) {
+    put_frame_start(out, frame, frame.flags | ELIDED);
+    let mut data = frame.data[..start].to_vec();
+    data.extend_from_slice(&((frame.size() - start) as u32).to_be_bytes());
+    put_bytes(out, &data);
+}
+
+/// How many bytes a frame takes in its transaction, with its proof.
 pub fn frame_size(frame: &TransactionFrame) -> usize {
     let mut fields = Vec::new();
     put_frame_start(&mut fields, frame, frame.flags);
-    put_bytes(&mut fields, &frame.data);
+    let mut data = frame.data.clone();
+    data.resize(frame.size(), 0);
+    put_bytes(&mut fields, &data);
     let mut out = Vec::new();
     put_list(&mut out, &fields);
     out.len()
@@ -438,17 +488,13 @@ fn signature_hash(
         if frame.mode == PROOF {
             // Without a valid claim, the transaction isn't valid either.
             let start = claim_size(fork, &frame.data).unwrap_or(frame.data.len());
-            let size = frame.data.len() - start;
             if fork >= Fork::Bogota1 {
-                put_frame_start(&mut fields, frame, frame.flags | ELIDED);
-                let mut data = frame.data[..start].to_vec();
-                data.extend_from_slice(&(size as u32).to_be_bytes());
-                put_bytes(&mut fields, &data);
+                put_without_proof(&mut fields, frame, start);
             } else {
                 put_frame_start(&mut fields, frame, frame.flags);
                 let mut parts = Vec::new();
                 put_bytes(&mut parts, &frame.data[..start]);
-                put_u64(&mut parts, size as u64);
+                put_u64(&mut parts, (frame.data.len() - start) as u64);
                 put_list(&mut fields, &parts);
             }
         } else {
@@ -457,12 +503,29 @@ fn signature_hash(
         }
         put_list(&mut frames, &fields);
     }
+    let message = encode_frames(chain_id, transaction, &frames, blob_hashes);
+    let mut out = [0u8; 40];
+    if fork >= Fork::Bogota1 {
+        out.copy_from_slice(&shake256(&message, 40));
+    } else {
+        out[..32].copy_from_slice(&keccak256(&message));
+    }
+    out
+}
+
+/// A whole transaction with these encoded frames.
+fn encode_frames(
+    chain_id: u64,
+    transaction: &FrameTransaction,
+    frames: &[u8],
+    blob_hashes: &[Hash],
+) -> Vec<u8> {
     let mut fields = Vec::new();
     put_u64(&mut fields, chain_id);
     put_list(&mut fields, &[]);
     put_u64(&mut fields, transaction.nonce);
     put_bytes(&mut fields, &transaction.sender);
-    put_list(&mut fields, &frames);
+    put_list(&mut fields, frames);
     let mut fees = Vec::new();
     put_u256(&mut fees, &transaction.max_fee);
     put_u256(&mut fees, &transaction.max_priority_fee);
@@ -474,11 +537,42 @@ fn signature_hash(
     put_list(&mut fields, &hashes);
     let mut message = vec![6];
     put_list(&mut message, &fields);
-    let mut out = [0u8; 40];
-    if fork >= Fork::Bogota1 {
-        out.copy_from_slice(&shake256(&message, 40));
-    } else {
-        out[..32].copy_from_slice(&keccak256(&message));
+    message
+}
+
+/// A block's transaction without the proofs of what `is_covered` says that the block has
+/// one proof for (EIP-8288). Nothing if it has none of them, or can't be read.
+pub fn leave_out(raw: &[u8], fork: Fork, is_covered: impl Fn(&Signed) -> bool) -> Option<Vec<u8>> {
+    let transaction = Transaction::decode_in_block(raw, fork).ok()?;
+    let inner = transaction.frames.as_ref()?;
+    let mut frames = Vec::new();
+    let mut has_any = false;
+    for frame in &inner.frames {
+        let mut fields = Vec::new();
+        let covered = match inner.signed_by(fork, frame) {
+            Some(signed) => is_covered(&signed),
+            None => false,
+        };
+        match claim_size(fork, &frame.data) {
+            Some(start) if covered || frame.left_out > 0 => {
+                put_without_proof(&mut fields, frame, start);
+                has_any = true;
+            }
+            _ => {
+                put_frame_start(&mut fields, frame, frame.flags);
+                put_bytes(&mut fields, &frame.data);
+            }
+        }
+        put_list(&mut frames, &fields);
     }
-    out
+    if !has_any {
+        return None;
+    }
+    let chain_id = transaction.chain_id?;
+    Some(encode_frames(
+        chain_id,
+        inner,
+        &frames,
+        &transaction.blob_hashes,
+    ))
 }

@@ -31,6 +31,9 @@ pub enum Fork {
     Bogota,
     /// As on hegota-devnet-1.
     Bogota1,
+    /// The same with EIP-8288, by which a block can have one proof for many signatures.
+    /// No network has this. It is an experiment.
+    Bogota8288,
 }
 
 #[derive(Clone, Debug)]

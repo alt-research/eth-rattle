@@ -1,12 +1,12 @@
 // Runs official test vectors and prints what fails.
 //
-//     conformance KIND [--hegota-devnet-0] PATH...
+//     conformance KIND [--hegota-devnet-0 | --eip-8288] PATH...
 //
 // KIND is `state`, `blockchain`, `engine`, `reorg`, `transaction` or `difficulty`,
 // for the tests that Ethereum's clients share, or `opcodes` or `precompiles`, for
 // the files in geth's core/vm/testdata. A path can be a file or a folder. Tests
 // for Bogota are run with the rules of the test network hegota-devnet-1, or with
-// those of the one before it. The kind `witness` is for blockchain tests too, and runs
+// those of the one before it, or with EIP-8288 on top. The kind `witness` is for blockchain tests too, and runs
 // each valid block again from nothing but the parts of the state that it needs. So is
 // `together`, which runs the transactions of each valid block at the same time, by its
 // access list, and then by lists with something wrong. `build` makes each valid block again
@@ -74,7 +74,7 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() < 3 {
         eprintln!(
-            "usage: conformance KIND [--hegota-devnet-0] PATH...\n\
+            "usage: conformance KIND [--hegota-devnet-0 | --eip-8288] PATH...\n\
              KIND: state, blockchain, witness, together, build, own, guest, engine, reorg,\n\
              transaction, difficulty, opcodes or precompiles\n\
              or: conformance rpc FOLDER"
@@ -85,6 +85,9 @@ fn main() {
     let mut paths = &arguments[2..];
     if paths[0] == "--hegota-devnet-0" {
         bogota = Rules::BOGOTA;
+        paths = &paths[1..];
+    } else if paths[0] == "--eip-8288" {
+        bogota = Rules::BOGOTA8288;
         paths = &paths[1..];
     }
     let mut report = Report::new();

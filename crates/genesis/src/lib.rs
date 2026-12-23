@@ -3,7 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Config, FIRST_BASE_FEE, Head, Header, MAINNET_DEPOSIT_CONTRACT, NO_OMMERS, Rules};
+use chain::{Config, FIRST_BASE_FEE, Head, Header, MAINNET_DEPOSIT_CONTRACT, Rules};
+use chain::{NO_BYTES, NO_OMMERS};
 use evm::{Address, Fork, Hash, State};
 use hashes::{keccak256, sha256};
 use json::Json;
@@ -220,8 +221,11 @@ fn state(accounts: &Json) -> Result<State, String> {
 
 /// The version of Bogota in a network. The file can name it as `hegotaDevnet`, for a
 /// network that creates the contracts of EIP-8483 later. Otherwise the first state
-/// shows it.
+/// shows it. With `eip8288`, it is the experiment with one proof for many signatures.
 fn bogota(fields: &Json, state: &mut State) -> Result<Fork, String> {
+    if let Some(Json::Bool(true)) = member(fields, "eip8288") {
+        return Ok(Fork::Bogota8288);
+    }
     if member(fields, "hegotaDevnet").is_none() {
         return Ok(Rules::bogota_in(state).fork);
     }
@@ -279,6 +283,8 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
         requests_hash: [0; 32],
         access_list_hash: [0; 32],
         slot_number: 0,
+        combined_proof_hash: [0; 32],
+        left_out_hash: [0; 32],
     };
     if rules.fork >= Fork::London {
         header.base_fee = number(file, "baseFeePerGas", U256::from_u64(FIRST_BASE_FEE))?;
@@ -298,6 +304,10 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
         // The hash of an empty list.
         header.access_list_hash = NO_OMMERS;
         header.slot_number = small(file, "slotNumber", 0)?;
+    }
+    if rules.fork >= Fork::Bogota8288 {
+        header.combined_proof_hash = NO_BYTES;
+        header.left_out_hash = NO_BYTES;
     }
     header.hash = keccak256(&header.encode(rules.fork));
     Ok((config, Head::new(header, state)))

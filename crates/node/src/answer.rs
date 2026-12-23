@@ -17,7 +17,7 @@ use crate::users::{encoded_witness, for_users};
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
-const ENGINE_METHODS: [&str; 35] = [
+const ENGINE_METHODS: [&str; 39] = [
     "engine_exchangeCapabilities",
     "engine_exchangeTransitionConfigurationV1",
     "engine_getClientVersionV1",
@@ -27,6 +27,7 @@ const ENGINE_METHODS: [&str; 35] = [
     "engine_newPayloadV4",
     "engine_newPayloadV5",
     "engine_newPayloadV6",
+    "engine_newPayloadV7",
     "engine_newPayloadWithWitnessV1",
     "engine_newPayloadWithWitnessV2",
     "engine_newPayloadWithWitnessV3",
@@ -44,10 +45,13 @@ const ENGINE_METHODS: [&str; 35] = [
     "engine_getPayloadV4",
     "engine_getPayloadV5",
     "engine_getPayloadV6",
+    "engine_getPayloadV8",
     "engine_getPayloadBodiesByHashV1",
     "engine_getPayloadBodiesByHashV2",
+    "engine_getPayloadBodiesByHashV3",
     "engine_getPayloadBodiesByRangeV1",
     "engine_getPayloadBodiesByRangeV2",
+    "engine_getPayloadBodiesByRangeV3",
     "engine_getBlobsV1",
     "engine_getBlobsV2",
     "engine_getBlobsV3",
@@ -400,7 +404,7 @@ fn new_payload(
     news: &mut Vec<String>,
 ) -> Answer {
     let (status, valid) = take_payload(node, version, parameters, news)?;
-    let mut answer = with_lists(node, version >= 6, status, valid);
+    let mut answer = with_lists(node, version == 6, status, valid);
     if let (Json::Object(members), Some(hash), true) = (&mut answer, valid, needs_witness) {
         let witness = encoded_witness(node, &hash)?;
         members.push((String::from("witness"), data(&witness)));
@@ -569,9 +573,18 @@ fn to_columns(value: &Json) -> Result<Vec<usize>, Failure> {
 }
 
 fn body(node: &mut Node, version: u64, hash: &Hash) -> Answer {
+    let proof = match version {
+        1 | 2 => None,
+        _ => node.combined_proof(hash).map_err(broken)?,
+    };
     match node.body(hash).map_err(broken)? {
         Some(stored) => match decode_block(&stored.block) {
-            Ok(body) => Ok(show::body(version, &body, &stored.access_list)),
+            Ok(body) => Ok(show::body(
+                version,
+                &body,
+                &stored.access_list,
+                proof.as_deref(),
+            )),
             Err(_) => Err(broken(String::from("a block on disk is damaged"))),
         },
         None => Ok(Json::Null),

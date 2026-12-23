@@ -3,21 +3,59 @@
 version = 4
 
 [[package]]
+name = "aggregate"
+version = "0.1.0"
+dependencies = [
+ "lean_vm",
+]
+
+[[package]]
+name = "aggregation"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "claims",
+ "fiat_shamir_prover",
+ "isa",
+ "keccak256",
+ "lean_da",
+ "lean_sphincs",
+ "lean_vm_core",
+ "lean_xmss",
+ "pcs",
+ "primitives",
+ "verifier",
+ "zkdsl_compiler",
+]
+
+[[package]]
 name = "chain"
 version = "0.1.0"
 dependencies = [
+ "aggregate",
  "curves",
  "evm",
  "hashes",
  "rlp",
+ "threads",
  "trie",
  "u256",
+]
+
+[[package]]
+name = "claims"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "lean_sphincs",
+ "lean_xmss",
 ]
 
 [[package]]
 name = "client"
 version = "0.1.0"
 dependencies = [
+ "aggregate",
  "chain",
  "engine",
  "genesis",
@@ -26,6 +64,7 @@ dependencies = [
  "node",
  "p2p",
  "rlp",
+ "threads",
  "trie",
 ]
 
@@ -82,6 +121,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fiat_shamir_prover"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "keccak256",
+ "parallel",
+ "primitives",
+ "verifier",
+]
+
+[[package]]
 name = "genesis"
 version = "0.1.0"
 dependencies = [
@@ -109,13 +159,103 @@ dependencies = [
 ]
 
 [[package]]
+name = "isa"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "verifier",
+]
+
+[[package]]
 name = "json"
 version = "0.1.0"
+
+[[package]]
+name = "keccak256"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+
+[[package]]
+name = "keccak_gkr"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "pcs",
+ "primitives",
+ "verifier",
+]
+
+[[package]]
+name = "lean_da"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "keccak256",
+ "pcs",
+ "primitives",
+ "verifier",
+]
+
+[[package]]
+name = "lean_sphincs"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
+name = "lean_vm"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "aggregation",
+ "claims",
+ "lean_da",
+ "lean_sphincs",
+ "lean_vrf",
+ "lean_xmss",
+ "parallel",
+ "verifier",
+]
+
+[[package]]
+name = "lean_vm_core"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "fiat_shamir_prover",
+ "isa",
+ "keccak_gkr",
+ "parallel",
+ "pcs",
+ "primitives",
+ "verifier",
+]
+
+[[package]]
+name = "lean_vrf"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "keccak256",
+]
+
+[[package]]
+name = "lean_xmss"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "keccak256",
+]
 
 [[package]]
 name = "node"
 version = "0.1.0"
 dependencies = [
+ "aggregate",
  "chain",
  "curves",
  "disk",
@@ -124,6 +264,7 @@ dependencies = [
  "genesis",
  "hashes",
  "json",
+ "lean_vm",
  "p2p",
  "rlp",
  "trie",
@@ -137,6 +278,32 @@ dependencies = [
  "curves",
  "hashes",
  "rlp",
+]
+
+[[package]]
+name = "parallel"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+
+[[package]]
+name = "pcs"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "fiat_shamir_prover",
+ "parallel",
+ "primitives",
+ "verifier",
+]
+
+[[package]]
+name = "primitives"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "keccak256",
+ "parallel",
+ "verifier",
 ]
 
 [[package]]
@@ -158,6 +325,7 @@ name = "stateless"
 version = "0.1.0"
 dependencies = [
  "chain",
+ "engine",
  "evm",
  "genesis",
  "hashes",
@@ -167,14 +335,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "threads"
+version = "0.1.0"
+
+[[package]]
 name = "trie"
 version = "0.1.0"
 dependencies = [
  "disk",
  "hashes",
  "rlp",
+ "threads",
 ]
 
 [[package]]
 name = "u256"
 version = "0.1.0"
+
+[[package]]
+name = "verifier"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+
+[[package]]
+name = "zkdsl_compiler"
+version = "0.1.0"
+source = "git+https://github.com/jiayaoqijia/leanVM-rattle?rev=b2f385ebb34f43f796b23c2d1138b095499e382c#b2f385ebb34f43f796b23c2d1138b095499e382c"
+dependencies = [
+ "isa",
+ "keccak256",
+ "verifier",
+]

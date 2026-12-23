@@ -1,0 +1,10 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "aggregate",
+    visibility = ["//visibility:public"],
+    deps = [
+        "@leanvm_rattle//crates/lean_vm",
+        "@rattle//library/std",
+    ],
+)
