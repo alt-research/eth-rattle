@@ -12,7 +12,7 @@ use crate::transaction::Transaction;
 
 /// With fewer transactions, the threads would cost more than they save.
 const FEWEST: usize = 8;
-const MOST_THREADS: usize = 8;
+const MOST_THREADS: usize = 16;
 
 pub(crate) type Decoded = Result<Transaction, TransactionError>;
 
