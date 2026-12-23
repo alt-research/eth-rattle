@@ -336,6 +336,8 @@ pub(crate) struct Turns {
     /// How often a guess has changed. Threads with nothing to do wait for the next time.
     changes: Mutex<usize>,
     has_changed: Condvar,
+    /// Whether no transaction runs ahead again.
+    is_once: AtomicBool,
     /// Not 0 once the block needs no more of them.
     is_over: Arc<AtomicUsize>,
 }
@@ -355,8 +357,15 @@ impl Turns {
             guesses: Arc::new(Guesses::new()),
             changes: Mutex::new(0),
             has_changed: Condvar::new(),
+            is_once: AtomicBool::new(false),
             is_over: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// From now on, no transaction runs ahead a second time. The first time still brings what it
+    /// reads from the disk.
+    pub fn run_once(&self) {
+        self.is_once.store(true, Ordering::Relaxed);
     }
 
     /// Says that some guesses have changed. One thread looks for what that makes old, and
@@ -417,7 +426,11 @@ impl Turns {
         };
         let (old, times) = match &*turn {
             Turn::Waiting => (None, 0),
-            Turn::Done(old, times) if *times < TIMES_AHEAD && old.left.is_old() => {
+            Turn::Done(old, times)
+                if *times < TIMES_AHEAD
+                    && !self.is_once.load(Ordering::Relaxed)
+                    && old.left.is_old() =>
+            {
                 (Some(&old.left), *times)
             }
             _ => return false,

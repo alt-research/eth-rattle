@@ -42,6 +42,9 @@ const KNOWN_HASHES: usize = 257;
 /// How often a block waits for a transaction that runs ahead, only to have to run it again.
 /// Its transactions may all depend on each other.
 const MOST_WASTED: usize = 4;
+/// After the block had no use for so many more results than it took, no transaction runs ahead
+/// twice.
+const MOST_REFUSED: usize = 16;
 /// With fewer transactions, another thread for their root would cost more than it saves.
 const FEWEST_BESIDE: usize = 16;
 const GWEI: u64 = 1_000_000_000;
@@ -640,7 +643,7 @@ fn run_block(
         if let (Some((list, plan)), true) = (&planned, threads > 1) {
             run_together(&mut run, state, &transactions, list, plan, threads)?;
         } else {
-            let mut wasted = 0;
+            let (mut wasted, mut taken, mut refused) = (0, 0, 0);
             let mut one_by_one = || -> Result<(), Error> {
                 for index in 0..transactions.len() {
                     let fail = |error: TransactionError| Error::Transaction(index, error);
@@ -649,12 +652,17 @@ fn run_block(
                     let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
                     match finished {
                         Some(finished) if can_take && state.could_take(&finished.left) => {
+                            taken += 1;
                             run.take(state, transaction, *finished).map_err(fail)?;
                         }
                         finished => {
                             wasted += has_waited as usize;
                             run.add(state, transaction).map_err(fail)?;
                             if let Some(finished) = finished {
+                                refused += 1;
+                                if refused > taken + MOST_REFUSED {
+                                    turns.run_once();
+                                }
                                 turns.correct(index, &finished.left, state);
                             }
                         }
