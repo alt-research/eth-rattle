@@ -10,4 +10,4 @@ labels: enhancement
 
 **Are there official tests for it?** (release and folder)
 
-**Would you like to work on it?** [The skill for this](https://github.com/jiayaoqijia/eth-rattle/blob/main/skills/add-eip/SKILL.md) lists the steps.
+**Would you like to work on it?** [The skill for this](https://github.com/alt-research/eth-rattle/blob/main/skills/add-eip/SKILL.md) lists the steps.

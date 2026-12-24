@@ -72,7 +72,7 @@ with a client that runs beside a consensus client. It is written in the Rust dia
 With [stable Rust](https://rustup.rs), on x86-64 Linux or macOS arm64:
 
 ```sh
-git clone https://github.com/jiayaoqijia/eth-rattle.git
+git clone https://github.com/alt-research/eth-rattle.git
 cd eth-rattle
 cargo build --release
 
@@ -97,7 +97,7 @@ What Cargo builds has no proof. For that, see [Checking the proofs](#checking-th
 The repository has [skills](skills) for coding agents. In Claude Code, install them with:
 
 ```text
-/plugin install eth-rattle --marketplace jiayaoqijia/eth-rattle
+/plugin install eth-rattle --marketplace alt-research/eth-rattle
 ```
 
 Then ask in your own words, or name a skill. In a checkout of this repository they load
