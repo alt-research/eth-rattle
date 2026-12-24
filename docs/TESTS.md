@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# f55a0212fd88bc48025adc1e1600a998043fdc8515b2a5a2a2b667fed0b16709
+# 034aefa90ff53deb82c76d549fb00ae5db9148ae3fd76378cf8ef3a6e71e664f
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 114a3374bcca82774d87a2304d3cd435ff540bc93287a3c3b5e87d808cf989ff
-# db5f60ea71e96402dfb1198fd235da99fb9953d11329926e8606b449994d1077
-# 9d58cfa8b5147506461a4ed760069d30d1e8b6c8e295838513afc48ceede7048
+# 8c52a680db244ccb9f9ffb73560118724667acad7a961ed277634f093abc90a8
+# cb295ac47114e6a800a573ffde8f80ee6541de50ebb31701afa8d27a82701f73
+# d63b4a9f465848c35c1f5f5c3d2a4aa4f2a99d21d19a00952d30b28d810de09b
 sha256sum bazel-bin/bin/client/client
-# 760891e817356a968ad7c59840e8b93053f2665bb70988092ea3db8ebb9a7f0c
+# 4a3d38a490a00c15027addfb44b021d599621b1517a74491617be91c7eabc7fe
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -484,7 +484,7 @@ about a quarter of its state. On 19 December 2026, the client joined it with
 |---|---|
 | The state after block 4,246,507, from nodes of Geth and Nethermind | 47,921,727 accounts and 246,085,577 slots in 54 minutes, with three newer states on the way. The client was stopped once in the middle, replaced by a faster one, and went on. |
 | What was missing at the end, since the state had changed meanwhile | 5,761 nodes of tries, in under a minute |
-| Files | 64 GB of data and 17 GB for finding it |
+| Files | 64 GB of data and 17 GB for finding it, or 9 GB in the form of [a newer version](#a-smaller-table) |
 | Memory | 0.6 to 1.3 GB |
 | The 117 blocks after that, up to the newest one | All valid, in 37 seconds |
 | After that | Lighthouse reports the head as verified, and no block was called invalid |
@@ -508,7 +508,7 @@ network disk.
 |---|---|
 | The state from other nodes | 439,383,126 accounts and 1,685,764,631 slots in 3.1 hours |
 | What was missing at the end, since the state had changed meanwhile | An earlier version looked for it for 5.5 hours without an end. Then the threads that look for it no longer waited for each other, and the rest took 10 minutes. |
-| Files | 513 GB |
+| Files | 513 GB, of which 137 GB for finding the data, or 59 GB in the form of [a newer version](#a-smaller-table) |
 | Memory | 1.0 to 1.6 GB, besides what the system keeps files in |
 | Blocks that it ran while it followed the chain | 1,763, all valid. Cargo built the programs for a part of them. |
 
@@ -530,6 +530,41 @@ nothing ahead or only the first transaction of each sender, 41 of 481 blocks too
 over 8, and the slowest 13. The eight slowest are full of large transactions to one contract. In the
 six of them that were looked at more closely, one account sends several of these. The client now
 runs all of them ahead, but no such block came while that was measured.
+
+### A smaller table
+
+The table that says where each node of the state is on the disk only grew to twice its size. With
+mainnet's state it had 137 GB and was a third full, so most of it wasn't in memory, and finding a
+node took one more read from the disk. Since version 3 of the files, a table can have any size and
+is up to four fifths full.
+
+| What, on 24 December 2026 | Old form | New form |
+|---|---|---|
+| Mainnet's table, after block 26,699,499 | 137.4 GB, made anew in 14 minutes | 58.7 GB, made from the old files in 17 minutes |
+| Hoodi's table, after block 4,250,790 | 17.2 GB | 9.1 GB, made from the old files in 101 seconds |
+
+A newer version reads the files of an older one, and makes its next table in the new form. On a copy
+of Hoodi's files with each form, the older version and the newer one gave the same answers to
+`eth_getProof` for all 207 accounts that sent or got something in the last 64 blocks: 165 with a
+balance, 46 with code, 1,677 nodes of proofs and 61 slots with a value. On 23 December, the newer
+version also followed Hoodi on the files of an older one, and `admin_prune` copied 385 million
+pieces in 34 minutes, where the older one took 42. No block was called invalid.
+
+Then three programs took turns, twice each, on the same 2,100 new blocks of mainnet, 26,699,500 to
+26,701,599, on the network disk: one of 21 December, from before [transactions ran
+ahead](#transactions-ahead-of-their-block); one of 23 December; and the same with the smaller table.
+Each started again from a linked copy of the state after block 26,699,499, with no files in memory,
+ran 1,800 blocks without a pause and then 300 one a second. The times are those of
+`engine_newPayload`, and the reads are those from the disk during all 2,100 blocks.
+
+| Program | First 1,800 blocks | The 300 after | In the middle | Slowest | Reads |
+|---|---|---|---|---|---|
+| Of 21 December | 543 and 543 ms | 344 and 350 ms | 263 and 262 ms | 5.4 and 5.9 s | 5.31 million |
+| Of 23 December | 473 and 487 ms | 300 and 306 ms | 214 and 220 ms | 5.6 and 5.5 s | 5.30 million |
+| The same with the smaller table | 464 and 468 ms | 282 and 287 ms | 203 and 203 ms | 5.0 and 5.1 s | 4.97 million |
+
+So the smaller table makes blocks about 6% faster, with 6% fewer reads. Most of the time still goes
+to reads of the nodes of the tries, one after another.
 
 ### Transactions ahead of their block
 
