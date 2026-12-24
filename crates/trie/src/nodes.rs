@@ -201,7 +201,7 @@ pub(crate) fn link_to(root: &Hash) -> Link {
 /// How many nodes from the disk stay in memory at most.
 const CACHE_SIZE: usize = 1 << 18;
 /// The same for a thread that has them for one block.
-const SMALL_CACHE_SIZE: usize = 1 << 12;
+const SMALL_CACHE_SIZE: usize = 1 << 9;
 
 /// Keys with their new values.
 pub type Changes = Vec<(Vec<u8>, Vec<u8>)>;
@@ -291,9 +291,10 @@ impl Nodes {
         let mut nodes = self.clone();
         nodes.added = None;
         nodes.own = Some(NodeMap::new());
+        // Its cache comes with the first node that it reads from the disk. A block has many such
+        // threads, and a larger cache for each of them took longer to make than it saved.
         if let Some(disk) = &self.disk {
             nodes.view = Some(disk.view()?);
-            nodes.cache = vec![None; SMALL_CACHE_SIZE];
         }
         Ok(nodes)
     }
@@ -433,6 +434,9 @@ impl Nodes {
         }
         if self.disk.is_none() && self.view.is_none() {
             return Err(TrieError::Missing(*hash));
+        }
+        if self.cache.is_empty() {
+            self.cache = vec![None; SMALL_CACHE_SIZE];
         }
         let place = (hash[0] as usize | (hash[1] as usize) << 8 | (hash[2] as usize) << 16)
             % self.cache.len();
