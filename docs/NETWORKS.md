@@ -108,8 +108,8 @@ ethereum_genesis_generator_params:
 
 ### With eth-cl-rattle
 
-[eth-cl-rattle](https://github.com/jiayaoqijia/eth-cl-rattle) is a consensus client in Rattle.
-[Its guide](https://github.com/jiayaoqijia/eth-cl-rattle/blob/main/docs/NETWORKS.md) says how to
+[eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle) is a consensus client in Rattle.
+[Its guide](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/NETWORKS.md) says how to
 make an image of it, with the name `eth-cl-rattle:hegota`. It also has two networks for
 hegota-devnet-1: `hegota.yaml` with only these two clients, and `hegota-clients.yaml`, with others
 beside them. With both repositories in one folder, this starts the second:
