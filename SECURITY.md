@@ -6,7 +6,7 @@ commit of `main` gets fixes. Please don't run a validator or keep money with it.
 ## Report a problem
 
 Please use GitHub's
-[private vulnerability reporting](https://github.com/jiayaoqijia/eth-rattle/security/advisories/new)
+[private vulnerability reporting](https://github.com/alt-research/eth-rattle/security/advisories/new)
 and not a public issue. Say which commit it is about, and add the block, witness or
 test that shows it.
 
