@@ -6,7 +6,7 @@
 // roots lead to a leaf of the lowest of three layers of trees, whose roots sign
 // each other with one-time keys up to the root in the public key.
 
-use hashes::keccak256;
+use hashes::{keccak256, keccak256_four};
 
 /// The sizes in one version of the scheme.
 pub struct Scheme {
@@ -105,6 +105,12 @@ const MOST_INPUT: usize = MOST_BYTES + PLACE + 40 * MOST_BYTES;
 fn hash_whole(key: &[u8], place: &Place, parts: &[&[u8]]) -> [u8; 32] {
     // A signature takes hundreds of these, so nothing is put on the heap.
     let mut input = [0u8; MOST_INPUT];
+    let size = put_input(&mut input, key, place, parts);
+    keccak256(&input[..size])
+}
+
+/// Writes what `hash_whole` hashes, and gives its size.
+fn put_input(input: &mut [u8], key: &[u8], place: &Place, parts: &[&[u8]]) -> usize {
     let mut size = key.len();
     input[..size].copy_from_slice(key);
     let at = &mut input[size..size + PLACE];
@@ -119,13 +125,40 @@ fn hash_whole(key: &[u8], place: &Place, parts: &[&[u8]]) -> [u8; 32] {
         input[size..size + part.len()].copy_from_slice(part);
         size += part.len();
     }
-    keccak256(&input[..size])
+    size
 }
 
 /// The same, cut to as many bytes as that half has.
 fn hash(key: &[u8], place: &Place, parts: &[&[u8]]) -> Hash {
     let mut out = [0u8; MOST_BYTES];
     out[..key.len()].copy_from_slice(&hash_whole(key, place, parts)[..key.len()]);
+    out
+}
+
+/// The most that `hash_four` hashes at once: the key, the place and two hashes.
+const FOUR_INPUT: usize = MOST_BYTES + PLACE + 2 * MOST_BYTES;
+
+/// Four hashes at once, each of at most two hashes at its place.
+fn hash_four(key: &[u8], places: &[Place; 4], parts: [&[&[u8]]; 4]) -> [Hash; 4] {
+    let mut inputs = [[0u8; FOUR_INPUT]; 4];
+    let mut sizes = [0; 4];
+    let mut j = 0;
+    while j < 4 {
+        sizes[j] = put_input(&mut inputs[j], key, &places[j], parts[j]);
+        j += 1;
+    }
+    let whole = keccak256_four([
+        &inputs[0][..sizes[0]],
+        &inputs[1][..sizes[1]],
+        &inputs[2][..sizes[2]],
+        &inputs[3][..sizes[3]],
+    ]);
+    let mut out = [[0u8; MOST_BYTES]; 4];
+    j = 0;
+    while j < 4 {
+        out[j][..key.len()].copy_from_slice(&whole[j][..key.len()]);
+        j += 1;
+    }
     out
 }
 
@@ -148,6 +181,47 @@ fn climb(key: &[u8], place: &Place, node: Hash, index: u32, first: u32, path: &[
         height += 1;
     }
     node
+}
+
+/// The same as `climb` for four trees at once, whose ways up are of the same
+/// length.
+fn climb_four(
+    key: &[u8],
+    place: &Place,
+    nodes: [Hash; 4],
+    indexes: [u32; 4],
+    firsts: [u32; 4],
+    paths: [&[u8]; 4],
+) -> [Hash; 4] {
+    let size = key.len();
+    let mut nodes = nodes;
+    let mut height = 0;
+    while (height + 1) * size <= paths[0].len() {
+        let above = height as u32 + 1;
+        let mut places = [*place; 4];
+        let mut pairs = [[[0u8; MOST_BYTES]; 2]; 4];
+        let mut j = 0;
+        while j < 4 {
+            places[j] = place.at(above, (firsts[j] >> above) + (indexes[j] >> above));
+            let mut sibling = [0u8; MOST_BYTES];
+            sibling[..size].copy_from_slice(&paths[j][height * size..(height + 1) * size]);
+            pairs[j] = if (indexes[j] >> height) & 1 == 0 {
+                [nodes[j], sibling]
+            } else {
+                [sibling, nodes[j]]
+            };
+            j += 1;
+        }
+        let parts = [
+            [&pairs[0][0][..size], &pairs[0][1][..size]],
+            [&pairs[1][0][..size], &pairs[1][1][..size]],
+            [&pairs[2][0][..size], &pairs[2][1][..size]],
+            [&pairs[3][0][..size], &pairs[3][1][..size]],
+        ];
+        nodes = hash_four(key, &places, [&parts[0], &parts[1], &parts[2], &parts[3]]);
+        height += 1;
+    }
+    nodes
 }
 
 impl Scheme {
@@ -196,23 +270,80 @@ impl Scheme {
         let place = Place::new(layer, tree, DIGITS, leaf);
         let digits = hash_whole(key, &place, &[&message[..size], &signature[..COUNTER]]);
         let mut sum = 0;
-        let mut ends = Vec::new();
+        let mut ends = vec![0u8; self.chains * size];
         let place = Place::new(layer, tree, CHAIN, leaf);
-        let mut i = 0;
-        while i < self.chains {
-            let byte = digits[i / 2];
-            let digit = (if i % 2 == 0 { byte >> 4 } else { byte & 15 }) as u32;
-            sum += digit;
-            let mut value = [0u8; MOST_BYTES];
-            let start = COUNTER + i * size;
-            value[..size].copy_from_slice(&signature[start..start + size]);
-            let mut step = digit;
-            while step < CHAIN_END {
-                value = hash(key, &place.at(i as u32, step), &[&value[..size]]);
-                step += 1;
+        // Four chains go up at a time, and each of the four takes the next chain
+        // when its own has reached the end.
+        let mut chains = [0usize; 4];
+        let mut steps = [0u32; 4];
+        let mut values = [[0u8; MOST_BYTES]; 4];
+        let mut busy = [false; 4];
+        let mut next = 0;
+        loop {
+            let mut j = 0;
+            while j < 4 {
+                while !busy[j] && next < self.chains {
+                    let i = next;
+                    next += 1;
+                    let byte = digits[i / 2];
+                    let digit = (if i % 2 == 0 { byte >> 4 } else { byte & 15 }) as u32;
+                    sum += digit;
+                    let start = COUNTER + i * size;
+                    if digit < CHAIN_END {
+                        chains[j] = i;
+                        steps[j] = digit;
+                        values[j] = [0u8; MOST_BYTES];
+                        values[j][..size].copy_from_slice(&signature[start..start + size]);
+                        busy[j] = true;
+                    } else {
+                        ends[i * size..(i + 1) * size]
+                            .copy_from_slice(&signature[start..start + size]);
+                    }
+                }
+                j += 1;
             }
-            ends.extend_from_slice(&value[..size]);
-            i += 1;
+            // A chain that has ended goes up again beside the others, for nothing.
+            let mut some = 4;
+            j = 0;
+            while j < 4 {
+                if busy[j] {
+                    some = j;
+                }
+                j += 1;
+            }
+            if some == 4 {
+                break;
+            }
+            let mut places = [place; 4];
+            let mut lanes = [some; 4];
+            j = 0;
+            while j < 4 {
+                if busy[j] {
+                    lanes[j] = j;
+                }
+                places[j] = place.at(chains[lanes[j]] as u32, steps[lanes[j]]);
+                j += 1;
+            }
+            let parts = [
+                [&values[lanes[0]][..size]],
+                [&values[lanes[1]][..size]],
+                [&values[lanes[2]][..size]],
+                [&values[lanes[3]][..size]],
+            ];
+            let up = hash_four(key, &places, [&parts[0], &parts[1], &parts[2], &parts[3]]);
+            j = 0;
+            while j < 4 {
+                if busy[j] {
+                    values[j] = up[j];
+                    steps[j] += 1;
+                    if steps[j] == CHAIN_END {
+                        let i = chains[j];
+                        ends[i * size..(i + 1) * size].copy_from_slice(&values[j][..size]);
+                        busy[j] = false;
+                    }
+                }
+                j += 1;
+            }
         }
         if sum != self.digit_sum {
             return None;
@@ -258,21 +389,46 @@ impl Scheme {
         let tree = (index >> lowest) as u64;
         let place = Place::new(0, tree, OPENING_TREE, leaf);
         let mut roots = Vec::new();
+        // Four trees at a time, since their hashes don't depend on each other. If
+        // fewer are left, the last one is climbed again in the other places.
         let mut i = 0;
         while i < self.openings {
-            let (opening, after) = rest.split_at(self.opening_size());
-            rest = after;
-            // Ten bits of the digest for each tree.
-            let bit = i * OPENING_HEIGHT;
-            let pair = (digest[bit / 8] as u32) << 8 | digest[bit / 8 + 1] as u32;
-            let chosen = (pair >> (6 - bit % 8)) & 0x3ff;
-            let first = (i as u32) << OPENING_HEIGHT;
-            let (secret, path) = opening.split_at(size);
-            let node = hash(key, &place.at(0, first + chosen), &[secret]);
-            let top = climb(key, &place, node, chosen, first, path);
-            roots.extend_from_slice(&top[..size]);
-            i += 1;
+            let mut places = [place; 4];
+            let mut chosen = [0u32; 4];
+            let mut firsts = [0u32; 4];
+            let mut secrets: [&[u8]; 4] = [&[]; 4];
+            let mut paths: [&[u8]; 4] = [&[]; 4];
+            let mut j = 0;
+            while j < 4 {
+                let which = if i + j < self.openings {
+                    i + j
+                } else {
+                    self.openings - 1
+                };
+                let start = which * self.opening_size();
+                let opening = &rest[start..start + self.opening_size()];
+                // Ten bits of the digest for each tree.
+                let bit = which * OPENING_HEIGHT;
+                let pair = (digest[bit / 8] as u32) << 8 | digest[bit / 8 + 1] as u32;
+                chosen[j] = (pair >> (6 - bit % 8)) & 0x3ff;
+                firsts[j] = (which as u32) << OPENING_HEIGHT;
+                places[j] = place.at(0, firsts[j] + chosen[j]);
+                let (secret, path) = opening.split_at(size);
+                secrets[j] = secret;
+                paths[j] = path;
+                j += 1;
+            }
+            let parts = [[secrets[0]], [secrets[1]], [secrets[2]], [secrets[3]]];
+            let nodes = hash_four(key, &places, [&parts[0], &parts[1], &parts[2], &parts[3]]);
+            let tops = climb_four(key, &place, nodes, chosen, firsts, paths);
+            j = 0;
+            while j < 4 && i + j < self.openings {
+                roots.extend_from_slice(&tops[j][..size]);
+                j += 1;
+            }
+            i += 4;
         }
+        rest = &rest[self.openings * self.opening_size()..];
         let place = Place::new(0, tree, OPENING_ROOTS, leaf);
         let mut signed = hash(key, &place, &[&roots]);
 
