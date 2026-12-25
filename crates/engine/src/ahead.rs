@@ -174,13 +174,16 @@ impl Readers {
     /// with that is left for `read_payload` to say. Some threads go on after this returns.
     pub fn read(&self, config: &Config, call: &Arc<Json>) -> Option<Ahead> {
         let texts = texts_of(call);
-        let mut size = 0;
-        for text in texts {
-            size += text.text()?.len();
-        }
+        let size: usize = texts.iter().map(length).sum();
         if size < LEAST_TEXT && texts.len() < ENOUGH {
             return None;
         }
+        self.read_any(config, call)
+    }
+
+    /// The same for each call with a payload.
+    pub fn read_any(&self, config: &Config, call: &Arc<Json>) -> Option<Ahead> {
+        let texts = texts_of(call);
         let payload = payload_of(call)?;
         let fork = config.rules_at(small(payload, "timestamp").ok()?)?.fork;
         let most_gas = small(payload, "gasLimit").ok()?;
