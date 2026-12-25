@@ -2513,6 +2513,17 @@ impl State {
         self.kept_codes = self.codes.len();
     }
 
+    /// How many codes are in memory.
+    pub fn count_codes(&self) -> usize {
+        self.codes.len()
+    }
+
+    /// From now on, codes stay when the state goes back, so that a call that runs again doesn't
+    /// read them again. Only for a state that never gets committed.
+    pub fn keep_all_codes(&mut self) {
+        self.kept_codes = usize::MAX;
+    }
+
     /// Adds what the next part of the block has read and changed elsewhere to the list, and
     /// goes on to the part after that. `change_accounts` then has to change the accounts.
     pub fn add_part(&mut self, next: Accesses) {

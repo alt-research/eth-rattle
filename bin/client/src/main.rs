@@ -112,6 +112,8 @@ struct Shared {
     /// How many requests of the consensus layer wait for the node. What users ask stops for
     /// them.
     urgent: Arc<AtomicUsize>,
+    /// How many of them are being answered. Calls that run beside the node stop for them too.
+    busy: Arc<AtomicUsize>,
     /// Only one user at a time waits for the node, so that the consensus layer
     /// never waits for more than one of their requests.
     users: Mutex<()>,
@@ -137,19 +139,55 @@ impl Shared {
         }
     }
 
-    /// Does the rest of an answer.
-    fn finish(&self, reply: Reply) -> Json {
-        if let Reply::Ready(answer) = reply {
-            return answer;
-        }
-        for place in &self.writers {
-            if let Ok(_place) = place.try_lock() {
-                return reply.finish();
+    /// Waits for one of these places.
+    fn place<'a>(&self, places: &'a [Mutex<()>]) -> Option<MutexGuard<'a, ()>> {
+        for place in places {
+            if let Ok(place) = place.try_lock() {
+                return Some(place);
             }
         }
-        let index = self.waited.fetch_add(1, Ordering::Relaxed) % self.writers.len();
-        let _place = self.writers[index].lock();
+        let index = self.waited.fetch_add(1, Ordering::Relaxed) % places.len();
+        places[index].lock().ok()
+    }
+
+    /// Does the rest of an answer. If that had to stop for the consensus layer, this fails with
+    /// what to say if nobody asks again.
+    fn finish(&self, reply: Reply) -> Result<Json, Json> {
+        if let Reply::Ready(answer) = reply {
+            return Ok(answer);
+        }
+        let _place = self.place(&self.writers);
         reply.finish()
+    }
+
+    /// Answers a user's request that is no list.
+    fn answer(&self, request: &Json, mut subscriptions: Option<&mut Subscriptions>) -> Json {
+        // A call has the state from its start on, so it waits for a place before that. Some are
+        // left for answers that never take long.
+        let place = match node::is_call(request) {
+            true => self.place(&self.writers[self.writers.len() / 4..]),
+            false => None,
+        };
+        let mut tries = 1;
+        loop {
+            let turn = self.turn();
+            self.wait_for_urgent();
+            let mut node = self.node();
+            let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
+            let has_stopped = node.has_stopped;
+            drop(node);
+            drop(turn);
+            let answer = match (has_stopped, &place) {
+                (true, _) => reply.finish().and_then(Err),
+                (false, Some(_)) => reply.finish(),
+                (false, None) => self.finish(reply),
+            };
+            match answer {
+                Ok(answer) => return answer,
+                Err(answer) if tries == MOST_TRIES => return answer,
+                Err(_) => tries += 1,
+            }
+        }
     }
 
     /// The node, for the consensus layer.
@@ -389,27 +427,17 @@ fn respond(
         if is_engine {
             wait_for_build(shared, request);
             let payload = payload.take();
+            shared.busy.fetch_add(1, Ordering::SeqCst);
             let mut node = shared.urgent_node();
             let reply = node::respond_to_consensus(&mut node, request, payload, news);
             drop(node);
-            return reply.finish();
+            shared.busy.fetch_sub(1, Ordering::SeqCst);
+            return reply.finish().unwrap_or_else(|answer| answer);
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
             return send_and_wait(shared, request);
         }
-        let turn = shared.turn();
-        let mut tries = 1;
-        loop {
-            shared.wait_for_urgent();
-            let mut node = shared.node();
-            let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
-            if !node.has_stopped || tries == MOST_TRIES {
-                drop(node);
-                drop(turn);
-                return shared.finish(reply);
-            }
-            tries += 1;
-        }
+        shared.answer(request, subscriptions.as_deref_mut())
     };
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
@@ -1008,6 +1036,7 @@ fn run(options: &Options) -> Result<(), String> {
     let shared = Arc::new(Shared {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
+        busy: Arc::clone(&node.busy),
         config: node.config.clone(),
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),

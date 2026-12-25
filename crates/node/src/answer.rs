@@ -17,6 +17,8 @@ use crate::pages::Plan;
 use crate::show;
 use crate::show::{data, object, text};
 use crate::users::{encoded_witness, for_users, plan};
+use crate::visit;
+use crate::visit::stopped;
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
@@ -119,18 +121,39 @@ pub enum Reply {
 }
 
 impl Reply {
-    pub fn finish(self) -> Json {
-        match self {
-            Reply::Ready(answer) => answer,
-            Reply::Planned(id, plan) => wrap(id, plan.finish()),
+    /// Does the rest. If that had to stop for the consensus layer, this fails with what to say
+    /// if nobody asks again.
+    pub fn finish(self) -> Result<Json, Json> {
+        let (id, plan) = match self {
+            Reply::Ready(answer) => return Ok(answer),
+            Reply::Planned(id, plan) => (id, plan),
+        };
+        match plan.finish() {
+            Ok(answer) => Ok(wrap(id, answer)),
+            Err(Stop::Time) => Ok(wrap(id, Err(stopped(Stop::Time)))),
+            Err(Stop::Waiting) => Err(wrap(id, Err(stopped(Stop::Waiting)))),
         }
     }
+
+    /// The same for somebody who has the node.
+    fn finish_at(self, node: &mut Node) -> Json {
+        self.finish().unwrap_or_else(|answer| {
+            node.has_stopped = true;
+            answer
+        })
+    }
+}
+
+/// Whether a request is for a call, which can take long and needs the node only at the start.
+pub fn is_call(request: &Json) -> bool {
+    let method = request.get("method").and_then(Json::text);
+    method.is_some_and(visit::is_call)
 }
 
 /// Answers a parsed request. Only who is trusted can use the methods for the
 /// consensus layer. What is worth a line in the log goes to `news`.
 pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec<String>) -> Json {
-    answer(node, request, is_trusted, None, None, news).finish()
+    answer(node, request, is_trusted, None, None, news).finish_at(node)
 }
 
 /// The same for the consensus layer. `payload` is what others have begun to read, so that the
@@ -153,7 +176,7 @@ pub fn respond_to_consensus(
 
 /// Answers a request of a user who can also subscribe to news.
 pub fn respond_to(node: &mut Node, request: &Json, subscriptions: &mut Subscriptions) -> Json {
-    begin(node, request, Some(subscriptions)).finish()
+    begin(node, request, Some(subscriptions)).finish_at(node)
 }
 
 /// Does the part of an answer to a user that needs the node.
@@ -217,10 +240,7 @@ fn answer(
                     (None, Ok(Plan::Ready(answer))) => Ok(answer),
                     (None, Ok(plan)) => return Reply::Planned(id, plan),
                     (None, Err(failure)) => Err(failure),
-                    (Some(Stop::Waiting), _) => {
-                        Err(fail(-32000, "the node has no time for this now"))
-                    }
-                    (Some(Stop::Time), _) => Err(fail(-32000, "this takes too long")),
+                    (Some(stop), _) => Err(stopped(stop)),
                 }
             }
         }
@@ -251,10 +271,7 @@ fn wrap(id: Json, answer: Answer) -> Json {
 fn is_long(method: &str) -> bool {
     matches!(
         method,
-        "eth_call"
-            | "eth_estimateGas"
-            | "eth_createAccessList"
-            | "eth_simulateV1"
+        "eth_simulateV1"
             | "eth_fillTransaction"
             | "eth_getLogs"
             | "eth_getFilterLogs"

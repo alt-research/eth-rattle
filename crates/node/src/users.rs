@@ -16,7 +16,7 @@ use crate::answer::{
 };
 use crate::blobs::Sidecar;
 use crate::blocks::Known;
-use crate::calls::{call, create_access_list, estimate, read_request};
+use crate::calls::read_request;
 use crate::events::{answer_filters, wanted_by_filter};
 use crate::forks::{capabilities, show_config};
 use crate::node::Node;
@@ -26,6 +26,7 @@ use crate::show;
 use crate::show::{View, data, object, quantity, text, wide};
 use crate::simulate::simulate;
 use crate::trace::{trace_call, trace_transaction, trace_whole_block};
+use crate::visit::ask;
 
 /// How many blocks can be read for the logs in one answer.
 const MOST_SEARCHED: usize = 20_000;
@@ -33,8 +34,6 @@ const MOST_SEARCHED: usize = 20_000;
 const MOST_TO_CALL: usize = 100;
 const MOST_FEE_BLOCKS: u64 = 1024;
 const MOST_PERCENTILES: usize = 100;
-const MOST_PROOFS: usize = 1024;
-const MOST_VALUES: usize = 1024;
 /// How many of the newest blocks show which tip is enough.
 const TIP_BLOCKS: u64 = 20;
 /// One percent, in the units of `percentile`.
@@ -139,114 +138,10 @@ fn show_ommer(node: &mut Node, hash: &Hash, index: usize) -> Answer {
 
 // Accounts.
 
-/// Reads something of an account after a block.
-fn account(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
+/// The next nonce of an account, after its transactions that wait.
+fn pending_nonce(node: &mut Node, parameters: &[Json]) -> Answer {
     let address = to_address(parameter(parameters, 0, "the address")?)?;
-    let is_slot = method == "eth_getStorageAt";
-    let mut key = u256::ZERO;
-    if is_slot {
-        key = to_wide(parameter(parameters, 1, "the slot")?, "the slot")?;
-    }
-    let place = if is_slot { 2 } else { 1 };
-    let at = parameters.get(place);
-    if method == "eth_getTransactionCount" && at.and_then(Json::text) == Some("pending") {
-        return Ok(quantity(node.next_nonce(&address).ok_or(no_state())?));
-    }
-    let hash = need_block(node, at)?;
-    let state = node.state(&hash).ok_or(no_state())?;
-    Ok(match method {
-        "eth_getBalance" => wide(&state.balance(&address)),
-        "eth_getTransactionCount" => quantity(state.nonce(&address)),
-        "eth_getCode" => {
-            let place = state.code_of(&address);
-            data(&state.code(place).bytes)
-        }
-        _ => data(&state.slot(&address, &key).to_be_bytes()),
-    })
-}
-
-/// Reads many slots of many accounts at once.
-fn storage_values(node: &mut Node, parameters: &[Json]) -> Answer {
-    let wanted = parameter(parameters, 0, "the slots")?.members();
-    let mut count = 0;
-    for (_, slots) in wanted {
-        count += slots.items().len();
-    }
-    if count == 0 || count > MOST_VALUES {
-        return Err(wrong("from one to 1024 slots"));
-    }
-    let hash = need_block(node, parameters.get(1))?;
-    let state = node.state(&hash).ok_or(no_state())?;
-    let mut out = Vec::with_capacity(wanted.len());
-    for (address, slots) in wanted {
-        let address = to_address(&text(address))?;
-        let mut values = Vec::with_capacity(slots.items().len());
-        for slot in slots.items() {
-            let value = state.slot(&address, &to_wide(slot, "a slot")?);
-            values.push(data(&value.to_be_bytes()));
-        }
-        out.push((json::to_hex(&address), Json::List(values)));
-    }
-    Ok(Json::Object(out))
-}
-
-fn damaged(problem: trie::TrieError) -> Failure {
-    broken(format!("the state is damaged: {problem:?}"))
-}
-
-/// An account with the nodes of the tries that prove it.
-fn proof(node: &mut Node, parameters: &[Json]) -> Answer {
-    let address = to_address(parameter(parameters, 0, "the address")?)?;
-    let slots = match parameters.get(1) {
-        Some(slots) => slots.items(),
-        None => &[],
-    };
-    if slots.len() > MOST_PROOFS {
-        return Err(wrong("too many slots"));
-    }
-    let hash = need_block(node, parameters.get(2))?;
-    let state = node.state(&hash).ok_or(no_state())?;
-    let (root, nodes) = state.prove_account(&address).map_err(damaged)?;
-    let mut shown = Vec::with_capacity(slots.len());
-    for slot in slots {
-        let key = to_wide(slot, "a slot")?;
-        let value = state.slot(&address, &key);
-        // The key comes back in the form in which it was asked for.
-        let is_whole = slot.text().unwrap_or("").len() > 34;
-        shown.push(object(vec![
-            (
-                "key",
-                if is_whole {
-                    data(&key.to_be_bytes())
-                } else {
-                    wide(&key)
-                },
-            ),
-            ("value", wide(&value)),
-            (
-                "proof",
-                show::list_of_data(&state.prove_slot(&root, &key).map_err(damaged)?),
-            ),
-        ]));
-    }
-    // Zeros tell an account that isn't there from an empty one.
-    let is_there = state.exists(&address);
-    Ok(object(vec![
-        ("address", data(&address)),
-        ("accountProof", show::list_of_data(&nodes)),
-        ("balance", wide(&state.balance(&address))),
-        (
-            "codeHash",
-            if is_there {
-                data(&state.code_hash(&address))
-            } else {
-                data(&[0; 32])
-            },
-        ),
-        ("nonce", quantity(state.nonce(&address))),
-        ("storageHash", data(if is_there { &root } else { &[0; 32] })),
-        ("storageProof", Json::List(shown)),
-    ]))
+    Ok(quantity(node.next_nonce(&address).ok_or(no_state())?))
 }
 
 // Transactions and receipts.
@@ -611,7 +506,14 @@ fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
         }
     }
     if call.gas.is_none() {
-        transaction.gas = to_number(&estimate(node, &parameters[..1])?)?;
+        let question = ask(node, "eth_estimateGas", &parameters[..1]).ok_or(no_state())??;
+        match question.answer() {
+            Ok(answer) => transaction.gas = to_number(&answer?)?,
+            Err(stop) => {
+                node.stop_question(stop);
+                return Err(stopped());
+            }
+        }
     }
     let raw = encode_unsigned(&transaction);
     let hash = transaction_hash(&raw, fork);
@@ -1028,7 +930,10 @@ pub fn plan(node: &mut Node, method: &str, parameters: &[Json]) -> Option<Result
             plan_price(node, base_fee)
         }
         "eth_maxPriorityFeePerGas" => plan_price(node, u256::ZERO),
-        _ => return None,
+        _ => {
+            let asked = ask(node, method, parameters)?;
+            asked.map(|question| Plan::Question(Box::new(question)))
+        }
     })
 }
 
@@ -1184,14 +1089,7 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_subscribe" | "eth_unsubscribe" => {
             Err(fail(-32601, "only a WebSocket can have subscriptions"))
         }
-        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
-            account(node, method, parameters)
-        }
-        "eth_getStorageValues" => storage_values(node, parameters),
-        "eth_getProof" => proof(node, parameters),
-        "eth_call" => call(node, parameters),
-        "eth_estimateGas" => estimate(node, parameters),
-        "eth_createAccessList" => create_access_list(node, parameters),
+        "eth_getTransactionCount" => pending_nonce(node, parameters),
         "eth_simulateV1" => simulate(node, parameters),
         "eth_fillTransaction" => fill(node, parameters),
         "eth_getBlockAccessList" => {

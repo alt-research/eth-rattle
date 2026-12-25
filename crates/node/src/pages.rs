@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chain::{Body, Header, Receipt, decode_block, transaction_hash};
-use evm::{Fork, Hash, Log};
+use evm::{Fork, Hash, Log, Stop};
 use json::{Json, write};
 use threads::{Crew, Work, processors};
 use u256::U256;
@@ -23,6 +23,7 @@ use crate::show;
 use crate::show::{LogPlace, Prices, View, wide};
 use crate::store::{Place, Shelf};
 use crate::users::{LogFilter, no_receipts, rewards, rules};
+use crate::visit::{Question, stopped};
 
 /// How many bytes of answers stay, and as many again of what searches need. A single one can
 /// only have a part of that.
@@ -590,6 +591,8 @@ pub enum Plan {
         percentiles: Vec<u64>,
         until: Instant,
     },
+    /// Something about the state.
+    Question(Box<Question>),
     /// The price that is good for a new transaction: this and a good tip.
     Price {
         base_fee: U256,
@@ -616,10 +619,18 @@ pub fn good_tip(pages: &[Page], until: Instant) -> Result<U256, Failure> {
 }
 
 impl Plan {
-    /// Does the rest. It needs no node.
-    pub fn finish(self) -> Answer {
+    /// Does the rest. It needs no node. Only a question about the state may have to stop.
+    pub fn finish(self) -> Result<Answer, Stop> {
+        match self {
+            Plan::Question(question) => question.answer(),
+            plan => Ok(plan.read()),
+        }
+    }
+
+    fn read(self) -> Answer {
         match self {
             Plan::Ready(answer) => Ok(answer),
+            Plan::Question(question) => question.answer().unwrap_or_else(|stop| Err(stopped(stop))),
             Plan::Block { page, is_whole } => Ok(Json::Written(page.block(is_whole)?)),
             Plan::Receipts(page) => Ok(Json::Written(page.all_receipts()?)),
             Plan::Transaction { page, index } => {

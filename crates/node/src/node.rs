@@ -8,9 +8,9 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
-use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
+use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction};
 use chain::{
-    BLOB_GAS, Changes, Choosing, Extras, Limits, Rehearsal, Rehearsed, Seen, Simulated, Simulation,
+    BLOB_GAS, Changes, Choosing, Extras, Rehearsal, Rehearsed, Seen, Simulated, Simulation,
     SimulationError,
 };
 use chain::{
@@ -20,7 +20,7 @@ use disk::{Disk, Saving};
 use engine::{Forkchoice, Payload, Underway};
 use evm::{
     Address, Brake, CodeCheck, Fork, FoundCodes, Hash, Keeping, State, Stop, Trace, TraceOptions,
-    Uses, Witness,
+    Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
@@ -36,11 +36,14 @@ use crate::places::Places;
 use crate::pool::Pool;
 use crate::simulate::BLOCK_TIME;
 use crate::store::{Lines, Place, Shelf, Store, Stored, starts_of};
+use crate::visit::{Found, Visit};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
 /// How many blocks a contract can ask about, and one more for a call in the
 /// newest block itself.
+/// From how many codes in memory on those that only questions have read don't stay.
+const MOST_CODES: usize = 8192;
 const KNOWN_HASHES: usize = 257;
 /// How many nodes of tries may pile up before the old ones go.
 const SPARE_NODES: usize = 1_000_000;
@@ -253,6 +256,10 @@ pub struct Node {
     /// How many requests of the consensus layer wait for this node. Questions of users
     /// stop for them.
     pub urgent: Arc<AtomicUsize>,
+    /// How many of them are being answered. Questions that don't have the node stop for those.
+    pub busy: Arc<AtomicUsize>,
+    /// Codes that have been read for such questions since the last one.
+    codes: Found,
     /// How long a question may take.
     pub patience: Duration,
     /// How long a transaction may take in a block of this node's own.
@@ -482,6 +489,8 @@ impl Node {
             events: Events::default(),
             filters: Filters::default(),
             urgent: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(AtomicUsize::new(0)),
+            codes: Found::default(),
             patience: Duration::from_secs(MOST_SECONDS),
             each_time: Duration::from_millis(EACH_TIME),
             has_stopped: false,
@@ -874,37 +883,24 @@ impl Node {
         Ok(Some(out))
     }
 
-    /// Finds out what a transaction would do after a block. Returns nothing if
-    /// the state there isn't known.
-    pub fn attempt(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        transaction: &Transaction,
-        limits: Limits,
-    ) -> Option<Result<Trial, Error>> {
-        if self.go_to(block) {
-            let runner = &mut self.runner;
-            Some(runner.attempt(&self.config, changes, transaction, limits))
-        } else {
-            None
+    /// The state after a block for a question that others answer, or nothing if it isn't known.
+    pub(crate) fn visit(&mut self, block: &Hash) -> Option<Result<Visit, String>> {
+        let codes = match self.codes.lock() {
+            Ok(mut codes) => std::mem::take(&mut *codes),
+            Err(_) => Vec::new(),
+        };
+        // Users could name any number of contracts.
+        if !codes.is_empty() && self.runner.state.count_codes() < MOST_CODES {
+            self.runner.state.keep_codes(codes);
         }
-    }
-
-    /// The same, and adds what the call uses of the state.
-    pub fn find_uses(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        transaction: &Transaction,
-        uses: &mut Uses,
-    ) -> Option<Result<Trial, Error>> {
-        if self.go_to(block) {
-            let runner = &mut self.runner;
-            Some(runner.find_uses(&self.config, changes, transaction, uses))
-        } else {
-            None
+        if !self.go_to(block) {
+            return None;
         }
+        Some(self.runner.share().map(|mut head| {
+            let brake = Brake::new(Arc::clone(&self.busy), self.patience);
+            head.state.brake = Some(Box::new(brake));
+            Visit::new(head, self.config.clone(), Arc::clone(&self.codes))
+        }))
     }
 
     /// Makes a block on top of any other, with just these transactions, or else
@@ -1077,6 +1073,13 @@ impl Node {
         match &mut self.runner.state.brake {
             Some(brake) => brake.is_on(),
             None => false,
+        }
+    }
+
+    /// Notes that a part of the question had to stop.
+    pub(crate) fn stop_question(&mut self, stop: Stop) {
+        if let Some(brake) = &mut self.runner.state.brake {
+            brake.stop = Some(stop);
         }
     }
 

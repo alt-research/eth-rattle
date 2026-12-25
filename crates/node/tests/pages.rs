@@ -33,7 +33,11 @@ fn read(answer: &Json) -> Json {
 }
 
 fn ask(node: &mut Node, method: &str, parameters: &str) -> Json {
-    read(&begin(node, &request(method, parameters), None).finish())
+    read(
+        &begin(node, &request(method, parameters), None)
+            .finish()
+            .unwrap(),
+    )
 }
 
 fn open(folder: &str) -> Node {
@@ -87,6 +91,25 @@ fn text(value: &Json, name: &str) -> String {
     String::from(value.get(name).and_then(Json::text).unwrap())
 }
 
+/// Makes a block of transfers after the last one.
+fn commit(node: &mut Node, number: u64) {
+    let mut raw = Vec::new();
+    for index in 0..COUNT {
+        let bytes = transfer((number - 1) * COUNT + index);
+        raw.push(format!("\"{}\"", to_hex(&bytes)));
+    }
+    let time = 1_800_000_000 + 12 * number;
+    let parameters = format!(
+        "[{{\"timestamp\":\"{time:#x}\",\"prevRandao\":\"{NO_BLOCK}\",\
+         \"suggestedFeeRecipient\":\"0x{}\",\"withdrawals\":[],\
+         \"parentBeaconBlockRoot\":\"{NO_BLOCK}\",\"slotNumber\":\"{number:#x}\",\
+         \"targetGasLimit\":\"0x3938700\"}},[{}]]",
+        "fe".repeat(20),
+        raw.join(","),
+    );
+    ask(node, "testing_commitBlockV1", &parameters);
+}
+
 #[test]
 fn many_ask_while_the_node_goes_on() {
     let folder = std::env::temp_dir().join(format!("eth-rattle-pages-{}", std::process::id()));
@@ -94,21 +117,7 @@ fn many_ask_while_the_node_goes_on() {
     let folder = folder.to_str().unwrap();
     let mut node = open(folder);
     for number in 1..=2 {
-        let mut raw = Vec::new();
-        for index in 0..COUNT {
-            let bytes = transfer((number - 1) * COUNT + index);
-            raw.push(format!("\"{}\"", to_hex(&bytes)));
-        }
-        let time = 1_800_000_000 + 12 * number;
-        let parameters = format!(
-            "[{{\"timestamp\":\"{time:#x}\",\"prevRandao\":\"{NO_BLOCK}\",\
-             \"suggestedFeeRecipient\":\"0x{}\",\"withdrawals\":[],\
-             \"parentBeaconBlockRoot\":\"{NO_BLOCK}\",\"slotNumber\":\"{number:#x}\",\
-             \"targetGasLimit\":\"0x3938700\"}},[{}]]",
-            "fe".repeat(20),
-            raw.join(","),
-        );
-        ask(&mut node, "testing_commitBlockV1", &parameters);
+        commit(&mut node, number);
     }
 
     // Each transaction by itself, as text.
@@ -169,7 +178,7 @@ fn many_ask_while_the_node_goes_on() {
         let answers: Vec<Json> = std::thread::scope(|scope| {
             let all: Vec<_> = replies
                 .into_iter()
-                .map(|reply| scope.spawn(move || read(&reply.finish())))
+                .map(|reply| scope.spawn(move || read(&reply.finish().unwrap())))
                 .collect();
             all.into_iter().map(|one| one.join().unwrap()).collect()
         });
@@ -199,6 +208,47 @@ fn many_ask_while_the_node_goes_on() {
             assert_eq!(write(reward), "[\"0x1\",\"0x1\"]");
         }
     }
+
+    // What is asked about the state after the first block doesn't change when the node goes to
+    // others and adds one.
+    let call = format!("{{\"from\":\"{SENDER}\",\"to\":\"{CONTRACT}\",\"value\":\"0x5\"}}");
+    let questions = [
+        ("eth_getBalance", format!("[\"{CONTRACT}\",\"0x1\"]")),
+        ("eth_getTransactionCount", format!("[\"{SENDER}\",\"0x1\"]")),
+        ("eth_getCode", format!("[\"{CONTRACT}\",\"0x1\"]")),
+        (
+            "eth_getStorageAt",
+            format!("[\"{CONTRACT}\",\"0x0\",\"0x1\"]"),
+        ),
+        (
+            "eth_getStorageValues",
+            format!("[{{\"{CONTRACT}\":[\"0x0\"]}},\"0x1\"]"),
+        ),
+        ("eth_getProof", format!("[\"{SENDER}\",[\"0x0\"],\"0x1\"]")),
+        ("eth_call", format!("[{call},\"0x1\"]")),
+        ("eth_estimateGas", format!("[{call},\"0x1\"]")),
+        ("eth_createAccessList", format!("[{call},\"0x1\"]")),
+    ];
+    let mut before = Vec::new();
+    let mut replies = Vec::new();
+    for (method, parameters) in &questions {
+        before.push(ask(&mut node, method, parameters));
+        replies.push(begin(&mut node, &request(method, parameters), None));
+        replies.push(begin(&mut node, &request(method, parameters), None));
+    }
+    assert_eq!(before[0], Json::Text(format!("{:#x}", COUNT.div_ceil(3))));
+    assert_eq!(before[1], Json::Text(format!("{COUNT:#x}")));
+    assert_eq!(before[2], Json::Text(String::from("0x60006000a000")));
+    commit(&mut node, 3);
+    let latest = format!("[\"{SENDER}\",\"latest\"]");
+    let count = ask(&mut node, "eth_getTransactionCount", &latest);
+    assert_eq!(count, Json::Text(format!("{:#x}", 3 * COUNT)));
+    std::thread::scope(|scope| {
+        for (index, reply) in replies.into_iter().enumerate() {
+            let before = &before[index / 2];
+            scope.spawn(move || assert_eq!(&read(&reply.finish().unwrap()), before));
+        }
+    });
     drop(node);
     let _ = std::fs::remove_dir_all(folder);
 }

@@ -499,6 +499,23 @@ impl Head {
         }
     }
 
+    /// The same block for another thread, which can try transactions after it while this one
+    /// goes on, but can't run blocks.
+    pub fn share(&mut self) -> Result<Head, String> {
+        self.state.go_to(self.header.state_root);
+        let mut state = self.state.share()?;
+        state.keep_all_codes();
+        Ok(Head {
+            header: self.header.clone(),
+            hashes: self.hashes.clone(),
+            state,
+            past: Past::starting_with(&self.header),
+            crew: Arc::clone(&self.crew),
+            seen: Arc::clone(&self.seen),
+            next: Next::default(),
+        })
+    }
+
     /// Finds out what a transaction would do that nobody has signed, on the state
     /// after this block and with this block's number and time, as far as `changes`
     /// doesn't say otherwise. The state stays where it is.
