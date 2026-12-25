@@ -277,7 +277,7 @@ pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), Stri
     if disk.has(&name)? {
         Ok(())
     } else {
-        disk.add(&name, bytes)
+        disk.add(&name, bytes).map(|_| ())
     }
 }
 

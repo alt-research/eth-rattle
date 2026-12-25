@@ -352,8 +352,7 @@ impl Copier {
         match lock(&self.to).as_mut() {
             Some(disk) => {
                 for one in &now {
-                    disk.add(&one.hash, &one.bytes)?;
-                    places.push(disk.recall(&one.hash));
+                    places.push(disk.add(&one.hash, &one.bytes)?);
                 }
             }
             None => return Err(String::from("the copy is gone")),
@@ -447,12 +446,12 @@ impl State {
         }
     }
 
-    /// Views of the disk for some threads that copy.
+    /// Views of the disk for some threads that go through most of it.
     pub fn views(&mut self, count: usize) -> Vec<View> {
         let mut views = Vec::with_capacity(count);
         if let Some(disk) = self.nodes().disk() {
             while views.len() < count {
-                views.push(disk.view());
+                views.push(disk.view().wide());
             }
         }
         views

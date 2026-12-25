@@ -21,11 +21,11 @@
 // first go to sorted files, `run-N-M`, and all of them to a table at once later. A new table
 // for each of these would write as much as all tables on the way have together.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 pub type Hash = [u8; 32];
 
@@ -59,6 +59,11 @@ const MOST_MERGED: usize = 1 << 24;
 const LISTS_IN_RUN: usize = 16;
 /// How many places of a run are read or written at once.
 const RUN_READ: usize = 1 << 14;
+/// How many bytes of the pieces a wide view reads at once, how many more for a piece that
+/// begins there, and how many such parts it keeps.
+const PART_SIZE: u64 = 1 << 17;
+const PART_REST: u64 = 1 << 12;
+const PARTS: usize = 8;
 /// How much higher the numbers of a copy's tables are, since there can be new tables of
 /// the old files meanwhile.
 const COPY_GAP: u64 = 1 << 20;
@@ -148,6 +153,40 @@ fn read_at(file: &File, at: u64, bytes: &mut [u8]) -> Result<(), Error> {
 
 fn write_at(file: &File, at: u64, bytes: &[u8]) -> Result<(), Error> {
     file.write_all_at(bytes, at)
+}
+
+/// The parts of a file that somebody has read last.
+#[derive(Default)]
+struct Parts {
+    /// Where each starts, and its bytes. The last one was in use last.
+    all: Vec<(u64, Vec<u8>)>,
+}
+
+impl Parts {
+    /// Reads bytes from a file that has so many and only grows after them.
+    fn read(&mut self, file: &File, end: u64, at: u64, out: &mut [u8]) -> Result<(), Error> {
+        let start = at / PART_SIZE * PART_SIZE;
+        let size = std::cmp::min(PART_SIZE + PART_REST, end.saturating_sub(start)) as usize;
+        let from = (at - start) as usize;
+        if from + out.len() > size {
+            return read_at(file, at, out);
+        }
+        let part = match self.all.iter().rposition(|part| part.0 == start) {
+            Some(index) => self.all.remove(index).1,
+            None => {
+                let mut bytes = match self.all.len() {
+                    PARTS => self.all.remove(0).1,
+                    _ => Vec::new(),
+                };
+                bytes.resize(size, 0);
+                read_at(file, start, &mut bytes)?;
+                bytes
+            }
+        };
+        out.copy_from_slice(&part[from..from + out.len()]);
+        self.all.push((start, part));
+        Ok(())
+    }
 }
 
 /// A hash table in a file. Copies share the file.
@@ -485,8 +524,10 @@ pub struct Disk {
     /// What has come since the last `commit`: where the next piece goes, where each new
     /// one is, and the last ones, which aren't in the file yet.
     end: u64,
-    fresh: BTreeMap<Hash, u64>,
+    fresh: HashMap<Hash, u64>,
     buffer: Vec<u8>,
+    /// What a wide view has read last.
+    parts: Option<Mutex<Parts>>,
     /// Whether no `head` names these files yet.
     is_copy: bool,
     /// Whether somebody is between `start_apart` and `end_apart`. Nothing else may come or write
@@ -541,6 +582,14 @@ impl View {
     /// The same view for another thread.
     pub fn view(&self) -> View {
         self.disk.view()
+    }
+
+    /// The same for one thread that goes through most of the pieces. Many of those that belong
+    /// together are near each other, so it reads more of them at once, and keeps that for a
+    /// while. A disk can do only so many reads in a second, however small they are.
+    pub fn wide(mut self) -> View {
+        self.disk.parts = Some(Mutex::default());
+        self
     }
 
     /// Finds a piece.
@@ -814,8 +863,9 @@ impl Disk {
             recent,
             runs: Vec::new(),
             merging: None,
-            fresh: BTreeMap::new(),
+            fresh: HashMap::new(),
             buffer: Vec::new(),
+            parts: None,
             is_copy: false,
             is_saving: false,
             is_apart: false,
@@ -847,8 +897,9 @@ impl Disk {
             recent: Lists::default(),
             runs: Vec::new(),
             merging: None,
-            fresh: BTreeMap::new(),
+            fresh: HashMap::new(),
             buffer: Vec::new(),
+            parts: None,
             is_copy,
             is_saving: false,
             is_apart: false,
@@ -1027,7 +1078,7 @@ impl Disk {
             return Ok(false);
         }
         let mut bytes = [0; PREFIX];
-        read_at(&self.pieces, slot.start(), &mut bytes)?;
+        self.read_bytes(slot.start(), &mut bytes)?;
         Ok(bytes[4..] == hash[..])
     }
 
@@ -1037,7 +1088,7 @@ impl Disk {
             return Ok(None);
         }
         let mut bytes = vec![0; PREFIX + slot.size()];
-        read_at(&self.pieces, slot.start(), &mut bytes)?;
+        self.read_bytes(slot.start(), &mut bytes)?;
         if bytes[4..PREFIX] != hash[..] {
             return Ok(None);
         }
@@ -1052,23 +1103,32 @@ impl Disk {
             let at = (start - written) as usize;
             piece.copy_from_slice(&self.buffer[at..at + slot.size()]);
         } else {
-            read_at(&self.pieces, start, &mut piece)?;
+            self.read_bytes(start, &mut piece)?;
         }
         Ok(piece)
     }
 
+    /// Reads bytes of pieces that are in the file.
+    fn read_bytes(&self, at: u64, bytes: &mut [u8]) -> Result<(), Error> {
+        if let Some(Ok(mut parts)) = self.parts.as_ref().map(Mutex::lock) {
+            return parts.read(&self.pieces, self.end, at, bytes);
+        }
+        read_at(&self.pieces, at, bytes)
+    }
+
     // Writing.
 
-    /// Adds a piece that isn't here yet. It only lasts after the next `commit`.
-    pub fn add(&mut self, hash: &Hash, piece: &[u8]) -> Result<(), String> {
+    /// Adds a piece that isn't here yet. It only lasts after the next `commit`. Returns where
+    /// it is, for `get_near`.
+    pub fn add(&mut self, hash: &Hash, piece: &[u8]) -> Result<u64, String> {
         if piece.len() > MAX_SIZE {
             return Err(format!("{}: a piece is too large", self.folder));
         }
         if self.is_saving {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
-        self.fresh
-            .insert(*hash, (self.end / STEP) << 24 | piece.len() as u64);
+        let place = (self.end / STEP) << 24 | piece.len() as u64;
+        self.fresh.insert(*hash, place);
         self.buffer
             .extend_from_slice(&(piece.len() as u32).to_le_bytes());
         self.buffer.extend_from_slice(hash);
@@ -1087,10 +1147,10 @@ impl Disk {
             self.summary.end = self.end;
             self.freeze();
             if self.recent.count >= LISTS_IN_RUN * self.least_merged {
-                return self.end_run();
+                self.end_run()?;
             }
         }
-        Ok(())
+        Ok(place)
     }
 
     /// Writes the places in memory to a file of their own.
@@ -1220,6 +1280,7 @@ impl Disk {
             });
         }
         self.fresh.clear();
+        entries.sort();
         self.recent.add(entries);
     }
 
@@ -1324,8 +1385,9 @@ impl Disk {
             recent: self.recent.clone(),
             runs: self.runs.clone(),
             merging: self.merging.clone(),
-            fresh: BTreeMap::new(),
+            fresh: HashMap::new(),
             buffer: Vec::new(),
+            parts: None,
             is_copy: false,
             is_saving: false,
             is_apart: false,
@@ -1737,6 +1799,42 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// A wide view reads the same as others, also pieces that are in two parts of the file, or
+    /// larger than one.
+    #[test]
+    fn wide_views_read_the_same() {
+        let folder = folder("disk-wide");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        let size = |number: u64| match number % 50 {
+            0 => 3 * PART_SIZE as usize + number as usize,
+            1 => PART_REST as usize + number as usize,
+            _ => number as usize * 37 % 3000,
+        };
+        let count = 600;
+        for number in 0..count {
+            let bytes = vec![number as u8; size(number)];
+            let near = disk.add(&hash(number), &bytes).unwrap();
+            assert_eq!(near, disk.recall(&hash(number)));
+        }
+        disk.commit(b"").unwrap();
+        let view = disk.view().wide();
+        for step in [1, 7, count - 1] {
+            for i in 0..count {
+                let number = i * step % count;
+                let place = view.find_near(&hash(number), 0).unwrap().unwrap();
+                assert_eq!(view.read(&place).unwrap(), vec![number as u8; size(number)]);
+                assert_eq!(
+                    view.get_near(&hash(number), place.near()).unwrap().unwrap(),
+                    vec![number as u8; size(number)]
+                );
+            }
+            let parts = view.disk.parts.as_ref().unwrap().lock().unwrap();
+            assert_eq!(parts.all.len(), PARTS);
+        }
+        assert_eq!(view.find_near(&hash(count), 0).unwrap(), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// A view has the same pieces while the disk changes, each with a number of its own.
     #[test]
     fn views_stay() {
@@ -1750,6 +1848,7 @@ mod tests {
         disk.commit(b"").unwrap();
         add(&mut disk, 1500, 1600);
         let view = disk.view();
+        let wide = view.view().wide();
         merge.run().unwrap();
         disk.commit(b"").unwrap();
         disk.end_merge(merge, Ok(())).unwrap();
@@ -1759,9 +1858,17 @@ mod tests {
 
         assert_eq!((PREFIX as u64).div_ceil(STEP) * STEP, LEAST_ROOM);
         let mut numbers = std::collections::BTreeSet::new();
+        let mut near = 0;
         for number in 0..1500 {
             let place = view.find(&hash(number)).unwrap().unwrap();
             assert_eq!(view.read(&place).unwrap(), piece(number));
+            // Another place is no problem, also for a wide one.
+            for near in [0, place.near(), near] {
+                let found = wide.find_near(&hash(number), near).unwrap();
+                assert_eq!(found, Some(place));
+                assert_eq!(wide.read(&place).unwrap(), piece(number));
+            }
+            near = place.near();
             assert!(place.number() < view.numbers());
             assert!(numbers.insert(place.number()));
         }
