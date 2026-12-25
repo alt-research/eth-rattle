@@ -165,6 +165,7 @@ pub fn respond_to_consensus(
     news: &mut Vec<String>,
 ) -> Reply {
     node.stop_rehearsal();
+    node.quick().take_back();
     let ahead = payload.and_then(|payload| {
         node.expect(&payload);
         payload.finish()

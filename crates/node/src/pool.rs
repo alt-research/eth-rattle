@@ -7,6 +7,7 @@ use std::sync::Arc;
 use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Seen, Transaction};
 use chain::{check_alone, next_base_fee, transaction_hash};
 use evm::{Address, Fork, Hash, State};
+use threads::Bell;
 use u256::U256;
 
 use crate::blobs::{Blobs, Sidecar, join, wants_cells};
@@ -222,6 +223,8 @@ pub struct Pool {
     least: Option<Rank>,
     /// How many transactions it has ever taken.
     pub taken: u64,
+    /// Rings when there is a new one, and when there is something else to run them for.
+    pub bell: Arc<Bell>,
     /// Those of the transactions that wait, and of some that don't any more.
     blobs: Blobs,
     /// Where each one is, by its hash, and by what other nodes call it.
@@ -242,6 +245,7 @@ impl Pool {
             with_frames: 0,
             least: None,
             taken: 0,
+            bell: Arc::default(),
             blobs: Blobs::default(),
             places: BTreeMap::new(),
             names: BTreeMap::new(),
@@ -459,6 +463,7 @@ impl Pool {
             None => self.blobs.mark(&hash, None),
         }
         self.taken += 1;
+        self.bell.ring();
         self.drop_one(&key);
         self.size += new.raw.len();
         self.with_frames += new.has_frames as usize;

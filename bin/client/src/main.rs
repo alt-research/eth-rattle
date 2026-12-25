@@ -59,6 +59,7 @@ use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
 use socket::{Look, Socket};
+use threads::Bell;
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
@@ -83,6 +84,8 @@ const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
 const MOST_ANSWERED: usize = 256_000_000;
 /// How long blocks wait for requests, in milliseconds.
 const MOST_WAIT: u64 = 50;
+/// How long the thread that rehearses may sleep although it knows when there is more to do.
+const MOST_REST: u64 = 50;
 /// How many nodes from before the last start are asked for others.
 const MOST_FIRST: usize = 32;
 /// How many threads copy the state, and how many seconds after a failure they try again.
@@ -149,6 +152,8 @@ struct Shared {
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
     quick: Arc<Quick>,
+    /// Rings when there may be a block to make, or something to rehearse.
+    bell: Arc<Bell>,
     config: Config,
     /// What users may call this machine.
     names: Vec<String>,
@@ -197,13 +202,16 @@ impl Shared {
         };
         let mut tries = 1;
         loop {
-            let turn = self.turn();
-            self.wait_for_urgent();
-            let mut node = self.node();
-            let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
-            let has_stopped = node.has_stopped;
-            drop(node);
-            drop(turn);
+            let (reply, has_stopped) = match self.quick.begin(request) {
+                Some(reply) => (reply, false),
+                None => {
+                    let _turn = self.turn();
+                    self.wait_for_urgent();
+                    let mut node = self.node();
+                    let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
+                    (reply, node.has_stopped)
+                }
+            };
             let answer = match (has_stopped, &place) {
                 (true, _) => reply.finish().and_then(Err),
                 (false, Some(_)) => reply.finish(),
@@ -250,7 +258,9 @@ impl Shared {
             }
             thread::sleep(Duration::from_micros(50));
         }
-        self.take()
+        let node = self.take();
+        self.quick.take_back();
+        node
     }
 
     /// The node for a thread that needs the state's files for itself.
@@ -594,7 +604,11 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
 fn make_blocks(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(5));
-        let builder = shared.node_after_others().start_build();
+        let heard = shared.bell.count();
+        let (builder, next) = {
+            let mut node = shared.node_after_others();
+            (node.start_build(), node.next_build())
+        };
         if let Some(mut builder) = builder {
             match builder.run() {
                 Ok(built) => shared.node().end_build(&builder, built),
@@ -603,6 +617,8 @@ fn make_blocks(shared: &Shared) {
                     tell(&[problem]);
                 }
             }
+        } else if next.is_none() {
+            shared.bell.wait(heard);
         }
     }
 }
@@ -612,10 +628,19 @@ fn make_blocks(shared: &Shared) {
 fn rehearse(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(10));
-        let rehearsal = shared.node_after_others().start_rehearsal();
+        let heard = shared.bell.count();
+        let (rehearsal, next) = {
+            let mut node = shared.node_after_others();
+            (node.start_rehearsal(), node.next_rehearsal())
+        };
         if let Some(rehearsal) = rehearsal {
             let rehearsed = rehearsal.run();
             shared.node_after_others().end_rehearsal(rehearsed);
+        } else if let Some(next) = next {
+            // There may be a new head before that.
+            thread::sleep(next.min(Duration::from_millis(MOST_REST)));
+        } else {
+            shared.bell.wait(heard);
         }
     }
 }
@@ -1166,6 +1191,7 @@ fn run(options: &Options) -> Result<(), String> {
         busy: Arc::clone(&node.busy),
         config: node.config.clone(),
         quick: Arc::clone(node.quick()),
+        bell: Arc::clone(node.bell()),
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),

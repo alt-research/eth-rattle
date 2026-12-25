@@ -23,7 +23,7 @@ use evm::{
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
-use threads::Crew;
+use threads::{Bell, Crew};
 use trie::Reached;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
@@ -38,7 +38,7 @@ use crate::quick::Quick;
 use crate::simulate::BLOCK_TIME;
 use crate::states::FlatPlace;
 use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
-use crate::visit::{Found, Visit};
+use crate::visit::{Found, Lent, Visit};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
@@ -915,10 +915,18 @@ impl Node {
         if !self.go_to(block) {
             return None;
         }
-        Some(self.runner.share().map(|mut head| {
-            let brake = Brake::new(Arc::clone(&self.busy), self.patience);
-            head.state.brake = Some(Box::new(brake));
-            Visit::new(head, self.config.clone(), Arc::clone(&self.codes))
+        Some(self.runner.share().map(|head| {
+            let lent = Arc::new(Lent {
+                head,
+                config: Arc::new(self.config.clone()),
+                codes: Arc::clone(&self.codes),
+                busy: Arc::clone(&self.busy),
+                patience: self.patience,
+            });
+            if *block == self.head {
+                self.quick.lend(&lent);
+            }
+            lent.visit()
         }))
     }
 
@@ -1923,7 +1931,10 @@ impl Node {
             }
         };
         self.head = head;
+        // In this order, since who has heard of a block must not see the state before it.
+        self.quick.take_back();
         self.quick.set_number(self.head_header().number);
+        self.pool.bell.ring();
         if !removed.is_empty() {
             self.counts.reorgs += 1;
         }
@@ -1971,7 +1982,40 @@ impl Node {
             since: Instant::now(),
             begun: None,
         });
+        self.pool.bell.ring();
         id
+    }
+
+    /// Rings when `start_build` or `start_rehearsal` may have something to do that they didn't
+    /// have before.
+    pub fn bell(&self) -> &Arc<Bell> {
+        &self.pool.bell
+    }
+
+    /// After how long there will be something for `start_build`, if nobody rings before that.
+    pub fn next_build(&self) -> Option<Duration> {
+        let job = self.jobs.last()?;
+        if job.is_fetched || job.parent != self.head {
+            return None;
+        }
+        self.after(job.begun, BUILD_EVERY)
+    }
+
+    /// The same for `start_rehearsal`.
+    pub fn next_rehearsal(&self) -> Option<Duration> {
+        if self.pool.is_empty() || self.is_behind || self.tried.head != self.head {
+            return None;
+        }
+        self.after(self.tried.begun, TRY_EVERY)
+    }
+
+    /// When to use new transactions, if there are any since the last time.
+    fn after(&self, begun: Option<(Instant, u64)>, every: u128) -> Option<Duration> {
+        let (start, before) = begun?;
+        if before == self.pool.taken {
+            return None;
+        }
+        Some(Duration::from_millis(every as u64).saturating_sub(start.elapsed()))
     }
 
     /// If the newest block that is wanted could be better, gives somebody what it takes to

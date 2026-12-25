@@ -1,5 +1,6 @@
 // Sharing out work to several threads.
 
+mod bell;
 mod crew;
 
 use std::fs::File;
@@ -8,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+pub use bell::Bell;
 pub use crew::{Begun, Crew, Work};
 
 /// How many bytes one thread reads at once, and how many threads read a file.

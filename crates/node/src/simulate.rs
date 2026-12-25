@@ -128,7 +128,7 @@ fn read_blocks(
             change,
         };
         for value in calls {
-            let call = read_call(node, value, fork)?;
+            let call = read_call(&node.config, value, fork)?;
             block.calls.push(SimulatedCall {
                 transaction: call.transaction,
                 nonce: call.nonce,

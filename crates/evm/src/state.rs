@@ -873,6 +873,15 @@ impl State {
         state
     }
 
+    /// What `share` has given, for one more thread. Nothing may have changed there.
+    pub fn lend(&self) -> State {
+        let mut state = State::new();
+        state.nodes = self.nodes.share_on();
+        state.root = self.root;
+        state.shelf = Arc::clone(&self.shelf);
+        state
+    }
+
     /// The same for a thread that only reads what the next root needs.
     pub fn walker(&self) -> Walker {
         Walker::new(self.nodes.share_on(), self.root)

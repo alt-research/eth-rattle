@@ -4,11 +4,16 @@
 //
 // The memory of the state is shared then, and a block that comes would have to go around that.
 // So calls stop when the consensus layer asks for something, and begin again after that.
+//
+// Most questions are about the newest block. The first of them leaves the state after that with
+// `Quick`, and the others get it from there. The node takes it back before it changes anything.
 
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use chain::{Changes, Config, Error, Head, Limits, Transaction, Trial};
-use evm::{Address, Code, Fork, Hash, State, Stop, Uses};
+use chain::{Changes, Config, Error, Head, Header, Limits, Transaction, Trial};
+use evm::{Address, Brake, Code, Fork, Hash, State, Stop, Uses};
 use json::Json;
 use u256::U256;
 
@@ -25,22 +30,80 @@ const MOST_VALUES: usize = 1024;
 /// Codes that were read for questions. The node keeps them for the next ones.
 pub type Found = Arc<Mutex<Vec<Arc<Code>>>>;
 
+/// What a question has to know of the chain.
+pub trait Chain {
+    fn config(&self) -> &Config;
+    /// The block that a parameter names.
+    fn need(&self, value: Option<&Json>) -> Result<Hash, Failure>;
+    fn header(&self, hash: &Hash) -> Option<Arc<Header>>;
+}
+
+impl Chain for Node {
+    fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn need(&self, value: Option<&Json>) -> Result<Hash, Failure> {
+        need_block(self, value)
+    }
+
+    fn header(&self, hash: &Hash) -> Option<Arc<Header>> {
+        self.block(hash).map(|known| known.header)
+    }
+}
+
+/// The state after a block that the node has lent, for any number of questions. Nobody runs
+/// anything on this one itself.
+pub struct Lent {
+    pub head: Head,
+    pub config: Arc<Config>,
+    pub codes: Found,
+    pub busy: Arc<AtomicUsize>,
+    pub patience: Duration,
+}
+
+impl Lent {
+    pub fn visit(&self) -> Visit {
+        let mut head = self.head.lend();
+        let brake = Brake::new(Arc::clone(&self.busy), self.patience);
+        head.state.brake = Some(Box::new(brake));
+        Visit {
+            head,
+            config: Arc::clone(&self.config),
+            codes: Arc::clone(&self.codes),
+        }
+    }
+
+    /// Whether some questions have read codes that the others don't know yet. The node has to
+    /// take them first.
+    fn has_new_codes(&self) -> bool {
+        self.codes.lock().map_or(true, |codes| !codes.is_empty())
+    }
+}
+
+/// This is for questions about the newest block alone.
+impl Chain for Lent {
+    fn config(&self) -> &Config {
+        &self.config
+    }
+
+    fn need(&self, _: Option<&Json>) -> Result<Hash, Failure> {
+        Ok(self.head.header.hash)
+    }
+
+    fn header(&self, _: &Hash) -> Option<Arc<Header>> {
+        Some(Arc::new(self.head.header.clone()))
+    }
+}
+
 /// The state after a block, and what else calls there need.
 pub struct Visit {
     head: Head,
-    config: Config,
+    config: Arc<Config>,
     codes: Found,
 }
 
 impl Visit {
-    pub fn new(head: Head, config: Config, codes: Found) -> Visit {
-        Visit {
-            head,
-            config,
-            codes,
-        }
-    }
-
     pub fn state(&mut self) -> &mut State {
         &mut self.head.state
     }
@@ -114,24 +177,70 @@ pub fn is_call(method: &str) -> bool {
     )
 }
 
+/// Which parameter of a question about the state names the block, or nothing for other methods.
+fn place_of_block(method: &str) -> Option<usize> {
+    match method {
+        "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageValues" => {
+            Some(1)
+        }
+        "eth_getStorageAt" | "eth_getProof" => Some(2),
+        _ => is_call(method).then_some(1),
+    }
+}
+
+/// Reads a question about the newest block without the node, if that has lent its state. Others
+/// have to go to the node.
+pub fn ask_lent(
+    lent: &Lent,
+    method: &str,
+    parameters: &[Json],
+) -> Option<Result<Question, Failure>> {
+    match parameters.get(place_of_block(method)?) {
+        None | Some(Json::Null) => {}
+        Some(name) if name.text() == Some("latest") => {}
+        _ => return None,
+    }
+    if lent.has_new_codes() {
+        return None;
+    }
+    let read = read_wish(lent, method, parameters)?;
+    Some(read.map(|(wish, _)| Question {
+        visit: lent.visit(),
+        wish,
+    }))
+}
+
 /// Reads a question about the state, or nothing for other methods.
 pub fn ask(
     node: &mut Node,
     method: &str,
     parameters: &[Json],
 ) -> Option<Result<Question, Failure>> {
-    let read = match method {
+    let read = read_wish(node, method, parameters)?;
+    Some(read.and_then(|(wish, at)| {
+        let visit = node.visit(&at).ok_or(no_state())?.map_err(broken)?;
+        Ok(Question { visit, wish })
+    }))
+}
+
+/// Reads what somebody wants to know, and about which block.
+fn read_wish(
+    chain: &impl Chain,
+    method: &str,
+    parameters: &[Json],
+) -> Option<Result<(Wish, Hash), Failure>> {
+    Some(match method {
         "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageAt" => {
             // The pool knows better.
             let is_pending = parameters.get(1).and_then(Json::text) == Some("pending");
             if method == "eth_getTransactionCount" && is_pending {
                 return None;
             }
-            read_account_wish(node, method, parameters)
+            read_account_wish(chain, method, parameters)
         }
-        "eth_getStorageValues" => read_values(node, parameters),
-        "eth_getProof" => read_proof(node, parameters),
-        _ if is_call(method) => read_request(node, parameters).map(|(call, at, changes, fork)| {
+        "eth_getStorageValues" => read_values(chain, parameters),
+        "eth_getProof" => read_proof(chain, parameters),
+        _ if is_call(method) => read_request(chain, parameters).map(|(call, at, changes, fork)| {
             let wish = match method {
                 "eth_call" => Wish::Call(call, changes),
                 "eth_estimateGas" => Wish::Estimate(call, changes, fork),
@@ -140,15 +249,11 @@ pub fn ask(
             (wish, at)
         }),
         _ => return None,
-    };
-    Some(read.and_then(|(wish, at)| {
-        let visit = node.visit(&at).ok_or(no_state())?.map_err(broken)?;
-        Ok(Question { visit, wish })
-    }))
+    })
 }
 
 fn read_account_wish(
-    node: &Node,
+    chain: &impl Chain,
     method: &str,
     parameters: &[Json],
 ) -> Result<(Wish, Hash), Failure> {
@@ -162,12 +267,12 @@ fn read_account_wish(
             (Field::Slot(key), 2)
         }
     };
-    let at = need_block(node, parameters.get(place))?;
+    let at = chain.need(parameters.get(place))?;
     Ok((Wish::Account(address, field), at))
 }
 
 /// Reads which slots of which accounts somebody wants.
-fn read_values(node: &Node, parameters: &[Json]) -> Result<(Wish, Hash), Failure> {
+fn read_values(chain: &impl Chain, parameters: &[Json]) -> Result<(Wish, Hash), Failure> {
     let members = parameter(parameters, 0, "the slots")?.members();
     let mut count = 0;
     for (_, slots) in members {
@@ -176,7 +281,7 @@ fn read_values(node: &Node, parameters: &[Json]) -> Result<(Wish, Hash), Failure
     if count == 0 || count > MOST_VALUES {
         return Err(wrong("from one to 1024 slots"));
     }
-    let at = need_block(node, parameters.get(1))?;
+    let at = chain.need(parameters.get(1))?;
     let mut wanted = Vec::with_capacity(members.len());
     for (address, slots) in members {
         let address = to_address(&text(address))?;
@@ -189,13 +294,13 @@ fn read_values(node: &Node, parameters: &[Json]) -> Result<(Wish, Hash), Failure
     Ok((Wish::Values(wanted), at))
 }
 
-fn read_proof(node: &Node, parameters: &[Json]) -> Result<(Wish, Hash), Failure> {
+fn read_proof(chain: &impl Chain, parameters: &[Json]) -> Result<(Wish, Hash), Failure> {
     let address = to_address(parameter(parameters, 0, "the address")?)?;
     let slots = parameters.get(1).map_or(&[][..], Json::items);
     if slots.len() > MOST_PROOFS {
         return Err(wrong("too many slots"));
     }
-    let at = need_block(node, parameters.get(2))?;
+    let at = chain.need(parameters.get(2))?;
     let mut keys = Vec::with_capacity(slots.len());
     for slot in slots {
         // The key comes back in the form in which it was asked for.

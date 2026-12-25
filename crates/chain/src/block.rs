@@ -548,6 +548,21 @@ impl Head {
         })
     }
 
+    /// What `share` has given, for one more thread. Nobody may have used it.
+    pub fn lend(&self) -> Head {
+        let mut state = self.state.lend();
+        state.keep_all_codes();
+        Head {
+            header: self.header.clone(),
+            hashes: self.hashes.clone(),
+            state,
+            past: self.past.clone(),
+            crew: Arc::clone(&self.crew),
+            seen: Arc::clone(&self.seen),
+            next: Next::default(),
+        }
+    }
+
     /// Finds out what a transaction would do that nobody has signed, on the state
     /// after this block and with this block's number and time, as far as `changes`
     /// doesn't say otherwise. The state stays where it is.
