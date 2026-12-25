@@ -160,6 +160,26 @@ impl Transaction {
     }
 }
 
+/// The blob hashes of an encoded transaction of type 3 or 6, read without its other fields.
+/// Nothing for other types. A transaction that is wrong elsewhere may still give some.
+pub fn blob_hashes(bytes: &[u8]) -> Result<Vec<Hash>, TransactionError> {
+    let before = match bytes.first() {
+        Some(3) => 10,
+        Some(6) => 6,
+        _ => return Ok(Vec::new()),
+    };
+    let mut reader = Reader::of_list(&bytes[1..])?;
+    for _ in 0..before {
+        reader.raw()?;
+    }
+    let mut items = reader.list()?;
+    let mut hashes = Vec::new();
+    while !items.is_empty() {
+        hashes.push(items.hash()?);
+    }
+    Ok(hashes)
+}
+
 fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();

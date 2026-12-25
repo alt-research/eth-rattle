@@ -5,7 +5,8 @@ mod guest;
 
 pub use guest::run_guest;
 
-use chain::{Attributes, Config, Header, NO_OMMERS, Transaction, encode_block, requests_hash};
+use chain::requests_hash;
+use chain::{Attributes, Config, Header, NO_OMMERS, Transaction, blob_hashes, encode_block};
 use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
@@ -162,6 +163,11 @@ fn check_requests(requests: &[Vec<u8>]) -> Result<(), PayloadError> {
 /// Checks the hashes of all blobs. A transaction that can't be read is left to
 /// the block's execution, which says what is wrong with it.
 fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<(), PayloadError> {
+    // Their hashes can be read without the rest of each transaction, which takes long. If
+    // those are the ones that are wanted, all of it can't give other ones.
+    if blobs_alone(transactions).as_deref() == Some(wanted) {
+        return Ok(());
+    }
     let mut found = Vec::new();
     for bytes in transactions {
         if bytes.is_empty() || (bytes[0] != 3 && bytes[0] != 6) {
@@ -176,6 +182,14 @@ fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<
         return Err(PayloadError::VersionedHashes);
     }
     Ok(())
+}
+
+fn blobs_alone(transactions: &[Vec<u8>]) -> Option<Vec<Hash>> {
+    let mut found = Vec::new();
+    for bytes in transactions {
+        found.extend_from_slice(&blob_hashes(bytes).ok()?);
+    }
+    Some(found)
 }
 
 /// Whether a version of the method takes blocks of a fork.

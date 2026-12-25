@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use chain::{Receipt, payload_hash, transaction_hash};
+use chain::{Receipt, blob_hashes, payload_hash, transaction_hash};
 use chain::{Rules, Transaction, TransactionError, Usage, check_alone, execute_transaction};
 use evm::{Address, Block, FrameError, FrameReceipt, State};
 use hashes::keccak256;
@@ -342,6 +342,89 @@ fn puts(bytes: &[u8]) -> Vec<u8> {
         at += 32;
     }
     out
+}
+
+/// A signature by the private key 1 with the nonce 1, which is for tests only.
+fn test_signature(hash: &[u8]) -> (u64, U256, U256) {
+    let number = |digits| U256::from_be_slice(&hex(digits));
+    let order = number("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    let r = number("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+    let s = U256::from_be_slice(hash).add_mod(&r, &order);
+    let other = order.wrapping_sub(&s);
+    if other < s { (1, r, other) } else { (0, r, s) }
+}
+
+/// A blob transaction with these hashes.
+fn blob_transaction(hashes: &[[u8; 32]]) -> Vec<u8> {
+    let mut fields = Vec::new();
+    for number in [1, 0, 1_000_000_000, 5_000_000_000, 100_000] {
+        put_u64(&mut fields, number);
+    }
+    put_bytes(&mut fields, &[0xaa; 20]);
+    put_u64(&mut fields, 7);
+    put_bytes(&mut fields, &[1, 2, 3]);
+    put_list(&mut fields, &[]);
+    put_u64(&mut fields, 1_000_000_000);
+    let mut list = Vec::new();
+    for hash in hashes {
+        put_bytes(&mut list, hash);
+    }
+    put_list(&mut fields, &list);
+    let mut message = vec![3];
+    put_list(&mut message, &fields);
+    let (parity, r, s) = test_signature(&keccak256(&message));
+    put_u64(&mut fields, parity);
+    put_u256(&mut fields, &r);
+    put_u256(&mut fields, &s);
+    let mut out = vec![3];
+    put_list(&mut out, &fields);
+    out
+}
+
+/// The same frame transaction with other blob hashes, which are its last field.
+fn with_blobs(raw: &[u8], hashes: &[[u8; 32]]) -> Vec<u8> {
+    let mut items = rlp::Reader::of_list(&raw[1..]).unwrap();
+    let mut fields = Vec::new();
+    for _ in 0..6 {
+        fields.extend_from_slice(items.raw().unwrap());
+    }
+    let mut list = Vec::new();
+    for hash in hashes {
+        put_bytes(&mut list, hash);
+    }
+    put_list(&mut fields, &list);
+    let mut out = vec![6];
+    put_list(&mut out, &fields);
+    out
+}
+
+/// The blob hashes that are read without the rest of a transaction are those of the
+/// whole one.
+#[test]
+fn blob_hashes_alone() {
+    let fork = Rules::BOGOTA1.fork;
+    let lines = include_str!("frame-transactions.txt").lines();
+    let mut frames: Vec<Vec<u8>> = lines
+        .map(|line| hex(line.split(' ').next().unwrap()))
+        .collect();
+    frames.push(hex(include_str!("both-signatures.txt").trim()));
+    let hashes = [[0x01; 32], [0x02; 32], [0x03; 32]];
+    let mut all = Vec::new();
+    for count in 0..=3 {
+        all.push(blob_transaction(&hashes[..count]));
+        for raw in &frames {
+            all.push(with_blobs(raw, &hashes[..count]));
+        }
+    }
+    for raw in &all {
+        let whole = Transaction::decode(raw, fork).unwrap();
+        assert_eq!(blob_hashes(raw).unwrap(), whole.blob_hashes);
+    }
+    assert_eq!(blob_hashes(&all[all.len() - 1]).unwrap(), hashes.to_vec());
+    // Other types have none, and a list that isn't whole is wrong.
+    assert!(blob_hashes(&[2, 0xc1, 0x01]).unwrap().is_empty());
+    let raw = blob_transaction(&hashes);
+    assert!(blob_hashes(&raw[..raw.len() - 1]).is_err());
 }
 
 /// EIP-8141's example with a signature of each kind. Its sender is a contract,
