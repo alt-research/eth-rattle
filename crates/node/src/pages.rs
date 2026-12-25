@@ -43,6 +43,9 @@ const SIZE_OF_TRANSACTION: usize = 24;
 /// From how many transactions on several threads write them, and how many threads at most.
 const FEWEST: usize = 32;
 const MOST_THREADS: usize = 8;
+/// How many threads read blocks from the disk. All they do is wait for it, so this has nothing to
+/// do with how many processors there are.
+const READERS: usize = 24;
 /// How many blocks are searched for logs before somebody looks at how many there are.
 const AT_ONCE: usize = 64;
 /// How many logs one answer can have.
@@ -207,23 +210,18 @@ impl Desk {
         }
     }
 
-    /// Does some work, with several threads if it is long.
-    fn share_out<W: Work>(&self, work: W, pieces: usize, is_long: bool) -> Vec<W::Done> {
-        let threads = match is_long {
-            true => std::cmp::min(processors() / 2, MOST_THREADS),
-            false => 1,
-        };
-        self.crew
-            .share_out(Arc::new(work), pieces, std::cmp::max(threads, 1))
+    fn share_out<W: Work>(&self, work: W, pieces: usize, threads: usize) -> Vec<W::Done> {
+        self.crew.share_out(Arc::new(work), pieces, threads)
     }
 
-    /// Whether several of these blocks have to be read, so that more threads are worth it.
-    fn is_long(&self, pages: &[Page], kind: Kind) -> bool {
+    /// How many threads look through these blocks: one for each that has to be read, or that many
+    /// at most.
+    fn readers(&self, pages: &[Page], kind: Kind) -> usize {
         let Ok(kept) = self.kept(kind).lock() else {
-            return true;
+            return READERS;
         };
         let is_missing = |page: &&Page| !kept.all.contains_key(&(page.header.hash, kind));
-        pages.iter().filter(is_missing).nth(1).is_some()
+        std::cmp::max(pages.iter().filter(is_missing).take(READERS).count(), 1)
     }
 }
 
@@ -415,8 +413,12 @@ impl Page {
             inside,
             receipts,
         };
+        let threads = match count >= FEWEST {
+            true => (processors() / 2).clamp(1, MOST_THREADS),
+            false => 1,
+        };
         let mut out = Vec::with_capacity(count);
-        for text in self.desk.share_out(writing, count, count >= FEWEST) {
+        for text in self.desk.share_out(writing, count, threads) {
             out.push(Json::Written(Arc::new(text.ok_or_else(damaged)?)));
         }
         Ok(out)
@@ -643,8 +645,8 @@ fn all_tips(pages: &[Page], until: Instant) -> Result<Vec<Tips>, Failure> {
             pages: some.to_vec(),
         };
         let desk = &some[0].desk;
-        let is_long = desk.is_long(some, Kind::Tips);
-        for tips in desk.share_out(work, some.len(), is_long) {
+        let threads = desk.readers(some, Kind::Tips);
+        for tips in desk.share_out(work, some.len(), threads) {
             out.push(tips?);
         }
     }
@@ -784,8 +786,8 @@ impl Plan {
                         found: Arc::clone(&found),
                     };
                     let desk = &some[0].desk;
-                    let is_long = desk.is_long(some, Kind::Outcomes);
-                    for logs in desk.share_out(search, some.len(), is_long) {
+                    let threads = desk.readers(some, Kind::Outcomes);
+                    for logs in desk.share_out(search, some.len(), threads) {
                         let (part, more) = logs?;
                         size += part.len();
                         count += more;
