@@ -566,6 +566,36 @@ ran 1,800 blocks without a pause and then 300 one a second. The times are those 
 So the smaller table makes blocks about 6% faster, with 6% fewer reads. Most of the time still goes
 to reads of the nodes of the tries, one after another.
 
+### One read for each node
+
+The files find a node by its hash. That took one read of the table and another one of the node itself,
+and only then is it known which node comes next. In blocks of mainnet, the longest row of reads that
+wait for each other had 9.8 on average, and would have 5.3 without those of the table. Since version 4 of the files, a node says after
+its encoding where on the disk the nodes below it are, and an account's leaf where its storage starts.
+So one read is enough for each. If a node isn't there any more, for example since the state was
+copied, its hash shows that, and the table still has it. Nobody outside sees these numbers: hashes,
+proofs, witnesses and what other nodes get are as before.
+
+Hoodi's state after block 4,250,790 with such numbers took 65.1 GB, and 61.7 without. The same program
+ran the same 211 blocks from both, twice each, one block a second, with no files in memory at the start
+and with tables of the same size:
+
+| State, on 25 December 2026 | Reads during all blocks | Average | 95 of 100 blocks |
+|---|---|---|---|
+| Without places | 104,572 and 104,679 | 13.3 and 13.3 ms | 31.5 and 32.7 ms |
+| With places | 53,338 and 53,440 | 9.9 and 9.8 ms | 16.9 and 16.3 ms |
+
+Another program used the disk at the same time, so the times are less certain than the counts.
+
+A small state gains less. The 2,001 blocks 70,000 to 72,000 of
+hegota-devnet-0, three rounds in turns, each from a new copy of the state that wasn't in memory yet,
+where the state takes 488 instead of 423 MB:
+
+| State | Average | In the middle | 95 of 100 blocks |
+|---|---|---|---|
+| Without places | 3.53, 3.48, 3.53 ms | 3.02, 2.95, 2.96 ms | 6.1, 6.1, 6.4 ms |
+| With places | 3.21, 3.14, 3.20 ms | 2.72, 2.74, 2.73 ms | 4.9, 4.9, 5.0 ms |
+
 ### Transactions ahead of their block
 
 Without an access list, nobody says which transactions of a block depend on each other. So other
