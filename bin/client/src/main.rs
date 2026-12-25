@@ -202,7 +202,13 @@ impl Shared {
         };
         let mut tries = 1;
         loop {
-            let (reply, has_stopped) = match self.quick.begin(request) {
+            // While the consensus layer waits for something, a call would stop at once, and it has no
+            // reason to try that again and again.
+            let quick = match self.busy.load(Ordering::SeqCst) {
+                0 => self.quick.begin(request),
+                _ => None,
+            };
+            let (reply, has_stopped) = match quick {
                 Some(reply) => (reply, false),
                 None => {
                     let _turn = self.turn();

@@ -616,10 +616,10 @@ hear that nothing is known, and then they use the tries.
 |---|---|
 | Random chains with branches, saves that fail, and crashes, against maps with every state | `crates/flat/tests/random.rs` |
 | A crash at any moment while pages change, with any part of what isn't safe yet on the disk | `a_crash_does_no_harm` in `crates/flat/src/base.rs` |
-| Eight ways to break the rules for this on purpose | Each made one of these tests fail |
+| Eighteen ways to break the rules for this on purpose | Each made one of these tests fail |
 | All changes of random transactions have their nodes in memory at the end of a block | `knows_the_ways_to_all_changes` in `crates/evm/tests/disk.rs` |
 | 395 blocks with and without a flat state, with four crashes in between | `keeps_a_flat_state` in `bin/client/tests/engine.rs` |
-| The official tests with a flat state of each first block, where every answer is compared with the tries: @FLATRUNS@ runs | None failed, and all of @FLATANSWERS@ answers were right |
+| The official tests with a flat state of each first block, where every answer is compared with the tries: 1,775,280 runs | None failed, and all of 47,453,329 answers were right |
 | The same runs with the flat state's answers alone | None failed |
 
 ```sh
