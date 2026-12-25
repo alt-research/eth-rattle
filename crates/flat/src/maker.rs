@@ -151,8 +151,14 @@ impl Maker {
             }
         }
         base.sync()?;
-        remove_file(&self.path)?;
         Ok(base)
+    }
+}
+
+/// If it couldn't be finished, maybe since the disk is full, then others need the room.
+impl Drop for Maker {
+    fn drop(&mut self) {
+        let _ = remove_file(&self.path);
     }
 }
 

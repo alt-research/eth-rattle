@@ -451,12 +451,15 @@ impl Flat {
     /// Ends what `start` has begun. From now on this has answers.
     pub fn finish(&self, filling: Filling) -> Result<(), String> {
         let number = filling.number;
-        let base = filling
-            .maker
-            .finish(&base_path(&self.folder, number), self.secret)
-            .map_err(text)?;
+        let path = base_path(&self.folder, number);
+        let made = filling.maker.finish(&path, self.secret);
+        if made.is_err() {
+            let _ = remove_file(&path);
+        }
+        let base = made.map_err(text)?;
         let writer = lock(&self.writer);
         if self.is_off() {
+            let _ = remove_file(&path);
             return Err(String::from("the flat state is off"));
         }
         let head = Head {

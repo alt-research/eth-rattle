@@ -457,3 +457,36 @@ fn branches_take_turns() {
     });
     std::fs::remove_dir_all(folder).unwrap();
 }
+
+/// The names of the large files in a folder.
+fn large_files(folder: &str) -> Vec<String> {
+    let names = std::fs::read_dir(folder).unwrap();
+    let names = names.map(|entry| entry.unwrap().file_name().into_string().unwrap());
+    names.filter(|name| !name.starts_with("log-")).collect()
+}
+
+/// Whoever can't finish may have no room on the disk, and then others need it.
+#[test]
+fn leaves_nothing_if_it_is_not_made() {
+    let folder = folder("not-made");
+    let (flat, filling) = Flat::start(&folder, &[1; 32], [3; 16]).unwrap();
+    filling.add(&key(&flat, 1), &[1; 40]).unwrap();
+    assert!(filling.add(&key(&flat, 2), &[1; 300]).is_err());
+    assert_eq!(large_files(&folder).len(), 1);
+    drop(filling);
+    assert!(large_files(&folder).is_empty());
+
+    let (flat, filling) = Flat::start(&folder, &[1; 32], [3; 16]).unwrap();
+    filling.add(&key(&flat, 1), &[1; 40]).unwrap();
+    // The same key twice.
+    filling.add(&key(&flat, 1), &[1; 40]).unwrap();
+    assert!(flat.finish(filling).is_err());
+    assert!(large_files(&folder).is_empty());
+
+    let (flat, filling) = Flat::start(&folder, &[1; 32], [3; 16]).unwrap();
+    filling.add(&key(&flat, 1), &[1; 40]).unwrap();
+    flat.turn_off();
+    assert!(flat.finish(filling).is_err());
+    assert!(large_files(&folder).is_empty());
+    std::fs::remove_dir_all(&folder).unwrap();
+}
