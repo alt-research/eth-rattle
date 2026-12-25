@@ -13,7 +13,8 @@ use hashes::{keccak256, keccak256_many};
 use rlp::{put_bytes, put_list};
 
 use nodes::shared;
-pub use nodes::{Changes, EMPTY_ROOT, NodeMap, Nodes, Reach, TrieError, is_node, parts_below};
+pub use nodes::{Changes, EMPTY_ROOT, NodeMap, Nodes, Opened, Part, Reach, TrieError};
+pub use nodes::{is_node, parts_below};
 pub use range::{Below, Checked, Walk, WrongRange, below, check_range, read_path, write_path};
 
 /// One entry: the key's nibbles, and the value.

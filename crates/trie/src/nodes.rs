@@ -203,6 +203,29 @@ const CACHE_SIZE: usize = 1 << 18;
 /// The same for a thread that has them for one block.
 const SMALL_CACHE_SIZE: usize = 1 << 9;
 
+/// A trie of which several threads change some parts, one for each first nibble of a key.
+#[derive(Debug)]
+pub struct Opened {
+    link: Link,
+    /// Nothing if it doesn't begin with a branch. Then only `update` can change it.
+    links: Option<Vec<Link>>,
+    /// How many bytes its keys have.
+    size: usize,
+}
+
+impl Opened {
+    pub fn has_parts(&self) -> bool {
+        self.links.is_some()
+    }
+}
+
+/// What `change_part` has made of one part.
+#[derive(Debug)]
+pub struct Part {
+    nibble: usize,
+    link: Link,
+}
+
 /// Keys with their new values.
 pub type Changes = Vec<(Vec<u8>, Vec<u8>)>;
 
@@ -830,7 +853,53 @@ impl Nodes {
         }
     }
 
-    /// Does the same for many tries, with several threads if there is enough to do.
+    /// The first node of a trie whose keys have `size` bytes, so that several threads can each
+    /// change some of what is below it.
+    pub fn open(&mut self, root: &Hash, size: usize) -> Result<Opened, TrieError> {
+        let link = link_to(root);
+        let links = match self.checked(&link, 0, 2 * size)? {
+            Some(Node::Branch(links)) => Some(links),
+            _ => None,
+        };
+        Ok(Opened { link, links, size })
+    }
+
+    /// Does what `update` does for those changes whose keys begin with a nibble. The trie has
+    /// to have parts.
+    pub fn change_part(
+        &mut self,
+        opened: &Opened,
+        nibble: usize,
+        changes: Changes,
+    ) -> Result<Part, TrieError> {
+        let Some(links) = &opened.links else {
+            return Err(TrieError::Node);
+        };
+        let link = self.change(&links[nibble], &sorted(changes), 1)?;
+        Ok(Part { nibble, link })
+    }
+
+    /// Puts changed parts of a trie together, and returns its new root. The nodes of those
+    /// parts have to be here if only one part of the trie is left.
+    pub fn close(&mut self, opened: &Opened, parts: Vec<Part>) -> Result<Hash, TrieError> {
+        let mut links = opened.links.clone().ok_or(TrieError::Node)?;
+        let mut changed = 0;
+        for Part { nibble, link } in parts {
+            if links[nibble] != link {
+                links[nibble] = link;
+                changed |= 1 << nibble;
+            }
+        }
+        let link = self.finish_branch(Some(&opened.link), links, changed, 0, 2 * opened.size)?;
+        Ok(self.root_of(link))
+    }
+
+    /// Takes what this thread has added to the nodes of another one so far.
+    pub fn take_own(&mut self) -> NodeMap {
+        self.own.replace(NodeMap::new()).unwrap_or_default()
+    }
+
+    /// Does the same as `update` for many tries, with several threads if there is enough to do.
     /// Returns their new roots in this order.
     pub fn update_all(&mut self, tries: Vec<(Hash, Changes)>) -> Result<Vec<Hash>, TrieError> {
         let mut count = 0;
@@ -1336,6 +1405,58 @@ mod tests {
             }
         }
         Ok(values)
+    }
+
+    /// Changes the parts of tries on nodes of their own, and compares that with one update.
+    #[test]
+    fn changes_tries_in_parts() {
+        let mut seed = 0x9abc_def1_1234_5678u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut with_parts = 0;
+        for run in 0..60 {
+            let mut nodes = Nodes::new();
+            let few = 1 + run % 40;
+            let mut key = || keccak256(&(next() % (4 * few)).to_be_bytes()).to_vec();
+            let first: Changes = (0..few)
+                .map(|index| (key(), vec![index as u8 + 1; 40]))
+                .collect();
+            let root = nodes.update(&EMPTY_ROOT, first).unwrap();
+            // Many of them remove something, so that branches go away too.
+            let changes: Changes = (0..2 * few)
+                .map(|index| match index % 3 {
+                    0 => (key(), vec![index as u8; 33]),
+                    _ => (key(), Vec::new()),
+                })
+                .collect();
+            let wanted = nodes.clone().update(&root, changes.clone()).unwrap();
+            let opened = nodes.open(&root, 32).unwrap();
+            if !opened.has_parts() {
+                assert!(nodes.change_part(&opened, 0, changes).is_err());
+                continue;
+            }
+            with_parts += 1;
+            let mut parts = Vec::new();
+            let mut made = Vec::new();
+            for nibble in 0..16 {
+                let is_there = |key: &[u8]| (key[0] >> 4) as usize == nibble;
+                let mut some = changes.clone();
+                some.retain(|(key, _)| is_there(key));
+                let mut own = nodes.share().unwrap();
+                parts.push(own.change_part(&opened, nibble, some).unwrap());
+                made.push(own.take_own());
+            }
+            for own in made {
+                nodes.add_own(own);
+            }
+            assert_eq!(nodes.close(&opened, parts).unwrap(), wanted);
+            nodes.update(&wanted, vec![(key(), vec![1; 50])]).unwrap();
+        }
+        assert!(with_parts > 30);
     }
 
     /// Changes a trie at random, and compares it with one that is built anew.

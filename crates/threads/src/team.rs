@@ -30,10 +30,20 @@ struct Job<W: Work> {
     has_changed: Condvar,
 }
 
+/// What has come of a piece.
+enum Piece<T> {
+    Missing,
+    Done(T),
+    /// Its thread has died while it did it.
+    Lost,
+    /// Whoever wants the results has it.
+    Taken,
+}
+
 struct Found<T> {
-    done: Vec<(usize, T)>,
-    /// Pieces whose thread has died while it did them.
-    lost: Vec<usize>,
+    places: Vec<Piece<T>>,
+    /// The piece that somebody waits for.
+    wanted: Option<usize>,
     /// How many threads have something of the work.
     inside: usize,
     /// Whether it is over, so that no other thread may start on it.
@@ -42,9 +52,13 @@ struct Found<T> {
 
 impl<T> Found<T> {
     fn new(pieces: usize) -> Found<T> {
+        let mut places = Vec::with_capacity(pieces);
+        for _ in 0..pieces {
+            places.push(Piece::Missing);
+        }
         Found {
-            done: Vec::with_capacity(pieces),
-            lost: Vec::new(),
+            places,
+            wanted: None,
             inside: 0,
             is_over: false,
         }
@@ -54,11 +68,11 @@ impl<T> Found<T> {
 impl<W: Work> Job<W> {
     fn add(&self, index: usize, done: Option<W::Done>) {
         if let Ok(mut found) = self.found.lock() {
-            match done {
-                Some(done) => found.done.push((index, done)),
-                None => found.lost.push(index),
-            }
-            if found.done.len() + found.lost.len() == self.pieces {
+            found.places[index] = match done {
+                Some(done) => Piece::Done(done),
+                None => Piece::Lost,
+            };
+            if found.wanted == Some(index) {
                 self.has_changed.notify_all();
             }
         }
@@ -87,22 +101,62 @@ impl<W: Work> Job<W> {
         }
     }
 
-    /// Waits until all pieces are done and no thread has anything of the work anymore, and
-    /// then lets no other thread start on it.
-    fn end(&self) -> Found<W::Done> {
-        let mut found = match self.found.lock() {
-            Ok(found) => found,
-            Err(_) => return Found::new(0),
+    /// Lets no other thread start on it or take another piece, and waits until none has
+    /// anything of the work anymore.
+    fn end(&self) {
+        self.next.fetch_max(self.pieces, Ordering::Relaxed);
+        let Ok(mut found) = self.found.lock() else {
+            return;
         };
-        while found.done.len() + found.lost.len() < self.pieces || found.inside > 0 {
+        found.is_over = true;
+        while found.inside > 0 {
             found = match self.has_changed.wait(found) {
                 Ok(found) => found,
-                Err(_) => return Found::new(0),
+                Err(_) => return,
             };
         }
-        let mut over = Found::new(0);
-        over.is_over = true;
-        std::mem::replace(&mut *found, over)
+        // Nobody has asked for what is left.
+        let left = std::mem::take(&mut found.places);
+        drop(found);
+        drop(left);
+    }
+
+    /// Waits for a piece that a thread has taken. Returns nothing if that has died.
+    fn wait_for(&self, index: usize) -> Option<W::Done> {
+        let mut found = self.found.lock().ok()?;
+        loop {
+            match std::mem::replace(&mut found.places[index], Piece::Taken) {
+                Piece::Done(done) => return Some(done),
+                Piece::Missing => found.places[index] = Piece::Missing,
+                Piece::Lost | Piece::Taken => return None,
+            }
+            found.wanted = Some(index);
+            found = self.has_changed.wait(found).ok()?;
+        }
+    }
+
+    fn has(&self, index: usize) -> bool {
+        match self.found.lock() {
+            Ok(found) => !matches!(found.places[index], Piece::Missing),
+            Err(_) => true,
+        }
+    }
+
+    /// Does the next piece that nobody has taken. Says whether there was one.
+    fn do_next(&self, own: &mut Option<W::Own>) -> bool {
+        let index = self.next.fetch_add(1, Ordering::Relaxed);
+        if index >= self.pieces {
+            return false;
+        }
+        let mut taken = Taken {
+            job: self,
+            index: Some(index),
+        };
+        let own = own.get_or_insert_with(|| self.work.start());
+        let done = self.work.piece(own, index);
+        taken.index = None;
+        self.add(index, Some(done));
+        true
     }
 }
 
@@ -137,26 +191,11 @@ fn help<W: Work>(job: &Job<W>) {
         return;
     }
     let inside = Inside { job };
-    do_pieces(job);
-    // What this thread has kept of the work is gone by now.
+    let mut own = None;
+    while job.do_next(&mut own) {}
+    // Nobody waits for this thread any more once it has nothing of the work.
+    drop(own);
     drop(inside);
-}
-
-fn do_pieces<W: Work>(job: &Job<W>) {
-    let mut own = job.work.start();
-    loop {
-        let index = job.next.fetch_add(1, Ordering::Relaxed);
-        if index >= job.pieces {
-            return;
-        }
-        let mut taken = Taken {
-            job,
-            index: Some(index),
-        };
-        let done = job.work.piece(&mut own, index);
-        taken.index = None;
-        job.add(index, Some(done));
-    }
 }
 
 struct Newest<W: Work> {
@@ -336,36 +375,60 @@ impl<W: Work> Team<W> {
         Begun { job, mine }
     }
 
-    /// Does what is left of the work that `begin` has begun, and returns the results in order,
-    /// as `share_out` does.
-    pub fn finish(&self, begun: Begun<W>) -> Vec<W::Done> {
+    /// Gives the results of work that `begin` has begun to `take`, in order and each as soon as
+    /// it is there, until it says that it wants no more. If `helps` is set, this thread does
+    /// pieces too while the next one isn't there. Else it does only those that nobody has taken
+    /// when their turn comes, so that no thread has to be there. `end` has to come after this.
+    pub fn each(
+        &self,
+        begun: &Begun<W>,
+        helps: bool,
+        mut take: impl FnMut(usize, W::Done) -> bool,
+    ) {
+        let job = &begun.job;
+        let mut own = None;
+        for index in 0..job.pieces {
+            while !job.has(index) {
+                let is_free = job.next.load(Ordering::Relaxed) <= index;
+                if !(helps || is_free) || !job.do_next(&mut own) {
+                    break;
+                }
+            }
+            let done = match job.wait_for(index) {
+                Some(done) => done,
+                // The thread that had it has died.
+                None => {
+                    let own = own.get_or_insert_with(|| job.work.start());
+                    job.work.piece(own, index)
+                }
+            };
+            if !take(index, done) {
+                return;
+            }
+        }
+    }
+
+    /// Waits until the team's threads have nothing of the work anymore, but `work` itself. They
+    /// take no other piece of it.
+    pub fn end(&self, begun: Begun<W>) {
         let Begun { job, mine } = begun;
-        let pieces = job.pieces;
-        help(&job);
-        let found = job.end();
+        job.end();
         if let Ok(mut newest) = self.shared.newest.lock() {
             if mine == Some(newest.count) {
                 newest.job = None;
             }
         }
-        let mut places: Vec<Option<W::Done>> = Vec::with_capacity(pieces);
-        for _ in 0..pieces {
-            places.push(None);
-        }
-        for (index, done) in found.done {
-            places[index] = Some(done);
-        }
-        // What a thread that has died had taken is done here.
-        let mut own = None;
-        let mut out = Vec::with_capacity(pieces);
-        for (index, place) in places.into_iter().enumerate() {
-            out.push(match place {
-                Some(done) => done,
-                None => job
-                    .work
-                    .piece(own.get_or_insert_with(|| job.work.start()), index),
-            });
-        }
+    }
+
+    /// Does what is left of the work that `begin` has begun, and returns the results in order,
+    /// as `share_out` does.
+    pub fn finish(&self, begun: Begun<W>) -> Vec<W::Done> {
+        let mut out = Vec::with_capacity(begun.job.pieces);
+        self.each(&begun, true, |_, done| {
+            out.push(done);
+            true
+        });
+        self.end(begun);
         out
     }
 }
@@ -400,6 +463,38 @@ mod tests {
         fn piece(&self, _: &mut Kept, index: usize) -> usize {
             self.calls.fetch_add(1, Ordering::Relaxed);
             3 * index
+        }
+    }
+
+    /// Whoever takes the results one by one gets them in order, and may stop. No piece is done
+    /// twice, and after the end no thread has anything of the work.
+    #[test]
+    fn gives_each_result_in_order() {
+        let team = Team::new();
+        for pieces in [0, 1, 2, 7, 100] {
+            for threads in [0, 1, 2, 40] {
+                for helps in [false, true] {
+                    for most in [0, 3, 100] {
+                        let work = Arc::new(Times {
+                            calls: AtomicUsize::new(0),
+                            starts: AtomicUsize::new(0),
+                            kept: Arc::new(AtomicUsize::new(0)),
+                        });
+                        let begun = team.begin(Arc::clone(&work), pieces, threads);
+                        let mut found = Vec::new();
+                        team.each(&begun, helps, |index, done| {
+                            assert_eq!((index, 3 * index), (found.len(), done));
+                            found.push(done);
+                            found.len() <= most
+                        });
+                        team.end(begun);
+                        assert_eq!(found.len(), pieces.min(most + 1));
+                        let calls = work.calls.load(Ordering::Relaxed);
+                        assert!((found.len()..=pieces).contains(&calls));
+                        assert_eq!(work.kept.load(Ordering::Relaxed), 0);
+                    }
+                }
+            }
         }
     }
 

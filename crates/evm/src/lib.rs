@@ -4,6 +4,7 @@ mod accesses;
 mod brake;
 mod calls;
 mod copy;
+mod early;
 mod env;
 mod frame;
 mod frames;
@@ -24,6 +25,7 @@ pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use copy::Copier;
+pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
@@ -35,7 +37,7 @@ pub use gas::{
 };
 pub use guesses::Guesses;
 pub use known::Known;
-pub use plan::{Early, Piece, Plan};
+pub use plan::{Piece, Plan};
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{
     Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Lead, Left,

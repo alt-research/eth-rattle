@@ -18,10 +18,11 @@ use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
+use crate::early::{Made, Making};
 use crate::guesses::{Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
-use crate::plan::{Early, PLANNED_ROOT, Piece, Plan};
+use crate::plan::{PLANNED_ROOT, Piece, Plan};
 use crate::precompiles::is_precompile;
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
@@ -589,6 +590,11 @@ impl Lead {
         state.plan = Some(Arc::clone(&self.plan));
         Ok(state)
     }
+
+    /// The nodes for one thread, and the root of the state.
+    pub(crate) fn nodes(&self) -> Result<(Nodes, Hash), String> {
+        Ok((self.nodes.share_on()?, self.root))
+    }
 }
 
 impl State {
@@ -862,21 +868,42 @@ impl State {
         Ok(self.root)
     }
 
-    /// The same as `commit`, if another thread has made the state already.
-    pub fn commit_early(&mut self, early: Early) -> Result<Hash, Unknown> {
+    /// The same after a block that has gone by a plan, from the whole list of what it has
+    /// changed. If `root` is there, then `join` has made the state already.
+    pub fn commit_list(
+        &mut self,
+        list: &Accesses,
+        plan: &Plan,
+        root: Option<Hash>,
+    ) -> Result<Hash, Unknown> {
         if let Some(problem) = self.problem {
             return Err(problem);
         }
-        self.nodes.add_own(early.nodes);
+        self.accounts.clear();
+        self.plan = None;
+        let Some(root) = root else {
+            self.change_by(list, plan);
+            return self.commit();
+        };
+        for touched in list.accounts.values() {
+            if let Some((_, code)) = touched.codes.last() {
+                self.add_code(code.clone());
+            }
+        }
         self.last_commit = Some(Commit {
             before: self.root,
-            after: early.root,
-            accounts: self.accounts.keys().copied().collect(),
+            after: root,
+            accounts: list.accounts.keys().copied().collect(),
         });
-        self.root = early.root;
-        self.accounts.clear();
+        self.root = root;
         self.kept_codes = self.codes.len();
         Ok(self.root)
+    }
+
+    /// Puts together the state after a block that a team has made. Nobody goes to it before
+    /// `commit_list` does. Returns nothing if something was wrong.
+    pub fn join(&mut self, making: &Making, made: Vec<Option<Made>>) -> Option<Hash> {
+        making.join(&mut self.nodes, made)
     }
 
     pub fn root(&self) -> Hash {
@@ -892,6 +919,7 @@ impl State {
     pub fn go_to(&mut self, root: Hash) {
         self.drop_transaction();
         self.accesses = None;
+        self.plan = None;
         self.problem = None;
         self.accounts.clear();
         self.moved.clear();
@@ -2232,24 +2260,6 @@ impl State {
         }
     }
 
-    /// A state as of the last commit, for a thread that makes the next one from a list.
-    pub fn start_early(&self) -> Result<State, String> {
-        let mut state = State::new();
-        state.nodes = self.nodes.share()?;
-        state.root = self.root;
-        Ok(state)
-    }
-
-    /// Makes the state after a block from its whole access list.
-    pub fn make_early(mut self, list: &Accesses, plan: &Plan) -> Option<Early> {
-        self.change_by(list, plan);
-        let root = self.commit().ok()?;
-        Some(Early {
-            root,
-            nodes: self.nodes.into_own(),
-        })
-    }
-
     // Running transactions ahead of their block.
 
     /// Goes to the start of a transaction that runs ahead, on the state as of the last commit.
@@ -2435,6 +2445,14 @@ impl State {
             Some(accesses) => accesses.is_start_of(whole),
             None => false,
         }
+    }
+
+    /// Goes on with the part under way by a plan, whose list has to agree with all parts before
+    /// that. `commit_list` ends this.
+    pub fn follow(&mut self, plan: &Arc<Plan>) {
+        self.accounts.clear();
+        self.part = self.accesses.as_ref().map_or(0, |accesses| accesses.part);
+        self.plan = Some(Arc::clone(plan));
     }
 
     /// Gives the accounts what they have last got in the list so far.

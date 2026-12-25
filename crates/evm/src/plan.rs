@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hashes::keccak256;
-use trie::{EMPTY_ROOT, NodeMap, Nodes, TrieError};
+use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::{Accesses, last_before};
@@ -67,20 +67,6 @@ pub struct Piece<'a> {
     slots: Vec<(&'a U256, &'a PlannedSlot)>,
 }
 
-/// The state after a block, made from its access list.
-///
-/// This is only right if the list is, so nobody may take it before the block has run.
-pub struct Early {
-    pub(crate) root: Hash,
-    pub(crate) nodes: NodeMap,
-}
-
-impl Early {
-    pub fn root(&self) -> Hash {
-        self.root
-    }
-}
-
 impl Planned {
     /// The account before the block, in the state with this root.
     fn first(
@@ -114,7 +100,7 @@ fn is_usual(before: &Option<Encoded>) -> bool {
     }
 }
 
-fn storage_root(account: &Option<Encoded>) -> Hash {
+pub(crate) fn storage_root(account: &Option<Encoded>) -> Hash {
     match account {
         Some(account) => account.storage_root,
         None => EMPTY_ROOT,

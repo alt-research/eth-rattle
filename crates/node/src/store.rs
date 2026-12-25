@@ -117,9 +117,24 @@ struct Files {
 struct Entry {
     header: Vec<u8>,
     place: Place,
-    access_list: Vec<u8>,
-    /// Encoded, one after another.
-    receipts: Vec<u8>,
+    access_list: Arc<Vec<u8>>,
+    receipts: Arc<Vec<Vec<u8>>>,
+}
+
+/// How long some receipts are in the files.
+fn size_of(receipts: &[Vec<u8>]) -> usize {
+    let mut size = 0;
+    for receipt in receipts {
+        let length = receipt.len();
+        size += length;
+        if length >= 56 {
+            // The length of the length comes first, and then the length.
+            size += 1 + (length.ilog2() as usize / 8 + 1);
+        } else if length != 1 || receipt[0] >= 0x80 {
+            size += 1;
+        }
+    }
+    size
 }
 
 /// What comes with a block that a thread takes care of while the block runs.
@@ -459,7 +474,10 @@ impl Store {
         receipts: Option<&[Vec<u8>]>,
     ) -> Result<(Place, Vec<u8>), String> {
         self.settle()?;
-        let entry = self.entry(header, block, access_list, receipts);
+        let has_receipts = receipts.is_some();
+        let receipts = Arc::new(receipts.unwrap_or_default().to_vec());
+        let list = Arc::new(access_list.to_vec());
+        let entry = self.entry(header.to_vec(), block, list, receipts, has_receipts);
         let hashes = lock(&self.files)?.add(&entry, block, prepare(block, fork))?;
         self.end += entry.place.size();
         Ok((entry.place, hashes))
@@ -467,25 +485,22 @@ impl Store {
 
     fn entry(
         &self,
-        header: &[u8],
+        header: Vec<u8>,
         block: &[u8],
-        access_list: &[u8],
-        receipts: Option<&[Vec<u8>]>,
+        access_list: Arc<Vec<u8>>,
+        receipts: Arc<Vec<Vec<u8>>>,
+        has_receipts: bool,
     ) -> Entry {
-        let mut encoded = Vec::new();
-        for receipt in receipts.unwrap_or_default() {
-            put_bytes(&mut encoded, receipt);
-        }
         Entry {
-            header: header.to_vec(),
+            header,
             place: Place {
                 start: self.end,
                 block_size: block.len(),
                 access_list_size: access_list.len(),
-                receipts_size: receipts.map(|_| encoded.len()),
+                receipts_size: has_receipts.then(|| size_of(&receipts)),
             },
-            access_list: access_list.to_vec(),
-            receipts: encoded,
+            access_list,
+            receipts,
         }
     }
 
@@ -521,12 +536,13 @@ impl Store {
     /// or nothing if none has begun. Whatever needs the files waits until it is there.
     pub fn end_block(
         &mut self,
-        header: &[u8],
-        access_list: &[u8],
-        receipts: &[Vec<u8>],
+        header: Vec<u8>,
+        access_list: &Arc<Vec<u8>>,
+        receipts: &Arc<Vec<Vec<u8>>>,
     ) -> Option<Place> {
         let keeping = Arc::clone(&self.under_way.as_ref()?.keeping);
-        let entry = self.entry(header, &keeping.block, access_list, Some(receipts));
+        let (list, receipts) = (Arc::clone(access_list), Arc::clone(receipts));
+        let entry = self.entry(header, &keeping.block, list, receipts, true);
         let place = entry.place;
         self.end += place.size();
         keeping.set(Rest::Here(Arc::new(entry)));
@@ -647,21 +663,25 @@ impl Files {
     /// Writes a block, and returns the hashes of its transactions.
     fn add(&mut self, entry: &Entry, block: &[u8], prepared: Prepared) -> Result<Vec<u8>, String> {
         let Prepared { hashes, mut sum } = prepared;
+        let mut receipts = Vec::with_capacity(entry.place.receipts_size.unwrap_or(0));
+        for receipt in entry.receipts.iter() {
+            put_bytes(&mut receipts, receipt);
+        }
         let mut fields = entry.header.clone();
         put_u64(&mut fields, entry.place.start);
         put_u64(&mut fields, block.len() as u64);
         put_u64(&mut fields, entry.access_list.len() as u64);
         if entry.place.has_receipts() {
-            put_u64(&mut fields, entry.receipts.len() as u64);
+            put_u64(&mut fields, receipts.len() as u64);
         }
         put_bytes(&mut fields, &hashes);
         // The sum of all these bytes. Those of the block are in it already.
         sum.update(&entry.access_list);
-        sum.update(&entry.receipts);
+        sum.update(&receipts);
         put_bytes(&mut fields, &sum.hash()[..SUM_SIZE]);
         let mut line = Vec::new();
         put_list(&mut line, &fields);
-        self.append(&[block, &entry.access_list, &entry.receipts], &line)
+        self.append(&[block, &entry.access_list, &receipts], &line)
             .map_err(|error| format!("{}: {error}", self.folder))?;
         Ok(hashes)
     }
@@ -867,7 +887,8 @@ mod tests {
             let header = [0xc1, number];
             let raw = [vec![2; 1 + 700 * number as usize], vec![3, number]];
             let block = Arc::new(chain::encode_block(&header, &raw, None));
-            let receipts = [vec![number; 300], vec![1]];
+            let receipts = Arc::new(vec![vec![number; 300], vec![1], vec![number], vec![1; 56]]);
+            let list = Arc::new(vec![number; 9]);
             store
                 .begin_block(number as u64, &block, Fork::Osaka)
                 .unwrap();
@@ -880,9 +901,9 @@ mod tests {
             if let Some(place) = places.last() {
                 assert_eq!(store.read(place).unwrap().access_list.len(), 9);
             }
-            let place = store.end_block(&header, &[number; 9], &receipts).unwrap();
+            let place = store.end_block(header.to_vec(), &list, &receipts).unwrap();
             let (same, found) = wanted
-                .add(&header, Fork::Osaka, &block, &[number; 9], Some(&receipts))
+                .add(&header, Fork::Osaka, &block, &list, Some(&receipts))
                 .unwrap();
             assert_eq!(place.start, same.start);
             hashes.push((number as u64, found));
@@ -892,7 +913,7 @@ mod tests {
                     (&stored.block, stored.access_list),
                     (&*block, vec![number; 9])
                 );
-                assert_eq!(store.receipts(&place).unwrap().unwrap(), receipts);
+                assert_eq!(store.receipts(&place).unwrap().unwrap(), *receipts);
             }
             places.push(place);
         }
@@ -924,7 +945,8 @@ mod tests {
         };
         let block = Arc::new(chain::encode_block(&[0xc1, 2], &[vec![2, 0xc1, 2]], None));
         store.begin_block(2, &block, Fork::Osaka).unwrap();
-        let place = store.end_block(&[0xc1, 2], &[7; 5], &[]).unwrap();
+        let (list, none) = (Arc::new(vec![7; 5]), Arc::new(Vec::new()));
+        let place = store.end_block(vec![0xc1, 2], &list, &none).unwrap();
         for _ in 0..3 {
             assert!(store.begin_block(3, &block, Fork::Osaka).is_err());
             assert!(store.read(&place).is_err());
@@ -937,5 +959,20 @@ mod tests {
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3]);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn knows_the_size_of_receipts() {
+        let mut all = Vec::new();
+        let mut encoded = Vec::new();
+        for length in [0, 1, 2, 55, 56, 57, 255, 256, 257, 65535, 65536, 65537] {
+            for first in [0, 0x7f, 0x80, 0xff] {
+                let mut receipt = vec![3; length];
+                receipt.iter_mut().take(1).for_each(|byte| *byte = first);
+                put_bytes(&mut encoded, &receipt);
+                all.push(receipt);
+                assert_eq!(size_of(&all), encoded.len());
+            }
+        }
     }
 }

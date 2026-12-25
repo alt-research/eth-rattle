@@ -1397,7 +1397,9 @@ impl Node {
         let fork = fork_of(&self.config, &header)?;
         let (encoded, list) = (header.encode(fork), &traces.access_list);
         let place = match has_begun {
-            true => self.store.end_block(&encoded, list, &traces.receipts),
+            true => self
+                .store
+                .end_block(encoded.clone(), list, &traces.receipts),
             false => None,
         };
         let place = match place {
