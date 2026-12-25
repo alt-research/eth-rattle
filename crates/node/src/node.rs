@@ -47,8 +47,9 @@ const SPARE_NODES: usize = 1_000_000;
 const SAVE_EVERY: u64 = 64;
 /// And again after so many seconds if that has failed, such as because the disk is full.
 const SAVE_AGAIN: u64 = 10;
-/// How much larger than one state the files for it may be at a start.
-pub(crate) const SPARE_BYTES: u64 = 1 << 30;
+/// How much larger than one state the files for it may be at a start. A small network has a
+/// small state, and copying that takes less than a second.
+pub(crate) const SPARE_BYTES: u64 = 1 << 25;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
 /// How many blocks may run again because the chain changes before them.
