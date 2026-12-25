@@ -288,11 +288,13 @@ pub struct Saved {
 pub struct Keeping {
     reach: Reach,
     roots: Vec<Hash>,
+    written: Vec<Hash>,
 }
 
 impl Keeping {
     /// Finds the nodes in memory that states with these roots need.
     pub fn run(mut self) -> Result<Reached, Unknown> {
+        self.reach.leave_out(self.written);
         for root in &self.roots {
             let accounts = self.reach.reach(root).map_err(Unknown::Trie)?;
             for account in accounts {
@@ -1139,9 +1141,11 @@ impl State {
             self.nodes.forget(&written);
             return None;
         }
-        let mut reach = self.nodes.start_forgetting();
-        reach.leave_out(written);
-        Some(Keeping { reach, roots })
+        Some(Keeping {
+            reach: self.nodes.start_forgetting(),
+            roots,
+            written,
+        })
     }
 
     /// Ends what `start_keep` has begun. It takes long to drop what this returns, but that

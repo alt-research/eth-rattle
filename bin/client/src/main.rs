@@ -694,6 +694,16 @@ fn work(shared: &Shared) {
     }
 }
 
+/// Ends the client if a thread dies that it can't do without. Without this, the state would never go
+/// to the disk again.
+fn needed(work: thread::JoinHandle<()>) {
+    thread::spawn(move || {
+        if work.join().is_err() {
+            std::process::exit(1);
+        }
+    });
+}
+
 /// Saves the state now and then. Others can use the node while the disk works.
 fn save(shared: &Shared) {
     loop {
@@ -1058,16 +1068,16 @@ fn run(options: &Options) -> Result<(), String> {
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, rpc, false));
     let other = Arc::clone(&shared);
-    thread::spawn(move || tidy(&other));
+    needed(thread::spawn(move || tidy(&other)));
     shared.node().saves_apart = true;
     let other = Arc::clone(&shared);
-    thread::spawn(move || save(&other));
+    needed(thread::spawn(move || save(&other)));
     let other = Arc::clone(&shared);
     thread::spawn(move || make_blocks(&other));
     let other = Arc::clone(&shared);
     thread::spawn(move || rehearse(&other));
     let other = Arc::clone(&shared);
-    thread::spawn(move || copy(&other));
+    needed(thread::spawn(move || copy(&other)));
     work(&shared);
     Ok(())
 }

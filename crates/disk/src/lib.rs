@@ -398,9 +398,16 @@ fn write_head(folder: &str, summary: &Summary, label: &[u8]) -> Result<(), Error
     let mut file = File::create(&new)?;
     file.write_all(&head_bytes(summary, label))?;
     file.sync_all()?;
+    // Before the new name, since nothing may fail after it.
+    let folder = File::open(folder)?;
     std::fs::rename(&new, &path)?;
     // This is for the new name, before the files that the old one needs go.
-    File::open(folder)?.sync_all()
+    if let Err(error) = folder.sync_all() {
+        // A restart may find the old one or the new one, and both are right now. They wouldn't be
+        // if this went on.
+        panic!("{path}: {error}");
+    }
+    Ok(())
 }
 
 /// What was on a disk at some time. It stays as it is while others add to the disk.
