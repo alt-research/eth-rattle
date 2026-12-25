@@ -20,6 +20,9 @@ use crate::page::{self, Look, PAGE_SIZE, PREFIX, ROOM};
 pub(crate) const SPARE: u64 = 16;
 /// How full a new file is, in parts of 16.
 const FULL: u64 = 12;
+/// After how many changed pages to wait for the disk. Otherwise gigabytes of them would go there
+/// at once, and nobody could read anything meanwhile.
+const CHANGED_AT_ONCE: usize = 1024;
 /// How many pages of a new file are written at once.
 const WRITTEN_AT_ONCE: usize = 256;
 
@@ -173,7 +176,7 @@ impl Base {
         end: u64,
     ) -> Result<(Option<Later>, usize), Error> {
         let mut bytes = vec![0; PAGE_SIZE];
-        let mut damaged = 0;
+        let (mut damaged, mut written) = (0, 0);
         let (mut at, mut carried) = match first {
             Some(first) => (first.page, first.changes),
             None => (0, Vec::new()),
@@ -215,6 +218,10 @@ impl Base {
                     self.sync()?;
                 }
                 self.write(at, &mut bytes)?;
+                written += 1;
+                if written % CHANGED_AT_ONCE == 0 {
+                    self.sync()?;
+                }
             } else {
                 damaged += 1;
             }

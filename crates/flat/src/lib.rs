@@ -43,8 +43,8 @@ const PARTS: usize = 256;
 const MOST_ASIDE: usize = 1024;
 /// The changes go to the base once there are more keys than this.
 const MOST_KEYS: usize = 1 << 20;
-/// How many threads change the base.
-const CHANGERS: usize = 16;
+/// How many threads change the base. With more, blocks would wait longer for the disk.
+const CHANGERS: usize = 4;
 /// How often to ask again if the chain has changed meanwhile.
 const TRIES: usize = 3;
 
