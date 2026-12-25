@@ -16,7 +16,7 @@
 //
 // All keys of a trie must have the same length, so no value sits in a branch.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use disk::{Disk, View};
@@ -387,6 +387,14 @@ const CHANGES_PER_THREAD: usize = 64;
 /// Nodes in their encoded form, in no order. They can have places after them.
 pub type NodeMap = HashMap<Hash, Vec<u8>>;
 
+/// A witness needs a node read before it was rebuilt, even if the same
+/// encoding was later added to memory for the first time.
+#[derive(Debug)]
+enum FirstUse {
+    Read,
+    Added,
+}
+
 /// Nodes of any number of tries.
 #[derive(Debug, Default)]
 pub struct Nodes {
@@ -406,8 +414,8 @@ pub struct Nodes {
     cache: Vec<Option<(Hash, Vec<u8>)>>,
     /// Those that have come during the trial under way.
     added: Option<Vec<Hash>>,
-    /// Those that were read, if somebody wants to know.
-    used: Option<BTreeSet<Hash>>,
+    /// The first use of each hash while collecting a witness.
+    used: Option<BTreeMap<Hash, FirstUse>>,
     /// Those that have come since `start_forgetting`, also if they were here already.
     touched: Option<HashSet<Hash>>,
     /// Where the roots of some tries are, which values of others have said.
@@ -589,6 +597,9 @@ impl Nodes {
         if is_new {
             if let Some(added) = &mut self.added {
                 added.push(hash);
+                if let Some(used) = &mut self.used {
+                    used.entry(hash).or_insert(FirstUse::Added);
+                }
             }
         }
     }
@@ -629,21 +640,18 @@ impl Nodes {
 
     /// Starts to note which nodes are read.
     pub fn start_uses(&mut self) {
-        self.used = Some(BTreeSet::new());
+        self.used = Some(BTreeMap::new());
     }
 
     /// The encoded nodes that were read since then, without those that have only come
     /// during the trial under way.
     pub fn take_uses(&mut self) -> Result<Vec<Vec<u8>>, TrieError> {
-        let mut used = self.used.take().unwrap_or_default();
-        if let Some(added) = &self.added {
-            for hash in added {
-                used.remove(hash);
-            }
-        }
+        let used = self.used.take().unwrap_or_default();
         let mut out = Vec::with_capacity(used.len());
-        for hash in &used {
-            out.push(plain(self.raw(hash, Near::default())?).to_vec());
+        for (hash, first) in &used {
+            if let FirstUse::Read = first {
+                out.push(plain(self.raw(hash, Near::default())?).to_vec());
+            }
         }
         Ok(out)
     }
@@ -928,7 +936,7 @@ impl Nodes {
             Link::Inline(raw) => decode_node(raw)?,
             Link::Hash(hash, near) => {
                 if let Some(used) = &mut self.used {
-                    used.insert(*hash);
+                    used.entry(*hash).or_insert(FirstUse::Read);
                 }
                 let (node, size) = decode_with_size(self.raw(hash, *near)?)?;
                 // A short one belongs inside of the one above it, if there is one.
@@ -1836,6 +1844,51 @@ mod tests {
             let change = vec![(key.clone(), Vec::new())];
             assert_eq!(nodes.update(&root, change).is_ok(), fits);
         }
+    }
+
+    /// Removing an absent key can rebuild the very leaf we read from disk.
+    #[test]
+    fn witness_keeps_a_disk_leaf_read_before_it_is_rebuilt() {
+        let dir = std::env::temp_dir().join(format!("trie-witness-{}", std::process::id()));
+        let (mut disk, _) = Disk::open(dir.to_str().unwrap()).unwrap();
+        let mut nodes = Nodes::new();
+        let entries = vec![(vec![1], vec![7; 40])];
+        let root = nodes.update(&EMPTY_ROOT, entries).unwrap();
+        nodes.write(&mut disk, &root, None).unwrap();
+        disk.commit(b"parent").unwrap();
+        nodes.end_write(true);
+        nodes.set_disk(disk);
+
+        let remove = vec![(vec![2], Vec::new())];
+        nodes.start_trial();
+        nodes.start_uses();
+        assert_eq!(nodes.update(&root, remove.clone()), Ok(root));
+        let witness = nodes.take_uses().unwrap();
+        nodes.end_trial();
+        assert!(nodes.is_empty());
+        drop(nodes);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let mut replay = Nodes::new();
+        for raw in witness {
+            replay.add(raw);
+        }
+        assert_eq!(replay.update(&root, remove), Ok(root));
+    }
+
+    /// A node created first can be rebuilt without a witness, even if later read.
+    #[test]
+    fn witness_omits_a_node_first_created_in_the_trial() {
+        let mut nodes = Nodes::new();
+        nodes.start_trial();
+        nodes.start_uses();
+        let root = nodes
+            .update(&EMPTY_ROOT, vec![(vec![1], vec![7; 40])])
+            .unwrap();
+        assert_eq!(nodes.get(&root, &[1]), Ok(Some(vec![7; 40])));
+        assert!(nodes.take_uses().unwrap().is_empty());
+        nodes.end_trial();
+        assert!(nodes.is_empty());
     }
 
     /// What somebody else needs to do the same must not have nodes that come from it.
