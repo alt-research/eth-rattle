@@ -385,10 +385,23 @@ impl Copier {
         }
     }
 
-    /// Removes the new files, if they aren't in use.
+    /// Ends the copy, which has to have the newest state on disk, and those before it that
+    /// somebody may still ask for. A restart takes the new files from now on, so nobody may
+    /// save anything to the old ones until `use_copy`. This waits for the disk, and others can
+    /// use the state meanwhile.
+    pub fn finish(&self, label: &[u8]) -> Result<(), String> {
+        match lock(&self.to).as_mut() {
+            Some(disk) => disk.finish(label),
+            None => Err(String::from("the copy is gone")),
+        }
+    }
+
+    /// Removes the new files, if they aren't in use and a restart wouldn't need them.
     pub fn remove(&self) {
         if let Some(disk) = lock(&self.to).take() {
-            disk.remove();
+            if disk.is_copy() {
+                disk.remove();
+            }
         }
     }
 }
@@ -413,33 +426,35 @@ impl State {
         views
     }
 
-    /// Goes over to a copy, which has to have the newest state on disk, and those before it
-    /// that somebody may still ask for. Returns the old files, for somebody to remove. If
+    /// Goes over to a copy after its `finish`. Returns the old files, for somebody to remove. If
     /// this fails, the old ones stay in use.
-    pub fn use_copy(&mut self, copier: &Copier, label: &[u8]) -> Result<Disk, String> {
-        // The code of newer states may be on disk already.
-        let view = self.views(1);
-        let mut codes = Vec::new();
-        for value in self.nodes().values().map_err(damaged)? {
-            match parts_of(&value) {
-                Ok((_, code)) if code != EMPTY_CODE_HASH => codes.push(code),
-                _ => (),
-            }
-        }
-        let mut found = Vec::new();
-        for hash in &codes {
-            for view in &view {
-                // What isn't there is in memory, and goes to the new files later.
-                if view.find(hash)?.is_some() || view.find(&other_name(hash))?.is_some() {
-                    copier.copy_code(view, hash, &mut found)?;
+    pub fn use_copy(&mut self, copier: &Copier) -> Result<Disk, String> {
+        // The code of newer states may be in the old files alone. It comes to memory, and goes
+        // to the new ones with the next save.
+        let mut codes = BTreeSet::new();
+        {
+            let done = lock(&copier.done);
+            for value in self.nodes().values().map_err(damaged)? {
+                match parts_of(&value) {
+                    Ok((_, code)) if code != EMPTY_CODE_HASH && !done.codes.contains(&code) => {
+                        codes.insert(code);
+                    }
+                    _ => (),
                 }
             }
         }
-        copier.write(&mut found)?;
+        for hash in &codes {
+            if self.held_code(hash).is_none() {
+                // If it isn't there either, whoever needs it hears of that, as before.
+                if let Some(bytes) = self.find_code(hash) {
+                    self.add_code(bytes);
+                }
+            }
+        }
         let copy = match lock(&copier.to).take() {
             Some(copy) => copy,
             None => return Err(String::from("the copy is gone")),
         };
-        self.replace_disk(copy, label)
+        self.replace_disk(copy)
     }
 }

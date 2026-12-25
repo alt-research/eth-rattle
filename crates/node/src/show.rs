@@ -280,7 +280,7 @@ pub fn block(block: View, body: &Body, size: usize, with_transactions: bool) -> 
     let mut transactions = Vec::with_capacity(body.transactions.len());
     if with_transactions {
         for (index, raw) in body.transactions.iter().enumerate() {
-            let shown = transaction(raw, block.fork, Some((block, index)));
+            let shown = transaction(raw, block.fork, None, Some((block, index)));
             transactions.push(shown.unwrap_or(Json::Null));
         }
     } else {
@@ -440,10 +440,23 @@ pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Optio
     )
 }
 
+/// Reads a transaction. To find out who has sent it is most of the work, if nobody has kept that.
+fn decode(raw: &[u8], fork: Fork, sender: Option<Address>) -> Option<Transaction> {
+    match sender {
+        Some(sender) => Transaction::decode_from(raw, fork, sender).ok(),
+        None => Transaction::decode(raw, fork).ok(),
+    }
+}
+
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
-pub fn transaction(raw: &[u8], fork: Fork, place: Option<(View, usize)>) -> Option<Json> {
-    let transaction = Transaction::decode(raw, fork).ok()?;
+pub fn transaction(
+    raw: &[u8],
+    fork: Fork,
+    sender: Option<Address>,
+    place: Option<(View, usize)>,
+) -> Option<Json> {
+    let transaction = decode(raw, fork, sender)?;
     let signature = match transaction.frames {
         Some(_) => [u256::ZERO; 3],
         None => signature(raw).ok()?,
@@ -562,8 +575,14 @@ pub fn log(log: &Log, place: &LogPlace, index: usize, is_removed: bool) -> Json 
 
 /// The receipt of a transaction as users see it. `gas_before` is what the
 /// transactions before it have used.
-pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64) -> Option<Json> {
-    let transaction = Transaction::decode(raw, place.block.fork).ok()?;
+pub fn receipt(
+    raw: &[u8],
+    sender: Option<Address>,
+    receipt: &Receipt,
+    place: &LogPlace,
+    gas_before: u64,
+) -> Option<Json> {
+    let transaction = decode(raw, place.block.fork, sender)?;
     let header = place.block.header;
     let mut logs = Vec::with_capacity(receipt.logs.len());
     for (index, item) in receipt.logs.iter().enumerate() {

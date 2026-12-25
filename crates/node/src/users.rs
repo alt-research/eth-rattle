@@ -715,7 +715,7 @@ fn pool_content(node: &mut Node, only: Option<Address>) -> Answer {
         if only.is_some_and(|only| only != sender) || raw[0] == 3 {
             continue;
         }
-        let shown = show::transaction(&raw, fork, None).unwrap_or(Json::Null);
+        let shown = show::transaction(&raw, fork, None, None).unwrap_or(Json::Null);
         let member = (format!("{nonce}"), shown);
         let group: &mut Vec<(Address, Vec<(String, Json)>)> = &mut groups[is_blocked as usize];
         match group.last_mut() {
@@ -887,7 +887,7 @@ pub fn show_waiting(node: &Node, hash: &Hash) -> Result<Option<Json>, Failure> {
     let fork = rules(node, node.head_header())?.fork;
     Ok(node
         .waiting_transaction(hash)
-        .and_then(|raw| show::transaction(raw, fork, None)))
+        .and_then(|raw| show::transaction(raw, fork, None, None)))
 }
 
 /// The first step for what is mostly work without the node, or nothing for other methods.

@@ -1292,12 +1292,12 @@ impl State {
     }
 
     /// Puts a copy of the disk in its place, and returns the old one.
-    pub(crate) fn replace_disk(&mut self, copy: Disk, label: &[u8]) -> Result<Disk, String> {
+    pub(crate) fn replace_disk(&mut self, copy: Disk) -> Result<Disk, String> {
         let mut disk = match self.nodes.take_disk() {
             Some(disk) => disk,
             None => return Err(String::from("there is no disk for the state")),
         };
-        let result = disk.replace(copy, label);
+        let result = disk.replace(copy);
         self.nodes.set_disk(disk);
         if result.is_ok() {
             self.nodes.forget_places();

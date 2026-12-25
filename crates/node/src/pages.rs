@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chain::{Body, Header, Receipt, decode_block, transaction_hash};
-use evm::{Fork, Hash, Log, Stop};
+use evm::{Address, Fork, Hash, Log, Stop};
 use json::{Json, write};
 use threads::{Crew, Work, processors};
 use u256::U256;
@@ -25,10 +25,13 @@ use crate::store::{Place, Shelf};
 use crate::users::{LogFilter, no_receipts, rewards, rules};
 use crate::visit::{Question, stopped};
 
-/// How many bytes of answers stay, and as many again of what searches need. A single one can
-/// only have a part of that.
-const MOST_KEPT: usize = 32 << 20;
-const MOST_OF_ONE: usize = MOST_KEPT / 8;
+/// How many bytes of answers stay. A whole block takes about 250 kB as text, so this is more
+/// than an hour of blocks. ethrex keeps as much of blocks alone, and Reth up to 3 GiB.
+const MOST_ANSWERS: usize = 128 << 20;
+/// And how many of what searches need.
+const MOST_FOR_SEARCHES: usize = 32 << 20;
+/// A single one can only have a part of that.
+const MOST_OF_ONE: usize = MOST_FOR_SEARCHES / 8;
 /// About what the maps need for each.
 const SIZE_OF_KEY: usize = 200;
 /// What a log needs besides its topics and data.
@@ -103,8 +106,9 @@ impl Value {
     }
 }
 
-#[derive(Default)]
 struct Kept {
+    /// How many bytes stay.
+    most: usize,
     /// With the time when somebody has asked for it last.
     all: BTreeMap<(Hash, Kind), (Value, u64)>,
     by_time: BTreeMap<u64, (Hash, Kind)>,
@@ -113,6 +117,16 @@ struct Kept {
 }
 
 impl Kept {
+    fn new(most: usize) -> Kept {
+        Kept {
+            most,
+            all: BTreeMap::new(),
+            by_time: BTreeMap::new(),
+            time: 0,
+            size: 0,
+        }
+    }
+
     fn find(&mut self, key: &(Hash, Kind)) -> Option<Value> {
         let (value, asked) = self.all.get_mut(key)?;
         self.by_time.remove(asked);
@@ -130,7 +144,7 @@ impl Kept {
         self.time += 1;
         self.by_time.insert(self.time, key);
         self.all.insert(key, (value, self.time));
-        while self.size > MOST_KEPT {
+        while self.size > self.most {
             let Some((_, oldest)) = self.by_time.pop_first() else {
                 return;
             };
@@ -151,8 +165,8 @@ pub struct Desk {
 impl Default for Desk {
     fn default() -> Desk {
         Desk {
-            answers: Mutex::new(Kept::default()),
-            for_searches: Mutex::new(Kept::default()),
+            answers: Mutex::new(Kept::new(MOST_ANSWERS)),
+            for_searches: Mutex::new(Kept::new(MOST_FOR_SEARCHES)),
             crew: Crew::new(),
         }
     }
@@ -219,9 +233,27 @@ pub struct Page {
 /// Transactions or receipts of a block that are written one by one.
 struct Writing {
     page: Page,
-    body: Body,
+    inside: Inside,
     /// The receipts, each with the gas and the logs that come before it.
     receipts: Option<Vec<(Receipt, u64, usize)>>,
+}
+
+/// What is in a block.
+struct Inside {
+    body: Body,
+    /// How many bytes the block takes.
+    size: usize,
+    /// Who has sent its transactions, or nothing if that wasn't kept.
+    senders: Vec<Address>,
+}
+
+impl Inside {
+    /// A transaction, and who has sent it if that is known.
+    fn transaction(&self, index: usize) -> Option<(&[u8], Option<Address>)> {
+        let raw = self.body.transactions.get(index)?;
+        let has_all = self.senders.len() == self.body.transactions.len();
+        Some((raw, has_all.then(|| self.senders[index])))
+    }
 }
 
 impl Work for Writing {
@@ -231,10 +263,10 @@ impl Work for Writing {
     fn start(&self) {}
 
     fn piece(&self, _: &mut (), index: usize) -> Option<String> {
-        let raw = self.body.transactions.get(index)?;
+        let (raw, sender) = self.inside.transaction(index)?;
         let view = self.page.view();
         let shown = match &self.receipts {
-            None => show::transaction(raw, view.fork, Some((view, index)))?,
+            None => show::transaction(raw, view.fork, sender, Some((view, index)))?,
             Some(all) => {
                 let (receipt, gas, logs) = all.get(index)?;
                 let place = LogPlace {
@@ -243,7 +275,7 @@ impl Work for Writing {
                     index,
                     before: *logs,
                 };
-                show::receipt(raw, receipt, &place, *gas)?
+                show::receipt(raw, sender, receipt, &place, *gas)?
             }
         };
         Some(write(&shown))
@@ -283,16 +315,23 @@ impl Page {
         }
     }
 
-    /// What is in the block, and how many bytes it takes.
-    fn body(&self) -> Result<(Body, usize), Failure> {
-        let block = match (&self.shelf, &self.place) {
-            (Some(shelf), Some(place)) => shelf.block(place).map_err(broken)?,
-            _ => show::first_block(&self.header, self.fork),
+    fn inside(&self) -> Result<Inside, Failure> {
+        let (block, senders) = match (&self.shelf, &self.place) {
+            (Some(shelf), Some(place)) => shelf.block_and_senders(place).map_err(broken)?,
+            _ => (show::first_block(&self.header, self.fork), Vec::new()),
         };
         match decode_block(&block) {
-            Ok(body) => Ok((body, block.len())),
+            Ok(body) => Ok(Inside {
+                body,
+                size: block.len(),
+                senders,
+            }),
             Err(_) => Err(damaged()),
         }
+    }
+
+    fn body(&self) -> Result<Body, Failure> {
+        Ok(self.inside()?.body)
     }
 
     fn receipts(&self) -> Result<Vec<Receipt>, Failure> {
@@ -311,8 +350,8 @@ impl Page {
     }
 
     /// Writes each transaction, or its receipt.
-    fn write(&self, body: Body, receipts: Option<Vec<Receipt>>) -> Result<Vec<Json>, Failure> {
-        let count = body.transactions.len();
+    fn write(&self, inside: Inside, receipts: Option<Vec<Receipt>>) -> Result<Vec<Json>, Failure> {
+        let count = inside.body.transactions.len();
         let receipts = receipts.map(|receipts| {
             let (mut gas, mut logs) = (0, 0);
             let mut all = Vec::with_capacity(receipts.len());
@@ -326,7 +365,7 @@ impl Page {
         });
         let writing = Writing {
             page: self.clone(),
-            body,
+            inside,
             receipts,
         };
         let mut out = Vec::with_capacity(count);
@@ -346,19 +385,24 @@ impl Page {
         if let Some(Value::Text(text)) = self.desk.find(hash, kind) {
             return Ok(text);
         }
-        let (mut body, size) = self.body()?;
+        let mut inside = self.inside()?;
         let transactions = if is_whole {
             let all = Body {
                 header: Vec::new(),
-                transactions: std::mem::take(&mut body.transactions),
+                transactions: std::mem::take(&mut inside.body.transactions),
                 ommers: Vec::new(),
                 withdrawals: None,
             };
+            let all = Inside {
+                body: all,
+                size: inside.size,
+                senders: std::mem::take(&mut inside.senders),
+            };
             self.write(all, None)?
         } else {
-            show::transaction_hashes(&body, self.fork)
+            show::transaction_hashes(&inside.body, self.fork)
         };
-        let shown = show::block_with(self.view(), &body, size, transactions);
+        let shown = show::block_with(self.view(), &inside.body, inside.size, transactions);
         let text = Arc::new(write(&shown));
         self.desk.add(hash, kind, Value::Text(Arc::clone(&text)));
         Ok(text)
@@ -371,7 +415,7 @@ impl Page {
             return Ok(text);
         }
         let receipts = self.receipts()?;
-        let list = Json::List(self.write(self.body()?.0, Some(receipts))?);
+        let list = Json::List(self.write(self.inside()?, Some(receipts))?);
         let text = Arc::new(write(&list));
         let value = Value::Text(Arc::clone(&text));
         self.desk.add(hash, Kind::Receipts, value);
@@ -379,10 +423,10 @@ impl Page {
     }
 
     /// The receipt of one transaction.
-    fn receipt(&self, body: &Body, index: usize) -> Answer {
+    fn receipt(&self, inside: &Inside, index: usize) -> Answer {
         let receipts = self.receipts()?;
-        let (raw, receipt) = match (body.transactions.get(index), receipts.get(index)) {
-            (Some(raw), Some(receipt)) => (raw, receipt),
+        let ((raw, sender), receipt) = match (inside.transaction(index), receipts.get(index)) {
+            (Some(found), Some(receipt)) => (found, receipt),
             _ => return Ok(Json::Null),
         };
         let before = &receipts[..index];
@@ -393,17 +437,17 @@ impl Page {
             before: before.iter().map(|receipt| receipt.logs.len()).sum(),
         };
         let gas = before.last().map_or(0, |receipt| receipt.cumulative_gas);
-        let shown = show::receipt(raw, receipt, &place, gas);
+        let shown = show::receipt(raw, sender, receipt, &place, gas);
         shown.ok_or(broken(String::from("a receipt on disk is damaged")))
     }
 
     /// The receipts of these transactions, or of all if there are none.
     pub fn receipts_of(&self, wanted: &BTreeSet<Hash>) -> Result<Vec<Json>, Failure> {
-        let (body, _) = self.body()?;
+        let inside = self.inside()?;
         let mut out = Vec::new();
-        for (index, raw) in body.transactions.iter().enumerate() {
+        for (index, raw) in inside.body.transactions.iter().enumerate() {
             if wanted.is_empty() || wanted.contains(&transaction_hash(raw, self.fork)) {
-                out.push(self.receipt(&body, index)?);
+                out.push(self.receipt(&inside, index)?);
             }
         }
         Ok(out)
@@ -437,7 +481,7 @@ impl Page {
         if let Some(Value::Names(names)) = self.desk.find(hash, Kind::Names) {
             return Ok(names);
         }
-        let (body, _) = self.body()?;
+        let body = self.body()?;
         let mut out = Vec::with_capacity(body.transactions.len());
         for raw in &body.transactions {
             out.push(transaction_hash(raw, self.fork));
@@ -479,7 +523,7 @@ impl Page {
         let receipts = self.receipts()?;
         let mut out = Vec::with_capacity(receipts.len());
         if !receipts.is_empty() {
-            let (body, _) = self.body()?;
+            let body = self.body()?;
             let mut before = 0;
             for (raw, receipt) in body.transactions.iter().zip(&receipts) {
                 let gas_used = receipt.cumulative_gas - before;
@@ -634,10 +678,11 @@ impl Plan {
             Plan::Block { page, is_whole } => Ok(Json::Written(page.block(is_whole)?)),
             Plan::Receipts(page) => Ok(Json::Written(page.all_receipts()?)),
             Plan::Transaction { page, index } => {
-                let (body, _) = page.body()?;
-                let raw = body.transactions.get(index);
+                let inside = page.inside()?;
                 let place = Some((page.view(), index));
-                let shown = raw.and_then(|raw| show::transaction(raw, page.fork, place));
+                let shown = inside
+                    .transaction(index)
+                    .and_then(|(raw, sender)| show::transaction(raw, page.fork, sender, place));
                 Ok(shown.unwrap_or(Json::Null))
             }
             Plan::Named {
@@ -647,16 +692,16 @@ impl Plan {
                 otherwise,
             } => {
                 for (page, index) in &places {
-                    let (body, _) = page.body()?;
-                    let raw = match body.transactions.get(*index) {
-                        Some(raw) if transaction_hash(raw, page.fork) == hash => raw,
+                    let inside = page.inside()?;
+                    let (raw, sender) = match inside.transaction(*index) {
+                        Some(found) if transaction_hash(found.0, page.fork) == hash => found,
                         _ => continue,
                     };
                     if is_receipt {
-                        return page.receipt(&body, *index);
+                        return page.receipt(&inside, *index);
                     }
                     let place = Some((page.view(), *index));
-                    let shown = show::transaction(raw, page.fork, place);
+                    let shown = show::transaction(raw, page.fork, sender, place);
                     return Ok(shown.unwrap_or(Json::Null));
                 }
                 Ok(otherwise)

@@ -385,6 +385,8 @@ fn collect_requests(
 pub struct Traces {
     /// Encoded.
     pub receipts: Arc<Vec<Vec<u8>>>,
+    /// Who has sent each transaction, one address after another.
+    pub senders: Arc<Vec<u8>>,
     /// Empty before Amsterdam.
     pub access_list: Arc<Vec<u8>>,
     /// Whether the block has all transactions that the consensus layer has listed, except
@@ -809,8 +811,15 @@ fn run_block(
             Some(size) => !has_room(&parts.transactions, &found, size),
             None => true,
         };
+        let mut senders = Vec::with_capacity(20 * transactions.len());
+        for index in 0..transactions.len() {
+            if let Ok(transaction) = transactions.get(index) {
+                senders.extend_from_slice(&transaction.sender);
+            }
+        }
         let traces = Traces {
             receipts,
+            senders: Arc::new(senders),
             access_list: Arc::new(if rules.fork >= Fork::Amsterdam {
                 found.access_list
             } else {

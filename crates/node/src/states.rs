@@ -14,6 +14,7 @@ use trie::{EMPTY_ROOT, Nodes, with_known_places};
 
 use crate::heal::{Missing, Part};
 use crate::node::{KEPT_STATES, Node, SPARE_BYTES, fork_of};
+use crate::store::Ran;
 
 /// What some accounts need that isn't on the disk.
 #[derive(Default)]
@@ -132,7 +133,8 @@ impl Node {
         self.receipts_from = 0;
         if let Some(known) = self.block(&first) {
             let header = known.header.encode(known.fork);
-            self.store.add(&header, known.fork, &[], &[], Some(&[]))?;
+            self.store
+                .add(&header, known.fork, &[], Some(&Ran::default()))?;
         }
         Ok(true)
     }
@@ -217,9 +219,9 @@ impl Node {
             return Ok(());
         }
         let fork = fork_of(&self.config, header)?;
-        let (place, starts) =
-            self.store
-                .add(&header.encode(fork), fork, &payload.block, &[], None)?;
+        let (place, starts) = self
+            .store
+            .add(&header.encode(fork), fork, &payload.block, None)?;
         self.places.add(header.number, &starts);
         self.add_known(header.clone(), fork, Some(place), false);
         Ok(())
@@ -325,8 +327,9 @@ pub enum Round {
     /// Each of these is for a thread that does `Copier::work`. After that comes
     /// `Copier::end_round`.
     Copy(Vec<View>),
-    /// The copy is in use. The old files should go.
-    Done(Disk),
+    /// All is there. What comes next is `Copier::finish` with this name, and then
+    /// `Node::use_copy`.
+    Finish(Hash),
 }
 
 impl Node {
@@ -358,6 +361,7 @@ impl Node {
     /// Gives up, or notes that the copy is in use.
     pub fn end_copy(&mut self) {
         self.copied = None;
+        self.is_going_over = false;
     }
 
     /// What somebody who copies has to do next, with so many threads.
@@ -376,13 +380,26 @@ impl Node {
             self.copied = Some(copied);
             return Ok(Round::Copy(self.runner.state.views(threads)));
         }
-        let (oldest, newest) = match (self.saves.first(), self.saves.last()) {
-            (Some((_, first)), Some((_, last))) => (*first, *last),
-            _ => return Err(String::from("no state is on disk")),
+        let newest = match self.saves.last() {
+            Some((_, last)) => *last,
+            None => return Err(String::from("no state is on disk")),
+        };
+        // Until `use_copy`, nothing else may write to the disk.
+        self.is_going_over = true;
+        Ok(Round::Finish(newest))
+    }
+
+    /// Goes over to a copy after its last round and its `finish`. Returns the old files, for
+    /// somebody to remove.
+    pub fn use_copy(&mut self, copier: &Copier) -> Result<Disk, String> {
+        let oldest = match self.saves.first() {
+            Some((_, first)) => *first,
+            None => return Err(String::from("no state is on disk")),
         };
         // What runs just now has read the old files.
         self.forget_rehearsal();
-        let old = self.runner.state.use_copy(copier, &newest)?;
+        let old = self.runner.state.use_copy(copier)?;
+        self.is_going_over = false;
         // Others need some of what is gone.
         let mut gone = Vec::new();
         for (hash, known) in self.blocks.all_recent() {
@@ -395,7 +412,7 @@ impl Node {
                 known.has_state = false;
             }
         }
-        Ok(Round::Done(old))
+        Ok(old)
     }
 }
 

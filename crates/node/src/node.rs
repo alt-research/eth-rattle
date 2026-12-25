@@ -35,7 +35,7 @@ use crate::pages::Desk;
 use crate::places::Places;
 use crate::pool::Pool;
 use crate::simulate::BLOCK_TIME;
-use crate::store::{Lines, Place, Shelf, Store, Stored, starts_of};
+use crate::store::{Lines, Place, Ran, Shelf, Store, Stored, starts_of};
 use crate::visit::{Found, Visit};
 
 /// How many blocks before the newest always keep their states.
@@ -288,6 +288,8 @@ pub struct Node {
     /// When the last try to save a state began, if it has failed.
     failed: Option<Instant>,
     is_saving: bool,
+    /// Whether somebody ends a copy of the states, so that nothing may go to the old files.
+    pub(crate) is_going_over: bool,
     /// Whether another thread saves the states, so that no block has to wait for the disk.
     pub saves_apart: bool,
     /// What has gone wrong without harm to a block.
@@ -452,7 +454,7 @@ impl Node {
             Ok(())
         })?;
         if is_empty {
-            store.add(&first_bytes, fork, &[], &[], Some(&[]))?;
+            store.add(&first_bytes, fork, &[], Some(&Ran::default()))?;
         }
         for (number, place, fork) in without {
             places.add(number, &starts_of(&store.read(&place)?.block, fork));
@@ -507,6 +509,7 @@ impl Node {
             saves: Vec::new(),
             failed: None,
             is_saving: false,
+            is_going_over: false,
             saves_apart: false,
             problems: Vec::new(),
             copied: None,
@@ -1486,18 +1489,20 @@ impl Node {
         let header = self.runner.header.clone();
         let hash = header.hash;
         let fork = fork_of(&self.config, &header)?;
-        let (encoded, list) = (header.encode(fork), &traces.access_list);
+        let encoded = header.encode(fork);
+        let ran = Ran {
+            access_list: Arc::clone(&traces.access_list),
+            receipts: Arc::clone(&traces.receipts),
+            senders: Arc::clone(&traces.senders),
+        };
         let place = match has_begun {
-            true => self
-                .store
-                .end_block(encoded.clone(), list, &traces.receipts),
+            true => self.store.end_block(encoded.clone(), &ran),
             false => None,
         };
         let place = match place {
             Some(place) => place,
             None => {
-                let receipts = Some(traces.receipts.as_slice());
-                let (place, starts) = self.store.add(&encoded, fork, block, list, receipts)?;
+                let (place, starts) = self.store.add(&encoded, fork, block, Some(&ran))?;
                 self.places.add(header.number, &starts);
                 place
             }
@@ -1797,10 +1802,10 @@ impl Node {
         Ok(())
     }
 
-    /// Whether somebody is between `plan_save` and `end_save`, or `end_forget`. New tables
-    /// and copies have to wait for that.
+    /// Whether somebody is between `plan_save` and `end_save`, or `end_forget`, or ends a copy.
+    /// New tables and copies have to wait for that.
     pub fn is_saving(&self) -> bool {
-        self.is_saving || self.runner.state.is_keeping()
+        self.is_saving || self.is_going_over || self.runner.state.is_keeping()
     }
 
     // The head.

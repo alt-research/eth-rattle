@@ -8,7 +8,7 @@ use evm::{Fork, Hash};
 use genesis::read;
 use hashes::keccak256;
 use json::{Json, parse};
-use node::{Choice, Node};
+use node::{Choice, Node, Round};
 use p2p::{Key, Random};
 use rlp::{put_bytes, put_list, put_u64};
 
@@ -413,6 +413,71 @@ fn goes_on_while_it_saves() {
     // Those after the state on disk.
     assert_eq!(tester.restart(), 82 - 65);
     assert_eq!(tester.node.head, head);
+}
+
+/// Blocks come while the states go to new files, also between the last round and the change to
+/// them. If the computer stops there, the new files are in use after a restart.
+#[test]
+fn goes_on_while_it_copies() {
+    for has_crash in [false, true] {
+        let mut tester = Tester::start(&format!("copies-{has_crash}"), 1, 1_000_000_000);
+        let mut hashes = Vec::new();
+        let mut add = |tester: &mut Tester, count: u64, least_sure: usize| {
+            for _ in 0..count {
+                let number = hashes.len() as u64;
+                tester.send(0, number, GWEI).unwrap();
+                assert_eq!(tester.add_block(12 * (number + 1)), 1);
+                let head = tester.node.head;
+                hashes.push(head);
+                let sure = hashes[hashes.len().saturating_sub(least_sure)];
+                tester.finalize(head, sure);
+            }
+        };
+        add(&mut tester, 70, 2);
+        tester.node.saves_apart = true;
+        assert!(tester.node.want_copy());
+        let copier = tester.node.start_copy().unwrap().unwrap();
+        let mut rounds = 0;
+        let newest = loop {
+            match tester.node.next_round(&copier, 2).unwrap() {
+                Round::Copy(views) => {
+                    rounds += 1;
+                    for view in &views {
+                        copier.work(view);
+                    }
+                    copier.end_round().unwrap();
+                    if rounds == 1 {
+                        // There is a new state on the disk for the next round.
+                        add(&mut tester, 70, 2);
+                        assert!(tester.node.save().unwrap());
+                    }
+                }
+                Round::Finish(newest) => break newest,
+            }
+        };
+        assert_eq!(rounds, 2);
+        add(&mut tester, 70, 2);
+        // It is time for that, but it would go to the old files.
+        assert!(tester.node.is_saving());
+        assert!(!tester.node.save().unwrap());
+        copier.finish(&newest).unwrap();
+        add(&mut tester, 3, 2);
+        assert!(!tester.node.save().unwrap());
+        if !has_crash {
+            tester.node.use_copy(&copier).unwrap().remove();
+            tester.node.end_copy();
+            assert!(!tester.node.is_saving());
+            add(&mut tester, 3, 2);
+            assert!(tester.node.save().unwrap());
+            add(&mut tester, 3, 2);
+        }
+        // Somebody who gives up removes nothing that a restart needs.
+        copier.remove();
+        let head = tester.node.head;
+        tester.restart();
+        assert_eq!(tester.node.head, head);
+        add(&mut tester, 70, 2);
+    }
 }
 
 /// How many transactions run on the state after the head, if any have to.

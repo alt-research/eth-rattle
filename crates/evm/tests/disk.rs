@@ -159,7 +159,8 @@ fn disk_and_memory_agree() {
             if round % 200 == 0 {
                 let copier = on_disk.start_copy().unwrap();
                 copy(&mut on_disk, &copier, &saved);
-                on_disk.use_copy(&copier, &saved).unwrap().remove();
+                copier.finish(&saved).unwrap();
+                on_disk.use_copy(&copier).unwrap().remove();
             }
             memory.go_to(saved);
             compare(&mut memory, &mut on_disk);
@@ -244,7 +245,8 @@ fn copies_while_there_are_new_states() {
         if round % 64 == 0 {
             let before = on_disk.nodes().disk().unwrap().len();
             let copier = copier.take().unwrap();
-            on_disk.use_copy(&copier, &root).unwrap().remove();
+            copier.finish(&root).unwrap();
+            on_disk.use_copy(&copier).unwrap().remove();
             let disk = on_disk.nodes().disk().unwrap();
             assert!(disk.len() < before);
             sizes.push(disk.len());
@@ -266,7 +268,9 @@ fn copies_while_there_are_new_states() {
             let place = on_disk.code_of(&address(number));
             let hash = on_disk.code(place).hash;
             let disk = on_disk.nodes().disk().unwrap();
-            assert!(place == EMPTY_CODE || has_code(disk, &hash).unwrap());
+            let is_there = place == EMPTY_CODE || has_code(disk, &hash).unwrap();
+            // After a copy, that of newer states is in memory until the next save.
+            assert!(is_there || (round % 64 == 0 && on_disk.held_code(&hash).is_some()));
         }
         if round % 128 == 0 {
             drop(std::mem::take(&mut on_disk));
@@ -300,12 +304,14 @@ fn copies_that_fail() {
     copier.work(&state.views(1)[0]);
     assert!(copier.end_round().is_err());
     copier.remove();
-    assert!(state.use_copy(&copier, b"two").is_err());
+    assert!(copier.finish(b"two").is_err());
+    assert!(state.use_copy(&copier).is_err());
     assert_eq!(std::fs::read_dir(&place).unwrap().count(), 3);
     state.save(&second, b"two").unwrap();
     let copier = state.start_copy().unwrap();
     copy(&mut state, &copier, &second);
-    state.use_copy(&copier, b"three").unwrap().remove();
+    copier.finish(b"three").unwrap();
+    state.use_copy(&copier).unwrap().remove();
     state.go_to(second);
     assert_eq!(change(&mut state, &mut Random(1)).len(), 32);
     assert_eq!(state.problem(), None);
@@ -368,7 +374,8 @@ fn code_that_is_also_a_node() {
         if round == 0 {
             let copier = state.start_copy().unwrap();
             copy(&mut state, &copier, &second);
-            state.use_copy(&copier, b"three").unwrap().remove();
+            copier.finish(b"three").unwrap();
+            state.use_copy(&copier).unwrap().remove();
         }
     }
     std::fs::remove_dir_all(&place).unwrap();

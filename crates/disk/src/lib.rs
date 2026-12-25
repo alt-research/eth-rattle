@@ -1170,21 +1170,30 @@ impl Disk {
         Ok(())
     }
 
-    /// Puts a finished copy in the place of these files, and returns them. Somebody should
-    /// remove them.
-    pub fn replace(&mut self, mut copy: Disk, label: &[u8]) -> Result<Disk, String> {
-        if self.is_saving {
+    /// Makes a copy last. After a restart, it is what is there. Until `replace`, the old files
+    /// stay in use, and nobody may save anything to them. This waits for the disk, and needs
+    /// only the copy.
+    pub fn finish(&mut self, label: &[u8]) -> Result<(), String> {
+        self.need_all();
+        self.commit(label)
+    }
+
+    /// Puts a copy that has come to its end in the place of these files, and returns them.
+    /// Somebody should remove them.
+    pub fn replace(&mut self, copy: Disk) -> Result<Disk, String> {
+        if copy.is_copy {
             copy.remove();
+            return Err(format!("{}: the copy isn't complete", self.folder));
+        }
+        if self.is_saving {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
-        copy.need_all();
-        match copy.commit(label) {
-            Ok(()) => Ok(std::mem::replace(self, copy)),
-            Err(problem) => {
-                copy.remove();
-                Err(problem)
-            }
-        }
+        Ok(std::mem::replace(self, copy))
+    }
+
+    /// Whether these are new files that no restart would find.
+    pub fn is_copy(&self) -> bool {
+        self.is_copy
     }
 
     /// Removes the files. This can take some time if they are large.
@@ -1313,7 +1322,7 @@ mod tests {
         assert!(disk.add(&hash(5000), b"").is_err());
         assert!(disk.start_commit(b"fourth").is_err());
         let copy = disk.start_copy().unwrap();
-        assert!(disk.replace(copy, b"copy").is_err());
+        assert!(disk.replace(copy).is_err());
         let result = merge.run();
         assert!(disk.end_merge(merge, result).is_err());
         check(&disk, 0, 5000);
@@ -1385,7 +1394,10 @@ mod tests {
             copy.add(&hash(number), &piece(number)).unwrap();
         }
         let view = disk.view();
-        disk.replace(copy, b"fewer").unwrap().remove();
+        copy.finish(b"fewer").unwrap();
+        // The old files stay as they are for now.
+        check(&disk, 0, done + 1);
+        disk.replace(copy).unwrap().remove();
         check(&disk, 100, 200);
         assert_eq!(disk.len(), 100);
         check(&view.disk, 0, done + 1);
@@ -1493,7 +1505,8 @@ mod tests {
                 merge.run().unwrap();
                 copy.prepare().unwrap();
                 assert!(copy.recent.count < copy.most_recent());
-                disk.replace(copy, b"fewer").unwrap().remove();
+                copy.finish(b"fewer").unwrap();
+                disk.replace(copy).unwrap().remove();
                 disk.end_merge(merge, Ok(())).unwrap();
                 check(&disk, 2000, 19_700);
                 assert_eq!(count(), 3);
