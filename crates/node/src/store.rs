@@ -42,6 +42,8 @@ const AT_ONCE: usize = 8192;
 const READ_SIZE: u64 = 32 << 20;
 /// Most lines are shorter than this.
 const LINE_SIZE: usize = 1 << 12;
+/// No line is longer, even with the whole hashes of 500,000 transactions.
+const MOST_LINE: usize = 1 << 24;
 /// What comes before the parts of a packed block: how many bytes each of the four takes.
 const HEAD_SIZE: usize = 16;
 const PARTS: usize = 4;
@@ -332,7 +334,7 @@ impl Lines {
             if let Ok(record) = record(&mut Reader::new(&bytes), line) {
                 return Ok(record);
             }
-            if count == 0 {
+            if count == 0 || bytes.len() >= MOST_LINE {
                 return Err(format!("{}: the line at {line} is damaged", self.path));
             }
             size = 4 * bytes.len();

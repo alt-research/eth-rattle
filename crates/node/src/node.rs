@@ -259,7 +259,7 @@ pub struct Node {
     /// How many of them are being answered. Questions that don't have the node stop for those.
     pub busy: Arc<AtomicUsize>,
     /// Codes that have been read for such questions since the last one.
-    codes: Found,
+    pub(crate) codes: Found,
     /// How long a question may take.
     pub patience: Duration,
     /// How long a transaction may take in a block of this node's own.
@@ -556,6 +556,8 @@ impl Node {
                 self.blocks.set_head(&first, &self.config)?;
                 let root = self.runner.header.state_root;
                 self.runner.state.set_disk(disk);
+                // From then on, a start doesn't check the first block any more.
+                self.store.sync()?;
                 return self.runner.state.save(&root, &first);
             }
         };

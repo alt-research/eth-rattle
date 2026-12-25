@@ -8,7 +8,7 @@ use evm::{Fork, Hash};
 use genesis::read;
 use hashes::keccak256;
 use json::{Json, parse};
-use node::{Choice, Node, Round};
+use node::{Choice, Node, Round, begin};
 use p2p::{Key, Random};
 use rlp::{put_bytes, put_list, put_u64};
 
@@ -548,6 +548,43 @@ fn finds_codes_before_a_block_needs_them() {
     assert_eq!(tester.add_block(12), 2);
 }
 
+/// Questions can have read codes in the old files that a copy lacks. If the node took them for
+/// saved ones, no save would write them any more.
+#[test]
+fn forgets_codes_of_the_old_files() {
+    let mut tester = Tester::start_with("old-codes", 1, 1_000_000_000, Some("0x5f5450"));
+    // Now the code is only on the disk.
+    tester.restart();
+    assert_eq!(tester.add_block(12), 0);
+    let ask = |node: &mut Node, method: &str| {
+        let contract = json::to_hex(&[0xaa; 20]);
+        let text =
+            format!("{{\"id\":1,\"method\":\"{method}\",\"params\":[\"{contract}\",\"latest\"]}}");
+        let request = parse(text.as_bytes()).unwrap();
+        json::write(&begin(node, &request, None).finish().unwrap())
+    };
+    assert!(ask(&mut tester.node, "eth_getCode").contains("0x5f5450"));
+    assert!(tester.node.want_copy());
+    let copier = tester.node.start_copy().unwrap().unwrap();
+    let newest = loop {
+        match tester.node.next_round(&copier, 1).unwrap() {
+            Round::Copy(views) => copier.work(&views[0]),
+            Round::Finish(newest) => break newest,
+        }
+        copier.end_round().unwrap();
+    };
+    copier.finish(&newest).unwrap();
+    tester.node.use_copy(&copier).unwrap().remove();
+    tester.node.end_copy();
+    // The next question brings what others have read.
+    assert!(ask(&mut tester.node, "eth_getBalance").contains("0x1"));
+    tester.send_with(0, 0, GWEI, 10 * GWEI, 50_000).unwrap();
+    let rehearsed = tester.node.start_rehearsal().unwrap().run();
+    // It comes from the new files.
+    assert_eq!(rehearsed.codes.len(), 1);
+    tester.node.end_rehearsal(rehearsed);
+}
+
 /// Nobody can keep the node busy with transactions that use a lot of gas.
 #[test]
 fn tries_only_as_much_as_some_blocks_have() {
@@ -573,4 +610,77 @@ fn tries_only_as_much_as_some_blocks_have() {
     // On the next state, others can run.
     assert!(tester.add_block(12) > 0);
     assert!(rehearse(&mut tester.node).is_some());
+}
+
+/// The numbers of blocks belong to one chain, so nobody gets its fees for a block of another.
+#[test]
+fn tells_the_fees_of_one_chain_only() {
+    let mut tester = Tester::start("fees", 1, 1_000_000_000);
+    let first = tester.node.head;
+    tester.send(0, 0, GWEI).unwrap();
+    assert_eq!(tester.add_block(12), 1);
+    let one = tester.node.head;
+    let ask = |node: &mut Node, newest: &str| {
+        let text = format!(
+            "{{\"id\":1,\"method\":\"eth_feeHistory\",\"params\":[\"0x2\",\"{newest}\",[50]]}}"
+        );
+        let request = parse(text.as_bytes()).unwrap();
+        json::write(&begin(node, &request, None).finish().unwrap())
+    };
+    let fees = ask(&mut tester.node, "latest");
+    assert!(fees.contains("\"reward\""), "{fees}");
+    assert_eq!(ask(&mut tester.node, &json::to_hex(&one)), fees);
+
+    // The other one has no transactions.
+    tester.go_to(first);
+    let wanted = chain::Attributes {
+        timestamp: GENESIS_TIME + 24,
+        prev_randao: [1; 32],
+        coinbase: [2; 20],
+        withdrawals: Vec::new(),
+        parent_beacon_root: [3; 32],
+        slot_number: 2,
+        gas_limit: 60_000_000,
+        listed: Vec::new(),
+    };
+    let (built, _) = tester
+        .node
+        .build_on(&first, &wanted, Some(&[]), Vec::new())
+        .unwrap();
+    tester.node.commit(&built).unwrap();
+    let other = tester.node.head;
+    assert_ne!(other, one);
+    let others = ask(&mut tester.node, "latest");
+    assert_ne!(others, fees);
+    let refused = ask(&mut tester.node, &json::to_hex(&one));
+    assert!(refused.contains("isn't in the chain"), "{refused}");
+    tester.go_to(one);
+    assert_eq!(ask(&mut tester.node, "latest"), fees);
+}
+
+/// A block can have many more logs than anybody gets.
+#[test]
+fn gives_no_more_logs_than_there_is_room_for() {
+    // Writes empty logs until there is little gas left.
+    let code = "0x5b5f5fa05a611000105f5700";
+    let mut tester = Tester::start_with("logs", 1, 1_000_000_000, Some(code));
+    for (nonce, gas) in [(0, 3_000_000), (1, 6_000_000)] {
+        tester.send_with(0, nonce, GWEI, 10 * GWEI, gas).unwrap();
+        assert_eq!(tester.add_block(12 * (nonce + 1)), 1);
+    }
+    let mut ask = |from: u64, to: u64| {
+        let text = format!(
+            "{{\"id\":1,\"method\":\"eth_getLogs\",\"params\":[{{\"fromBlock\":\"{from:#x}\",\
+             \"toBlock\":\"{to:#x}\"}}]}}"
+        );
+        let request = parse(text.as_bytes()).unwrap();
+        let answer = begin(&mut tester.node, &request, None).finish().unwrap();
+        json::write(&answer)
+    };
+    let some = ask(1, 1);
+    let count = some.matches("\"logIndex\"").count();
+    assert!((5_000..10_000).contains(&count), "{count}");
+    for (from, to) in [(2, 2), (1, 2)] {
+        assert!(ask(from, to).contains("more than 10000 logs"));
+    }
 }

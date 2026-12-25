@@ -16,6 +16,7 @@ use trie::{EMPTY_ROOT, Moving, Nodes, with_known_places};
 use crate::heal::{Missing, Part};
 use crate::node::{KEPT_STATES, Node, SPARE_BYTES, fork_of};
 use crate::store::Ran;
+use crate::visit::Found;
 
 /// What some accounts need that isn't on the disk.
 #[derive(Default)]
@@ -137,6 +138,8 @@ impl Node {
             self.store
                 .add(&header, known.fork, &[], Some(&Ran::default()))?;
         }
+        // A start doesn't check the block of the state on disk.
+        self.store.sync()?;
         Ok(true)
     }
 
@@ -416,6 +419,9 @@ impl Node {
         self.forget_rehearsal();
         let old = self.runner.state.use_copy_apart(copier, prepared)?;
         self.is_going_over = false;
+        // Questions have read these codes in the old files, and the copy may lack some. Those
+        // under way still add to the old list.
+        self.codes = Found::default();
         // Others need some of what is gone.
         let mut gone = Vec::new();
         for (hash, known) in self.blocks.all_recent() {

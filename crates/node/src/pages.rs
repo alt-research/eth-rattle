@@ -8,6 +8,7 @@
 // Reth. Many ask for one receipt of a block after another.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -562,6 +563,8 @@ impl Page {
 struct Search {
     pages: Vec<Page>,
     filter: Arc<LogFilter>,
+    /// How many logs all have found so far.
+    found: Arc<AtomicUsize>,
 }
 
 /// The logs of a block as text, with a comma after each, and how many there are.
@@ -575,10 +578,16 @@ impl Work for Search {
 
     fn piece(&self, _: &mut (), index: usize) -> Result<Logs, Failure> {
         let (mut out, mut count) = (Vec::new(), 0);
+        // One block can have more logs than there is room for.
+        if self.found.load(Ordering::Relaxed) > MOST_LOGS {
+            return Ok((out, count));
+        }
         self.pages[index].each_log(&self.filter, |log, place, at| {
-            show::put_log(&mut out, log, place, at, false);
-            out.push(b',');
-            count += 1;
+            if self.found.fetch_add(1, Ordering::Relaxed) < MOST_LOGS {
+                show::put_log(&mut out, log, place, at, false);
+                out.push(b',');
+                count += 1;
+            }
         })?;
         Ok((out, count))
     }
@@ -737,12 +746,14 @@ impl Plan {
                 until,
             } => {
                 let filter = Arc::new(filter);
+                let found = Arc::new(AtomicUsize::new(0));
                 let (mut parts, mut size, mut count) = (Vec::new(), 2, 0);
                 for some in pages.chunks(AT_ONCE) {
                     in_time(until)?;
                     let search = Search {
                         pages: some.to_vec(),
                         filter: Arc::clone(&filter),
+                        found: Arc::clone(&found),
                     };
                     let desk = &some[0].desk;
                     let is_long = desk.is_long(some, Kind::Outcomes);
@@ -752,7 +763,7 @@ impl Plan {
                         count += more;
                         parts.push(part);
                     }
-                    if count > MOST_LOGS {
+                    if found.load(Ordering::Relaxed) > MOST_LOGS {
                         return Err(fail(-32005, "more than 10000 logs"));
                     }
                 }

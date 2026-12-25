@@ -648,6 +648,10 @@ fn plan_fees(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
         ])));
     }
 
+    // The blocks before one of another chain aren't those that have these numbers now.
+    if node.at_number(last) != Some(newest) {
+        return Err(fail(-32000, "this block isn't in the chain"));
+    }
     let name = fees_name(&newest, count, &percentiles);
     if let Some(text) = node.desk().fees(&name) {
         return Ok(Plan::Ready(Json::Written(text)));
