@@ -19,8 +19,8 @@ use crate::together::run_ahead;
 
 /// How many threads do that. They mostly wait for the disk.
 const MOST_THREADS: usize = 16;
-/// How long one transaction may take.
-const MOST_TIME: Duration = Duration::from_secs(1);
+/// How many milliseconds one transaction may take.
+const MOST_TIME: u64 = 1000;
 
 /// Transactions that are ready to run, each as if it came first in the next block.
 pub struct Rehearsal {
@@ -102,7 +102,8 @@ impl Rehearsal {
                     break;
                 }
                 if let Ok(transaction) = self.transactions.get(index) {
-                    let brake = Brake::ahead(Arc::clone(&self.is_over), MOST_TIME);
+                    let brake =
+                        Brake::ahead(Arc::clone(&self.is_over), Duration::from_millis(MOST_TIME));
                     own.brake = Some(Box::new(brake));
                     let run = run_ahead(&mut own, &self.block, &self.rules, transaction, None);
                     let used = run.map_or(transaction.gas, |finished| finished.used.gas);
