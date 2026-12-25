@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# bb29cce8ca941bc7c41adeba983c2c231189e8a96013ae97ccd060f7f6a03dd2
+# 9bf50a251c787dec0777709f33c4c0f7febffa7e5d7d78adabbbfa42de655faa
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 011b5acd379c122ee9c355b957d8ec49ffcda3dcf1630ea56e492a0142a3e29f
-# 57fc3dd18f186043ba8c28847c6127b14f9a369778cfd636cb4cb221c39c72c7
-# c19f14f663700d9bee5308c617546cb47f269a580e4113f58b08da78ebd198a5
+# 97375aeb40ac15ca75af82747b8f07d86121b77cc0158ceb3cb1c6a2bdd478df
+# 1e0977171215cbdb822c89599a816e730edf73d87f7ae125b7aaca760f8572c0
+# d70584d39b925c6be647bf28b5dfbcb1297149d7b42f46cd339f43e53494aa06
 sha256sum bazel-bin/bin/client/client
-# ea88c10d4c1a04642bd41ea6b4179f9c7b66c52546775117b29b42f04d138d0c
+# cad54430ee63ed637b2ca5364265e388e856f94546f4ba88971917d404420bfe
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
