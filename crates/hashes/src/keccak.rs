@@ -400,49 +400,90 @@ pub fn keccak256(data: &[u8]) -> [u8; 32] {
     first_bytes(&absorb_all(data, 0x01))
 }
 
-/// Keccak-256 of four inputs at once. If each is shorter than a block, as most
-/// are, that takes one permutation of four states; otherwise they are hashed one
-/// after another.
+/// Keccak-256 of four inputs at once, with the four states in one vector. Inputs that
+/// take a different number of blocks leave some of it idle, so if they differ much
+/// they are hashed one after another.
 pub fn keccak256_four(inputs: [&[u8]; 4]) -> [[u8; 32]; 4] {
+    let mut blocks = [0usize; 4];
+    let mut most = 0;
+    let mut all = 0;
     let mut j = 0;
     while j < 4 {
-        if inputs[j].len() >= RATE {
-            return [
-                keccak256(inputs[0]),
-                keccak256(inputs[1]),
-                keccak256(inputs[2]),
-                keccak256(inputs[3]),
-            ];
-        }
+        blocks[j] = inputs[j].len() / RATE + 1;
+        most = most.max(blocks[j]);
+        all += blocks[j];
         j += 1;
+    }
+    // A permutation of four states takes about as long as two of one.
+    if 2 * most > all {
+        return [
+            keccak256(inputs[0]),
+            keccak256(inputs[1]),
+            keccak256(inputs[2]),
+            keccak256(inputs[3]),
+        ];
     }
     let mut lanes = [[0u64; 4]; 25];
-    j = 0;
-    while j < 4 {
-        let input = inputs[j];
-        let mut block = [0u8; RATE];
-        block[..input.len()].copy_from_slice(input);
-        block[input.len()] = 0x01;
-        block[RATE - 1] |= 0x80;
-        let mut k = 0;
-        while k < RATE / 8 {
-            let mut word = [0u8; 8];
-            word.copy_from_slice(&block[8 * k..8 * k + 8]);
-            lanes[k][j] = u64::from_le_bytes(word);
-            k += 1;
-        }
-        j += 1;
-    }
-    permute_four(&mut lanes);
     let mut out = [[0u8; 32]; 4];
-    j = 0;
-    while j < 4 {
-        let mut k = 0;
-        while k < 4 {
-            out[j][8 * k..8 * k + 8].copy_from_slice(&lanes[k][j].to_le_bytes());
-            k += 1;
+    let mut round = 0;
+    while round < most {
+        j = 0;
+        while j < 4 {
+            let start = RATE * round;
+            if round + 1 < blocks[j] {
+                take_block(&mut lanes, j, &inputs[j][start..start + RATE]);
+            } else if round + 1 == blocks[j] {
+                let rest = &inputs[j][start..];
+                let mut block = [0u8; RATE];
+                block[..rest.len()].copy_from_slice(rest);
+                block[rest.len()] = 0x01;
+                block[RATE - 1] |= 0x80;
+                take_block(&mut lanes, j, &block);
+            }
+            j += 1;
         }
-        j += 1;
+        permute_four(&mut lanes);
+        j = 0;
+        while j < 4 {
+            if round + 1 == blocks[j] {
+                let mut k = 0;
+                while k < 4 {
+                    out[j][8 * k..8 * k + 8].copy_from_slice(&lanes[k][j].to_le_bytes());
+                    k += 1;
+                }
+            }
+            j += 1;
+        }
+        round += 1;
+    }
+    out
+}
+
+/// Adds a whole block to the state in lane `j`.
+fn take_block(lanes: &mut [[u64; 4]; 25], j: usize, block: &[u8]) {
+    let mut k = 0;
+    while k < RATE / 8 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&block[8 * k..8 * k + 8]);
+        lanes[k][j] ^= u64::from_le_bytes(word);
+        k += 1;
+    }
+}
+
+/// Keccak-256 of each input, four at a time.
+pub fn keccak256_many(inputs: &[&[u8]]) -> Vec<[u8; 32]> {
+    let mut out = Vec::with_capacity(inputs.len());
+    let mut i = 0;
+    while i < inputs.len() {
+        let mut four: [&[u8]; 4] = [&[], &[], &[], &[]];
+        let mut j = 0;
+        while j < 4 && i + j < inputs.len() {
+            four[j] = inputs[i + j];
+            j += 1;
+        }
+        let hashes = keccak256_four(four);
+        out.extend_from_slice(&hashes[..j]);
+        i += j;
     }
     out
 }
@@ -494,6 +535,38 @@ mod tests {
             let four = keccak256_four(inputs);
             for j in 0..4 {
                 assert_eq!(four[j], keccak256(inputs[j]));
+            }
+        }
+    }
+
+    /// Longer inputs, of about the same size or not, and any number of them.
+    #[test]
+    fn many_give_the_same_hashes() {
+        let data: Vec<u8> = (0..3000).map(|i| (i * 31 % 253) as u8).collect();
+        let sizes = [
+            2600, 2610, 2590, 2720, 135, 136, 271, 272, 273, 0, 3000, 5, 1000,
+        ];
+        let mut inputs = Vec::new();
+        for (j, &size) in sizes.iter().enumerate() {
+            inputs.push(&data[j..j + size.min(3000 - j)]);
+        }
+        for count in 0..=inputs.len() {
+            let many = keccak256_many(&inputs[..count]);
+            assert_eq!(many.len(), count);
+            for j in 0..count {
+                assert_eq!(many[j], keccak256(inputs[j]));
+            }
+        }
+        for start in 0..inputs.len() - 4 {
+            let four = [
+                inputs[start],
+                inputs[start + 1],
+                inputs[start + 2],
+                inputs[start + 3],
+            ];
+            let hashes = keccak256_four(four);
+            for j in 0..4 {
+                assert_eq!(hashes[j], keccak256(four[j]));
             }
         }
     }

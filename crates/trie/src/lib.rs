@@ -7,7 +7,7 @@
 mod nodes;
 mod range;
 
-use hashes::keccak256;
+use hashes::{keccak256, keccak256_many};
 use rlp::{put_bytes, put_list};
 
 pub use nodes::{Changes, EMPTY_ROOT, NodeMap, Nodes, TrieError, is_node, parts_below};
@@ -118,6 +118,7 @@ fn encode_node(entries: &[Entry], depth: usize) -> Vec<u8> {
     }
     // A branch. Only the first entry can end here.
     let mut at = if first.len() == depth { 1 } else { 0 };
+    let mut children = Vec::with_capacity(16);
     let mut nibble = 0;
     while nibble < 16 {
         let start = at;
@@ -125,11 +126,30 @@ fn encode_node(entries: &[Entry], depth: usize) -> Vec<u8> {
             at += 1;
         }
         if start == at {
-            put_bytes(&mut payload, &[]);
+            children.push(Vec::new());
         } else {
-            put_child(&mut payload, &encode_node(&entries[start..at], depth + 1));
+            children.push(encode_node(&entries[start..at], depth + 1));
         }
         nibble += 1;
+    }
+    // The children that are hashed are hashed four at a time.
+    let mut long: Vec<&[u8]> = Vec::new();
+    for child in &children {
+        if child.len() >= 32 {
+            long.push(child);
+        }
+    }
+    let hashes = keccak256_many(&long);
+    let mut next = 0;
+    for child in &children {
+        if child.is_empty() {
+            put_bytes(&mut payload, &[]);
+        } else if child.len() < 32 {
+            payload.extend_from_slice(child);
+        } else {
+            put_bytes(&mut payload, &hashes[next]);
+            next += 1;
+        }
     }
     if first.len() == depth {
         put_bytes(&mut payload, &entries[0].value);
