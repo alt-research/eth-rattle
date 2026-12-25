@@ -20,7 +20,8 @@
 
 use std::collections::BTreeMap;
 use std::fs::{File, OpenOptions};
-use std::io::{Error, ErrorKind, Read, Seek, SeekFrom, Write};
+use std::io::{Error, ErrorKind, Write};
+use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
 pub type Hash = [u8; 32];
@@ -116,23 +117,24 @@ fn open(path: &str) -> Result<File, Error> {
         .open(path)
 }
 
-fn size_of(mut file: &File) -> Result<u64, Error> {
-    file.seek(SeekFrom::End(0))
+fn size_of(file: &File) -> Result<u64, Error> {
+    Ok(file.metadata()?.len())
 }
 
-fn read_at(mut file: &File, at: u64, bytes: &mut [u8]) -> Result<(), Error> {
-    file.seek(SeekFrom::Start(at))?;
-    file.read_exact(bytes)
+// These two leave the file's own position alone, so several threads can use a file at once.
+
+fn read_at(file: &File, at: u64, bytes: &mut [u8]) -> Result<(), Error> {
+    file.read_exact_at(bytes, at)
 }
 
-fn write_at(mut file: &File, at: u64, bytes: &[u8]) -> Result<(), Error> {
-    file.seek(SeekFrom::Start(at))?;
-    file.write_all(bytes)
+fn write_at(file: &File, at: u64, bytes: &[u8]) -> Result<(), Error> {
+    file.write_all_at(bytes, at)
 }
 
-/// A hash table in a file.
+/// A hash table in a file. Copies share the file.
+#[derive(Clone)]
 struct Table {
-    file: File,
+    file: Arc<File>,
     buckets: u64,
 }
 
@@ -150,7 +152,7 @@ impl Table {
 
     fn open(path: &str, buckets: u64) -> Result<Table, Error> {
         Ok(Table {
-            file: open(path)?,
+            file: Arc::new(open(path)?),
             buckets,
         })
     }
@@ -354,7 +356,7 @@ impl std::fmt::Debug for Disk {
 
 pub struct Disk {
     folder: String,
-    pieces: File,
+    pieces: Arc<File>,
     table: Table,
     /// As `head` has it, with the text.
     summary: Summary,
@@ -433,9 +435,8 @@ impl Place {
 }
 
 impl View {
-    /// The same view for another thread. The one who has the disk must not have changed its
-    /// files since, which it does only between blocks.
-    pub fn view(&self) -> Result<View, String> {
+    /// The same view for another thread.
+    pub fn view(&self) -> View {
         self.disk.view()
     }
 
@@ -666,7 +667,7 @@ impl Disk {
         }
         let disk = Disk {
             folder: String::from(folder),
-            pieces,
+            pieces: Arc::new(pieces),
             table,
             end: summary.end,
             summary,
@@ -697,7 +698,7 @@ impl Disk {
         };
         Ok(Disk {
             folder: String::from(folder),
-            pieces: open(&path)?,
+            pieces: Arc::new(open(&path)?),
             table: Table::new(&table_path(folder, table), FIRST_BUCKETS)?,
             end: summary.end,
             summary,
@@ -1071,20 +1072,11 @@ impl Disk {
     // Copies.
 
     /// What is here, without what has come since the last `commit`.
-    pub fn view(&self) -> Result<View, String> {
-        self.try_view().map_err(|error| self.fail(error))
-    }
-
-    fn try_view(&self) -> Result<View, Error> {
-        // A file has only one place where the next read starts, so a view has its own.
-        let table = File::open(table_path(&self.folder, self.summary.table))?;
+    pub fn view(&self) -> View {
         let disk = Disk {
             folder: self.folder.clone(),
-            pieces: File::open(self.path())?,
-            table: Table {
-                file: table,
-                buckets: self.summary.buckets,
-            },
+            pieces: Arc::clone(&self.pieces),
+            table: self.table.clone(),
             end: self.summary.end,
             summary: self.summary.clone(),
             label: Vec::new(),
@@ -1096,7 +1088,7 @@ impl Disk {
             is_saving: false,
             least_merged: self.least_merged,
         };
-        Ok(View { disk })
+        View { disk }
     }
 
     /// New files beside these, for a copy of what is still needed. `replace` has to put
@@ -1273,7 +1265,7 @@ mod tests {
         for number in 100..200 {
             copy.add(&hash(number), &piece(number)).unwrap();
         }
-        let view = disk.view().unwrap();
+        let view = disk.view();
         disk.replace(copy, b"fewer").unwrap().remove();
         check(&disk, 100, 200);
         assert_eq!(disk.len(), 100);
@@ -1407,7 +1399,7 @@ mod tests {
         add(&mut disk, 1100, 1500);
         disk.commit(b"").unwrap();
         add(&mut disk, 1500, 1600);
-        let view = disk.view().unwrap();
+        let view = disk.view();
         merge.run().unwrap();
         disk.commit(b"").unwrap();
         disk.end_merge(merge, Ok(())).unwrap();

@@ -583,17 +583,17 @@ pub struct Lead {
 
 impl Lead {
     /// A state for one thread, while the block is under way.
-    pub fn follow(&self) -> Result<State, String> {
+    pub fn follow(&self) -> State {
         let mut state = State::new();
-        state.nodes = self.nodes.share_on()?;
+        state.nodes = self.nodes.share_on();
         state.root = self.root;
         state.plan = Some(Arc::clone(&self.plan));
-        Ok(state)
+        state
     }
 
     /// The nodes for one thread, and the root of the state.
-    pub(crate) fn nodes(&self) -> Result<(Nodes, Hash), String> {
-        Ok((self.nodes.share_on()?, self.root))
+    pub(crate) fn nodes(&self) -> (Nodes, Hash) {
+        (self.nodes.share_on(), self.root)
     }
 }
 
@@ -1098,7 +1098,7 @@ impl State {
     }
 
     /// The codes that the next save has to look for on disk.
-    pub fn check_codes(&self) -> Result<CodeCheck, String> {
+    pub fn check_codes(&self) -> CodeCheck {
         let mut names = Vec::new();
         for held in &self.codes {
             if !held.is_saved && !held.code.is_missing {
@@ -1106,10 +1106,10 @@ impl State {
                 names.push((hash, code_name(&hash, &held.code.bytes)));
             }
         }
-        Ok(CodeCheck {
+        CodeCheck {
             names,
-            view: self.nodes.disk_view()?,
-        })
+            view: self.nodes.disk_view(),
+        }
     }
 
     // The disk.

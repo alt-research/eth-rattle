@@ -74,7 +74,7 @@ fn compare(one: &mut State, other: &mut State) {
 /// Copies a state to new files, with some threads.
 fn copy(state: &mut State, copier: &Copier, root: &Hash) {
     copier.add(root);
-    let views = state.views(3).unwrap();
+    let views = state.views(3);
     std::thread::scope(|scope| {
         for view in &views {
             scope.spawn(move || copier.work(view));
@@ -258,7 +258,7 @@ fn copies_that_fail() {
     let copier = state.start_copy().unwrap();
     // This one isn't on disk.
     copier.add(&second);
-    copier.work(&state.views(1).unwrap()[0]);
+    copier.work(&state.views(1)[0]);
     assert!(copier.end_round().is_err());
     copier.remove();
     assert!(state.use_copy(&copier, b"two").is_err());
@@ -353,7 +353,7 @@ fn reads_ahead() {
     other.insert_account([7; 20], 1, U256::from_u64(2000), vec![7], slots);
     other.commit().unwrap();
     let plan = Arc::new(Plan::new(&list, &mut state));
-    let mut reader = other.lead(&plan).unwrap().follow().unwrap();
+    let mut reader = other.lead(&plan).unwrap().follow();
     reader.read_ahead(0).unwrap();
     state.use_ahead(&plan);
     assert_eq!(state.balance(&[7; 20]), U256::from_u64(2000));
@@ -574,13 +574,13 @@ fn reads_for_all_threads() {
         assert_eq!(pieces, 5);
         if reads_first {
             // The last piece first, which lacks its account then.
-            let mut reader = state.lead(&plan).unwrap().follow().unwrap();
+            let mut reader = state.lead(&plan).unwrap().follow();
             for piece in (0..pieces).rev() {
                 reader.read_ahead(piece).unwrap();
             }
         }
         for part in [1, 3] {
-            let mut own = state.lead(&plan).unwrap().follow().unwrap();
+            let mut own = state.lead(&plan).unwrap().follow();
             own.start_part(part);
             let is_later = part == 3;
             assert_eq!(
@@ -621,7 +621,7 @@ fn reads_for_all_threads() {
 
         list.accounts.entry([100; 20]).or_default();
         let plan = Arc::new(Plan::new(&list, &mut state));
-        let mut own = state.lead(&plan).unwrap().follow().unwrap();
+        let mut own = state.lead(&plan).unwrap().follow();
         own.start_part(1);
         assert!(!plan.is_unusual());
         own.balance(&[100; 20]);

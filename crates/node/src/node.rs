@@ -1680,7 +1680,7 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let codes = self.runner.state.check_codes()?;
+        let codes = self.runner.state.check_codes();
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
         Ok(Some(Planned {

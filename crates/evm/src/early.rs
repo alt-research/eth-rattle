@@ -384,7 +384,7 @@ impl Work for Making {
 
     fn start(&self) -> Option<(Nodes, Hash)> {
         let lead = self.lead.lock().ok()?.clone()?;
-        lead.nodes().ok()
+        Some(lead.nodes())
     }
 
     fn piece(&self, own: &mut Option<(Nodes, Hash)>, index: usize) -> Option<Made> {

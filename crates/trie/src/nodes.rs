@@ -373,21 +373,20 @@ impl Nodes {
         // Its cache comes with the first node that it reads from the disk. A block has many such
         // threads, and a larger cache for each of them took longer to make than it saved.
         if let Some(disk) = &self.disk {
-            nodes.view = Some(disk.view()?);
+            nodes.view = Some(disk.view());
         }
         Ok(nodes)
     }
 
-    /// What `share` has given, for one more thread, as long as whoever has shared them does
-    /// nothing else with its disk. This thread must not have added any.
-    pub fn share_on(&self) -> Result<Nodes, String> {
+    /// What `share` has given, for one more thread. This thread must not have added any.
+    pub fn share_on(&self) -> Nodes {
         let mut nodes = self.clone();
         nodes.added = None;
         nodes.own = Some(NodeMap::new());
         if let Some(view) = &self.view {
-            nodes.view = Some(view.view()?);
+            nodes.view = Some(view.view());
         }
-        Ok(nodes)
+        nodes
     }
 
     /// What this thread has added to the nodes of another one.
@@ -572,11 +571,8 @@ impl Nodes {
     }
 
     /// A view of the disk, for another thread, if there is one.
-    pub fn disk_view(&self) -> Result<Option<View>, String> {
-        match &self.disk {
-            Some(disk) => disk.view().map(Some),
-            None => Ok(None),
-        }
+    pub fn disk_view(&self) -> Option<View> {
+        self.disk.as_ref().map(Disk::view)
     }
 
     /// Whether there is a disk whose files have become much larger than what they are

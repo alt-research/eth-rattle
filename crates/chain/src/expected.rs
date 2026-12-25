@@ -53,7 +53,7 @@ pub(crate) fn follow(lead: &Mutex<Option<Arc<Lead>>>) -> Result<State, String> {
         Err(_) => None,
     };
     match lead {
-        Some(lead) => lead.follow(),
+        Some(lead) => Ok(lead.follow()),
         None => Err(String::from("the block is over")),
     }
 }

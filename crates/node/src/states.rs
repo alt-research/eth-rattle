@@ -148,7 +148,7 @@ impl Node {
 
     /// What is on the disk now, for a thread that looks for many pieces at once.
     pub fn view(&mut self) -> Result<View, String> {
-        self.disk()?.view()
+        Ok(self.disk()?.view())
     }
 
     /// Of those that a view doesn't have, finds the nodes that have come since. This never
@@ -371,7 +371,7 @@ impl Node {
         }
         if copied.len() > before {
             self.copied = Some(copied);
-            return Ok(Round::Copy(self.runner.state.views(threads)?));
+            return Ok(Round::Copy(self.runner.state.views(threads)));
         }
         let (oldest, newest) = match (self.saves.first(), self.saves.last()) {
             (Some((_, first)), Some((_, last))) => (*first, *last),
