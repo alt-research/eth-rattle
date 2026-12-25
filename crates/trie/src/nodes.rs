@@ -73,7 +73,8 @@ pub(crate) enum Link {
 
 /// A node, with nibbles for paths.
 pub(crate) enum Node {
-    Leaf(Vec<u8>, Vec<u8>),
+    /// The value can have the root of another trie. Then this is where that is.
+    Leaf(Vec<u8>, Vec<u8>, Near),
     Extension(Vec<u8>, Link),
     /// A link for each nibble.
     Branch(Vec<Link>),
@@ -94,26 +95,42 @@ fn decode_link(raw: &[u8]) -> Result<Link, TrieError> {
     Err(TrieError::Node)
 }
 
-pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
-    let mut reader = Reader::of_list(raw)?;
-    let mut items = Vec::new();
-    while !reader.is_empty() {
-        items.push(reader.raw()?);
+/// Takes the next place.
+fn next_place(places: &mut &[u8]) -> Result<Near, TrieError> {
+    let (first, rest) = places.split_first_chunk::<8>().ok_or(TrieError::Node)?;
+    *places = rest;
+    Ok(Near(u64::from_le_bytes(*first)))
+}
+
+/// A node from its items and the places after it, if there are any.
+fn decode(mut items: Reader, mut places: &[u8]) -> Result<Node, TrieError> {
+    let has_places = !places.is_empty();
+    let mut all = Vec::with_capacity(17);
+    while !items.is_empty() {
+        all.push(items.raw()?);
     }
-    if items.len() == 17 {
-        if items[16] != [0x80] {
+    if all.len() == 17 {
+        if all[16] != [0x80] {
             return Err(TrieError::Node);
         }
         let mut links = Vec::with_capacity(16);
-        for item in &items[..16] {
-            links.push(decode_link(item)?);
+        for item in &all[..16] {
+            let mut link = decode_link(item)?;
+            if let (true, Link::Hash(_, near)) = (has_places, &mut link) {
+                *near = next_place(&mut places)?;
+            }
+            links.push(link);
         }
-        return Ok(Node::Branch(links));
+        return if places.is_empty() {
+            Ok(Node::Branch(links))
+        } else {
+            Err(TrieError::Node)
+        };
     }
-    if items.len() != 2 {
+    if all.len() != 2 {
         return Err(TrieError::Node);
     }
-    let packed = Reader::new(items[0]).bytes()?;
+    let packed = Reader::new(all[0]).bytes()?;
     if packed.is_empty() || packed[0] >= 0x40 {
         return Err(TrieError::Node);
     }
@@ -124,59 +141,50 @@ pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
         return Err(TrieError::Node);
     }
     path = path[skipped..].to_vec();
-    if is_leaf {
-        return Ok(Node::Leaf(path, Reader::new(items[1]).bytes()?.to_vec()));
-    }
-    let link = decode_link(items[1])?;
-    if path.is_empty() || link == Link::Empty {
-        return Err(TrieError::Node);
-    }
-    Ok(Node::Extension(path, link))
-}
-
-/// A node without the places after it.
-pub(crate) fn plain(raw: &[u8]) -> &[u8] {
-    Reader::new(raw).raw().unwrap_or(raw)
-}
-
-/// Takes the next place.
-fn next_place(places: &mut &[u8]) -> Result<Near, TrieError> {
-    let (first, rest) = places.split_first_chunk::<8>().ok_or(TrieError::Node)?;
-    *places = rest;
-    Ok(Near(u64::from_le_bytes(*first)))
-}
-
-/// A node from these files or from memory, which can have places after it. Also returns that of
-/// a leaf.
-fn decode_with_place(raw: &[u8]) -> Result<(Node, Near), TrieError> {
-    let encoded = plain(raw);
-    let mut node = decode_node(encoded)?;
-    let mut places = &raw[encoded.len()..];
-    let mut own = Near::default();
-    if places.is_empty() {
-        return Ok((node, own));
-    }
-    match &mut node {
-        Node::Leaf(_, _) => own = next_place(&mut places)?,
-        Node::Extension(_, Link::Hash(_, near)) => *near = next_place(&mut places)?,
-        Node::Extension(_, _) => (),
-        Node::Branch(links) => {
-            for link in links.iter_mut() {
-                if let Link::Hash(_, near) = link {
-                    *near = next_place(&mut places)?;
-                }
-            }
+    let mut near = Near::default();
+    let node = if is_leaf {
+        if has_places {
+            near = next_place(&mut places)?;
         }
-    }
+        Node::Leaf(path, Reader::new(all[1]).bytes()?.to_vec(), near)
+    } else {
+        let mut link = decode_link(all[1])?;
+        if path.is_empty() || link == Link::Empty {
+            return Err(TrieError::Node);
+        }
+        if let (true, Link::Hash(_, near)) = (has_places, &mut link) {
+            *near = next_place(&mut places)?;
+        }
+        Node::Extension(path, link)
+    };
     if places.is_empty() {
-        Ok((node, own))
+        Ok(node)
     } else {
         Err(TrieError::Node)
     }
 }
 
+/// A node from anywhere, which has no places.
+pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
+    decode(Reader::of_list(raw)?, &[])
+}
+
+/// A node from these files or from memory, which can have places after it. Also returns how
+/// long it is without them.
+fn decode_with_size(raw: &[u8]) -> Result<(Node, usize), TrieError> {
+    let mut reader = Reader::new(raw);
+    let items = reader.list()?;
+    let places = reader.rest();
+    Ok((decode(items, places)?, raw.len() - places.len()))
+}
+
 pub(crate) fn decode_held(raw: &[u8]) -> Result<Node, TrieError> {
-    Ok(decode_with_place(raw)?.0)
+    Ok(decode_with_size(raw)?.0)
+}
+
+/// A node without the places after it.
+pub(crate) fn plain(raw: &[u8]) -> &[u8] {
+    Reader::new(raw).raw().unwrap_or(raw)
 }
 
 /// A node with these places after it, one for each hash in it, instead of those that it has.
@@ -227,13 +235,12 @@ fn put_places(out: &mut Vec<u8>, places: &[u64]) {
 #[allow(clippy::type_complexity)]
 pub fn parts_below(raw: &[u8]) -> Result<(Vec<(Hash, u64)>, Vec<(Vec<u8>, u64)>), TrieError> {
     let (mut hashes, mut values) = (Vec::new(), Vec::new());
-    let (first, own) = decode_with_place(raw)?;
     // Short nodes are inside others.
-    let mut inside = vec![first];
+    let mut inside = vec![decode_held(raw)?];
     while let Some(node) = inside.pop() {
         let links = match node {
-            Node::Leaf(_, value) => {
-                values.push((value, own.0));
+            Node::Leaf(_, value, near) => {
+                values.push((value, near.0));
                 continue;
             }
             Node::Extension(_, next) => vec![next],
@@ -263,26 +270,27 @@ fn put_link(out: &mut Vec<u8>, link: &Link) {
     }
 }
 
-/// The places that a node knows, one for each hash in it.
-fn places_of(node: &Node) -> Vec<u64> {
+/// Puts the places that a node knows after it, one for each hash in it, if it knows any.
+fn put_known(out: &mut Vec<u8>, node: &Node) {
     let links = match node {
-        Node::Leaf(_, _) => return Vec::new(),
+        Node::Leaf(_, _, near) => return put_places(out, &[near.0]),
         Node::Extension(_, link) => std::slice::from_ref(link),
         Node::Branch(links) => links,
     };
-    let mut places = Vec::with_capacity(links.len());
+    let (mut places, mut count) = ([0; 16], 0);
     for link in links {
         if let Link::Hash(_, near) = link {
-            places.push(near.0);
+            places[count] = near.0;
+            count += 1;
         }
     }
-    places
+    put_places(out, &places[..count]);
 }
 
 fn encode_node(node: &Node) -> Vec<u8> {
     let mut payload = Vec::new();
     match node {
-        Node::Leaf(path, value) => {
+        Node::Leaf(path, value, _) => {
             put_bytes(&mut payload, &compact(path, true));
             put_bytes(&mut payload, value);
         }
@@ -320,16 +328,6 @@ pub(crate) fn link_to(root: &Hash) -> Link {
         Link::Empty
     } else {
         Link::Hash(*root, Near::default())
-    }
-}
-
-/// Where a node on disk is, as far as that is known without a read. What has just gone there
-/// is right, and what the node above it says may be older.
-fn place_for(disk: &Disk, hash: &Hash, near: u64) -> u64 {
-    if near == 0 || disk.is_fresh(hash) {
-        disk.recall(hash)
-    } else {
-        near
     }
 }
 
@@ -449,7 +447,7 @@ impl Reach {
                 }
             };
             match node {
-                Node::Leaf(_, value) => values.push(value),
+                Node::Leaf(_, value, _) => values.push(value),
                 Node::Extension(_, next) => links.push(next),
                 Node::Branch(all) => links.extend(all),
             }
@@ -753,7 +751,7 @@ impl Nodes {
             items.raw()?;
             items.raw()?;
             if items.is_empty() {
-                if let Node::Leaf(_, value) = decode_node(raw)? {
+                if let Node::Leaf(_, value, _) = decode_node(raw)? {
                     values.push(value);
                 }
             }
@@ -762,37 +760,49 @@ impl Nodes {
     }
 
     /// Puts all nodes of a trie that aren't there yet on the disk that was taken from here,
-    /// and those of the tries whose roots are in its values. Those below others go first, so
-    /// that the others can say where they are.
+    /// and those of the tries whose roots are in its values.
     pub fn write(
         &mut self,
         disk: &mut Disk,
         root: &Hash,
         root_of: Option<RootOf>,
     ) -> Result<(), String> {
+        self.write_below(disk, root, 0, root_of).map(|_| ())
+    }
+
+    /// The same for a node and all below it. Those below others go first, so that the others can
+    /// say where they are. Returns where this one is, which is `near` if the node above it has
+    /// known that. It hasn't if it was made while this one was only in memory.
+    fn write_below(
+        &mut self,
+        disk: &mut Disk,
+        root: &Hash,
+        near: u64,
+        root_of: Option<RootOf>,
+    ) -> Result<u64, String> {
         let damaged = |error: TrieError| format!("the state is damaged: {error:?}");
         let raw = match self.held(root) {
-            Some(raw) if !disk.is_fresh(root) => raw.clone(),
-            _ => return Ok(()),
+            Some(_) if disk.is_fresh(root) => return Ok(disk.recall(root)),
+            Some(raw) => raw.clone(),
+            None if near == 0 => return Ok(disk.recall(root)),
+            None => return Ok(near),
         };
         let (hashes, values) = parts_below(&raw).map_err(damaged)?;
         let mut places = Vec::with_capacity(hashes.len());
         for (hash, near) in &hashes {
-            self.write(disk, hash, root_of)?;
-            places.push(place_for(disk, hash, *near));
+            places.push(self.write_below(disk, hash, *near, root_of)?);
         }
         if let Some(root_of) = root_of {
             for (value, near) in &values {
                 let root = root_of(value).map_err(damaged)?;
                 if root != EMPTY_ROOT {
-                    self.write(disk, &root, None)?;
-                    places.push(place_for(disk, &root, *near));
+                    places.push(self.write_below(disk, &root, *near, None)?);
                 }
             }
         }
         disk.add(root, &with_places(&raw, &places))?;
         self.written.push(*root);
-        Ok(())
+        Ok(disk.recall(root))
     }
 
     /// Forgets where nodes on disk were, since they are somewhere else now.
@@ -840,7 +850,7 @@ impl Nodes {
                 },
             };
             match node {
-                Node::Leaf(_, value) => values.push(value),
+                Node::Leaf(_, value, _) => values.push(value),
                 Node::Extension(_, next) => links.push(next),
                 Node::Branch(all) => links.extend(all),
             }
@@ -920,16 +930,16 @@ impl Nodes {
                 if let Some(used) = &mut self.used {
                     used.insert(*hash);
                 }
-                let raw = self.raw(hash, *near)?;
+                let (node, size) = decode_with_size(self.raw(hash, *near)?)?;
                 // A short one belongs inside of the one above it, if there is one.
-                if depth > 0 && plain(raw).len() < 32 {
+                if depth > 0 && size < 32 {
                     return Err(TrieError::Node);
                 }
-                decode_held(raw)?
+                node
             }
         };
         let fits = match &node {
-            Node::Leaf(rest, _) => depth + rest.len() == length,
+            Node::Leaf(rest, _, _) => depth + rest.len() == length,
             Node::Extension(path, _) => depth + path.len() < length,
             Node::Branch(_) => depth < length,
         };
@@ -954,7 +964,7 @@ impl Nodes {
             return Link::Inline(raw);
         }
         let hash = keccak256(&raw);
-        put_places(&mut raw, &places_of(node));
+        put_known(&mut raw, node);
         self.keep(hash, raw);
         Link::Hash(hash, Near::default())
     }
@@ -974,42 +984,42 @@ impl Nodes {
         key: &[u8],
         root_of: RootOf,
     ) -> Result<Option<Vec<u8>>, TrieError> {
-        let Some((value, link)) = self.find(root, key)? else {
+        let Some((value, near)) = self.find(root, key)? else {
             return Ok(None);
         };
-        if let Link::Hash(hash, near) = &link {
-            let (_, near) = decode_with_place(self.raw(hash, *near)?)?;
-            if near.0 != 0 {
-                if self.roots.len() >= MOST_ROOTS {
-                    self.roots.clear();
-                }
-                self.roots.insert(root_of(&value)?, near);
+        if near.0 != 0 {
+            if self.roots.len() >= MOST_ROOTS {
+                self.roots.clear();
             }
+            self.roots.insert(root_of(&value)?, near);
         }
         Ok(Some(value))
     }
 
     /// The link to a root, with its place if some value has said that.
     fn top(&self, root: &Hash) -> Link {
-        match (link_to(root), self.roots.get(root)) {
-            (Link::Hash(hash, _), Some(near)) => Link::Hash(hash, *near),
-            (link, _) => link,
+        if self.roots.is_empty() {
+            return link_to(root);
+        }
+        match self.roots.get(root) {
+            Some(near) => Link::Hash(*root, *near),
+            None => link_to(root),
         }
     }
 
-    /// The value at a key, and the link to the leaf that has it.
-    fn find(&mut self, root: &Hash, key: &[u8]) -> Result<Option<(Vec<u8>, Link)>, TrieError> {
+    /// The value at a key, and the place that its leaf has.
+    fn find(&mut self, root: &Hash, key: &[u8]) -> Result<Option<(Vec<u8>, Near)>, TrieError> {
         let path = nibbles(key);
         let mut at = 0;
         let mut link = self.top(root);
         loop {
             match self.checked(&link, at, path.len())? {
                 None => return Ok(None),
-                Some(Node::Leaf(rest, value)) => {
+                Some(Node::Leaf(rest, value, near)) => {
                     if rest != path[at..] {
                         return Ok(None);
                     }
-                    return Ok(Some((value, link)));
+                    return Ok(Some((value, near)));
                 }
                 Some(Node::Extension(part, next)) => {
                     if shared(&part, &path[at..]) < part.len() {
@@ -1039,7 +1049,7 @@ impl Nodes {
                 out.push(plain(self.raw(hash, *near)?).to_vec());
             }
             match self.checked(&link, at, path.len())? {
-                None | Some(Node::Leaf(_, _)) => return Ok(out),
+                None | Some(Node::Leaf(_, _, _)) => return Ok(out),
                 Some(Node::Extension(part, next)) => {
                     if shared(&part, &path[at..]) < part.len() {
                         return Ok(out);
@@ -1226,7 +1236,7 @@ impl Nodes {
                 }
                 Ok(self.build(&entries, depth))
             }
-            Some(Node::Leaf(rest, value)) => {
+            Some(Node::Leaf(rest, value, _)) => {
                 let path = joined(&changes[0].path[..depth], &rest);
                 if changes.len() == 1 && changes[0].path == path && changes[0].value == value {
                     return Ok(link.clone());
@@ -1353,8 +1363,8 @@ impl Nodes {
         }
         match self.node(link)? {
             None => Ok(Link::Empty),
-            Some(Node::Leaf(rest, value)) => {
-                Ok(self.store(&Node::Leaf(joined(path, &rest), value)))
+            Some(Node::Leaf(rest, value, near)) => {
+                Ok(self.store(&Node::Leaf(joined(path, &rest), value, near)))
             }
             Some(Node::Extension(rest, next)) => {
                 Ok(self.store(&Node::Extension(joined(path, &rest), next)))
@@ -1374,6 +1384,7 @@ impl Nodes {
             return self.store(&Node::Leaf(
                 first[depth..].to_vec(),
                 entries[0].value.clone(),
+                Near::default(),
             ));
         }
         // They are sorted, so all of them share what the first and last do.
@@ -1585,6 +1596,10 @@ mod tests {
         std::fs::remove_dir_all(folder).unwrap();
     }
 
+    fn leaf(path: &[u8], size: usize) -> Vec<u8> {
+        encode_node(&Node::Leaf(path.to_vec(), vec![7; size], Near::default()))
+    }
+
     fn some_changes(seed: &mut u64) -> Changes {
         let mut changes = Vec::new();
         for _ in 0..200 {
@@ -1616,7 +1631,7 @@ mod tests {
         while let Some(link) = links.pop() {
             match nodes.node(&link)? {
                 None => {}
-                Some(Node::Leaf(_, value)) => values.push(value),
+                Some(Node::Leaf(_, value, _)) => values.push(value),
                 Some(Node::Extension(_, next)) => links.push(next),
                 Some(Node::Branch(all)) => links.extend(all),
             }
@@ -1762,7 +1777,7 @@ mod tests {
 
     #[test]
     fn refuses_padding_that_isnt_zero() {
-        let mut raw = encode_node(&Node::Leaf(vec![1, 2, 1, 2], vec![7; 40]));
+        let mut raw = leaf(&[1, 2, 1, 2], 40);
         assert!(decode_node(&raw).is_ok());
         assert_eq!(raw[2], 0x20);
         raw[2] = 0x28;
@@ -1776,7 +1791,7 @@ mod tests {
             let mut nodes = Nodes::new();
             let mut path = vec![1, 2, 1, 2, 1, 2];
             path.truncate(length);
-            let root = nodes.add(encode_node(&Node::Leaf(path, vec![7; 40])));
+            let root = nodes.add(leaf(&path, 40));
             let bad = Err(TrieError::Node);
             assert_eq!(nodes.get(&root, &[0x12, 0x12]), bad.clone().map(Some));
             for key in [0x12, 0x21] {
@@ -1791,7 +1806,6 @@ mod tests {
     fn refuses_nodes_that_are_in_the_wrong_place() {
         let bad = Err(TrieError::Node);
         let key = vec![0x12, 0x12];
-        let leaf = |path: &[u8], size| encode_node(&Node::Leaf(path.to_vec(), vec![7; size]));
 
         // A node that is so short that it belongs inside of the one above it.
         let mut nodes = Nodes::new();

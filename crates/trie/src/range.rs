@@ -71,7 +71,7 @@ impl Walk {
                 Link::Hash(hash, near) => decode_held(&nodes.raw_once(hash, *near)?)?,
             };
             match node {
-                Node::Leaf(rest, value) => {
+                Node::Leaf(rest, value, _) => {
                     let path = joined(&path, &rest);
                     if path.len() != self.start.len() {
                         return Err(TrieError::Node);
@@ -132,7 +132,7 @@ impl Nodes {
                 return Ok(Some(plain(&raw).to_vec()));
             }
             match decode_held(&raw)? {
-                Node::Leaf(_, _) => return Ok(None),
+                Node::Leaf(_, _, _) => return Ok(None),
                 Node::Extension(part, next) => {
                     if path[at..].len() < part.len() || path[at..at + part.len()] != part[..] {
                         return Ok(None);
@@ -165,7 +165,7 @@ pub fn below(raw: &[u8], path: &[u8], key_size: usize) -> Result<Vec<Below>, Tri
     let mut inside = vec![(path.to_vec(), raw.to_vec())];
     while let Some((path, raw)) = inside.pop() {
         let links = match decode_node(&raw)? {
-            Node::Leaf(rest, value) => {
+            Node::Leaf(rest, value, _) => {
                 let path = joined(&path, &rest);
                 if path.len() != 2 * key_size {
                     return Err(TrieError::Node);
@@ -347,7 +347,7 @@ impl<'a> Check<'a> {
             },
         };
         let is_whole = match decode_node(&raw)? {
-            Node::Leaf(rest, value) => self.check_leaf(&joined(path, &rest), &value, entries)?,
+            Node::Leaf(rest, value, _) => self.check_leaf(&joined(path, &rest), &value, entries)?,
             Node::Extension(part, next) => {
                 let path = joined(path, &part);
                 for entry in entries {
