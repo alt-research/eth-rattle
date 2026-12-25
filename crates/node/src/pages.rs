@@ -22,7 +22,7 @@ use crate::answer::{Answer, Failure, broken, fail};
 use crate::node::Node;
 use crate::show;
 use crate::show::{LogPlace, Prices, View, wide};
-use crate::store::{Place, Shelf};
+use crate::store::{Extras, Place, Shelf};
 use crate::users::{LogFilter, no_receipts, rewards, rules};
 use crate::visit::{Question, stopped};
 
@@ -98,6 +98,7 @@ impl Value {
                 inside.size
                     + SIZE_OF_TRANSACTION * inside.body.transactions.len()
                     + 20 * inside.senders.len()
+                    + 32 * inside.names.len()
             }
             Value::Outcomes(receipts) => {
                 let mut sum = SIZE_OF_RECEIPT * receipts.len();
@@ -255,14 +256,29 @@ struct Inside {
     size: usize,
     /// Who has sent its transactions, or nothing if that wasn't kept.
     senders: Vec<Address>,
+    /// The hashes of its transactions, or nothing if those weren't kept.
+    names: Vec<Hash>,
 }
 
 impl Inside {
     /// A transaction, and who has sent it if that is known.
     fn transaction(&self, index: usize) -> Option<(&[u8], Option<Address>)> {
         let raw = self.body.transactions.get(index)?;
-        let has_all = self.senders.len() == self.body.transactions.len();
-        Some((raw, has_all.then(|| self.senders[index])))
+        Some((raw, self.senders.get(index).copied()))
+    }
+
+    /// The hash of a transaction.
+    fn name(&self, index: usize, fork: Fork) -> Option<Hash> {
+        match self.names.get(index) {
+            Some(name) => Some(*name),
+            None => Some(transaction_hash(self.body.transactions.get(index)?, fork)),
+        }
+    }
+
+    /// The hashes of all transactions.
+    fn all_names(&self, fork: Fork) -> Vec<Hash> {
+        let count = self.body.transactions.len();
+        (0..count).filter_map(|i| self.name(i, fork)).collect()
     }
 }
 
@@ -275,13 +291,14 @@ impl Work for Writing {
     fn piece(&self, _: &mut (), index: usize) -> Option<String> {
         let (raw, sender) = self.inside.transaction(index)?;
         let view = self.page.view();
+        let name = self.inside.name(index, view.fork)?;
         let shown = match &self.receipts {
-            None => show::transaction(raw, view.fork, sender, Some((view, index)))?,
+            None => show::known_transaction(raw, view.fork, sender, &name, Some((view, index)))?,
             Some((receipts, before)) => {
                 let (receipt, (gas, logs)) = (receipts.get(index)?, before.get(index)?);
                 let place = LogPlace {
                     block: view,
-                    transaction: transaction_hash(raw, view.fork),
+                    transaction: name,
                     index,
                     before: *logs,
                 };
@@ -337,14 +354,20 @@ impl Page {
     }
 
     fn read_inside(&self) -> Result<Arc<Inside>, Failure> {
-        let (block, senders) = match (&self.shelf, &self.place) {
-            (Some(shelf), Some(place)) => shelf.block_and_senders(place).map_err(broken)?,
-            _ => (show::first_block(&self.header, self.fork), Vec::new()),
+        let (block, extras) = match (&self.shelf, &self.place) {
+            (Some(shelf), Some(place)) => shelf.block_and_extras(place).map_err(broken)?,
+            _ => (
+                show::first_block(&self.header, self.fork),
+                Extras::default(),
+            ),
         };
+        let body = decode_block(&block).map_err(|_| damaged())?;
+        let count = body.transactions.len();
         Ok(Arc::new(Inside {
-            body: decode_block(&block).map_err(|_| damaged())?,
+            body,
             size: block.len(),
-            senders,
+            senders: extras.senders(count).to_vec(),
+            names: extras.names(count).to_vec(),
         }))
     }
 
@@ -413,7 +436,7 @@ impl Page {
         let transactions = if is_whole {
             self.write(Arc::clone(&inside), None)?
         } else {
-            show::transaction_hashes(&inside.body, self.fork)
+            show::names(&inside.all_names(self.fork))
         };
         let shown = show::block_with(self.view(), &inside.body, inside.size, transactions);
         let text = Arc::new(write(&shown));
@@ -458,8 +481,7 @@ impl Page {
     pub fn receipts_of(&self, wanted: &BTreeSet<Hash>) -> Result<Vec<Json>, Failure> {
         let inside = self.inside()?;
         let mut out = Vec::new();
-        for (index, raw) in inside.body.transactions.iter().enumerate() {
-            let name = transaction_hash(raw, self.fork);
+        for (index, name) in inside.all_names(self.fork).into_iter().enumerate() {
             if wanted.is_empty() || wanted.contains(&name) {
                 out.push(self.receipt(&inside, index, name)?);
             }
@@ -476,18 +498,21 @@ impl Page {
         }
     }
 
-    /// The hashes of all transactions.
-    fn names(&self) -> Result<Arc<Vec<Hash>>, Failure> {
+    /// The hashes of all transactions, of which there are so many. Most of the time, this doesn't
+    /// need the block.
+    fn names(&self, count: usize) -> Result<Arc<Vec<Hash>>, Failure> {
         let hash = &self.header.hash;
         if let Some(Value::Names(names)) = self.desk.find(hash, Kind::Names) {
             return Ok(names);
         }
-        let inside = self.glance()?;
-        let mut out = Vec::with_capacity(inside.body.transactions.len());
-        for raw in &inside.body.transactions {
-            out.push(transaction_hash(raw, self.fork));
+        let mut names = Vec::new();
+        if let (Some(shelf), Some(place)) = (&self.shelf, &self.place) {
+            names = shelf.extras(place).map_err(broken)?.names(count).to_vec();
         }
-        let names = Arc::new(out);
+        if names.is_empty() {
+            names = self.glance()?.all_names(self.fork);
+        }
+        let names = Arc::new(names);
         let value = Value::Names(Arc::clone(&names));
         self.desk.add(hash, Kind::Names, value);
         Ok(names)
@@ -513,7 +538,7 @@ impl Page {
         if !receipts.iter().any(has_some) {
             return Ok(());
         }
-        let names = self.names()?;
+        let names = self.names(receipts.len())?;
         let mut before = 0;
         for (index, receipt) in receipts.iter().enumerate() {
             let place = LogPlace {
@@ -714,9 +739,12 @@ impl Plan {
             Plan::Transaction { page, index } => {
                 let inside = page.inside()?;
                 let place = Some((page.view(), index));
-                let shown = inside
-                    .transaction(index)
-                    .and_then(|(raw, sender)| show::transaction(raw, page.fork, sender, place));
+                let shown = match (inside.transaction(index), inside.name(index, page.fork)) {
+                    (Some((raw, sender)), Some(name)) => {
+                        show::known_transaction(raw, page.fork, sender, &name, place)
+                    }
+                    _ => None,
+                };
                 Ok(shown.unwrap_or(Json::Null))
             }
             Plan::Named {
@@ -728,14 +756,14 @@ impl Plan {
                 for (page, index) in &places {
                     let inside = page.inside()?;
                     let (raw, sender) = match inside.transaction(*index) {
-                        Some(found) if transaction_hash(found.0, page.fork) == hash => found,
+                        Some(found) if inside.name(*index, page.fork) == Some(hash) => found,
                         _ => continue,
                     };
                     if is_receipt {
                         return page.receipt(&inside, *index, hash);
                     }
                     let place = Some((page.view(), *index));
-                    let shown = show::transaction(raw, page.fork, sender, place);
+                    let shown = show::known_transaction(raw, page.fork, sender, &hash, place);
                     return Ok(shown.unwrap_or(Json::Null));
                 }
                 Ok(otherwise)

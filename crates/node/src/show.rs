@@ -282,7 +282,7 @@ pub fn block(block: View, body: &Body, size: usize, with_transactions: bool) -> 
     let mut transactions = Vec::with_capacity(body.transactions.len());
     if with_transactions {
         for (index, raw) in body.transactions.iter().enumerate() {
-            let shown = transaction(raw, block.fork, None, Some((block, index)));
+            let shown = transaction(raw, block.fork, Some((block, index)));
             transactions.push(shown.unwrap_or(Json::Null));
         }
     } else {
@@ -291,12 +291,16 @@ pub fn block(block: View, body: &Body, size: usize, with_transactions: bool) -> 
     block_with(block, body, size, transactions)
 }
 
-pub fn transaction_hashes(body: &Body, fork: Fork) -> Vec<Json> {
+fn transaction_hashes(body: &Body, fork: Fork) -> Vec<Json> {
     let mut out = Vec::with_capacity(body.transactions.len());
     for raw in &body.transactions {
         out.push(data(&transaction_hash(raw, fork)));
     }
     out
+}
+
+pub fn names(all: &[Hash]) -> Vec<Json> {
+    all.iter().map(|hash| data(hash)).collect()
 }
 
 /// The encoding of the first block of a chain, which has nothing but its header.
@@ -452,10 +456,16 @@ fn decode(raw: &[u8], fork: Fork, sender: Option<Address>) -> Option<Transaction
 
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
-pub fn transaction(
+pub fn transaction(raw: &[u8], fork: Fork, place: Option<(View, usize)>) -> Option<Json> {
+    known_transaction(raw, fork, None, &transaction_hash(raw, fork), place)
+}
+
+/// The same if somebody knows its hash, and maybe also who has sent it.
+pub fn known_transaction(
     raw: &[u8],
     fork: Fork,
     sender: Option<Address>,
+    hash: &Hash,
     place: Option<(View, usize)>,
 ) -> Option<Json> {
     let transaction = decode(raw, fork, sender)?;
@@ -463,8 +473,7 @@ pub fn transaction(
         Some(_) => [u256::ZERO; 3],
         None => signature(raw).ok()?,
     };
-    let hash = transaction_hash(raw, fork);
-    transaction_parts(fork, &transaction, &hash, &signature, place)
+    transaction_parts(fork, &transaction, hash, &signature, place)
 }
 
 /// The same when its parts are known already.
