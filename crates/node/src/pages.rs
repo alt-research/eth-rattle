@@ -329,18 +329,22 @@ impl Page {
         if let Some(Value::Inside(inside)) = self.desk.find(hash, Kind::Inside) {
             return Ok(inside);
         }
+        let inside = self.read_inside()?;
+        let value = Value::Inside(Arc::clone(&inside));
+        self.desk.add(hash, Kind::Inside, value);
+        Ok(inside)
+    }
+
+    fn read_inside(&self) -> Result<Arc<Inside>, Failure> {
         let (block, senders) = match (&self.shelf, &self.place) {
             (Some(shelf), Some(place)) => shelf.block_and_senders(place).map_err(broken)?,
             _ => (show::first_block(&self.header, self.fork), Vec::new()),
         };
-        let inside = Arc::new(Inside {
+        Ok(Arc::new(Inside {
             body: decode_block(&block).map_err(|_| damaged())?,
             size: block.len(),
             senders,
-        });
-        let value = Value::Inside(Arc::clone(&inside));
-        self.desk.add(hash, Kind::Inside, value);
-        Ok(inside)
+        }))
     }
 
     fn receipts(&self) -> Result<Arc<Vec<Receipt>>, Failure> {
@@ -462,13 +466,22 @@ impl Page {
         Ok(out)
     }
 
+    /// The block itself, for something that needs little of it. A search through many blocks
+    /// would push out what others have asked for, so this doesn't keep it.
+    fn glance(&self) -> Result<Arc<Inside>, Failure> {
+        match self.desk.find(&self.header.hash, Kind::Inside) {
+            Some(Value::Inside(inside)) => Ok(inside),
+            _ => self.read_inside(),
+        }
+    }
+
     /// The hashes of all transactions.
     fn names(&self) -> Result<Arc<Vec<Hash>>, Failure> {
         let hash = &self.header.hash;
         if let Some(Value::Names(names)) = self.desk.find(hash, Kind::Names) {
             return Ok(names);
         }
-        let inside = self.inside()?;
+        let inside = self.glance()?;
         let mut out = Vec::with_capacity(inside.body.transactions.len());
         for raw in &inside.body.transactions {
             out.push(transaction_hash(raw, self.fork));
@@ -515,7 +528,7 @@ impl Page {
         let receipts = self.receipts()?;
         let mut out = Vec::with_capacity(receipts.len());
         if !receipts.is_empty() {
-            let inside = self.inside()?;
+            let inside = self.glance()?;
             let mut before = 0;
             for (raw, receipt) in inside.body.transactions.iter().zip(receipts.iter()) {
                 let gas_used = receipt.cumulative_gas - before;

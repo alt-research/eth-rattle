@@ -1,5 +1,7 @@
 // Blocks and transactions as JSON.
 
+use std::sync::Arc;
+
 use chain::{
     Access, Body, Built, Header, Receipt, Rules, Transaction, encode_block, frame_gas_price,
     logs_bloom, most_frame_gas, transaction_hash,
@@ -7,7 +9,7 @@ use chain::{
 use curves::compute_cells;
 use evm::{Address, Fork, Hash, Log, TransactionFrame, create_address};
 use hashes::keccak256;
-use json::{Json, to_hex};
+use json::{Json, put_hex, put_quantity, to_hex};
 use rlp::{Reader, RlpError};
 use u256::U256;
 
@@ -557,20 +559,40 @@ pub struct LogPlace<'a> {
     pub before: usize,
 }
 
+/// About how long a log is as text, besides its topics and data.
+const SIZE_OF_LOG: usize = 450;
+
+/// A log. An answer can have thousands of them, so this writes it without making a tree.
 pub fn log(log: &Log, place: &LogPlace, index: usize, is_removed: bool) -> Json {
     let header = place.block.header;
-    object(vec![
-        ("address", data(&log.address)),
-        ("topics", hashes(&log.topics)),
-        ("data", data(&log.data)),
-        ("blockHash", data(&header.hash)),
-        ("blockNumber", quantity(header.number)),
-        ("blockTimestamp", quantity(header.timestamp)),
-        ("transactionHash", data(&place.transaction)),
-        ("transactionIndex", quantity(place.index as u64)),
-        ("logIndex", quantity((place.before + index) as u64)),
-        ("removed", Json::Bool(is_removed)),
-    ])
+    let size = SIZE_OF_LOG + 69 * log.topics.len() + 2 * log.data.len();
+    let mut out = Vec::with_capacity(size);
+    out.extend_from_slice(b"{\"address\":\"");
+    put_hex(&mut out, &log.address);
+    out.extend_from_slice(b"\",\"topics\":[");
+    for (count, topic) in log.topics.iter().enumerate() {
+        out.extend_from_slice(if count == 0 { b"\"" } else { b",\"" });
+        put_hex(&mut out, topic);
+        out.push(b'"');
+    }
+    out.extend_from_slice(b"],\"data\":\"");
+    put_hex(&mut out, &log.data);
+    out.extend_from_slice(b"\",\"blockHash\":\"");
+    put_hex(&mut out, &header.hash);
+    out.extend_from_slice(b"\",\"blockNumber\":\"");
+    put_quantity(&mut out, header.number);
+    out.extend_from_slice(b"\",\"blockTimestamp\":\"");
+    put_quantity(&mut out, header.timestamp);
+    out.extend_from_slice(b"\",\"transactionHash\":\"");
+    put_hex(&mut out, &place.transaction);
+    out.extend_from_slice(b"\",\"transactionIndex\":\"");
+    put_quantity(&mut out, place.index as u64);
+    out.extend_from_slice(b"\",\"logIndex\":\"");
+    put_quantity(&mut out, (place.before + index) as u64);
+    out.extend_from_slice(b"\",\"removed\":");
+    out.extend_from_slice(if is_removed { b"true}" } else { b"false}" });
+    // It only has names and digits.
+    Json::Written(Arc::new(String::from_utf8(out).unwrap_or_default()))
 }
 
 /// The receipt of a transaction as users see it. `gas_before` is what the

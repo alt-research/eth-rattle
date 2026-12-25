@@ -74,13 +74,28 @@ const DIGITS: [u8; 16] = *b"0123456789abcdef";
 /// `0x` and two digits for each byte.
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(2 + 2 * bytes.len());
+    put_hex(&mut out, bytes);
+    // All of these are digits.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Adds the same to a text that somebody writes without a tree.
+pub fn put_hex(out: &mut Vec<u8>, bytes: &[u8]) {
     out.extend_from_slice(b"0x");
-    for byte in wide::write(bytes, &mut out) {
+    for byte in wide::write(bytes, out) {
         out.push(DIGITS[(byte >> 4) as usize]);
         out.push(DIGITS[(byte & 15) as usize]);
     }
-    // All of these are digits.
-    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Adds `0x` and the digits of a number, without zeros before them.
+pub fn put_quantity(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(b"0x");
+    let mut left = 64 - (value | 1).leading_zeros() / 4 * 4;
+    while left > 0 {
+        left -= 4;
+        out.push(DIGITS[(value >> left & 15) as usize]);
+    }
 }
 
 /// About how long a value is as text. It is a little longer if there is something to escape.
@@ -643,5 +658,24 @@ mod tests {
             assert_eq!(text(bad), None, "{bad:?}");
         }
         assert!(parse(b"\"\xff\"").is_err());
+    }
+
+    #[test]
+    fn writes_numbers_and_bytes_without_a_tree() {
+        let mut numbers = vec![0, u64::MAX];
+        for bits in 0..64 {
+            numbers.extend([1 << bits, (1 << bits) - 1, 0x0123_4567_89ab_cdef >> bits]);
+        }
+        for number in numbers {
+            let mut out = b"n".to_vec();
+            put_quantity(&mut out, number);
+            assert_eq!(out, format!("n{number:#x}").into_bytes());
+        }
+        for size in 0..100 {
+            let bytes: Vec<u8> = (0..size).map(|index: u8| index.wrapping_mul(37)).collect();
+            let mut out = b"b".to_vec();
+            put_hex(&mut out, &bytes);
+            assert_eq!(out, format!("b{}", to_hex(&bytes)).into_bytes());
+        }
     }
 }
