@@ -19,8 +19,9 @@ use trie::{with_places, without_places};
 use crate::state::{EMPTY_CODE_HASH, other_name, parts_of};
 use crate::{Hash, State};
 
-/// How many pieces a thread collects before it writes them. They are near each other in the
-/// tries, so whoever goes through these later finds much of what they need in one place.
+/// How many pieces a thread collects before it writes them, with those that only waited for them.
+/// They are near each other in the tries, so whoever goes through these later finds much of what
+/// they need in one place.
 const AT_ONCE: usize = 1 << 13;
 /// How many levels of the accounts one thread copies before the others start.
 const TOP_LEVELS: usize = 3;
@@ -173,10 +174,7 @@ impl Copier {
             let task = match own.pop() {
                 Some(task) => task,
                 None => {
-                    // Others may be ready only then.
-                    while !found.is_empty() {
-                        self.write(&mut found)?;
-                    }
+                    self.write(&mut found)?;
                     match self.next(&mut is_busy) {
                         Next::Task(task) => task,
                         Next::Later => {
@@ -390,24 +388,24 @@ impl Copier {
         is_new
     }
 
-    /// Writes what is there. After that, those are there that have waited for them.
+    /// Writes what is there. A node comes right after the last of those below it, so one read
+    /// from the disk often gets it and some of them.
     fn write(&self, found: &mut Vec<Found>) -> Result<(), String> {
         if found.is_empty() {
             return Ok(());
         }
-        let now = std::mem::take(found);
-        let mut places = Vec::with_capacity(now.len());
-        match lock(&self.to).as_mut() {
-            Some(disk) => {
-                for one in &now {
-                    places.push(disk.add(&one.hash, &one.bytes)?);
+        let mut to = lock(&self.to);
+        let Some(disk) = to.as_mut() else {
+            return Err(String::from("the copy is gone"));
+        };
+        let mut next = Vec::new();
+        for one in std::mem::take(found) {
+            next.push(one);
+            while let Some(one) = next.pop() {
+                let place = disk.add(&one.hash, &one.bytes)?;
+                if let Some(spot) = one.spot {
+                    finish(spot, place, &mut next);
                 }
-            }
-            None => return Err(String::from("the copy is gone")),
-        }
-        for (one, place) in now.into_iter().zip(places) {
-            if let Some(spot) = one.spot {
-                finish(spot, place, found);
             }
         }
         Ok(())

@@ -102,6 +102,37 @@ fn check_places(state: &mut State, root: &Hash) -> usize {
     unknown
 }
 
+/// How many nodes of a state there are with others below them, and how many of those come right
+/// after the last of these.
+fn count_near(state: &mut State, root: &Hash) -> (usize, usize) {
+    let view = state.views(1).pop().unwrap();
+    // Where a piece starts and ends, in steps of 16 bytes. Its size and its hash come first.
+    let start = |near: u64| near >> 24;
+    let end = |near: u64| start(near) + (36 + (near & 0xff_ffff)).div_ceil(16);
+    let (mut all, mut near_ones) = (0, 0);
+    let mut left = vec![(*root, true)];
+    while let Some((hash, is_account)) = left.pop() {
+        let place = view.find(&hash).unwrap().unwrap();
+        let (hashes, values) = parts_below(&view.read(&place).unwrap()).unwrap();
+        let mut last = 0;
+        for (hash, near) in hashes {
+            last = last.max(end(near));
+            left.push((hash, is_account));
+        }
+        for (value, near) in values {
+            if is_account && storage_of(&value).unwrap() != EMPTY_ROOT {
+                last = last.max(end(near));
+                left.push((storage_of(&value).unwrap(), false));
+            }
+        }
+        if last > 0 {
+            all += 1;
+            near_ones += usize::from(start(place.near()) == last);
+        }
+    }
+    (all, near_ones)
+}
+
 /// Copies a state to new files, with some threads.
 fn copy(state: &mut State, copier: &Copier, root: &Hash) {
     copier.add(root);
@@ -429,6 +460,30 @@ fn copies(has_flat: bool) {
 }
 
 /// A copy that fails leaves everything as it was.
+/// One read from the disk gets most nodes together with some of those below them.
+#[test]
+fn copies_nodes_next_to_those_below() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-near-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    let mut random = Random(0x1717_2222_3333_4445);
+    let mut root = EMPTY_ROOT;
+    for _ in 0..200 {
+        root = change(&mut state, &mut random);
+        state.save(&root, b"one").unwrap();
+    }
+    let copier = state.start_copy().unwrap();
+    copy(&mut state, &copier, &root);
+    copier.finish(b"two").unwrap();
+    state.use_copy(&copier).unwrap().remove();
+    assert_eq!(check_places(&mut state, &root), 0);
+    let (all, near_ones) = count_near(&mut state, &root);
+    // Equal nodes of two tries are only there once.
+    assert!(all > 200 && near_ones > all * 9 / 10, "{near_ones} of {all}");
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
 #[test]
 fn copies_that_fail() {
     let place = std::env::temp_dir().join(format!("eth-rattle-failed-{}", std::process::id()));
