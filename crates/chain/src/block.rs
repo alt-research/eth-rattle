@@ -31,8 +31,8 @@ use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::together::{
-    Finished, Helpers, Turns, is_early, run_together, threads_for, threads_to_read, warm_up,
-    warmers,
+    Finished, Helpers, Turns, is_early, run_together, start_together, threads_for, threads_to_read,
+    warm_up, warmers,
 };
 use crate::transaction::Transaction;
 
@@ -393,6 +393,9 @@ pub struct Extras<'a> {
     pub access_list: &'a [u8],
     /// How many threads to use then at least, even if the block isn't worth so many.
     pub threads: usize,
+    /// The root of the block's transactions, if whoever has the block has made it from them
+    /// already. Else the block's own is checked.
+    pub transactions_root: Option<Hash>,
 }
 
 /// Runs an encoded block on top of `parent`, and checks everything that its
@@ -602,10 +605,21 @@ fn run_block(
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
         && keccak256(extras.access_list) == header.access_list_hash;
+    let goes_by_plan = is_known && (threads > 1 || state.has_disk()) && state.takes_plan();
     let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
-    let mut planned = None;
     let mut warm = Vec::new();
-    if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
+    // Without a list, other threads run transactions ahead. What they do counts only if it
+    // turns out that nothing before them matters to them.
+    if !goes_by_plan {
+        warm = warmers(state, rules.fork, raw.len());
+        if warm.is_empty() {
+            transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
+        }
+    }
+    let transactions = Arc::new(transactions);
+    let mut planned = None;
+    let mut started = None;
+    if goes_by_plan {
         // There is only one way to write the right list.
         let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
         if list.count() > most_items {
@@ -615,17 +629,18 @@ fn run_block(
         let plan = Arc::new(Plan::new(&list, state));
         // What comes before and after the transactions reads some of it too.
         state.use_ahead(&plan);
+        let block = block_values(config, &header, &rules, hashes);
+        started = Some(start_together(
+            state,
+            helpers,
+            &transactions,
+            block,
+            rules,
+            &plan,
+            threads,
+        )?);
         planned = Some((list, plan));
     }
-    // Without a list, other threads run transactions ahead. What they do counts only if it
-    // turns out that nothing before them matters to them.
-    if planned.is_none() {
-        warm = warmers(state, rules.fork, raw.len());
-        if warm.is_empty() {
-            transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
-        }
-    }
-    let transactions = Arc::new(transactions);
     // The state after the block can be made from its list while the block runs. Nobody looks
     // at it before it is clear that the list is right.
     let mut early = None;
@@ -642,11 +657,11 @@ fn run_block(
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
-        let is_done = match &planned {
-            Some((list, plan)) => {
-                run_together(&mut run, state, helpers, &transactions, list, plan, threads)?
+        let is_done = match (&planned, started) {
+            (Some((list, plan)), Some(started)) => {
+                run_together(&mut run, state, helpers, &transactions, started, list, plan)?
             }
-            None => false,
+            _ => false,
         };
         if !is_done {
             let (mut wasted, mut taken, mut refused) = (0, 0, 0);
@@ -688,7 +703,7 @@ fn run_block(
         let found = run.finish(config, state, &withdrawals)?;
 
         if rules.fork >= Fork::Shanghai
-            && ordered_root(to_vectors(&withdrawals)) != header.withdrawals_root
+            && ordered_root(&to_vectors(&withdrawals)) != header.withdrawals_root
         {
             return Err(Error::WithdrawalsRoot);
         }
@@ -733,8 +748,11 @@ fn run_block(
         None => (None, work()),
     };
     // The root of the transactions depends on nothing else. If they are few, it comes later.
-    let find_transactions = || ordered_root(to_vectors(raw));
-    let (transactions_root, (early, traces)) = if has_beside(raw.len()) {
+    let find_transactions = || ordered_root(&to_vectors(raw));
+    let is_root_known = extras.transactions_root.is_some();
+    let (transactions_root, (early, traces)) = if is_root_known {
+        (extras.transactions_root, run_all())
+    } else if has_beside(raw.len()) {
         beside(find_transactions, run_all)
     } else {
         (None, run_all())
@@ -749,7 +767,7 @@ fn run_block(
         _ => state.commit(),
     };
     // The root of the receipts and that of the state don't depend on each other.
-    let find_receipts = || ordered_root(traces.receipts.clone());
+    let find_receipts = || ordered_root(&traces.receipts);
     let (receipts_root, root) = if has_beside(traces.receipts.len()) {
         beside(find_receipts, commit)
     } else {
@@ -1189,13 +1207,13 @@ pub(crate) fn finish_header(
     withdrawals: &[Vec<u8>],
     found: &Results,
 ) -> Result<(), Error> {
-    header.transactions_root = ordered_root(transactions.to_vec());
-    header.receipts_root = ordered_root(found.receipts.clone());
+    header.transactions_root = ordered_root(transactions);
+    header.receipts_root = ordered_root(&found.receipts);
     header.logs_bloom = found.bloom.clone();
     header.gas_used = found.used.in_header();
     header.blob_gas_used = found.used.blob_gas;
     if rules.fork >= Fork::Shanghai {
-        header.withdrawals_root = ordered_root(withdrawals.to_vec());
+        header.withdrawals_root = ordered_root(withdrawals);
     }
     if rules.fork >= Fork::Prague {
         header.requests_hash = requests_hash(&found.requests);

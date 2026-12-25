@@ -433,6 +433,12 @@ impl Place {
 }
 
 impl View {
+    /// The same view for another thread. The one who has the disk must not have changed its
+    /// files since, which it does only between blocks.
+    pub fn view(&self) -> Result<View, String> {
+        self.disk.view()
+    }
+
     /// Finds a piece.
     pub fn find(&self, hash: &Hash) -> Result<Option<Place>, String> {
         match self.disk.find(hash) {

@@ -299,6 +299,7 @@ fn extras_of(payload: &Payload) -> Extras<'_> {
     Extras {
         listed: &payload.listed,
         access_list: &payload.access_list,
+        transactions_root: payload.transactions_root,
         ..Extras::default()
     }
 }
@@ -1099,10 +1100,10 @@ impl Node {
         withdrawals: Option<&[Vec<u8>]>,
     ) -> bool {
         let withdrawals = match withdrawals {
-            Some(items) => trie::ordered_root(items.to_vec()),
+            Some(items) => trie::ordered_root(items),
             None => [0; 32],
         };
-        trie::ordered_root(transactions.to_vec()) == header.transactions_root
+        trie::ordered_root(transactions) == header.transactions_root
             && withdrawals == header.withdrawals_root
     }
 

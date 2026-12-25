@@ -1,8 +1,10 @@
 // The parameters of the Engine API, by which the consensus layer hands over
 // blocks, says which of them is the head, and asks for new ones.
 
+mod ahead;
 mod guest;
 
+pub use ahead::{Readers, Transactions};
 pub use guest::run_guest;
 
 use chain::requests_hash;
@@ -54,6 +56,8 @@ pub struct Payload {
     pub access_list: Vec<u8>,
     /// Transactions that the consensus layer wants to see in there (EIP-7805).
     pub listed: Vec<Vec<u8>>,
+    /// The root of the transactions, if it was made from them for this block.
+    pub transactions_root: Option<Hash>,
 }
 
 /// A member, where null is the same as missing.
@@ -208,11 +212,13 @@ fn is_for(version: u64, fork: Fork) -> bool {
 }
 
 /// Reads the parameters of a version of `engine_newPayload`, from 1 to 6, and
-/// checks what can be checked without the parent.
+/// checks what can be checked without the parent. `ahead` is what somebody has read of them
+/// already.
 pub fn read_payload(
     config: &Config,
     version: u64,
     parameters: &[Json],
+    ahead: Option<Transactions>,
 ) -> Result<Payload, PayloadError> {
     let count = match version {
         1 | 2 => 1,
@@ -239,14 +245,21 @@ pub fn read_payload(
         return Err(PayloadError::Parameters("slotNumber or blockAccessList"));
     }
 
-    let transactions = list_of_bytes(member(payload, "transactions"), "transactions")?;
+    let (transactions, transactions_root) = match ahead {
+        Some(ahead) => (ahead.raw, ahead.root),
+        None => {
+            let read = list_of_bytes(member(payload, "transactions"), "transactions")?;
+            let root = ordered_root(&read);
+            (read, root)
+        }
+    };
     let mut header = Header {
         hash: hash(payload, "blockHash")?,
         parent_hash: hash(payload, "parentHash")?,
         ommers_hash: NO_OMMERS,
         coinbase: [0; 20],
         state_root: hash(payload, "stateRoot")?,
-        transactions_root: ordered_root(transactions.clone()),
+        transactions_root,
         receipts_root: hash(payload, "receiptsRoot")?,
         logs_bloom: sized(payload, "logsBloom", 256)?,
         difficulty: u256::ZERO,
@@ -272,7 +285,7 @@ pub fn read_payload(
     let mut paid = Vec::new();
     if has_withdrawals {
         paid = withdrawals(member(payload, "withdrawals"))?;
-        header.withdrawals_root = ordered_root(paid.clone());
+        header.withdrawals_root = ordered_root(&paid);
     }
     if version >= 3 {
         header.blob_gas_used = small(payload, "blobGasUsed")?;
@@ -321,6 +334,7 @@ pub fn read_payload(
         block: encode_block(&encoded, &transactions, withdrawals),
         access_list,
         listed,
+        transactions_root: Some(header.transactions_root),
     })
 }
 

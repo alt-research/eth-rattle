@@ -31,7 +31,7 @@ fn take(
     let reason = entry.get("validationError").and_then(Json::text);
     let code: Option<i64> = entry.get("errorCode").and_then(decimal);
 
-    let payload = match read_payload(config, version.ok_or("no version")?, parameters) {
+    let payload = match read_payload(config, version.ok_or("no version")?, parameters, None) {
         Ok(payload) => payload,
         Err(error) => {
             if error.code() != code {

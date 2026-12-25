@@ -211,6 +211,13 @@ fn serve<W: Work>(place: Place<W>) {
     }
 }
 
+/// Work that the team has begun, for `Team::finish`.
+pub struct Begun<W: Work> {
+    job: Arc<Job<W>>,
+    /// Its count, if the team's threads have it.
+    mine: Option<u64>,
+}
+
 /// Threads that wait for work between pieces of work. They end with the team.
 pub struct Team<W: Work> {
     shared: Arc<Shared<W>>,
@@ -273,6 +280,18 @@ impl<W: Work> Team<W> {
     /// Others may share out work at the same time, but then they help each other less.
     pub fn share_out(&self, work: Arc<W>, pieces: usize, threads: usize) -> Vec<W::Done> {
         let helpers = std::cmp::min(threads, pieces).saturating_sub(1);
+        let begun = self.post(work, pieces, helpers);
+        self.finish(begun)
+    }
+
+    /// Lets up to `threads` of the team begin `work`, while this thread does something else.
+    /// `finish` gives the results. Work that nobody finishes is no harm: the team does what is
+    /// left of it, and lets go of it when the next comes.
+    pub fn begin(&self, work: Arc<W>, pieces: usize, threads: usize) -> Begun<W> {
+        self.post(work, pieces, std::cmp::min(threads, pieces))
+    }
+
+    fn post(&self, work: Arc<W>, pieces: usize, helpers: usize) -> Begun<W> {
         self.fill(helpers);
         let job = Arc::new(Job {
             work,
@@ -291,6 +310,14 @@ impl<W: Work> Team<W> {
                 self.shared.has_new.notify_all();
             }
         }
+        Begun { job, mine }
+    }
+
+    /// Does what is left of the work that `begin` has begun, and returns the results in order,
+    /// as `share_out` does.
+    pub fn finish(&self, begun: Begun<W>) -> Vec<W::Done> {
+        let Begun { job, mine } = begun;
+        let pieces = job.pieces;
         help(&job);
         let found = job.end();
         if let Ok(mut newest) = self.shared.newest.lock() {
@@ -410,6 +437,35 @@ mod tests {
             thread::sleep(std::time::Duration::from_millis(1));
         }
         panic!("the team's threads are still there");
+    }
+
+    /// Work that the team begins is done when it is finished, also if this thread has done
+    /// something else meanwhile, or if nobody finishes the work before it.
+    #[test]
+    fn finishes_what_it_has_begun() {
+        let team = Team::new();
+        for pieces in [0, 1, 9, 100] {
+            for threads in [0, 1, 4, 40] {
+                let left = Arc::new(Times {
+                    calls: AtomicUsize::new(0),
+                    starts: AtomicUsize::new(0),
+                    kept: Arc::new(AtomicUsize::new(0)),
+                });
+                drop(team.begin(Arc::clone(&left), pieces, threads));
+                let work = Arc::new(Times {
+                    calls: AtomicUsize::new(0),
+                    starts: AtomicUsize::new(0),
+                    kept: Arc::new(AtomicUsize::new(0)),
+                });
+                let begun = team.begin(Arc::clone(&work), pieces, threads);
+                thread::sleep(std::time::Duration::from_millis(1));
+                let found = team.finish(begun);
+                let wanted: Vec<usize> = (0..pieces).map(|index| 3 * index).collect();
+                assert_eq!(found, wanted);
+                assert_eq!(work.calls.load(Ordering::Relaxed), pieces);
+                assert!(left.calls.load(Ordering::Relaxed) <= pieces);
+            }
+        }
     }
 
     /// The pieces of a thread that dies are done by the one that gave the work, and new threads

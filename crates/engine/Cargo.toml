@@ -14,5 +14,6 @@ evm = { path = "../evm" }
 hashes = { path = "../hashes" }
 json = { path = "../json" }
 rlp = { path = "../rlp" }
+threads = { path = "../threads" }
 trie = { path = "../trie" }
 u256 = { path = "../u256" }

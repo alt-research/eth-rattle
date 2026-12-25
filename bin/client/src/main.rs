@@ -40,6 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discovery::Discovery;
+use engine::{Readers, Transactions};
 use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
@@ -114,6 +115,8 @@ struct Shared {
     /// never waits for more than one of their requests.
     users: Mutex<()>,
     secret: Vec<u8>,
+    /// They read what the consensus layer sends, while others have the node.
+    readers: Readers,
     /// What users may call this machine.
     names: Vec<String>,
 }
@@ -292,7 +295,14 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let body = connection.body(&head, most)?;
         let mut news = Vec::new();
         let answer = match json::parse(&body) {
-            Ok(request) => respond(shared, &request, is_engine, None, &mut news),
+            Ok(request) => {
+                let request = Arc::new(request);
+                let ahead = match is_engine {
+                    true => shared.readers.read(&request),
+                    false => None,
+                };
+                respond(shared, &request, is_engine, ahead, None, &mut news)
+            }
             Err(_) => problem("-32700", "not valid JSON"),
         };
         tell(&news);
@@ -317,7 +327,8 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
                 let answer = match json::parse(&message) {
                     Ok(request) => {
                         let mut news = Vec::new();
-                        respond(shared, &request, false, Some(&mut subscriptions), &mut news)
+                        let subscriptions = Some(&mut subscriptions);
+                        respond(shared, &request, false, None, subscriptions, &mut news)
                     }
                     Err(_) => problem("-32700", "not valid JSON"),
                 };
@@ -343,18 +354,20 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
 }
 
 /// Answers a request or a list of them. Between two of a list others get their
-/// turn.
+/// turn. `ahead` is what has been read of a payload.
 fn respond(
     shared: &Shared,
     request: &Json,
     is_engine: bool,
+    mut ahead: Option<Transactions>,
     mut subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
     let mut one = |request: &Json| {
         if is_engine {
             wait_for_build(shared, request);
-            return node::respond(&mut shared.urgent_node(), request, true, news);
+            let ahead = ahead.take();
+            return node::respond_to_consensus(&mut shared.urgent_node(), request, ahead, news);
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
             return send_and_wait(shared, request);
@@ -421,7 +434,7 @@ fn send_and_wait(shared: &Shared, request: &Json) -> Json {
             (String::from("method"), Json::Text(String::from(method))),
             (String::from("params"), Json::List(parameters)),
         ]);
-        respond(shared, &request, false, None, &mut Vec::new())
+        respond(shared, &request, false, None, None, &mut Vec::new())
     };
     let given = request.get("params").map_or(&[][..], Json::items);
     let wanted = match given.get(1) {
@@ -961,6 +974,7 @@ fn run(options: &Options) -> Result<(), String> {
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,
+        readers: Readers::default(),
         names,
     });
     // First, so that whoever asks gets the name of this node.

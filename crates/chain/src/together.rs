@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use evm::{Accesses, Block, Brake, Fork, Guesses, Known, Left, Plan, State, Unknown};
-use threads::{Team, Work, processors};
+use evm::{Accesses, Block, Brake, Fork, Guesses, Known, Lead, Left, Plan, State, Unknown};
+use threads::{Begun, Team, Work, processors};
 use trie::TrieError;
 
 use crate::ahead::{Incoming, threads_to_decode};
@@ -93,8 +93,14 @@ struct Together {
     is_over: AtomicBool,
     gas: AtomicU64,
     state_gas: AtomicU64,
-    /// A state for each thread, made from the block's before they start.
-    states: Mutex<Vec<Result<State, String>>>,
+    /// What each thread makes its state from, until all are done.
+    lead: Mutex<Option<Arc<Lead>>>,
+}
+
+/// A block's transactions that the helpers have begun to run, for `run_together`.
+pub(crate) struct Started {
+    begun: Begun<Together>,
+    together: Arc<Together>,
 }
 
 impl Work for Together {
@@ -102,11 +108,14 @@ impl Work for Together {
     type Done = Outcome;
 
     fn start(&self) -> Result<State, String> {
-        match self.states.lock() {
-            Ok(mut states) => states.pop(),
+        let lead = match self.lead.lock() {
+            Ok(lead) => lead.clone(),
             Err(_) => None,
+        };
+        match lead {
+            Some(lead) => lead.follow(),
+            None => Err(String::from("the block is over")),
         }
-        .unwrap_or_else(|| Err(String::from("no state is left for this thread")))
     }
 
     fn piece(&self, own: &mut Result<State, String>, index: usize) -> Outcome {
@@ -164,46 +173,61 @@ impl Work for Together {
     }
 }
 
-/// Runs the transactions by a plan. `run` and `state` are as they would be if they ran one
-/// after another. Returns whether that has worked. If not, the block can't go by a plan, and
-/// nothing has changed.
+/// Lets the helpers begin to run the transactions by a plan. The plan also has what the block
+/// changes before them, so this thread can do that meanwhile. `state` is as of the last commit.
 ///
 /// The same threads first read what the block needs. Those that find nothing left to read go
 /// on to the transactions, and read what they lack themselves.
+pub(crate) fn start_together(
+    state: &State,
+    helpers: &Helpers,
+    transactions: &Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    plan: &Arc<Plan>,
+    threads: usize,
+) -> Result<Started, Error> {
+    let lead = match state.lead(plan) {
+        Ok(lead) => lead,
+        Err(_) => return Err(Error::Unknown(Unknown::Trie(TrieError::Disk))),
+    };
+    let together = Arc::new(Together {
+        plan: Arc::clone(plan),
+        transactions: Arc::clone(transactions),
+        block,
+        rules,
+        last: AtomicUsize::new(usize::MAX),
+        is_over: AtomicBool::new(false),
+        gas: AtomicU64::new(0),
+        state_gas: AtomicU64::new(0),
+        lead: Mutex::new(Some(Arc::new(lead))),
+    });
+    let count = plan.pieces().len() + transactions.len();
+    // This thread is one of them, but it comes later.
+    let others = std::cmp::max(threads, 1) - 1;
+    Ok(Started {
+        begun: helpers.team.begin(Arc::clone(&together), count, others),
+        together,
+    })
+}
+
+/// Does the rest of what `start_together` has begun. `run` and `state` are as they would be if
+/// the transactions ran one after another. Returns whether that has worked. If not, the block
+/// can't go by a plan, and nothing has changed.
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
     helpers: &Helpers,
     transactions: &Arc<Incoming>,
+    started: Started,
     list: &Accesses,
     plan: &Arc<Plan>,
-    threads: usize,
 ) -> Result<bool, Error> {
     let pieces = plan.pieces();
-    let count = pieces.len() + transactions.len();
-    let threads = std::cmp::max(std::cmp::min(threads, count), 1);
-    // And one for the pieces of a thread that dies, which this one does again.
-    let mut states = Vec::with_capacity(threads + 1);
-    for _ in 0..=threads {
-        states.push(state.follow(plan));
-    }
-    let together = Arc::new(Together {
-        plan: Arc::clone(plan),
-        transactions: Arc::clone(transactions),
-        block: run.block.clone(),
-        rules: run.rules,
-        last: AtomicUsize::new(usize::MAX),
-        is_over: AtomicBool::new(false),
-        gas: AtomicU64::new(0),
-        state_gas: AtomicU64::new(0),
-        states: Mutex::new(states),
-    });
-    let results = helpers
-        .team
-        .share_out(Arc::clone(&together), count, threads);
-    // The team keeps the work until the next, but none of the states.
-    if let Ok(mut states) = together.states.lock() {
-        states.clear();
+    let results = helpers.team.finish(started.begun);
+    // The team keeps the work until the next, but none of the nodes and files.
+    if let Ok(mut lead) = started.together.lead.lock() {
+        *lead = None;
     }
     for code in plan.take_loaded() {
         state.keep_loaded(code);

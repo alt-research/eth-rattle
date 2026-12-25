@@ -572,6 +572,25 @@ impl Default for State {
     }
 }
 
+/// What each thread that runs some parts of a block makes its own state from. That takes a
+/// while, since it opens files, so each thread does it for itself.
+pub struct Lead {
+    nodes: Nodes,
+    root: Hash,
+    plan: Arc<Plan>,
+}
+
+impl Lead {
+    /// A state for one thread, while the block is under way.
+    pub fn follow(&self) -> Result<State, String> {
+        let mut state = State::new();
+        state.nodes = self.nodes.share_on()?;
+        state.root = self.root;
+        state.plan = Some(Arc::clone(&self.plan));
+        Ok(state)
+    }
+}
+
 impl State {
     pub fn new() -> State {
         let mut places = BTreeMap::new();
@@ -2195,13 +2214,14 @@ impl State {
         Ok(state)
     }
 
-    /// A state for a thread that runs some parts of a block by a plan.
-    pub fn follow(&self, plan: &Arc<Plan>) -> Result<State, String> {
-        let mut state = State::new();
-        state.nodes = self.nodes.share()?;
-        state.root = self.root;
-        state.plan = Some(Arc::clone(plan));
-        Ok(state)
+    /// What threads that run some parts of a block by a plan make their states from. It is the
+    /// state as of the last commit, whatever has changed since.
+    pub fn lead(&self, plan: &Arc<Plan>) -> Result<Lead, String> {
+        Ok(Lead {
+            nodes: self.nodes.share()?,
+            root: self.root,
+            plan: Arc::clone(plan),
+        })
     }
 
     /// Reads what a piece of the plan needs, for all that follow it.

@@ -5,7 +5,7 @@ mod team;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
-pub use team::{Team, Work};
+pub use team::{Begun, Team, Work};
 
 /// How many threads can really run at the same time.
 pub fn processors() -> usize {

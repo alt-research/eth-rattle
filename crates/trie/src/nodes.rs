@@ -355,6 +355,18 @@ impl Nodes {
         Ok(nodes)
     }
 
+    /// What `share` has given, for one more thread, as long as whoever has shared them does
+    /// nothing else with its disk. This thread must not have added any.
+    pub fn share_on(&self) -> Result<Nodes, String> {
+        let mut nodes = self.clone();
+        nodes.added = None;
+        nodes.own = Some(NodeMap::new());
+        if let Some(view) = &self.view {
+            nodes.view = Some(view.view()?);
+        }
+        Ok(nodes)
+    }
+
     /// What this thread has added to the nodes of another one.
     pub fn into_own(self) -> NodeMap {
         self.own.unwrap_or_default()
@@ -1104,7 +1116,7 @@ impl Nodes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Trie;
+    use crate::whole::Trie;
 
     fn next(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;

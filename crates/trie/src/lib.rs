@@ -1,15 +1,18 @@
 // Merkle-Patricia tries.
 //
-// `Trie` gives the root of a trie that is built from all of its entries at
-// once. `Nodes` keeps tries that change, such as the state. `Walk` goes over a
-// range of entries, and `check_range` checks one that somebody else has sent.
+// `ordered_root` gives the root of a trie of a block's transactions or the like.
+// `Nodes` keeps tries that change, such as the state. `Walk` goes over a range of
+// entries, and `check_range` checks one that somebody else has sent.
 
 mod nodes;
 mod range;
+#[cfg(test)]
+mod whole;
 
 use hashes::{keccak256, keccak256_many};
 use rlp::{put_bytes, put_list};
 
+use nodes::shared;
 pub use nodes::{Changes, EMPTY_ROOT, NodeMap, Nodes, Reach, TrieError, is_node, parts_below};
 pub use range::{Below, Checked, Walk, WrongRange, below, check_range, read_path, write_path};
 
@@ -20,52 +23,169 @@ struct Entry {
     value: Vec<u8>,
 }
 
-/// The entries of a trie, in any order.
-pub struct Trie {
-    entries: Vec<Entry>,
-}
-
-impl Default for Trie {
-    fn default() -> Trie {
-        Trie::new()
-    }
-}
-
-impl Trie {
-    pub fn new() -> Trie {
-        Trie {
-            entries: Vec::new(),
-        }
-    }
-
-    /// Adds an entry. Each key may be added only once, and its value can't be
-    /// empty.
-    pub fn insert(&mut self, key: &[u8], value: Vec<u8>) {
-        self.entries.push(Entry {
-            path: nibbles(key),
-            value,
-        });
-    }
-
-    pub fn root(mut self) -> [u8; 32] {
-        if self.entries.is_empty() {
-            return EMPTY_ROOT;
-        }
-        self.entries.sort_by(|a, b| a.path.cmp(&b.path));
-        keccak256(&encode_node(&self.entries, 0))
-    }
-}
-
 /// The root of the trie that maps the encoding of each index to a value, as
 /// for a block's transactions, receipts and withdrawals.
-pub fn ordered_root(values: Vec<Vec<u8>>) -> [u8; 32] {
-    let mut trie = Trie::new();
-    for (index, value) in values.into_iter().enumerate() {
-        let mut key = Vec::new();
-        rlp::put_u64(&mut key, index as u64);
-        trie.insert(&key, value);
+pub fn ordered_root(values: &[Vec<u8>]) -> [u8; 32] {
+    let mut some = Vec::with_capacity(values.len());
+    for (index, value) in values.iter().enumerate() {
+        some.push((index, value.as_slice()));
     }
-    trie.root()
+    root_of_leaves(&ordered_leaves(values.len(), &some))
+}
+
+/// A value in the trie of `ordered_root`, as the node above has it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Leaf {
+    /// The leaf itself, which is shorter than a hash.
+    Short(Vec<u8>),
+    Hash([u8; 32]),
+}
+
+/// Some of the leaves of `ordered_root` for `count` values, given with their indexes. None
+/// depends on the other values, so several threads can share them. Values of about the same
+/// length are best together, since four are hashed at a time.
+pub fn ordered_leaves(count: usize, values: &[(usize, &[u8])]) -> Vec<Leaf> {
+    let mut encoded = Vec::with_capacity(values.len());
+    for (index, value) in values {
+        let place = place_of(count, *index);
+        let path = path_at(count, place);
+        // The nodes above have what it shares with its neighbors, and one nibble more.
+        let mut depth = 0;
+        if place > 0 {
+            depth = shared(&path, &path_at(count, place - 1)) + 1;
+        }
+        if place + 1 < count {
+            depth = depth.max(shared(&path, &path_at(count, place + 1)) + 1);
+        }
+        let way = compact(&path[depth.min(path.len())..], true);
+        let mut payload = Vec::with_capacity(value.len() + 16);
+        put_bytes(&mut payload, &way);
+        put_bytes(&mut payload, value);
+        encoded.push(listed(&payload));
+    }
+    let hashes = hash_long(&encoded);
+    let mut out = Vec::with_capacity(values.len());
+    for (raw, hash) in encoded.into_iter().zip(hashes) {
+        out.push(match hash {
+            Some(hash) => Leaf::Hash(hash),
+            None => Leaf::Short(raw),
+        });
+    }
+    out
+}
+
+/// The root above the leaves of all values, in the order of their indexes.
+pub fn root_of_leaves(leaves: &[Leaf]) -> [u8; 32] {
+    match leaves {
+        [] => return EMPTY_ROOT,
+        [Leaf::Hash(hash)] => return *hash,
+        [Leaf::Short(raw)] => return keccak256(raw),
+        _ => (),
+    }
+    let mut entries = Vec::with_capacity(leaves.len());
+    for place in 0..leaves.len() {
+        let path = path_at(leaves.len(), place);
+        entries.push((path, &leaves[index_at(leaves.len(), place)]));
+    }
+    keccak256(&encode_above(&entries, 0))
+}
+
+/// The index with the key that comes at some place among those of the first `count`. All up
+/// to 127 are encoded as one byte, and that of zero is greater than the others.
+fn index_at(count: usize, place: usize) -> usize {
+    let single = count.min(128);
+    if place + 1 < single {
+        place + 1
+    } else if place + 1 == single {
+        0
+    } else {
+        place
+    }
+}
+
+/// The place of an index, which has to be less than `count`.
+fn place_of(count: usize, index: usize) -> usize {
+    if index == 0 {
+        count.clamp(1, 128) - 1
+    } else if index < 128 {
+        index - 1
+    } else {
+        index
+    }
+}
+
+fn path_at(count: usize, place: usize) -> Vec<u8> {
+    let mut key = Vec::with_capacity(9);
+    rlp::put_u64(&mut key, index_at(count, place) as u64);
+    nibbles(&key)
+}
+
+/// The encoding of the node above at least two leaves, which are sorted by their paths and
+/// agree on the first `depth` nibbles. No path is the start of another.
+fn encode_above(entries: &[(Vec<u8>, &Leaf)], depth: usize) -> Vec<u8> {
+    let first = &entries[0].0;
+    let mut payload = Vec::new();
+    // They are sorted, so all of them share what the first and last do.
+    let same = shared(first, &entries[entries.len() - 1].0);
+    if same > depth {
+        put_bytes(&mut payload, &compact(&first[depth..same], false));
+        put_child(&mut payload, &encode_above(entries, same));
+        return listed(&payload);
+    }
+    // A branch. First come the nodes below it that aren't leaves, to hash them together.
+    let mut groups = Vec::with_capacity(16);
+    let mut below = Vec::new();
+    let mut at = 0;
+    for nibble in 0..16 {
+        let start = at;
+        while at < entries.len() && entries[at].0.get(depth) == Some(&nibble) {
+            at += 1;
+        }
+        if at - start > 1 {
+            below.push(encode_above(&entries[start..at], depth + 1));
+        }
+        groups.push((start, at));
+    }
+    let hashes = hash_long(&below);
+    let mut nodes = below.iter().zip(&hashes);
+    for (start, end) in groups {
+        if start == end {
+            put_bytes(&mut payload, &[]);
+        } else if end - start == 1 {
+            match entries[start].1 {
+                Leaf::Short(raw) => payload.extend_from_slice(raw),
+                Leaf::Hash(hash) => put_bytes(&mut payload, hash),
+            }
+        } else {
+            match nodes.next() {
+                Some((_, Some(hash))) => put_bytes(&mut payload, hash),
+                Some((raw, None)) => payload.extend_from_slice(raw),
+                None => (),
+            }
+        }
+    }
+    put_bytes(&mut payload, &[]);
+    listed(&payload)
+}
+
+/// The hashes of those nodes that aren't short enough to be in the one above.
+fn hash_long(nodes: &[Vec<u8>]) -> Vec<Option<[u8; 32]>> {
+    let mut long: Vec<&[u8]> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        if node.len() >= 32 {
+            long.push(node);
+        }
+    }
+    let mut hashes = keccak256_many(&long).into_iter();
+    let mut out = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        out.push(if node.len() >= 32 {
+            hashes.next()
+        } else {
+            None
+        });
+    }
+    out
 }
 
 fn nibbles(bytes: &[u8]) -> Vec<u8> {
@@ -95,70 +215,6 @@ fn compact(path: &[u8], is_leaf: bool) -> Vec<u8> {
     out
 }
 
-/// The encoding of the node that holds `entries`, which are sorted, differ,
-/// and agree on their first `depth` nibbles. There is at least one.
-fn encode_node(entries: &[Entry], depth: usize) -> Vec<u8> {
-    let first = &entries[0].path;
-    let mut payload = Vec::new();
-    if entries.len() == 1 {
-        put_bytes(&mut payload, &compact(&first[depth..], true));
-        put_bytes(&mut payload, &entries[0].value);
-        return listed(&payload);
-    }
-    // They are sorted, so all of them share what the first and last do.
-    let last = &entries[entries.len() - 1].path;
-    let mut shared = depth;
-    while shared < first.len() && shared < last.len() && first[shared] == last[shared] {
-        shared += 1;
-    }
-    if shared > depth {
-        put_bytes(&mut payload, &compact(&first[depth..shared], false));
-        put_child(&mut payload, &encode_node(entries, shared));
-        return listed(&payload);
-    }
-    // A branch. Only the first entry can end here.
-    let mut at = if first.len() == depth { 1 } else { 0 };
-    let mut children = Vec::with_capacity(16);
-    let mut nibble = 0;
-    while nibble < 16 {
-        let start = at;
-        while at < entries.len() && entries[at].path[depth] == nibble {
-            at += 1;
-        }
-        if start == at {
-            children.push(Vec::new());
-        } else {
-            children.push(encode_node(&entries[start..at], depth + 1));
-        }
-        nibble += 1;
-    }
-    // The children that are hashed are hashed four at a time.
-    let mut long: Vec<&[u8]> = Vec::new();
-    for child in &children {
-        if child.len() >= 32 {
-            long.push(child);
-        }
-    }
-    let hashes = keccak256_many(&long);
-    let mut next = 0;
-    for child in &children {
-        if child.is_empty() {
-            put_bytes(&mut payload, &[]);
-        } else if child.len() < 32 {
-            payload.extend_from_slice(child);
-        } else {
-            put_bytes(&mut payload, &hashes[next]);
-            next += 1;
-        }
-    }
-    if first.len() == depth {
-        put_bytes(&mut payload, &entries[0].value);
-    } else {
-        put_bytes(&mut payload, &[]);
-    }
-    listed(&payload)
-}
-
 fn listed(payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(payload.len() + 4);
     put_list(&mut out, payload);
@@ -171,5 +227,54 @@ fn put_child(out: &mut Vec<u8>, node: &[u8]) {
         out.extend_from_slice(node);
     } else {
         put_bytes(out, &keccak256(node));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::whole::Trie;
+
+    /// The root as the whole trie gives it, for many counts, and with leaves that are short
+    /// and long.
+    #[test]
+    fn makes_the_root_from_its_leaves() {
+        for count in (0..300).chain([1000, 65_536 + 3]) {
+            for size in [0, 1, 20, 28, 40, 200] {
+                if count > 300 && size != 28 {
+                    continue;
+                }
+                let mut values = Vec::new();
+                let mut whole = Trie::new();
+                for index in 0..count {
+                    let value = vec![index as u8; (index * 7) % (size + 1)];
+                    let mut key = Vec::new();
+                    rlp::put_u64(&mut key, index as u64);
+                    whole.insert(&key, value.clone());
+                    values.push(value);
+                }
+                assert_eq!(ordered_root(&values), whole.root(), "{count} up to {size}");
+            }
+        }
+    }
+
+    /// The leaves come out the same in any order, and alone.
+    #[test]
+    fn makes_leaves_in_any_order() {
+        let values: Vec<Vec<u8>> = (0..150).map(|i| vec![i as u8; 1 + i % 60]).collect();
+        let mut some = Vec::new();
+        for (index, value) in values.iter().enumerate() {
+            some.push((index, value.as_slice()));
+        }
+        let all = ordered_leaves(150, &some);
+        some.reverse();
+        let mut backwards = ordered_leaves(150, &some);
+        backwards.reverse();
+        assert_eq!(all, backwards);
+        for (index, leaf) in all.iter().enumerate() {
+            let alone = ordered_leaves(150, &[(index, values[index].as_slice())]);
+            assert_eq!(alone, std::slice::from_ref(leaf));
+        }
+        assert_eq!(root_of_leaves(&all), ordered_root(&values));
     }
 }

@@ -553,6 +553,7 @@ mod tests {
             block: vec![index],
             access_list: Vec::new(),
             listed: Vec::new(),
+            transactions_root: None,
         };
         let most = MOST_BAD as u8;
         for index in 0..most + 5 {
