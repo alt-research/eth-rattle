@@ -840,6 +840,7 @@ fn save_apart(shared: &Shared, save: Save) -> Result<(), String> {
         let old = shared.node_after_others().end_forget(reached)?;
         drop(old);
     }
+    threads::release_memory();
     Ok(())
 }
 
@@ -1162,6 +1163,8 @@ fn run(options: &Options) -> Result<(), String> {
             .map_err(|error| format!("{path}: {error}"))?;
         tell(&[format!("{path} has {count} valid blocks")]);
     }
+    drop(order);
+    threads::release_memory();
     let head = node.head_header();
     tell(&[format!(
         "starts at block {} {}",

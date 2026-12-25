@@ -24,6 +24,14 @@ pub fn processors() -> usize {
     }
 }
 
+/// Gives memory back to the system that nobody uses. Rattle's allocator keeps large blocks and some of
+/// what ended threads had, in case that somebody wants as much again. After a start or a save, nobody
+/// does soon.
+pub fn release_memory() {
+    #[cfg(feature = "release_kept")]
+    std::alloc::release_kept();
+}
+
 /// Does all pieces of some work, each once, and returns the results in order. The threads
 /// take the pieces one after another. `start` gets what a thread needs for all of its own.
 pub fn share_out<S, T: Send>(

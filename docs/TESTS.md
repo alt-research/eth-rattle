@@ -1373,6 +1373,10 @@ for a while, up to 128 MB of them, and up to 64 MB of what they are made from. B
 hexadecimal digits with vectors of 32 bytes. An `eth_call` runs on a state of its own, so a long one
 no longer holds up other users.
 
+Most questions about the state are about the newest block. The first one after a block takes that state
+from the node, and the others share it, so they don't need the node at all. `eth_blockNumber`,
+`eth_chainId` and a few others never do.
+
 These are the times for the same questions about blocks 72,283 to 75,853 of hegota-devnet-0, on a
 computer with 32 processors, on 25 December 2026. The times before come from one round with version
 0.1.0, and those of now are the middle of four. The answers were the same, but for the receipts of frame
