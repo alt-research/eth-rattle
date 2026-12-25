@@ -480,7 +480,10 @@ fn copies_nodes_next_to_those_below() {
     assert_eq!(check_places(&mut state, &root), 0);
     let (all, near_ones) = count_near(&mut state, &root);
     // Equal nodes of two tries are only there once.
-    assert!(all > 200 && near_ones > all * 9 / 10, "{near_ones} of {all}");
+    assert!(
+        all > 200 && near_ones > all * 9 / 10,
+        "{near_ones} of {all}"
+    );
     std::fs::remove_dir_all(&place).unwrap();
 }
 
