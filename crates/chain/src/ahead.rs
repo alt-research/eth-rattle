@@ -3,14 +3,15 @@
 // frames. That is most of the work for many blocks, so several threads share it.
 
 use std::fmt;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use evm::Fork;
 use rlp::RlpError;
 use threads::{processors, share_out};
 
 use crate::error::TransactionError;
+use crate::seen::Seen;
 use crate::transaction::Transaction;
 
 /// With fewer transactions, the threads would cost more than they save.
@@ -41,6 +42,8 @@ pub struct Incoming {
     most_gas: u64,
     spent: AtomicU64,
     decoded: Vec<OnceLock<Decoded>>,
+    /// Those whose signatures needn't be checked again.
+    seen: Arc<Seen>,
 }
 
 impl fmt::Debug for Incoming {
@@ -52,7 +55,7 @@ impl fmt::Debug for Incoming {
 impl Incoming {
     /// So many transactions of a block in this fork, whose bytes come later. `most_gas` is as
     /// for `decode_all`.
-    pub fn expect(count: usize, fork: Fork, most_gas: u64) -> Incoming {
+    pub fn expect(count: usize, fork: Fork, most_gas: u64, seen: &Arc<Seen>) -> Incoming {
         let mut raw = Vec::with_capacity(count);
         let mut decoded = Vec::with_capacity(count);
         for _ in 0..count {
@@ -65,11 +68,12 @@ impl Incoming {
             most_gas,
             spent: AtomicU64::new(0),
             decoded,
+            seen: Arc::clone(seen),
         }
     }
 
-    pub(crate) fn new(raw: &[&[u8]], fork: Fork, most_gas: u64) -> Incoming {
-        let new = Incoming::expect(raw.len(), fork, most_gas);
+    pub(crate) fn new(raw: &[&[u8]], fork: Fork, most_gas: u64, seen: &Arc<Seen>) -> Incoming {
+        let new = Incoming::expect(raw.len(), fork, most_gas, seen);
         for (index, bytes) in raw.iter().enumerate() {
             new.bytes(index, || Some(bytes.to_vec()));
         }
@@ -124,7 +128,10 @@ impl Incoming {
 
     pub(crate) fn get(&self, index: usize) -> &Decoded {
         self.decoded[index].get_or_init(|| match self.raw[index].get() {
-            Some(Some(bytes)) => decode(bytes, self.fork, self.most_gas, &self.spent),
+            Some(Some(bytes)) => match self.seen.read(bytes, self.fork) {
+                Some(transaction) => Ok(transaction),
+                None => decode(bytes, self.fork, self.most_gas, &self.spent),
+            },
             _ => Err(TransactionError::Encoding(RlpError::TooShort)),
         })
     }

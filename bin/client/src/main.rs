@@ -974,7 +974,7 @@ fn run(options: &Options) -> Result<(), String> {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
         config: node.config.clone(),
-        readers: Readers::new(Arc::clone(node.crew())),
+        readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,

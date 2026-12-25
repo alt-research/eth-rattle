@@ -30,6 +30,7 @@ use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
+use crate::seen::Seen;
 use crate::together::{
     Finished, Turns, run_together, start_listing, start_together, threads_for,
     threads_with_signatures, warm_up, warmers,
@@ -166,6 +167,8 @@ pub struct Head {
     pub past: Past,
     /// Threads that run blocks by their lists. Copies share them.
     pub crew: Arc<Crew>,
+    /// The transactions that wait. Copies share them too.
+    pub seen: Arc<Seen>,
     pub next: Next,
 }
 
@@ -180,6 +183,7 @@ impl Head {
             state,
             past,
             crew: Arc::default(),
+            seen: Arc::default(),
             next: Next::default(),
         }
     }
@@ -216,6 +220,7 @@ impl Head {
             state,
             past,
             crew: Arc::default(),
+            seen: Arc::default(),
             next: Next::default(),
         })
     }
@@ -610,6 +615,7 @@ fn run_block(
         state,
         past,
         crew,
+        seen,
         next,
     } = head;
     let parts = split(bytes)?;
@@ -649,7 +655,7 @@ fn run_block(
     let transactions = made
         .transactions
         .filter(|made| made.are_for(raw, fork, most_gas))
-        .unwrap_or_else(|| Arc::new(Incoming::new(raw, fork, most_gas)));
+        .unwrap_or_else(|| Arc::new(Incoming::new(raw, fork, most_gas, seen)));
     let mut warm = Vec::new();
     // Without a list, other threads run transactions ahead. What they do counts only if it
     // turns out that nothing before them matters to them.
@@ -1129,6 +1135,7 @@ impl Head {
             wanted,
             transactions,
             choosing,
+            &self.seen,
         );
         let problem = self.state.problem();
         self.state.end_trial(self.header.state_root);
@@ -1147,6 +1154,7 @@ fn build_block(
     wanted: &Attributes,
     candidates: &[Vec<u8>],
     choosing: &Choosing,
+    seen: &Seen,
 ) -> Result<Built, Error> {
     let rules = config
         .rules_at(wanted.timestamp)
@@ -1163,7 +1171,7 @@ fn build_block(
         if choosing.has_all {
             let index = transactions.len();
             let fail = |error: TransactionError| Error::Transaction(index, error);
-            let transaction = Transaction::decode(raw, rules.fork).map_err(fail)?;
+            let transaction = seen.read_or_check(raw, rules.fork).map_err(fail)?;
             run.add(state, &transaction).map_err(fail)?;
             transactions.push(raw.clone());
             continue;
@@ -1180,7 +1188,7 @@ fn build_block(
         if size + raw.len() > MAX_BLOCK_SIZE - SPARE_SIZE {
             continue;
         }
-        let transaction = match Transaction::decode(raw, rules.fork) {
+        let transaction = match seen.read_or_check(raw, rules.fork) {
             Ok(transaction) => transaction,
             Err(_) => continue,
         };

@@ -14,6 +14,7 @@ mod listed;
 mod ommers;
 mod receipt;
 mod requests;
+mod seen;
 mod simulate;
 mod together;
 mod trace;
@@ -35,9 +36,11 @@ pub use listed::counts;
 pub use ommers::{MAX_AGE, Past, Reward, rewards};
 pub use receipt::{Receipt, add_to_bloom, logs_bloom, logs_hash};
 pub use requests::requests_hash;
+pub use seen::Seen;
 pub use simulate::{
     Simulated, SimulatedBlock, SimulatedCall, Simulation, SimulationError, encode_unsigned,
 };
 pub use transaction::{
-    Access, Authorization, Transaction, blob_hashes, payload_hash, transaction_hash,
+    Access, Authorization, Transaction, blob_hashes, is_of_all_bytes, payload_hash,
+    transaction_hash,
 };

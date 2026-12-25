@@ -309,6 +309,7 @@ impl Node {
             header,
             state,
             crew: Arc::clone(&self.runner.crew),
+            seen: Arc::clone(&self.runner.seen),
             next: chain::Next::default(),
         };
         self.set_head(*hash);

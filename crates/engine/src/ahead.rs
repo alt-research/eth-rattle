@@ -6,7 +6,7 @@
 use std::fmt;
 use std::sync::Arc;
 
-use chain::{Config, Incoming};
+use chain::{Config, Incoming, Seen};
 use evm::{Accesses, Hash};
 use hashes::keccak256;
 use json::Json;
@@ -43,6 +43,7 @@ pub(crate) struct List {
 #[derive(Clone, Default)]
 pub struct Readers {
     crew: Arc<Crew>,
+    seen: Arc<Seen>,
 }
 
 impl fmt::Debug for Readers {
@@ -169,8 +170,9 @@ fn pieces_of(texts: &[Json], order: &[usize]) -> Vec<Vec<usize>> {
 }
 
 impl Readers {
-    pub fn new(crew: Arc<Crew>) -> Readers {
-        Readers { crew }
+    /// The signatures of transactions in `seen` aren't checked again.
+    pub fn new(crew: Arc<Crew>, seen: Arc<Seen>) -> Readers {
+        Readers { crew, seen }
     }
 
     /// Begins to read what it can if this is a call with a payload that is worth it. Whatever is
@@ -193,7 +195,7 @@ impl Readers {
         let order = order_of(texts);
         let reading = Arc::new(Reading {
             call: Arc::clone(call),
-            transactions: Arc::new(Incoming::expect(texts.len(), fork, most_gas)),
+            transactions: Arc::new(Incoming::expect(texts.len(), fork, most_gas, &self.seen)),
             pieces: pieces_of(texts, &order),
             order,
         });

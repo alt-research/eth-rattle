@@ -9,7 +9,9 @@ use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{BLOB_GAS, Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
+use chain::{
+    BLOB_GAS, Changes, Choosing, Extras, Limits, Seen, Simulated, Simulation, SimulationError,
+};
 use chain::{
     MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
 };
@@ -397,6 +399,7 @@ impl Node {
 
         let hash = first.header.hash;
         let first_number = first.header.number;
+        let seen = Arc::clone(&first.seen);
         let mut node = Node {
             config,
             is_for_tests: false,
@@ -432,7 +435,7 @@ impl Node {
             has_stopped: false,
             highest: 0,
             counts: Counts::new(),
-            pool: Pool::new(),
+            pool: Pool::new(seen),
             jobs: Vec::new(),
             has_builder: false,
             slow: BTreeSet::new(),
@@ -515,6 +518,7 @@ impl Node {
             header,
             state,
             crew: Arc::clone(&self.runner.crew),
+            seen: Arc::clone(&self.runner.seen),
             next: Next::default(),
         };
         self.find_older_states()
@@ -1162,6 +1166,11 @@ impl Node {
     /// The threads that run blocks, which can do other work for them too.
     pub fn crew(&self) -> &Arc<Crew> {
         &self.runner.crew
+    }
+
+    /// What the checks of the transactions in the pool have found.
+    pub fn seen(&self) -> &Arc<Seen> {
+        &self.runner.seen
     }
 
     /// Lets the crew begin with a payload that somebody still reads, if its block comes right
@@ -1994,6 +2003,7 @@ impl Node {
             past: self.runner.past.clone(),
             state,
             crew: Arc::clone(&self.runner.crew),
+            seen: Arc::clone(&self.runner.seen),
             next: Next::default(),
         };
         Some(Builder {
