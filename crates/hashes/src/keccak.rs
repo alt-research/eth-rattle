@@ -321,15 +321,30 @@ impl Keccak {
     }
 
     pub fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            let at = self.at;
-            self.state[at / 8] ^= (byte as u64) << (8 * (at % 8));
-            if at + 1 == RATE {
-                permute(&mut self.state);
-                self.at = 0;
-            } else {
-                self.at = at + 1;
-            }
+        let mut i = 0;
+        // A byte at a time until a block begins, then whole blocks, then the rest.
+        while i < data.len() && self.at != 0 {
+            self.take(data[i]);
+            i += 1;
+        }
+        while data.len() - i >= RATE {
+            absorb(&mut self.state, &data[i..i + RATE]);
+            i += RATE;
+        }
+        while i < data.len() {
+            self.take(data[i]);
+            i += 1;
+        }
+    }
+
+    fn take(&mut self, byte: u8) {
+        let at = self.at;
+        self.state[at / 8] ^= (byte as u64) << (8 * (at % 8));
+        if at + 1 == RATE {
+            permute(&mut self.state);
+            self.at = 0;
+        } else {
+            self.at = at + 1;
         }
     }
 
@@ -455,7 +470,7 @@ mod tests {
     #[test]
     fn parts_give_the_same_hash() {
         let data: Vec<u8> = (0..700).map(|i| (i * 7 % 251) as u8).collect();
-        for size in [1, 7, 135, 136, 137, 300] {
+        for size in [1, 7, 135, 136, 137, 272, 300, 700] {
             let mut parts = Keccak::new();
             let mut done = 0;
             for part in data.chunks(size) {

@@ -24,7 +24,7 @@ use crate::metrics::Counts;
 use crate::offer::Offer;
 use crate::places::Places;
 use crate::pool::Pool;
-use crate::store::{Place, Store, Stored, hashes_of};
+use crate::store::{Place, Prepared, Store, Stored, hashes_of, prepare};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
@@ -281,6 +281,14 @@ pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> 
         Some(rules) => Ok(rules.fork),
         None => Err(format!("no fork is known for block {}", header.number)),
     }
+}
+
+/// What the store needs of an encoded block before it has run, and the fork that this is for.
+fn prepare_block(config: &Config, block: &[u8]) -> Option<(Fork, Prepared)> {
+    let body = decode_block(block).ok()?;
+    let (header, _) = Header::decode(&body.header, config).ok()?;
+    let fork = fork_of(config, &header).ok()?;
+    Some((fork, prepare(block, fork)))
 }
 
 /// What has come with a block.
@@ -1232,9 +1240,12 @@ impl Node {
             return Status::Waiting;
         }
         let start = Instant::now();
-        let result = self
-            .runner
-            .advance(&self.config, &payload.block, extras_of(payload));
+        // What the store needs of the block that doesn't depend on its run comes beside it.
+        let (runner, config, block) = (&mut self.runner, &self.config, &payload.block);
+        let (prepared, result) = threads::beside(
+            || prepare_block(config, block),
+            || runner.advance(config, block, extras_of(payload)),
+        );
         let traces = match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
@@ -1263,7 +1274,7 @@ impl Node {
                 };
             }
         };
-        match self.keep_block(&payload.block, &traces) {
+        match self.keep_block(&payload.block, &traces, prepared.flatten()) {
             Ok(()) => Status::Valid,
             Err(problem) => Status::Failed(problem),
         }
@@ -1287,7 +1298,7 @@ impl Node {
             .runner
             .advance(&self.config, block, Extras::default())
             .map_err(|error| format!("{error:?}"))?;
-        self.keep_block(block, &traces)?;
+        self.keep_block(block, &traces, None)?;
         Ok(hash)
     }
 
@@ -1313,17 +1324,27 @@ impl Node {
         Ok(count)
     }
 
-    /// Keeps the block that has just been run.
-    fn keep_block(&mut self, block: &[u8], traces: &Traces) -> Result<(), String> {
+    /// Keeps the block that has just been run. `prepared` is what `prepare_block` has made of
+    /// it, if anybody has.
+    fn keep_block(
+        &mut self,
+        block: &[u8],
+        traces: &Traces,
+        prepared: Option<(Fork, Prepared)>,
+    ) -> Result<(), String> {
         let header = self.runner.header.clone();
         let hash = header.hash;
         let fork = fork_of(&self.config, &header)?;
-        let (place, hashes) = self.store.add(
+        let prepared = match prepared {
+            Some((made_for, prepared)) if made_for == fork => prepared,
+            _ => prepare(block, fork),
+        };
+        let (place, hashes) = self.store.add_prepared(
             &header.encode(fork),
-            fork,
             block,
             &traces.access_list,
             Some(&traces.receipts),
+            prepared,
         )?;
         self.places.add(header.number, &hashes);
         self.add_known(header, fork, Some(place), true);

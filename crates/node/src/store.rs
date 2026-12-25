@@ -17,7 +17,7 @@ use std::io::{Read, Seek, SeekFrom, Write};
 use chain::{decode_block, transaction_hash};
 use engine::Payload;
 use evm::Fork;
-use hashes::keccak256;
+use hashes::{Keccak, keccak256};
 use json::to_hex;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
@@ -80,6 +80,22 @@ pub fn hashes_of(block: &[u8], fork: Fork) -> Vec<u8> {
         }
     }
     out
+}
+
+/// What the store needs of a block that doesn't depend on running it: the hashes of its
+/// transactions, and the start of its sum. It can be made while the block runs.
+pub struct Prepared {
+    hashes: Vec<u8>,
+    sum: Keccak,
+}
+
+pub fn prepare(block: &[u8], fork: Fork) -> Prepared {
+    let mut sum = Keccak::new();
+    sum.update(block);
+    Prepared {
+        hashes: hashes_of(block, fork),
+        sum,
+    }
 }
 
 pub struct Store {
@@ -338,7 +354,20 @@ impl Store {
         access_list: &[u8],
         receipts: Option<&[Vec<u8>]>,
     ) -> Result<(Place, Vec<u8>), String> {
-        let hashes = hashes_of(block, fork);
+        let prepared = prepare(block, fork);
+        self.add_prepared(header, block, access_list, receipts, prepared)
+    }
+
+    /// The same, with what was prepared of this block.
+    pub fn add_prepared(
+        &mut self,
+        header: &[u8],
+        block: &[u8],
+        access_list: &[u8],
+        receipts: Option<&[Vec<u8>]>,
+        prepared: Prepared,
+    ) -> Result<(Place, Vec<u8>), String> {
+        let Prepared { hashes, mut sum } = prepared;
         let mut encoded = Vec::new();
         for receipt in receipts.unwrap_or_default() {
             put_bytes(&mut encoded, receipt);
@@ -360,7 +389,10 @@ impl Store {
         let mut bytes = block.to_vec();
         bytes.extend_from_slice(access_list);
         bytes.extend_from_slice(&encoded);
-        put_bytes(&mut fields, &keccak256(&bytes)[..SUM_SIZE]);
+        // The sum of all these bytes. Those of the block are in it already.
+        sum.update(access_list);
+        sum.update(&encoded);
+        put_bytes(&mut fields, &sum.hash()[..SUM_SIZE]);
         let mut line = Vec::new();
         put_list(&mut line, &fields);
         self.append(&bytes, &line)
