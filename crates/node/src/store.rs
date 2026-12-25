@@ -1,10 +1,12 @@
 // What a node keeps in its folder:
 //
-// - `blocks` has each block, its access list and then its receipts, one block
+// - `blocks/all` has each block, its access list and then its receipts, one block
 //   after another. Each of these three is packed with Snappy's format if that makes it
 //   smaller. How long they are then comes before them.
-// - `index` has, for each of them in the same order, the header, where the block
-//   is, how the hashes of its transactions start, and a sum of what `blocks` has.
+// - `blocks/index` has, for each of them in the same order, the header, where the block
+//   is, how the hashes of its transactions start, and a sum of what is there for it.
+//   Older versions had a file `blocks` and a file `index`. They would cut both at the first
+//   packed block, but give up before that if `blocks` is a folder.
 // - `tries` is a folder with the state after a finalized block, and what is left of
 //   the states before it. `crates/disk` says how. A restart has to run only the
 //   blocks since.
@@ -296,8 +298,10 @@ pub struct Lines {
 }
 
 impl Lines {
+    /// Before the store itself opens the folder, or after that.
     pub fn open(folder: &str) -> Result<Lines, String> {
-        let path = format!("{folder}/index");
+        make_folder(folder)?;
+        let path = index_in(folder);
         let index = open(&path)?;
         Ok(Lines { path, index })
     }
@@ -323,6 +327,38 @@ impl Lines {
             size = 4 * bytes.len();
         }
     }
+}
+
+fn blocks_in(folder: &str) -> String {
+    format!("{folder}/blocks/all")
+}
+
+fn index_in(folder: &str) -> String {
+    format!("{folder}/blocks/index")
+}
+
+/// Makes the folder for the blocks, with the files of an older version if there are any. It
+/// gets its name at the end, so if this is interrupted, the next start goes on with it.
+fn make_folder(folder: &str) -> Result<(), String> {
+    move_older(folder).map_err(|error| format!("{folder}: {error}"))
+}
+
+fn move_older(folder: &str) -> std::io::Result<()> {
+    let (old, new) = (format!("{folder}/blocks"), format!("{folder}/blocks.new"));
+    if std::fs::metadata(&old).is_ok_and(|about| about.is_dir()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&new)?;
+    let index = (format!("{folder}/index"), format!("{new}/index"));
+    for (from, to) in [index, (old.clone(), format!("{new}/all"))] {
+        match std::fs::rename(from, to) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    File::open(&new)?.sync_all()?;
+    std::fs::rename(&new, &old)?;
+    File::open(folder)?.sync_all()
 }
 
 fn open(path: &str) -> Result<File, String> {
@@ -434,7 +470,8 @@ fn bad_names(folder: &str) -> Vec<String> {
 
 impl Store {
     pub fn size(&self) -> u64 {
-        size_of_files(&self.folder) + size_of_files(&format!("{}/tries", self.folder))
+        let within = |name: &str| size_of_files(&format!("{}/{name}", self.folder));
+        size_of_files(&self.folder) + within("blocks") + within("tries")
     }
 
     /// Opens the files in a folder, which it makes if there is none, and gives away what the
@@ -443,9 +480,8 @@ impl Store {
     where
         F: FnMut(Record) -> Result<(), String>,
     {
-        std::fs::create_dir_all(folder).map_err(|error| format!("{folder}: {error}"))?;
-        let mut blocks = open(&format!("{folder}/blocks"))?;
-        let mut index = open(&format!("{folder}/index"))?;
+        make_folder(folder)?;
+        let (mut blocks, mut index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
         let fail = |error: std::io::Error| format!("{folder}: {error}");
         let size = blocks.seek(SeekFrom::End(0)).map_err(fail)?;
 
@@ -581,10 +617,7 @@ impl Store {
     /// The files that `sync` waits for. Somebody can do that without the store.
     pub fn paths(&mut self) -> Result<[String; 2], String> {
         self.settle()?;
-        Ok([
-            format!("{}/blocks", self.folder),
-            format!("{}/index", self.folder),
-        ])
+        Ok([blocks_in(&self.folder), index_in(&self.folder)])
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
@@ -771,7 +804,7 @@ impl Shelf {
     fn open(folder: &str) -> Result<Shelf, String> {
         Ok(Shelf {
             folder: Arc::new(String::from(folder)),
-            blocks: Arc::new(open(&format!("{folder}/blocks"))?),
+            blocks: Arc::new(open(&blocks_in(folder))?),
             count: Arc::new(AtomicU64::new(0)),
             known: 0,
         })
@@ -1211,11 +1244,42 @@ mod tests {
         assert_eq!(taken, hashes);
         assert!(store.take_written().is_empty());
         drop((store, wanted));
-        for name in ["blocks", "index"] {
-            let read = |folder: &str| std::fs::read(format!("{folder}/{name}")).unwrap();
+        for path in [blocks_in, index_in] {
+            let read = |folder: &str| std::fs::read(path(folder)).unwrap();
             assert_eq!(read(&one), read(&two));
         }
         assert_eq!(open(&one).1.len(), places.len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The files of an older version move into a folder, also if that was interrupted.
+    #[test]
+    fn moves_the_files_of_an_older_version() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=5 {
+            add(&mut store, number);
+        }
+        store.sync().unwrap();
+        drop(store);
+        let (blocks, new) = (format!("{folder}/blocks"), format!("{folder}/blocks.new"));
+        for moved in 0..3 {
+            // As it was, but for the first files, which have moved already.
+            std::fs::rename(&blocks, &new).unwrap();
+            if moved < 2 {
+                std::fs::rename(format!("{new}/all"), &blocks).unwrap();
+            }
+            if moved < 1 {
+                std::fs::rename(format!("{new}/index"), format!("{folder}/index")).unwrap();
+                std::fs::remove_dir(&new).unwrap();
+            }
+            assert_eq!(open(folder).1.len(), 5, "{moved}");
+            assert!(!std::path::Path::new(&new).exists());
+        }
+        // This is what an older version does first.
+        assert!(super::open(&blocks).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1227,7 +1291,7 @@ mod tests {
         let folder = folder.to_str().unwrap();
         let (mut store, _) = open(folder);
         add(&mut store, 1);
-        let path = format!("{folder}/index");
+        let path = index_in(folder);
         // Nobody can write to a file that is only open for reading.
         let real = {
             let mut files = lock(&store.files).unwrap();

@@ -994,7 +994,8 @@ fn starts_again_after_a_crash() {
     let maker = Client::start_with(folder("crash-maker"), &genesis, &options);
     let last = grow(&maker, 1..=200, 100);
     let place = folder("crash");
-    let has_blocks = || std::fs::metadata(place.join("blocks")).is_ok_and(|about| about.len() > 0);
+    let has_blocks =
+        || std::fs::metadata(place.join("blocks/all")).is_ok_and(|about| about.len() > 0);
     let (mut rounds, mut bodies) = (0, 0);
     let first = [1, 5, 20, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70];
     // Blocks are kept in order, but the client may ask for later ones first. Then none of
