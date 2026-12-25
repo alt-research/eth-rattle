@@ -29,7 +29,7 @@ pub use evm::Copier;
 pub use forks::Forks;
 pub use heal::{Healer, Missing, Part, Parts};
 pub use metrics::metrics;
-pub use node::{Builder, Choice, Neighbor, Node, Save, Status};
+pub use node::{Builder, Choice, Forget, Neighbor, Node, Planned, Ready, Save, Status};
 pub use offer::Offer;
 pub use pool::may_pass;
 pub use states::{Lacking, Round, has_all, slim, whole};

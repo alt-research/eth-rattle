@@ -44,7 +44,7 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Round, Status, Subscriptions};
+use node::{Copier, Node, Planned, Round, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -613,25 +613,40 @@ fn save(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(100));
         let start = Instant::now();
-        let (started, problems) = {
+        let (planned, problems) = {
             let mut node = shared.node_after_others();
-            (node.start_save(), node.take_problems())
+            (node.plan_save(), node.take_problems())
         };
         tell(&problems);
-        let ended = match started {
+        let ended = match planned {
             Ok(None) => continue,
-            Ok(Some(save)) => {
-                let result = save.run();
-                shared.node_after_others().end_save(save, result)
-            }
+            Ok(Some(planned)) => save_apart(shared, planned),
             Err(problem) => Err(problem),
         };
         let milliseconds = start.elapsed().as_millis();
         tell(&[match ended {
-            Ok(()) => format!("saved the state in {milliseconds} ms"),
+            Ok(true) => format!("saved the state in {milliseconds} ms"),
+            Ok(false) => continue,
             Err(problem) => problem,
         }]);
     }
+}
+
+/// The parts of a save that need the node are short, and the rest runs without it: looking for
+/// codes on disk, writing, and finding which nodes in memory no state needs any more.
+fn save_apart(shared: &Shared, planned: Planned) -> Result<bool, String> {
+    let ready = planned.run();
+    let save = match shared.node_after_others().write_save(ready)? {
+        Some(save) => save,
+        None => return Ok(false),
+    };
+    let result = save.run();
+    let forget = shared.node_after_others().end_save_apart(save, result)?;
+    if let Some(forget) = forget {
+        let unneeded = forget.run();
+        shared.node_after_others().end_forget(unneeded)?;
+    }
+    Ok(true)
 }
 
 fn options(arguments: &[String]) -> Option<Options> {

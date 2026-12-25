@@ -38,7 +38,8 @@ pub use known::Known;
 pub use plan::{Early, Piece, Plan};
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{
-    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Left, Log, State, Unknown, Uses, Witness,
+    Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Left, Log,
+    State, Unknown, Uses, Witness,
 };
 pub use state::{has_code, parts_of, view_has_code, write_code};
 pub use trace::{

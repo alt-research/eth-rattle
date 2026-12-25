@@ -10,7 +10,7 @@
 //
 // All keys of a trie must have the same length, so no value sits in a branch.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use disk::{Disk, View};
@@ -246,6 +246,61 @@ pub struct Nodes {
     added: Option<Vec<Hash>>,
     /// Those that were read, if somebody wants to know.
     used: Option<BTreeSet<Hash>>,
+    /// Those that have come since `start_forgetting`, also if they were here already.
+    touched: Option<HashSet<Hash>>,
+}
+
+/// The nodes in memory at one time, to find which no trie needs.
+#[derive(Debug)]
+pub struct Reach {
+    encoded: Arc<NodeMap>,
+    has_disk: bool,
+    reached: HashSet<Hash>,
+}
+
+impl Reach {
+    /// Goes through the nodes of a trie that are here, and returns the values in those that
+    /// it hadn't reached before.
+    pub fn reach(&mut self, root: &Hash) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut values = Vec::new();
+        let mut links = vec![link_to(root)];
+        while let Some(link) = links.pop() {
+            let node = match &link {
+                Link::Empty => continue,
+                Link::Inline(raw) => decode_node(raw)?,
+                Link::Hash(hash) => {
+                    if self.reached.contains(hash) {
+                        continue;
+                    }
+                    match self.encoded.get(hash) {
+                        Some(raw) => {
+                            self.reached.insert(*hash);
+                            decode_node(raw)?
+                        }
+                        None if self.has_disk => continue,
+                        None => return Err(TrieError::Missing(*hash)),
+                    }
+                }
+            };
+            match node {
+                Node::Leaf(_, value) => values.push(value),
+                Node::Extension(_, next) => links.push(next),
+                Node::Branch(all) => links.extend(all),
+            }
+        }
+        Ok(values)
+    }
+
+    /// The nodes that it hasn't reached.
+    pub fn unneeded(self) -> Vec<Hash> {
+        let mut unneeded = Vec::new();
+        for hash in self.encoded.keys() {
+            if !self.reached.contains(hash) {
+                unneeded.push(*hash);
+            }
+        }
+        unneeded
+    }
 }
 
 /// A copy has only what is in memory.
@@ -272,6 +327,7 @@ impl Nodes {
             cache: Vec::new(),
             added: None,
             used: None,
+            touched: None,
         }
     }
 
@@ -336,6 +392,9 @@ impl Nodes {
     }
 
     fn insert(&mut self, hash: Hash, raw: Vec<u8>) {
+        if let Some(touched) = &mut self.touched {
+            touched.insert(hash);
+        }
         let is_new = if self.encoded.contains_key(&hash) {
             false
         } else if let (true, Some(all)) = (self.late.is_empty(), Arc::get_mut(&mut self.encoded)) {
@@ -477,6 +536,14 @@ impl Nodes {
         self.disk.as_mut()
     }
 
+    /// A view of the disk, for another thread, if there is one.
+    pub fn disk_view(&self) -> Result<Option<View>, String> {
+        match &self.disk {
+            Some(disk) => disk.view().map(Some),
+            None => Ok(None),
+        }
+    }
+
     /// Whether there is a disk whose files have become much larger than what they are
     /// for.
     pub fn is_large(&self, spare: u64) -> bool {
@@ -573,6 +640,39 @@ impl Nodes {
     pub fn keep_only(&mut self, kept: Nodes) {
         self.encoded = kept.encoded;
         self.late = kept.late;
+    }
+
+    /// Begins to find the nodes that no trie needs any more, which `Reach` does without
+    /// these nodes, so that others can use them meanwhile. Until `end_forgetting`, this notes
+    /// each node that comes, also one that is here already, since a new trie can need it.
+    pub fn start_forgetting(&mut self) -> Reach {
+        self.join();
+        self.touched = Some(HashSet::new());
+        Reach {
+            encoded: Arc::clone(&self.encoded),
+            has_disk: self.disk.is_some() || self.view.is_some(),
+            reached: HashSet::new(),
+        }
+    }
+
+    /// Whether something is between `start_forgetting` and `end_forgetting`.
+    pub fn is_forgetting(&self) -> bool {
+        self.touched.is_some()
+    }
+
+    /// Forgets the nodes that `Reach` has found, if none has come again since. With none,
+    /// it only ends what `start_forgetting` has begun.
+    pub fn end_forgetting(&mut self, unneeded: Option<Vec<Hash>>) {
+        let touched = self.touched.take().unwrap_or_default();
+        if let Some(unneeded) = unneeded {
+            // Nodes that come meanwhile go to `late`, and those that went can't be there.
+            let encoded = Arc::make_mut(&mut self.encoded);
+            for hash in unneeded {
+                if !touched.contains(&hash) {
+                    encoded.remove(&hash);
+                }
+            }
+        }
     }
 
     /// How many nodes aren't on disk.
@@ -1406,5 +1506,55 @@ mod tests {
         for root in &roots {
             many.move_to(&mut kept, root).unwrap();
         }
+    }
+
+    /// While others look for the nodes that no trie needs, a node that comes again stays,
+    /// also if it was there already.
+    #[test]
+    fn forgets_what_doesnt_come_again() {
+        let changes = |value: u8| {
+            let mut changes = Vec::new();
+            for number in 0..200u64 {
+                changes.push((keccak256(&number.to_be_bytes()).to_vec(), vec![value; 40]));
+            }
+            changes
+        };
+        let key = |number: u64| keccak256(&number.to_be_bytes()).to_vec();
+        let mut nodes = Nodes::new();
+        let old = nodes.update(&EMPTY_ROOT, changes(1)).unwrap();
+        let new = nodes.update(&old, changes(2)).unwrap();
+        let all = nodes.len();
+        let mut reach = nodes.start_forgetting();
+        assert!(nodes.is_forgetting());
+        reach.reach(&new).unwrap();
+        // Meanwhile the old trie comes again, with nodes that are there already.
+        assert_eq!(nodes.update(&new, changes(1)).unwrap(), old);
+        let unneeded = reach.unneeded();
+        assert!(!unneeded.is_empty());
+        nodes.end_forgetting(Some(unneeded));
+        assert!(!nodes.is_forgetting());
+        assert_eq!(nodes.len(), all);
+        for number in 0..200 {
+            assert_eq!(nodes.get(&old, &key(number)), Ok(Some(vec![1; 40])));
+            assert_eq!(nodes.get(&new, &key(number)), Ok(Some(vec![2; 40])));
+        }
+        // Now nothing comes again, and those of the old trie go.
+        let mut reach = nodes.start_forgetting();
+        reach.reach(&new).unwrap();
+        nodes.end_forgetting(Some(reach.unneeded()));
+        assert!(nodes.len() < all);
+        assert!(matches!(
+            nodes.get(&old, &key(0)),
+            Err(TrieError::Missing(_))
+        ));
+        for number in 0..200 {
+            assert_eq!(nodes.get(&new, &key(number)), Ok(Some(vec![2; 40])));
+        }
+        // With no answer, nothing goes.
+        let reach = nodes.start_forgetting();
+        drop(reach);
+        let before = nodes.len();
+        nodes.end_forgetting(None);
+        assert_eq!(nodes.len(), before);
     }
 }
