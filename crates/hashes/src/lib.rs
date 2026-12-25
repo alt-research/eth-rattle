@@ -12,7 +12,9 @@ mod sha256;
 
 pub use blake2::blake2b_compress;
 pub use hmac::hmac_sha256;
-pub use keccak::{Keccak, keccak256, keccak256_four, keccak256_many, shake256};
+pub use keccak::{
+    Keccak, SHORT, keccak256, keccak256_four, keccak256_many, keccak256_short, shake256,
+};
 pub use ripemd160::ripemd160;
 pub use sha1::sha1;
 pub use sha256::sha256;
