@@ -20,6 +20,8 @@ const PARTS_LOG: u32 = 10;
 const BLOCK_SIZE: usize = 1 << 18;
 /// How many parts are sorted at the same time. Each can take some hundred megabytes.
 const SORTERS: usize = 8;
+/// With fewer pages than this, one thread is faster.
+const MANY_PAGES: u64 = 1 << 10;
 
 #[derive(Default)]
 struct Part {
@@ -129,9 +131,10 @@ impl Maker {
         let base = Base::new(path, pages, secret)?;
         let first_page = |part: usize| base.page_of((part as u64) << (64 - PARTS_LOG));
         let parts = 1 << PARTS_LOG;
+        let threads = if pages < MANY_PAGES { 1 } else { SORTERS };
         let written: Vec<Result<Vec<Later>, Error>> = share_out(
             parts,
-            SORTERS,
+            threads,
             || (),
             |_, part| {
                 let end = if part + 1 < parts {

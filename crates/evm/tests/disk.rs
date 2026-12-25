@@ -5,7 +5,8 @@ use std::sync::Arc;
 
 use disk::Disk;
 use evm::{
-    Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Making, Plan, State, has_code, storage_of,
+    Accesses, Address, Copier, EMPTY_CODE, Filler, Flat, Fork, Hash, Making, Plan, State, has_code,
+    storage_of,
 };
 use hashes::keccak256;
 use threads::Crew;
@@ -170,6 +171,82 @@ fn disk_and_memory_agree() {
     std::fs::remove_dir_all(&place).unwrap();
 }
 
+/// A flat state beside the tries, which has to say the same.
+struct Flats {
+    folder: String,
+    filler: Option<Filler>,
+    /// How many answers were right.
+    right: usize,
+    /// How often it went on after a start.
+    opened: usize,
+}
+
+impl Flats {
+    fn new(folder: &str) -> Flats {
+        Flats {
+            folder: format!("{folder}-flat"),
+            filler: None,
+            right: 0,
+            opened: 0,
+        }
+    }
+
+    /// Goes on with the one in the folder after a start, or begins to make another.
+    fn open(&mut self, state: &mut State, random: &mut Random) {
+        self.count(state);
+        self.filler = None;
+        state.set_flat(None);
+        let root = state.root();
+        if random.below(3) > 0 {
+            if let Some(flat) = Flat::open(&self.folder, &root).unwrap() {
+                flat.check();
+                state.set_flat(Some(Arc::new(flat)));
+                self.opened += 1;
+                return;
+            }
+        }
+        let filler = Filler::new(&self.folder, &root, [random.below(200) as u8; 16]).unwrap();
+        filler.flat().check();
+        state.set_flat(Some(Arc::clone(filler.flat())));
+        let views = state.views(3);
+        std::thread::scope(|scope| {
+            for view in views {
+                let filler = &filler;
+                scope.spawn(move || filler.work(view));
+            }
+        });
+        // It ends later, after some blocks.
+        self.filler = Some(filler);
+    }
+
+    /// Does what a client does from time to time.
+    fn step(&mut self, state: &State, random: &mut Random) {
+        if random.below(20) == 0 {
+            if let Some(filler) = self.filler.take() {
+                filler.finish().unwrap();
+            }
+        }
+        if random.below(12) == 0 {
+            state.flat().unwrap().apply().unwrap();
+        }
+    }
+
+    fn count(&mut self, state: &State) {
+        if let Some(flat) = state.flat() {
+            let [right, wrong, _] = flat.counts();
+            assert_eq!(wrong, 0);
+            self.right += right;
+        }
+    }
+
+    fn end(mut self, state: &State) {
+        self.count(state);
+        assert!(state.flat().is_some());
+        assert!(self.right > 1_000_000 && self.opened > 2);
+        std::fs::remove_dir_all(&self.folder).unwrap();
+    }
+}
+
 /// States, each with the place of the one before it.
 type States = Vec<(Hash, usize)>;
 
@@ -205,7 +282,10 @@ fn add_block(states: &mut States, last_saved: usize, both: [&mut State; 2], rand
     let seed = random.below(u64::MAX) | 1;
     let roots = both.map(|state| {
         state.go_to(states[parent].0);
-        change(state, &mut Random(seed))
+        state.lead_flat();
+        let root = change(state, &mut Random(seed));
+        state.publish();
+        root
     });
     assert_eq!(roots[0], roots[1]);
     states.push((roots[0], parent));
@@ -215,7 +295,18 @@ fn add_block(states: &mut States, last_saved: usize, both: [&mut State; 2], rand
 /// come after the first of these are still here.
 #[test]
 fn copies_while_there_are_new_states() {
-    let place = std::env::temp_dir().join(format!("eth-rattle-copies-{}", std::process::id()));
+    copies(false);
+}
+
+/// The same with a flat state.
+#[test]
+fn copies_with_a_flat_state() {
+    copies(true);
+}
+
+fn copies(has_flat: bool) {
+    let name = format!("eth-rattle-copies-{has_flat}-{}", std::process::id());
+    let place = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&place);
     let folder = place.to_str().unwrap();
     let (mut memory, mut on_disk) = (State::new(), State::new());
@@ -225,9 +316,18 @@ fn copies_while_there_are_new_states() {
     let mut last_saved = 0;
     let mut copier = None;
     let mut sizes = Vec::new();
+    let mut flats = has_flat.then(|| Flats::new(folder));
+    let mut dice = Random(0x7777_1234_5678_9abd);
+    if let Some(flats) = &mut flats {
+        on_disk.save(&EMPTY_ROOT, &EMPTY_ROOT).unwrap();
+        flats.open(&mut on_disk, &mut dice);
+    }
     for round in 1..=1280u64 {
         let both = [&mut memory, &mut on_disk];
         add_block(&mut states, last_saved, both, &mut random);
+        if let Some(flats) = &mut flats {
+            flats.step(&on_disk, &mut dice);
+        }
         if round % 16 != 0 {
             continue;
         }
@@ -286,7 +386,14 @@ fn copies_while_there_are_new_states() {
         for at in [0, last_saved, states.len() / 2, states.len() - 1] {
             memory.go_to(states[at].0);
             on_disk.go_to(states[at].0);
+            on_disk.lead_flat();
+            let flat = on_disk.flat().filter(|flat| flat.is_ready());
+            let before = flat.as_ref().map(|flat| flat.counts()[2]);
             compare(&mut memory, &mut on_disk);
+            // It knows those since the last save.
+            if at == last_saved || at == states.len() - 1 {
+                assert_eq!(flat.map(|flat| flat.counts()[2]), before);
+            }
         }
         // All code goes to the disk with the first state after it.
         for number in 0..300 {
@@ -298,14 +405,23 @@ fn copies_while_there_are_new_states() {
             assert!(is_there || (round % 64 == 0 && on_disk.held_code(&hash).is_some()));
         }
         if round % 128 == 0 {
+            if let Some(flats) = &mut flats {
+                flats.count(&on_disk);
+            }
             drop(std::mem::take(&mut on_disk));
             let (disk, label) = Disk::open(folder).unwrap();
             assert_eq!(label.unwrap(), root);
             on_disk = State::at_root(root, Nodes::on(disk), Vec::new());
+            if let Some(flats) = &mut flats {
+                flats.open(&mut on_disk, &mut dice);
+            }
             memory.go_to(root);
             compare(&mut memory, &mut on_disk);
             (states, last_saved) = (vec![(root, 0)], 0);
         }
+    }
+    if let Some(flats) = flats {
+        flats.end(&on_disk);
     }
     // It doesn't grow for ever.
     assert!(sizes[19] < 2 * sizes[3], "{sizes:?}");

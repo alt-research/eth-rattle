@@ -12,12 +12,14 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
+use flat::{Change, Flat};
 use hashes::keccak256;
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use threads::Work;
 use trie::{Changes, NodeMap, Nodes, Opened, Part, TrieError};
 
 use crate::accesses::{Accesses, Touched};
+use crate::flats::{encode_account, encode_slot};
 use crate::plan::{Plan, storage_root};
 use crate::state::Lead;
 use crate::{Address, Hash};
@@ -186,6 +188,44 @@ impl Making {
             Some(root) => Some(root),
             None => nodes.close(self.top.get()?, parts).ok(),
         }
+    }
+
+    /// What is different in a flat state after the block. All pieces have to be done.
+    pub(crate) fn flat_changes(
+        &self,
+        flat: &Flat,
+        nodes: &mut Nodes,
+        root: &Hash,
+    ) -> Option<Vec<Change>> {
+        let mut out = Vec::new();
+        for changed in &self.accounts {
+            let hash = changed.key.get()?;
+            let touched = self.list.accounts.get(&changed.address)?;
+            for (key, changes) in &touched.slots {
+                if let Some((_, value)) = changes.last() {
+                    out.push(Change {
+                        key: flat.slot(hash, &keccak256(&key.to_be_bytes())),
+                        value: encode_slot(value),
+                    });
+                }
+            }
+            let after = self.plan.account(&changed.address, u64::MAX, nodes, root);
+            let value = match after.ok()?? {
+                Some(mut account) => {
+                    account.storage_root = match changed.slots {
+                        0 => self.old_root(&changed.address, nodes, root).ok()?,
+                        _ => *changed.root.get()?,
+                    };
+                    Some(encode_account(&account))
+                }
+                None => None,
+            };
+            out.push(Change {
+                key: flat.account(hash),
+                value,
+            });
+        }
+        Some(out)
     }
 
     /// The changed slots of an account, for its trie.

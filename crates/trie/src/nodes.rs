@@ -20,6 +20,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use disk::{Disk, View};
+use flat::{Asker, Flat};
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
 use threads::{processors, share_out};
@@ -52,7 +53,7 @@ impl From<RlpError> for TrieError {
 
 /// Where on disk the node with some hash was once, or zero. It is no part of what a link is.
 #[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Near(u64);
+pub(crate) struct Near(pub(crate) u64);
 
 impl PartialEq for Near {
     fn eq(&self, _: &Near) -> bool {
@@ -420,6 +421,8 @@ pub struct Nodes {
     touched: Option<HashSet<Hash>>,
     /// Where the roots of some tries are, which values of others have said.
     roots: HashMap<Hash, Near>,
+    /// What has the values of the tries too, for whoever doesn't need the nodes.
+    flat: Option<Asker>,
 }
 
 /// A node from the disk.
@@ -576,6 +579,7 @@ impl Clone for Nodes {
             encoded: Arc::clone(&self.encoded),
             late: Arc::clone(&self.late),
             added: self.added.clone(),
+            flat: self.flat.clone(),
             ..Nodes::new()
         }
     }
@@ -595,13 +599,57 @@ impl Nodes {
             used: None,
             touched: None,
             roots: HashMap::new(),
+            flat: None,
         }
+    }
+
+    /// Takes a flat state with the values of these tries, or stops to use one.
+    pub fn set_flat(&mut self, flat: Option<Asker>) {
+        self.flat = flat;
+    }
+
+    pub fn flat(&self) -> Option<&Arc<Flat>> {
+        self.flat.as_ref().map(Asker::flat)
+    }
+
+    /// The way to ask the flat state, unless somebody wants to know which nodes are read.
+    pub fn asker(&mut self) -> Option<&mut Asker> {
+        match self.used {
+            Some(_) => None,
+            None => self.flat.as_mut(),
+        }
+    }
+
+    /// Whether somebody wants the values from the tries too, to compare them.
+    pub fn is_checked(&self) -> bool {
+        self.flat
+            .as_ref()
+            .is_some_and(|asker| asker.flat().is_checked())
+    }
+
+    /// Counts whether the flat state has had the right value, or none.
+    pub fn compare(&self, found: Option<bool>) {
+        if let Some(asker) = &self.flat {
+            asker.flat().count(found);
+        }
+    }
+
+    /// Whether all that comes now goes away again.
+    pub fn is_trial(&self) -> bool {
+        self.added.is_some()
     }
 
     /// The nodes on a disk.
     pub fn on(disk: Disk) -> Nodes {
         let mut nodes = Nodes::new();
         nodes.set_disk(disk);
+        nodes
+    }
+
+    /// Only what somebody else has on disk.
+    pub fn seen(view: View) -> Nodes {
+        let mut nodes = Nodes::new();
+        nodes.view = Some(view);
         nodes
     }
 

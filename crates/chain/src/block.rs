@@ -446,6 +446,32 @@ impl Head {
         bytes: &[u8],
         extras: Extras<'_>,
     ) -> Result<Traces, Error> {
+        let Some(flat) = self.state.flat() else {
+            return self.advance_once(config, bytes, extras);
+        };
+        self.state.lead_flat();
+        let result = self.advance_once(config, bytes, extras);
+        if result.is_ok() {
+            self.state.publish();
+            return result;
+        }
+        // Only the tries say for sure that a block isn't valid.
+        self.state.set_flat(None);
+        let result = self.advance_once(config, bytes, extras);
+        if result.is_ok() {
+            flat.turn_off();
+        } else {
+            self.state.set_flat(Some(flat));
+        }
+        result
+    }
+
+    fn advance_once(
+        &mut self,
+        config: &Config,
+        bytes: &[u8],
+        extras: Extras<'_>,
+    ) -> Result<Traces, Error> {
         let result = run_block(config, self, bytes, extras);
         self.expect_nothing();
         // If the state isn't known well enough, the block is neither valid nor
@@ -474,6 +500,7 @@ impl Head {
     pub fn expect(&mut self, list: &Arc<Accesses>) {
         self.expect_nothing();
         self.state.go_to(self.header.state_root);
+        self.state.lead_flat();
         if self.state.takes_plan() {
             self.next.0 = Expected::start(&self.crew, &mut self.state, list).ok();
         }

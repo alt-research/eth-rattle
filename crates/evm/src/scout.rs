@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use u256::U256;
 
-use crate::Hash;
+use crate::{Address, Hash};
 
 /// How many parts there are, so that threads seldom wait for each other.
 const PARTS: usize = 64;
@@ -30,8 +30,8 @@ const FROM_DISK: u128 = 80;
 /// After how many slots from the disk a transaction gets a scout.
 const PATIENCE: usize = 8;
 
-/// A slot, by the root of the storage that it is in.
-pub type SlotName = (Hash, U256);
+/// A slot: its account, the root of the storage that it is in, and its number.
+pub type SlotName = (Address, Hash, U256);
 
 /// The slots that some thread has read for a block.
 #[derive(Debug)]
@@ -58,7 +58,7 @@ impl Slots {
         }
     }
 
-    fn part(&self, (root, key): &SlotName) -> &Mutex<BTreeMap<SlotName, U256>> {
+    fn part(&self, (_, root, key): &SlotName) -> &Mutex<BTreeMap<SlotName, U256>> {
         let last = key.to_be_bytes()[31];
         &self.parts[(root[0] ^ last) as usize % PARTS]
     }
@@ -214,8 +214,11 @@ mod tests {
     fn tells_storages_apart() {
         let slots = Slots::new();
         let key = U256::from_u64(5);
-        slots.add(([1; 32], key), U256::from_u64(10));
-        assert_eq!(slots.get(&([1; 32], key)), Some(U256::from_u64(10)));
-        assert_eq!(slots.get(&([2; 32], key)), None);
+        slots.add(([3; 20], [1; 32], key), U256::from_u64(10));
+        assert_eq!(
+            slots.get(&([3; 20], [1; 32], key)),
+            Some(U256::from_u64(10))
+        );
+        assert_eq!(slots.get(&([3; 20], [2; 32], key)), None);
     }
 }

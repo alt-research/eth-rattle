@@ -123,6 +123,10 @@ pub struct Flat {
     writer: Mutex<Writer>,
     /// Whether something was wrong, so that nobody may ask this any more.
     is_off: AtomicBool,
+    /// For tests: whether to compare all answers with the tries, and how many were right,
+    /// wrong and unknown.
+    is_checked: AtomicBool,
+    counts: [AtomicUsize; 3],
 }
 
 /// Where a state is on the chain, as of some turn.
@@ -135,12 +139,12 @@ struct Place {
 
 /// What one thread asks. It remembers where the last state was.
 #[derive(Clone)]
-pub struct Reader {
+pub struct Asker {
     flat: Arc<Flat>,
     place: Option<Place>,
 }
 
-impl std::fmt::Debug for Reader {
+impl std::fmt::Debug for Asker {
     fn fmt(&self, out: &mut std::fmt::Formatter) -> std::fmt::Result {
         out.write_str(&self.flat.folder)
     }
@@ -229,7 +233,7 @@ fn clean(folder: &str, kept: &[String]) -> Result<(), Error> {
         let path = format!("{folder}/{name}");
         let is_ours = name == "head"
             || name == "head.new"
-            || name == "values"
+            || name.starts_with("values-")
             || name.starts_with("base-")
             || name.starts_with("log-");
         if is_ours && !kept.contains(&path) {
@@ -237,6 +241,20 @@ fn clean(folder: &str, kept: &[String]) -> Result<(), Error> {
         }
     }
     Ok(())
+}
+
+/// A number that no file in the folder has, nor any that somebody may still make who has
+/// stopped to use it.
+fn free_number(folder: &str) -> Result<u64, Error> {
+    let mut last = 0;
+    for entry in read_dir(folder)? {
+        let name = entry?.file_name();
+        let number = name.to_str().and_then(|name| name.split_once('-'));
+        if let Some(number) = number.and_then(|(_, number)| number.parse().ok()) {
+            last = std::cmp::max(last, number);
+        }
+    }
+    Ok(last + 1)
 }
 
 impl Chain {
@@ -309,6 +327,12 @@ impl Flat {
             turn: AtomicU64::new(0),
             writer: Mutex::new(writer),
             is_off: AtomicBool::new(false),
+            is_checked: AtomicBool::new(false),
+            counts: [
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+                AtomicUsize::new(0),
+            ],
         }
     }
 
@@ -392,11 +416,12 @@ impl Flat {
             _ => {}
         }
         sync_folder(folder)?;
+        let number = free_number(folder)?;
         clean(folder, &[])?;
         let writer = Writer {
-            log: Log::open(&log_path(folder, 1), 0)?,
-            number: 1,
-            first: 1,
+            log: Log::open(&log_path(folder, number), 0)?,
+            number,
+            first: number,
             is_ahead: false,
         };
         let secret = Secret {
@@ -404,7 +429,8 @@ impl Flat {
             second: key::u64_at(&secret, 8),
         };
         let filling = Filling {
-            maker: Maker::new(&format!("{folder}/values"))?,
+            maker: Maker::new(&format!("{folder}/values-{number}"))?,
+            number,
             root: *root,
         };
         Ok((Flat::with(folder, secret, *root, writer), filling))
@@ -412,23 +438,25 @@ impl Flat {
 
     /// Ends what `start` has begun. From now on this has answers.
     pub fn finish(&self, filling: Filling) -> Result<(), String> {
-        let number = 1;
+        let number = filling.number;
         let base = filling
             .maker
             .finish(&base_path(&self.folder, number), self.secret)
             .map_err(text)?;
+        let writer = lock(&self.writer);
         if self.is_off() {
             return Err(String::from("the flat state is off"));
         }
         let head = Head {
             base: number,
-            log: 1,
+            log: number,
             pages: base.pages,
             secret: self.secret,
             root: filling.root,
         };
         sync_folder(&self.folder).map_err(text)?;
         head.write(&self.folder).map_err(text)?;
+        drop(writer);
         let _ = self.base.set((base, number));
         // Whoever has noted that nothing is known has to ask again.
         self.turn.fetch_add(1, Ordering::SeqCst);
@@ -444,9 +472,37 @@ impl Flat {
         self.is_off.load(Ordering::SeqCst)
     }
 
+    /// Lets whoever asks compare all answers with the tries. That takes long.
+    pub fn check(&self) {
+        self.is_checked.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_checked(&self) -> bool {
+        self.is_checked.load(Ordering::Relaxed)
+    }
+
+    /// Counts an answer that was right or not, or that there was none.
+    pub fn count(&self, found: Option<bool>) {
+        if self.is_checked() {
+            let index = match found {
+                Some(true) => 0,
+                Some(false) => 1,
+                None => 2,
+            };
+            self.counts[index].fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// How many answers were right, wrong and unknown since `check`.
+    pub fn counts(&self) -> [usize; 3] {
+        [0, 1, 2].map(|index| self.counts[index].load(Ordering::Relaxed))
+    }
+
     /// Stops this for good. The next start doesn't use it either.
     pub fn turn_off(&self) {
         self.is_off.store(true, Ordering::SeqCst);
+        // Whoever writes the head has looked at this first.
+        let _writer = lock(&self.writer);
         let _ = remove_file(format!("{}/head", self.folder));
         let _ = sync_folder(&self.folder);
     }
@@ -736,6 +792,9 @@ impl Flat {
         };
         // From here on, records go to another log. What is saved is in those before it.
         let mut writer = lock(&self.writer);
+        if self.is_off() {
+            return Ok(());
+        }
         if writer.is_ahead {
             // The last record isn't in what is saved, so its log has to stay. Next time.
             return Ok(());
@@ -775,6 +834,10 @@ impl Flat {
         changes.sort_unstable_by_key(|change| change.key);
         self.change(base, &changes)?;
         base.sync()?;
+        let mut writer = lock(&self.writer);
+        if self.is_off() {
+            return Ok(());
+        }
         Head {
             base: *base_number,
             log: next,
@@ -783,7 +846,8 @@ impl Flat {
             root,
         }
         .write(&self.folder)?;
-        lock(&self.writer).first = next;
+        writer.first = next;
+        drop(writer);
         for number in first..next {
             remove_file(log_path(&self.folder, number))?;
         }
@@ -846,6 +910,8 @@ impl Flat {
 /// Where the values go while a flat state is being made.
 pub struct Filling {
     maker: Maker,
+    /// The number of the base that it makes.
+    number: u64,
     root: Hash,
 }
 
@@ -856,9 +922,9 @@ impl Filling {
     }
 }
 
-impl Reader {
-    pub fn new(flat: Arc<Flat>) -> Reader {
-        Reader { flat, place: None }
+impl Asker {
+    pub fn new(flat: Arc<Flat>) -> Asker {
+        Asker { flat, place: None }
     }
 
     pub fn flat(&self) -> &Arc<Flat> {

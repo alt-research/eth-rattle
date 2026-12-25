@@ -9,6 +9,7 @@ use evm::Hash;
 use json::Json;
 
 use crate::fixture::{chain_id, config, hash, header, state};
+use crate::flat::Watched;
 use crate::reasons;
 use crate::report::{Report, to_hex};
 
@@ -119,7 +120,8 @@ pub fn first_head(test: &Json, config: &Config) -> Result<Head, String> {
 
 fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
     config.chain_id = chain_id(test)?;
-    let first = first_head(test, &config)?;
+    let mut first = first_head(test, &config)?;
+    let flat = Watched::new(&mut first.state)?;
     let mut last = first.header.hash;
     let mut heads = BTreeMap::new();
     heads.insert(last, first);
@@ -142,7 +144,7 @@ fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
         take(&config, &heads, &readers, entry)
             .map_err(|why| format!("the last payload is {why}"))?;
     }
-    Ok(())
+    flat.end()
 }
 
 pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {

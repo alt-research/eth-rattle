@@ -19,7 +19,7 @@ use chain::{
 use disk::Disk;
 use engine::{Forkchoice, Payload, Underway};
 use evm::{
-    Address, Brake, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
+    Address, Brake, Filler, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
@@ -293,7 +293,7 @@ pub struct Node {
     /// Whether another thread saves the states, so that no block has to wait for the disk.
     pub saves_apart: bool,
     /// What has gone wrong without harm to a block.
-    problems: Vec<String>,
+    pub(crate) problems: Vec<String>,
     /// The blocks whose states go to new files just now, if any do.
     pub(crate) copied: Option<Vec<Hash>>,
     /// Whether a user wants that.
@@ -303,6 +303,10 @@ pub struct Node {
     /// How far a state from other nodes had come when it was last made safe, as whoever
     /// gets it has put it.
     pub(crate) progress: Vec<u8>,
+    /// The folder for a flat state, and a secret for a new one, if there should be any.
+    pub(crate) flat_place: Option<(String, [u8; 16])>,
+    /// Makes it, once somebody has time for that.
+    pub(crate) filler: Option<Filler>,
 }
 
 pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> {
@@ -519,6 +523,8 @@ impl Node {
             wants_copy: false,
             receipts_from,
             progress: Vec::new(),
+            flat_place: None,
+            filler: None,
         };
         node.saved = node.runner.header.number;
         node.saves.push((node.saved, hash));
@@ -1752,6 +1758,9 @@ impl Node {
 
     fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
+        if let Ok(state) = &saved.state {
+            self.problems.extend(state.problem.clone());
+        }
         let written = self.runner.state.end_save(saved.state)?;
         self.saved = saved.number;
         self.saves.push((saved.number, saved.hash));

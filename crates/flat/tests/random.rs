@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash as _, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use flat::{Answer, Change, Flat, Hash, Key, Reader};
+use flat::{Answer, Asker, Change, Flat, Hash, Key};
 
 struct Dice(u64);
 
@@ -74,7 +74,7 @@ struct Tester {
     dice: Dice,
     folder: String,
     flat: Arc<Flat>,
-    reader: Reader,
+    asker: Asker,
     /// The states after the saved one, with their parents, and that one.
     states: HashMap<Hash, (Hash, Values)>,
     saved: Hash,
@@ -103,7 +103,7 @@ impl Tester {
         let mut tester = Tester {
             dice,
             folder,
-            reader: Reader::new(Arc::clone(&flat)),
+            asker: Asker::new(Arc::clone(&flat)),
             flat,
             states: HashMap::from([(root, (root, values.clone()))]),
             saved: root,
@@ -118,7 +118,7 @@ impl Tester {
         }
         let tip = tester.tip;
         let any = key(&tester.flat, 1);
-        assert_eq!(tester.reader.get(&tip, &any), Answer::Unknown);
+        assert_eq!(tester.asker.get(&tip, &any), Answer::Unknown);
         for (i, value) in &values {
             filling.add(&key(&tester.flat, *i), value).unwrap();
         }
@@ -172,7 +172,7 @@ impl Tester {
                 None => Answer::Absent,
             };
             let key = key(&self.flat, i);
-            assert_eq!(self.reader.get(&root, &key), wanted);
+            assert_eq!(self.asker.get(&root, &key), wanted);
         }
     }
 
@@ -226,7 +226,7 @@ impl Tester {
     fn open(&mut self) {
         let flat = Flat::open(&self.folder, &self.saved).unwrap().unwrap();
         self.flat = Arc::new(flat);
-        self.reader = Reader::new(Arc::clone(&self.flat));
+        self.asker = Asker::new(Arc::clone(&self.flat));
         self.tip = self.saved;
         let saved = self.saved;
         self.states.retain(|root, _| *root == saved);
@@ -335,7 +335,7 @@ fn readers_meanwhile() {
     let known = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for seed in 0..6 {
-            let mut reader = Reader::new(Arc::clone(&flat));
+            let mut reader = Asker::new(Arc::clone(&flat));
             let (states, roots) = (&states, &roots);
             let (is_over, newest, known) = (&is_over, &newest, &known);
             scope.spawn(move || {
@@ -416,7 +416,7 @@ fn old_states_are_gone() {
     let (flat, folder, roots) = three("old");
     flat.add(&roots[0], &roots[1], one_change(&flat, 1));
     flat.add(&roots[1], &roots[2], one_change(&flat, 2));
-    let mut reader = Reader::new(Arc::clone(&flat));
+    let mut reader = Asker::new(Arc::clone(&flat));
     let one = key(&flat, 1);
     assert_eq!(reader.get(&roots[1], &one), Answer::Value(vec![1]));
     flat.save(&roots[2]).unwrap();
@@ -437,7 +437,7 @@ fn branches_take_turns() {
     let is_over = AtomicBool::new(false);
     std::thread::scope(|scope| {
         for i in 0..6 {
-            let mut reader = Reader::new(Arc::clone(&flat));
+            let mut reader = Asker::new(Arc::clone(&flat));
             let (is_over, roots) = (&is_over, &roots);
             scope.spawn(move || {
                 let one = key(reader.flat(), 1);

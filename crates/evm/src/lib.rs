@@ -6,6 +6,8 @@ mod calls;
 mod copy;
 mod early;
 mod env;
+mod fill;
+mod flats;
 mod frame;
 mod frames;
 mod gas;
@@ -28,6 +30,8 @@ pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to
 pub use copy::{Copier, Prepared};
 pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
+pub use fill::Filler;
+pub use flat::Flat;
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
     PROOF, SENDER, TransactionFrame, VERIFY, claim_size, is_signature_verifier, run_frames,

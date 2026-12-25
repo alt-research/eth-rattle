@@ -80,6 +80,7 @@ version = "0.1.0"
 dependencies = [
  "curves",
  "disk",
+ "flat",
  "hashes",
  "rlp",
  "sphincs",
@@ -191,6 +192,7 @@ name = "trie"
 version = "0.1.0"
 dependencies = [
  "disk",
+ "flat",
  "hashes",
  "rlp",
  "threads",

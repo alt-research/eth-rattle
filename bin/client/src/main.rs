@@ -4,7 +4,7 @@
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
-//            [--testing on|off]
+//            [--testing on|off] [--flat on|off]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -17,6 +17,10 @@
 // With `--sync snap`, a new node gets the state after a recent block from them, and runs
 // only the blocks after it. It also gets all blocks before that one, or with `--history`
 // only so many of them.
+//
+// With `--flat on`, the client also keeps the accounts and slots of recent states in a flat
+// file, where it finds each with one read. It makes that file when it starts for the first
+// time with this, which can take hours for a large state, and does its work meanwhile.
 //
 // With `--testing on`, users can make any block the head, which only a network for tests
 // should allow.
@@ -79,6 +83,8 @@ const MOST_WAIT: u64 = 50;
 const MOST_FIRST: usize = 32;
 /// How many threads copy the state, and how many seconds after a failure they try again.
 const COPY_THREADS: usize = 8;
+/// How many threads read the tries to make a flat state.
+const FILL_THREADS: usize = 16;
 const COPY_AGAIN: u64 = 3600;
 
 struct Options {
@@ -100,6 +106,7 @@ struct Options {
     is_snap: bool,
     /// Whether users may make blocks as they like.
     is_for_tests: bool,
+    has_flat: bool,
     /// How many blocks before that state it gets.
     history: usize,
 }
@@ -668,6 +675,51 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
     }
 }
 
+/// Makes a flat state if there should be one and isn't, and writes to it now and then what has
+/// changed. Neither holds the node.
+fn fill(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let (flat, filler) = {
+            let mut node = shared.node_after_others();
+            (node.flat(), node.take_filler(FILL_THREADS))
+        };
+        if let Some((filler, views)) = filler {
+            tell(&[String::from("makes a flat state")]);
+            let flat = Arc::clone(filler.flat());
+            let start = Instant::now();
+            thread::scope(|scope| {
+                for view in views {
+                    let filler = &filler;
+                    scope.spawn(move || filler.work(view));
+                }
+            });
+            let (count, read) = (filler.count(), start.elapsed().as_secs());
+            let line = match filler.finish() {
+                Ok(()) => {
+                    let seconds = start.elapsed().as_secs();
+                    format!(
+                        "the flat state has {count} values after {read} + {} s",
+                        seconds - read
+                    )
+                }
+                Err(problem) => {
+                    flat.turn_off();
+                    problem
+                }
+            };
+            tell(&[line]);
+        } else if let Some(flat) = flat.filter(|flat| flat.has_much()) {
+            let start = Instant::now();
+            let line = match flat.apply() {
+                Ok(()) => format!("wrote the flat state in {} ms", start.elapsed().as_millis()),
+                Err(problem) => problem,
+            };
+            tell(&[line]);
+        }
+    }
+}
+
 /// Runs blocks whose parents have come after them.
 fn work(shared: &Shared) {
     loop {
@@ -754,6 +806,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         hosts: String::new(),
         is_snap: false,
         is_for_tests: false,
+        has_flat: false,
         history: usize::MAX,
     };
     let mut i = 1;
@@ -779,6 +832,13 @@ fn options(arguments: &[String]) -> Option<Options> {
             }
             "--testing" => {
                 options.is_for_tests = match value.as_str() {
+                    "off" => false,
+                    "on" => true,
+                    _ => return None,
+                }
+            }
+            "--flat" => {
+                options.has_flat = match value.as_str() {
                     "off" => false,
                     "on" => true,
                     _ => return None,
@@ -846,6 +906,15 @@ fn public_address(text: &str, local: &SocketAddr) -> Result<SocketAddr, String> 
     }
     text.parse()
         .map_err(|_| format!("{text}: not an address, such as 203.0.113.5 or 203.0.113.5:30303"))
+}
+
+fn random<const SIZE: usize>() -> Result<[u8; SIZE], String> {
+    let mut bytes = [0; SIZE];
+    let path = "/dev/urandom";
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| format!("{path}: {error}"))?;
+    Ok(bytes)
 }
 
 /// Starts the connections to other nodes.
@@ -1000,6 +1069,9 @@ fn run(options: &Options) -> Result<(), String> {
     let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
     node.is_for_tests = options.is_for_tests;
+    if options.has_flat {
+        node.use_flat(format!("{}/flat", options.data), random()?)?;
+    }
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
         tell(&[String::from(
@@ -1078,6 +1150,8 @@ fn run(options: &Options) -> Result<(), String> {
     thread::spawn(move || rehearse(&other));
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || copy(&other)));
+    let other = Arc::clone(&shared);
+    needed(thread::spawn(move || fill(&other)));
     work(&shared);
     Ok(())
 }
@@ -1094,7 +1168,7 @@ fn main() {
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
                  \x20             [--sync full|snap] [--history BLOCKS]\n\
-                 \x20             [--testing on|off]"
+                 \x20             [--testing on|off] [--flat on|off]"
             );
             std::process::exit(2);
         }

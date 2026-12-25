@@ -175,7 +175,7 @@ impl Plan {
         if let Some(first) = piece.first {
             for (key, slot) in planned.slots.range(first..).take(SLOTS_AT_ONCE) {
                 if slot.before.get().is_none() {
-                    let value = read_slot(nodes, &storage, key)?;
+                    let value = read_slot(nodes, root, &piece.address, &storage, key)?;
                     slot.before.get_or_init(|| value);
                 }
             }
@@ -312,7 +312,7 @@ impl Plan {
             return Ok(Some(*value));
         }
         let before = planned.first(address, nodes, root, &self.is_unusual)?;
-        let value = read_slot(nodes, &storage_root(before), key)?;
+        let value = read_slot(nodes, root, address, &storage_root(before), key)?;
         Ok(Some(*slot.before.get_or_init(|| value)))
     }
 }

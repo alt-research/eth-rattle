@@ -46,6 +46,10 @@ pub(crate) struct Later {
     pub(crate) changes: Vec<Change>,
 }
 
+/// What has been written since the last wait for the disk, and nothing for each wait.
+#[cfg(test)]
+type Journal = Vec<Option<(u64, Vec<u8>)>>;
+
 /// Copies share the file.
 #[derive(Clone, Debug)]
 pub(crate) struct Base {
@@ -54,7 +58,7 @@ pub(crate) struct Base {
     secret: Secret,
     /// All pages that were written, and nothing for each `sync`.
     #[cfg(test)]
-    journal: Arc<std::sync::Mutex<Vec<Option<(u64, Vec<u8>)>>>>,
+    journal: Arc<std::sync::Mutex<Journal>>,
 }
 
 /// How many pages values with so many bytes in all need, with the keys.
@@ -230,7 +234,8 @@ impl Base {
     ) -> Result<Vec<Later>, Error> {
         let end = end.unwrap_or(self.pages + SPARE);
         let mut left: Vec<Later> = Vec::new();
-        let mut all = vec![0; WRITTEN_AT_ONCE * PAGE_SIZE];
+        let most = std::cmp::min(WRITTEN_AT_ONCE as u64, end.saturating_sub(first)) as usize;
+        let mut all = vec![0; most * PAGE_SIZE];
         let mut values = values.into_iter().peekable();
         let mut start = first;
         while start < end {

@@ -110,7 +110,10 @@ pub fn metrics(node: &Node) -> String {
         None => 0,
     };
     let counts = &node.counts;
-    let gauges: [(&str, &str, u64); 11] = [
+    // Nothing, following the chain while it is made, or in use.
+    let flat = node.flat();
+    let flat_state = flat.as_ref().map_or(0, |flat| 1 + flat.is_ready() as u64);
+    let gauges: [(&str, &str, u64); 13] = [
         ("head_block", "Number of the newest block", head.number),
         (
             "head_time",
@@ -157,6 +160,16 @@ pub fn metrics(node: &Node) -> String {
             "memory_bytes",
             "Memory that the client has, or 0 if the system doesn't tell",
             memory().unwrap_or(0),
+        ),
+        (
+            "flat_state",
+            "2 if the flat state is in use, 1 while it is being made, 0 without one",
+            flat_state,
+        ),
+        (
+            "flat_changes",
+            "Accounts and slots that have changed since the flat state's file was written",
+            flat.map_or(0, |flat| flat.changed() as u64),
         ),
     ];
     for (name, help, value) in &gauges {

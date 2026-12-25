@@ -728,9 +728,12 @@ mod tests {
             .prove_account(&contract)
             .map(|(root, _)| ((), root))
             .unwrap();
-        assert_eq!(slots.get(&(root, u256::ZERO)), Some(number(600)));
-        assert_eq!(slots.get(&(root, number(361_000))), Some(number(600)));
-        assert_eq!(slots.get(&(root, number(601))), None);
+        assert_eq!(slots.get(&(contract, root, u256::ZERO)), Some(number(600)));
+        assert_eq!(
+            slots.get(&(contract, root, number(361_000))),
+            Some(number(600))
+        );
+        assert_eq!(slots.get(&(contract, root, number(601))), None);
     }
 
     /// All transactions of a sender run ahead at the same time, and not only the first.

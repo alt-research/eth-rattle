@@ -7,8 +7,8 @@ use chain::{Head, Header};
 use disk::{Disk, Merge, View};
 use engine::Payload;
 use evm::{
-    Copier, EMPTY_CODE_HASH, Hash, Prepared, State, has_code, parts_of, storage_of, view_has_code,
-    write_code,
+    Copier, EMPTY_CODE_HASH, Filler, Flat, Hash, Prepared, State, has_code, parts_of, storage_of,
+    view_has_code, write_code,
 };
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Moving, Nodes, with_known_places};
@@ -312,6 +312,9 @@ impl Node {
         self.saves = vec![(header.number, *hash)];
         self.kept_nodes = 0;
         self.receipts_from = header.number + 1;
+        if let Some(old) = self.runner.state.flat() {
+            old.turn_off();
+        }
         self.runner = Head {
             hashes: self.hashes(&header),
             past: self.past(&header)?,
@@ -322,7 +325,50 @@ impl Node {
             next: chain::Next::default(),
         };
         self.set_head(*hash);
+        self.open_flat()
+    }
+
+    // The flat state.
+
+    /// Uses the flat state in a folder from now on, or begins to make one there. Then
+    /// `take_filler` has something to do for somebody. No block may have been run yet since
+    /// `open`. The secret has to be random, and is only for a new one.
+    pub fn use_flat(&mut self, folder: String, secret: [u8; 16]) -> Result<(), String> {
+        self.flat_place = Some((folder, secret));
+        self.open_flat()
+    }
+
+    fn open_flat(&mut self) -> Result<(), String> {
+        let Some((folder, secret)) = &self.flat_place else {
+            return Ok(());
+        };
+        // This is the state on disk, and all others come after it.
+        let root = self.runner.header.state_root;
+        self.filler = None;
+        let flat = match Flat::open(folder, &root) {
+            Ok(Some(flat)) => Arc::new(flat),
+            found => {
+                self.problems.extend(found.err());
+                let filler = Filler::new(folder, &root, *secret)?;
+                let flat = Arc::clone(filler.flat());
+                self.filler = Some(filler);
+                flat
+            }
+        };
+        self.runner.state.set_flat(Some(flat));
         Ok(())
+    }
+
+    /// The flat state, if there is one.
+    pub fn flat(&self) -> Option<Arc<Flat>> {
+        self.runner.state.flat()
+    }
+
+    /// If a flat state has to be made, what each of several threads gives to `Filler::work`.
+    /// After that comes `Filler::finish`.
+    pub fn take_filler(&mut self, threads: usize) -> Option<(Filler, Vec<View>)> {
+        let filler = self.filler.take()?;
+        Some((filler, self.runner.state.views(threads)))
     }
 }
 
