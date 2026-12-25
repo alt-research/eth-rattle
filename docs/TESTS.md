@@ -570,8 +570,9 @@ to reads of the nodes of the tries, one after another.
 
 The files find a node by its hash. That took one read of the table and another one of the node itself,
 and only then is it known which node comes next. In blocks of mainnet, the longest row of reads that
-wait for each other had 9.8 on average, and would have 5.3 without those of the table. Since version 4 of the files, a node says after
-its encoding where on the disk the nodes below it are, and an account's leaf where its storage starts.
+wait for each other had 9.8 on average, and would have 5.3 without those of the table. Since version 4
+of the files, a node says after its encoding where on the disk the nodes below it are, and an account's
+leaf where its storage starts.
 So one read is enough for each. If a node isn't there any more, for example since the state was
 copied, its hash shows that, and the table still has it. Nobody outside sees these numbers: hashes,
 proofs, witnesses and what other nodes get are as before.
@@ -595,6 +596,41 @@ where the state takes 488 instead of 423 MB:
 |---|---|---|---|
 | Without places | 3.53, 3.48, 3.53 ms | 3.02, 2.95, 2.96 ms | 6.1, 6.1, 6.4 ms |
 | With places | 3.21, 3.14, 3.20 ms | 2.72, 2.74, 2.73 ms | 4.9, 4.9, 5.0 ms |
+
+### Packed blocks
+
+Blocks, their access lists and their receipts are packed with Snappy's format before they go to the
+disk, each by itself, if that makes them smaller. The index keeps 8 bytes of each transaction's hash
+instead of 32, since the transaction itself says whether it is the right one. And only the newest
+blocks stay in memory. Others are read when somebody asks for them.
+
+| After the first 75,283 blocks of hegota-devnet-0, on 25 December 2026 | Before | Now |
+|---|---|---|
+| All files | 8,548 MB | 7,583 MB |
+| Memory of its own after the start | 323 MB | 138 MB |
+| The same after 2,000 more blocks | 469 MB | 202 to 293 MB |
+
+The same 2,001 blocks, two rounds in turns, took 2.63 and 2.61 ms on average before, and 2.44 and
+2.42 ms with packing, so that costs no time.
+
+Older versions had two files, `blocks` and `index`, and would cut both at the first line that they
+don't know. So the files are now in a folder with the name `blocks`, which an older version can't
+open. Tests move the files of an older version, also after a stop in the middle of that.
+
+### Slots that a transaction will read
+
+A block without an access list doesn't say what its transactions read. Some read a thousand slots, one
+after another, and each one that isn't in memory is a wait for the disk. Once a transaction has waited
+for 8 of them, scouts run it with made-up values for slots that nobody has read. They note the keys,
+have up to 32 threads read them at the same time, and begin again with the real values, until
+nothing new comes. ethrex had this idea first. What is kept are values by the root of their storage, so
+they are right for any state, and what the scouts' runs gave is thrown away.
+
+### Many authorizations
+
+A transaction of EIP-7702 can have hundreds of signatures, and finding out who made them is nearly all
+the work with it. Several threads share that now, and whoever finds a signer does so for the pool, for
+what runs ahead, and for the block.
 
 ### Transactions ahead of their block
 
@@ -1134,6 +1170,26 @@ clients don't agree with each other:
 - In `vmTrace`, a CALL shows all the memory that its output may go to, as in Erigon.
 - With `diffMode`, geth's `prestateTracer` gives a hash of zero for the code of accounts that
   have never been there. Here they aren't in the answer.
+
+### Answers to users
+
+An answer that needs only blocks doesn't need the node for long: it looks up where they are, and reads
+and writes the answer while others go on. Answers about blocks that no longer change stay in memory
+for a while. These are the times for the same questions about the first 72,000 blocks of
+hegota-devnet-0, on a computer with 32 processors, on 25 December 2026. All answers were the same
+before and after.
+
+| Method | One at a time | From 16 users, before | From 16 users, now |
+|---|---|---|---|
+| `eth_blockNumber` | 0.15 ms | 61,351 a second | 61,848 a second |
+| `eth_getBlockByNumber` with transactions | 2.1 ms | 573 | 4,992 |
+| `eth_getBalance` | 0.18 ms | 50,848 | 53,064 |
+| `eth_getTransactionReceipt` | 0.36 ms | 3,820 | 28,993 |
+| `eth_getBlockReceipts` | 1.6 ms | 698 | 14,824 |
+| `eth_getLogs` for 21 blocks | 4.1 ms | 138 | 4,983 |
+| `eth_getProof` | 0.24 ms | 23,062 | 28,232 |
+| `eth_call` | 0.20 ms | 21,862 | 22,156 |
+| `eth_feeHistory` for 20 blocks | 1.1 ms | 120 | 48,445 |
 
 ## Vectors from other clients' repositories
 
