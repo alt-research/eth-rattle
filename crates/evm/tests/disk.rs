@@ -4,9 +4,12 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use disk::Disk;
-use evm::{Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Making, Plan, State, has_code};
+use evm::{
+    Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Making, Plan, State, has_code, storage_of,
+};
+use hashes::keccak256;
 use threads::Crew;
-use trie::{EMPTY_ROOT, Nodes};
+use trie::{EMPTY_ROOT, Nodes, parts_below, with_places};
 use u256::U256;
 
 struct Random(u64);
@@ -71,6 +74,33 @@ fn compare(one: &mut State, other: &mut State) {
     assert_eq!(other.problem(), None);
 }
 
+/// Goes through a state on disk, and checks that each node is where the one above it says.
+/// Returns for how many nodes that isn't known.
+fn check_places(state: &mut State, root: &Hash) -> usize {
+    let view = state.views(1).pop().unwrap();
+    let mut unknown = 0;
+    // The root itself has nothing above it.
+    let mut left = vec![(*root, None, true)];
+    while let Some((hash, near, is_account)) = left.pop() {
+        let place = view.find_near(&hash, near.unwrap_or(0)).unwrap().unwrap();
+        match near {
+            Some(0) => unknown += 1,
+            Some(near) => assert_eq!(place.near(), near),
+            None => (),
+        }
+        let (hashes, values) = parts_below(&view.read(&place).unwrap()).unwrap();
+        for (hash, near) in hashes {
+            left.push((hash, Some(near), is_account));
+        }
+        for (value, near) in values {
+            if is_account && storage_of(&value).unwrap() != EMPTY_ROOT {
+                left.push((storage_of(&value).unwrap(), Some(near), false));
+            }
+        }
+    }
+    unknown
+}
+
 /// Copies a state to new files, with some threads.
 fn copy(state: &mut State, copier: &Copier, root: &Hash) {
     copier.add(root);
@@ -109,6 +139,9 @@ fn disk_and_memory_agree() {
         if round % 16 == 0 {
             let saved = recent[recent.len() / 2];
             on_disk.save(&saved, &saved).unwrap();
+            // Until the first copy, it knows where everything is.
+            let unknown = check_places(&mut on_disk, &saved);
+            assert!(unknown == 0 || round > 200, "{unknown}");
             on_disk.keep(&recent).unwrap();
             for root in [saved, recent[0], recent[recent.len() - 1]] {
                 memory.go_to(root);
@@ -215,6 +248,12 @@ fn copies_while_there_are_new_states() {
             let disk = on_disk.nodes().disk().unwrap();
             assert!(disk.len() < before);
             sizes.push(disk.len());
+            // Only what another thread was still copying isn't known.
+            let unknown = check_places(&mut on_disk, &root) as u64;
+            assert!(
+                unknown < sizes[sizes.len() - 1] / 10,
+                "{unknown}, {sizes:?}"
+            );
             assert_eq!(std::fs::read_dir(&place).unwrap().count(), 3);
         }
         for at in [0, last_saved, states.len() / 2, states.len() - 1] {
@@ -301,6 +340,11 @@ fn code_that_is_also_a_node() {
     let mut state = State::new();
     state.set_disk(Disk::open(folder).unwrap().0);
     state.set_code(&address(2), twin.clone());
+    // Code can also look like a node on disk, with places after it.
+    let count = parts_below(&twin).unwrap().0.len();
+    let placed = with_places(&twin, &vec![1 << 24 | 40; count]);
+    assert_eq!(placed.len(), twin.len() + 8 * count);
+    state.set_code(&address(3), placed.clone());
     state.finish_transaction(Fork::Osaka);
     let first = state.commit().unwrap();
     state.save(&first, b"one").unwrap();
@@ -316,6 +360,10 @@ fn code_that_is_also_a_node() {
         }
         let code = state.code_of(&address(2));
         assert_eq!(state.code(code).bytes, twin);
+        assert_eq!(state.find_code(&keccak256(&twin)), Some(twin.clone()));
+        let code = state.code_of(&address(3));
+        assert_eq!(state.code(code).bytes, placed);
+        assert_eq!(state.find_code(&keccak256(&placed)), Some(placed.clone()));
         assert_eq!(state.problem(), None);
         if round == 0 {
             let copier = state.start_copy().unwrap();

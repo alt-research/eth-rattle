@@ -95,7 +95,7 @@ pub(crate) fn read_account(
     root: &Hash,
     address: &Address,
 ) -> Result<Option<Encoded>, TrieError> {
-    let raw = match nodes.get(root, &keccak256(address))? {
+    let raw = match nodes.get_with_root(root, &keccak256(address), storage_of)? {
         Some(raw) => raw,
         None => return Ok(None),
     };
@@ -198,6 +198,11 @@ pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
     reader.u64()?;
     reader.u256()?;
     Ok((reader.hash()?, reader.hash()?))
+}
+
+/// The root of an encoded account's storage.
+pub fn storage_of(account: &[u8]) -> Result<Hash, TrieError> {
+    Ok(parts_of(account)?.0)
 }
 
 /// The name on disk for code that could also be a node of a trie. Anyone can make such
@@ -1145,7 +1150,7 @@ impl State {
             self.nodes.set_disk(disk);
             return Err(String::from("the state is being saved already"));
         }
-        let mut result = self.write(&mut disk, root);
+        let mut result = self.nodes.write(&mut disk, root, Some(storage_of));
         // All code goes there, also that of other states.
         let mut codes = Vec::new();
         for held in &self.codes {
@@ -1217,18 +1222,6 @@ impl State {
         &mut self.nodes
     }
 
-    /// Puts what a state needs on a disk, without its code.
-    fn write(&mut self, disk: &mut Disk, root: &Hash) -> Result<(), String> {
-        for account in self.nodes.write(disk, root)? {
-            let (storage_root, _) = match parts_of(&account) {
-                Ok(parts) => parts,
-                Err(error) => return Err(format!("the state is damaged: {error:?}")),
-            };
-            self.nodes.write(disk, &storage_root)?;
-        }
-        Ok(())
-    }
-
     /// Whether the files on disk have become much larger than one state.
     pub fn is_large(&self, spare: u64) -> bool {
         self.nodes.is_large(spare)
@@ -1243,6 +1236,7 @@ impl State {
         let result = disk.replace(copy, label);
         self.nodes.set_disk(disk);
         if result.is_ok() {
+            self.nodes.forget_places();
             // The copy may lack some that no state needs now. One can need it again.
             for held in &mut self.codes {
                 held.is_saved = false;

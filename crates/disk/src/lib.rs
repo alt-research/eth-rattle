@@ -55,7 +55,9 @@ const MOST_MERGED: usize = 1 << 24;
 const COPY_GAP: u64 = 1 << 20;
 /// No piece takes less than this in the file, since it starts with its prefix.
 const LEAST_ROOM: u64 = 3 * STEP;
-const VERSION: u64 = 3;
+/// Since version 4, nodes can have the places of others after them, which this file knows
+/// nothing of. Older programs would take them for damaged.
+const VERSION: u64 = 4;
 const HEAD_SIZE: usize = 64;
 /// Files from before version 3 have tables with 2 to the power of some number of buckets,
 /// and those from before version 2 no place of their own for how much the table has.
@@ -88,6 +90,14 @@ fn key_of(hash: &Hash) -> u64 {
         i += 1;
     }
     key
+}
+
+/// Where a piece may be. Nobody has to be right about that.
+fn near_slot(hash: &Hash, near: u64) -> Slot {
+    Slot {
+        key: key_of(hash),
+        place: near,
+    }
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -432,6 +442,11 @@ impl Place {
     pub fn number(&self) -> u64 {
         self.0.start() / LEAST_ROOM
     }
+
+    /// The same for `get_near`.
+    pub fn near(&self) -> u64 {
+        self.0.place
+    }
 }
 
 impl View {
@@ -455,9 +470,24 @@ impl View {
             .map_err(|error| self.disk.fail(error))
     }
 
+    /// The same if somebody knows where it was once.
+    pub fn find_near(&self, hash: &Hash, near: u64) -> Result<Option<Place>, String> {
+        let slot = near_slot(hash, near);
+        match self.disk.is_at(&slot, hash) {
+            Ok(true) => Ok(Some(Place(slot))),
+            Ok(false) => self.find(hash),
+            Err(error) => Err(self.disk.fail(error)),
+        }
+    }
+
     /// A piece, if it is here.
     pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
         self.disk.get(hash)
+    }
+
+    /// The same if somebody knows where it was once.
+    pub fn get_near(&self, hash: &Hash, near: u64) -> Result<Option<Vec<u8>>, String> {
+        self.disk.get_near(hash, near)
     }
 
     pub fn numbers(&self) -> u64 {
@@ -546,7 +576,7 @@ fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
     let size = match version {
         1 => HEAD_SIZE_1,
         2 => HEAD_SIZE_2,
-        VERSION => HEAD_SIZE,
+        3 | VERSION => HEAD_SIZE,
         _ => return None,
     };
     if bytes.len() < size {
@@ -554,8 +584,8 @@ fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
     }
     let bits = first & 0xffff_ffff;
     let buckets = match version {
-        VERSION if bits == 0 => u64_at(bytes, 56),
-        VERSION => return None,
+        3 | VERSION if bits == 0 => u64_at(bytes, 56),
+        3 | VERSION => return None,
         _ if bits > 40 => return None,
         _ => 1 << bits,
     };
@@ -759,6 +789,36 @@ impl Disk {
             None => self.look(hash, |slot| self.piece_at(slot, hash)),
         };
         found.map_err(|error| self.fail(error))
+    }
+
+    /// The same if somebody knows where it was once, which `recall` has said. That takes one
+    /// read less if it is still there. Files that have come from a copy have other places.
+    pub fn get_near(&self, hash: &Hash, near: u64) -> Result<Option<Vec<u8>>, String> {
+        if near != 0 {
+            match self.piece_at(&near_slot(hash, near), hash) {
+                Ok(None) => (),
+                Ok(found) => return Ok(found),
+                Err(error) => return Err(self.fail(error)),
+            }
+        }
+        self.get(hash)
+    }
+
+    /// Where a piece probably is, for `get_near`, or zero if that isn't in memory. This never
+    /// reads anything.
+    pub fn recall(&self, hash: &Hash) -> u64 {
+        if let Some(place) = self.fresh.get(hash) {
+            return *place;
+        }
+        let key = key_of(hash);
+        let merging = self.merging.iter().map(|(list, _)| list);
+        for list in self.recent.lists.iter().chain(merging) {
+            let at = first_at(list, key);
+            if at < list.len() && list[at].key == key {
+                return list[at].place;
+            }
+        }
+        0
     }
 
     /// Whether a piece is here.
@@ -1168,6 +1228,65 @@ mod tests {
         assert_eq!(disk.get(&hash(to)).unwrap(), None);
     }
 
+    /// Somebody who knows where a piece was gets it, also if it isn't there any more.
+    #[test]
+    fn knows_where_pieces_are() {
+        let folder = folder("disk-near");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        disk.least_merged = 1000;
+        assert_eq!(disk.recall(&hash(1)), 0);
+        add(&mut disk, 0, 500);
+        let first = disk.recall(&hash(7));
+        assert_eq!(disk.get_near(&hash(7), first).unwrap(), Some(piece(7)));
+        disk.commit(b"").unwrap();
+        assert_eq!(disk.recall(&hash(7)), first);
+        let view = disk.view();
+        let place = view.find_near(&hash(7), first).unwrap().unwrap();
+        assert_eq!(
+            (place.near(), view.read(&place).unwrap()),
+            (first, piece(7))
+        );
+
+        // Wrong places, also behind the end, and those of others.
+        let last = disk.recall(&hash(499));
+        for near in [
+            0,
+            1,
+            1 << 24,
+            last,
+            last + 1,
+            last + (1 << 24),
+            1 << 60,
+            u64::MAX,
+        ] {
+            assert_eq!(disk.get_near(&hash(7), near).unwrap(), Some(piece(7)));
+            assert_eq!(view.get_near(&hash(7), near).unwrap(), Some(piece(7)));
+            assert_eq!(view.find_near(&hash(7), near).unwrap(), Some(place));
+            assert_eq!(disk.get_near(&hash(500), near).unwrap(), None);
+        }
+
+        // Once it is only in the table, nobody knows it without a read.
+        add(&mut disk, 500, 3000);
+        disk.commit(b"").unwrap();
+        disk.settle().unwrap();
+        assert_eq!(disk.recall(&hash(7)), 0);
+        assert_eq!(disk.get_near(&hash(7), first).unwrap(), Some(piece(7)));
+
+        // Files from before version 4 differ in nothing else.
+        drop((disk, view));
+        let head = format!("{folder}/head");
+        let mut bytes = std::fs::read(&head).unwrap();
+        assert_eq!(u64_at(&bytes, 0), VERSION << 32);
+        put_u64(&mut bytes, 0, 3 << 32);
+        std::fs::write(&head, &bytes).unwrap();
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        check(&disk, 0, 3000);
+        add(&mut disk, 3000, 3001);
+        disk.commit(b"").unwrap();
+        assert_eq!(u64_at(&std::fs::read(&head).unwrap(), 0), VERSION << 32);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Others can read everything while somebody saves it, but nothing else changes.
     #[test]
     fn commits_in_two_parts() {
@@ -1497,7 +1616,7 @@ mod tests {
             (2 << 32 | 41, 0),
             (2 << 32 | 70, 0),
             (3 << 32 | 6, 64),
-            (4 << 32, 64),
+            (5 << 32, 64),
             (3 << 32, 0),
             (3 << 32, 32),
             (3 << 32, 65),

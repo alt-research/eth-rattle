@@ -6,9 +6,11 @@ use std::sync::Arc;
 use chain::{Head, Header};
 use disk::{Disk, Merge, View};
 use engine::Payload;
-use evm::{Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, view_has_code, write_code};
+use evm::{
+    Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, storage_of, view_has_code, write_code,
+};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Nodes};
+use trie::{EMPTY_ROOT, Nodes, with_known_places};
 
 use crate::heal::{Missing, Part};
 use crate::node::{KEPT_STATES, Node, SPARE_BYTES, fork_of};
@@ -417,7 +419,10 @@ fn add_parts(
     // Hardly any come twice, so it isn't worth it to look for older ones.
     for (hash, raw) in nodes {
         if !disk.is_fresh(hash) {
-            disk.add(hash, raw)?;
+            // Those below it have come before, and mostly not long ago.
+            let raw = with_known_places(raw, disk, storage_of)
+                .map_err(|error| format!("a node is damaged: {error:?}"))?;
+            disk.add(hash, &raw)?;
         }
     }
     Ok(())

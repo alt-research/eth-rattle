@@ -4,14 +4,16 @@
 // that nobody needs any more. To get rid of it, several threads go through the states
 // that are still needed, and copy all that they have. Newer states have come meanwhile,
 // but little of them is missing, so the next rounds take less and less time.
+//
+// A node goes to the new files after all nodes below it, since it says where they are.
 
 use std::collections::BTreeSet;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use disk::{Disk, View};
-use trie::{EMPTY_ROOT, TrieError, is_node, parts_below};
+use trie::{EMPTY_ROOT, TrieError, is_node, parts_below, with_places, without_places};
 
 use crate::state::{EMPTY_CODE_HASH, other_name, parts_of};
 use crate::{Hash, State};
@@ -28,10 +30,40 @@ enum Part {
     Code,
 }
 
+/// A node that waits for those below it, each of which has it until it is done.
+struct Above {
+    hash: Hash,
+    raw: Vec<u8>,
+    /// Where those below it are in the new files, or zero if nobody can say.
+    places: Mutex<Vec<u64>>,
+    spot: Option<Spot>,
+}
+
+/// Which one a node is of those below another.
+struct Spot {
+    above: Arc<Above>,
+    index: usize,
+}
+
+struct Task {
+    part: Part,
+    hash: Hash,
+    /// Where it was once in the old files, or zero.
+    near: u64,
+    spot: Option<Spot>,
+}
+
+/// What can go to the new files.
+struct Found {
+    hash: Hash,
+    bytes: Vec<u8>,
+    spot: Option<Spot>,
+}
+
 #[derive(Default)]
 struct Tasks {
     /// What has to be copied, with all that is below it.
-    left: Vec<(Part, Hash)>,
+    left: Vec<Task>,
     /// How many threads have some of it.
     busy: usize,
     problem: Option<String>,
@@ -45,7 +77,7 @@ struct Done {
 }
 
 enum Next {
-    Task(Part, Hash),
+    Task(Task),
     /// Others may have some later.
     Later,
     Nothing,
@@ -70,6 +102,23 @@ fn damaged(error: TrieError) -> String {
     format!("the state is damaged: {error:?}")
 }
 
+/// Tells the node above where one is. If that was the last one, it can go to the new files too.
+fn finish(spot: Spot, place: u64, found: &mut Vec<Found>) {
+    lock(&spot.above.places)[spot.index] = place;
+    // The last one to let go of it gets it.
+    if let Some(above) = Arc::into_inner(spot.above) {
+        let places = match above.places.into_inner() {
+            Ok(places) => places,
+            Err(_) => std::process::exit(1),
+        };
+        found.push(Found {
+            hash: above.hash,
+            bytes: with_places(&above.raw, &places),
+            spot: above.spot,
+        });
+    }
+}
+
 impl Copier {
     pub fn new(to: Disk) -> Copier {
         Copier {
@@ -82,7 +131,12 @@ impl Copier {
     /// Adds the state with this root to what has to be copied.
     pub fn add(&self, root: &Hash) {
         if *root != EMPTY_ROOT {
-            lock(&self.tasks).left.push((Part::Accounts, *root));
+            lock(&self.tasks).left.push(Task {
+                part: Part::Accounts,
+                hash: *root,
+                near: 0,
+                spot: None,
+            });
         }
     }
 
@@ -95,16 +149,24 @@ impl Copier {
     }
 
     fn try_work(&self, view: &View) -> Result<(), String> {
+        // What earlier rounds have copied.
+        let copied = match lock(&self.to).as_ref() {
+            Some(disk) => disk.view(),
+            None => return Err(String::from("the copy is gone")),
+        };
         let mut is_busy = false;
         let mut own = Vec::new();
         let mut found = Vec::new();
         loop {
-            let (part, hash) = match own.pop() {
+            let task = match own.pop() {
                 Some(task) => task,
                 None => {
-                    self.write(&mut found)?;
+                    // Others may be ready only then.
+                    while !found.is_empty() {
+                        self.write(&mut found)?;
+                    }
                     match self.next(&mut is_busy) {
-                        Next::Task(part, hash) => (part, hash),
+                        Next::Task(task) => task,
                         Next::Later => {
                             thread::sleep(Duration::from_millis(1));
                             continue;
@@ -113,10 +175,10 @@ impl Copier {
                     }
                 }
             };
-            if part == Part::Code {
-                self.copy_code(view, &hash, &mut found)?;
+            if task.part == Part::Code {
+                self.copy_code(view, &task.hash, &mut found)?;
             } else {
-                self.copy_node(view, part, &hash, &mut own, &mut found)?;
+                self.copy_node(view, &copied, task, &mut own, &mut found)?;
             }
             if found.len() >= AT_ONCE {
                 self.write(&mut found)?;
@@ -138,10 +200,10 @@ impl Copier {
             return Next::Nothing;
         }
         match tasks.left.pop() {
-            Some((part, hash)) => {
+            Some(task) => {
                 tasks.busy += 1;
                 *is_busy = true;
-                Next::Task(part, hash)
+                Next::Task(task)
             }
             None if tasks.busy > 0 => Next::Later,
             None => Next::Nothing,
@@ -150,7 +212,7 @@ impl Copier {
 
     /// Gives half of what a thread has to the others, if they have none. Returns false if
     /// it should stop.
-    fn share(&self, own: &mut Vec<(Part, Hash)>) -> bool {
+    fn share(&self, own: &mut Vec<Task>) -> bool {
         let mut tasks = lock(&self.tasks);
         if tasks.left.is_empty() && own.len() > 1 {
             // The first ones are nearest to the root, and so have the most below them.
@@ -163,57 +225,94 @@ impl Copier {
     fn copy_node(
         &self,
         view: &View,
-        part: Part,
-        hash: &Hash,
-        own: &mut Vec<(Part, Hash)>,
-        found: &mut Vec<(Hash, Vec<u8>)>,
+        copied: &View,
+        task: Task,
+        own: &mut Vec<Task>,
+        found: &mut Vec<Found>,
     ) -> Result<(), String> {
-        let place = match view.find(hash)? {
+        let Task {
+            part,
+            hash,
+            near,
+            spot,
+        } = task;
+        let place = match view.find_near(&hash, near)? {
             Some(place) => place,
-            None => return Err(damaged(TrieError::Missing(*hash))),
+            None => return Err(damaged(TrieError::Missing(hash))),
         };
         if !self.is_new(place.number(), view.numbers()) {
+            if let Some(spot) = spot {
+                finish(spot, self.recall(&hash, copied)?, found);
+            }
             return Ok(());
         }
         let raw = view.read(&place)?;
         let (hashes, values) = parts_below(&raw).map_err(damaged)?;
-        found.push((*hash, raw));
-        for hash in hashes.iter().rev() {
-            own.push((part, *hash));
+        let mut below = Vec::with_capacity(hashes.len());
+        for (hash, near) in hashes {
+            below.push((part, hash, near));
         }
-        if part == Part::Storage {
+        if part == Part::Accounts {
+            for (account, near) in &values {
+                let (root, code) = parts_of(account).map_err(damaged)?;
+                if root != EMPTY_ROOT {
+                    below.push((Part::Storage, root, *near));
+                }
+                if code != EMPTY_CODE_HASH {
+                    own.push(Task {
+                        part: Part::Code,
+                        hash: code,
+                        near: 0,
+                        spot: None,
+                    });
+                }
+            }
+        }
+        if below.is_empty() {
+            found.push(Found {
+                hash,
+                bytes: raw,
+                spot,
+            });
             return Ok(());
         }
-        for account in &values {
-            let (root, code) = parts_of(account).map_err(damaged)?;
-            if root != EMPTY_ROOT {
-                own.push((Part::Storage, root));
-            }
-            if code != EMPTY_CODE_HASH {
-                own.push((Part::Code, code));
-            }
+        let above = Arc::new(Above {
+            hash,
+            raw,
+            places: Mutex::new(vec![0; below.len()]),
+            spot,
+        });
+        for (index, (part, hash, near)) in below.into_iter().enumerate().rev() {
+            own.push(Task {
+                part,
+                hash,
+                near,
+                spot: Some(Spot {
+                    above: Arc::clone(&above),
+                    index,
+                }),
+            });
         }
         Ok(())
     }
 
-    fn copy_code(
-        &self,
-        view: &View,
-        hash: &Hash,
-        found: &mut Vec<(Hash, Vec<u8>)>,
-    ) -> Result<(), String> {
+    fn copy_code(&self, view: &View, hash: &Hash, found: &mut Vec<Found>) -> Result<(), String> {
         if !lock(&self.done).codes.insert(*hash) {
             return Ok(());
         }
         for name in [*hash, other_name(hash)] {
             if let Some(place) = view.find(&name)? {
-                let bytes = view.read(&place)?;
+                let bytes = without_places(&name, view.read(&place)?);
                 let name = if is_node(&bytes) {
                     other_name(hash)
                 } else {
                     *hash
                 };
-                found.push((name, bytes));
+                found.push(Found {
+                    hash: name,
+                    bytes,
+                    spot: None,
+                });
                 return Ok(());
             }
         }
@@ -234,20 +333,41 @@ impl Copier {
         is_new
     }
 
-    fn write(&self, found: &mut Vec<(Hash, Vec<u8>)>) -> Result<(), String> {
+    /// Writes what is there. After that, those are there that have waited for them.
+    fn write(&self, found: &mut Vec<Found>) -> Result<(), String> {
         if found.is_empty() {
             return Ok(());
         }
+        let now = std::mem::take(found);
+        let mut places = Vec::with_capacity(now.len());
         match lock(&self.to).as_mut() {
             Some(disk) => {
-                for (hash, bytes) in found.iter() {
-                    disk.add(hash, bytes)?;
+                for one in &now {
+                    disk.add(&one.hash, &one.bytes)?;
+                    places.push(disk.recall(&one.hash));
                 }
             }
             None => return Err(String::from("the copy is gone")),
         }
-        found.clear();
+        for (one, place) in now.into_iter().zip(places) {
+            if let Some(spot) = one.spot {
+                finish(spot, place, found);
+            }
+        }
         Ok(())
+    }
+
+    /// Where a node is in the new files that somebody else copies or has copied. Nobody can
+    /// say that yet if it isn't done.
+    fn recall(&self, hash: &Hash, copied: &View) -> Result<u64, String> {
+        let place = match lock(&self.to).as_ref() {
+            Some(disk) => disk.recall(hash),
+            None => return Err(String::from("the copy is gone")),
+        };
+        if place != 0 {
+            return Ok(place);
+        }
+        Ok(copied.find(hash)?.map_or(0, |place| place.near()))
     }
 
     /// Writes all that the threads have copied. Nobody may do `work` meanwhile. Returns how

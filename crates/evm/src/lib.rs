@@ -43,7 +43,7 @@ pub use state::{
     Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Lead, Left,
     Log, State, Unknown, Uses, Witness,
 };
-pub use state::{has_code, parts_of, view_has_code, write_code};
+pub use state::{has_code, parts_of, storage_of, view_has_code, write_code};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,
