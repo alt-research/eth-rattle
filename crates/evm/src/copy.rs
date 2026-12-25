@@ -13,7 +13,8 @@ use std::thread;
 use std::time::Duration;
 
 use disk::{Disk, View};
-use trie::{EMPTY_ROOT, TrieError, is_node, parts_below, with_places, without_places};
+use trie::{EMPTY_ROOT, Moved, Moving, TrieError, is_node, parts_below};
+use trie::{with_places, without_places};
 
 use crate::state::{EMPTY_CODE_HASH, other_name, parts_of};
 use crate::{Hash, State};
@@ -81,6 +82,14 @@ enum Next {
     /// Others may have some later.
     Later,
     Nothing,
+}
+
+/// What `State::use_copy_apart` needs to know of the nodes in memory. After that, this has old
+/// ones, and it takes a while to let go of them.
+pub struct Prepared {
+    nodes: Moved,
+    /// The code that accounts in them have and the copy hasn't.
+    codes: BTreeSet<Hash>,
 }
 
 /// New files, and what has been copied to them.
@@ -396,6 +405,29 @@ impl Copier {
         }
     }
 
+    /// Looks at the nodes in memory after the last round. There can be many of them, so others
+    /// can use the state meanwhile.
+    pub fn prepare(&self, nodes: Moving) -> Result<Prepared, String> {
+        let nodes = nodes.run().map_err(damaged)?;
+        let codes = self.uncopied(nodes.values());
+        Ok(Prepared { nodes, codes })
+    }
+
+    /// The code of these accounts that hasn't been copied. Other values have none.
+    fn uncopied(&self, values: &[Vec<u8>]) -> BTreeSet<Hash> {
+        let done = lock(&self.done);
+        let mut codes = BTreeSet::new();
+        for value in values {
+            match parts_of(value) {
+                Ok((_, code)) if code != EMPTY_CODE_HASH && !done.codes.contains(&code) => {
+                    codes.insert(code);
+                }
+                _ => (),
+            }
+        }
+        codes
+    }
+
     /// Removes the new files, if they aren't in use and a restart wouldn't need them.
     pub fn remove(&self) {
         if let Some(disk) = lock(&self.to).take() {
@@ -429,20 +461,21 @@ impl State {
     /// Goes over to a copy after its `finish`. Returns the old files, for somebody to remove. If
     /// this fails, the old ones stay in use.
     pub fn use_copy(&mut self, copier: &Copier) -> Result<Disk, String> {
+        let mut prepared = copier.prepare(self.nodes().start_moving())?;
+        self.use_copy_apart(copier, &mut prepared)
+    }
+
+    /// The same after somebody has given `start_moving` of the nodes to `Copier::prepare`.
+    pub fn use_copy_apart(
+        &mut self,
+        copier: &Copier,
+        prepared: &mut Prepared,
+    ) -> Result<Disk, String> {
         // The code of newer states may be in the old files alone. It comes to memory, and goes
         // to the new ones with the next save.
-        let mut codes = BTreeSet::new();
-        {
-            let done = lock(&copier.done);
-            for value in self.nodes().values().map_err(damaged)? {
-                match parts_of(&value) {
-                    Ok((_, code)) if code != EMPTY_CODE_HASH && !done.codes.contains(&code) => {
-                        codes.insert(code);
-                    }
-                    _ => (),
-                }
-            }
-        }
+        let nodes = &mut prepared.nodes;
+        let mut codes = copier.uncopied(&self.nodes().values_since(nodes).map_err(damaged)?);
+        codes.append(&mut prepared.codes);
         for hash in &codes {
             if self.held_code(hash).is_none() {
                 // If it isn't there either, whoever needs it hears of that, as before.
@@ -455,6 +488,6 @@ impl State {
             Some(copy) => copy,
             None => return Err(String::from("the copy is gone")),
         };
-        self.replace_disk(copy)
+        self.replace_disk(copy, nodes)
     }
 }

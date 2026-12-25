@@ -651,12 +651,15 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
                 tell(&[format!("has copied {count} parts after {seconds} s more")]);
             }
             Round::Finish(newest) => {
+                let nodes = shared.node_after_others().start_moving();
+                let mut prepared = copier.prepare(nodes)?;
                 copier.finish(&newest)?;
                 let mut node = shared.node_after_others();
                 let start = Instant::now();
-                let old = node.use_copy(copier)?;
+                let old = node.use_copy_apart(copier, &mut prepared)?;
                 drop(node);
                 let milliseconds = start.elapsed().as_millis();
+                drop(prepared);
                 old.remove();
                 tell(&[format!("uses the new files after {milliseconds} ms")]);
                 return Ok(());

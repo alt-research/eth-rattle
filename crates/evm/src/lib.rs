@@ -25,7 +25,7 @@ mod trace;
 pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
-pub use copy::Copier;
+pub use copy::{Copier, Prepared};
 pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
 pub use frames::{

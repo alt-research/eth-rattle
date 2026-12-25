@@ -7,10 +7,11 @@ use chain::{Head, Header};
 use disk::{Disk, Merge, View};
 use engine::Payload;
 use evm::{
-    Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, storage_of, view_has_code, write_code,
+    Copier, EMPTY_CODE_HASH, Hash, Prepared, State, has_code, parts_of, storage_of, view_has_code,
+    write_code,
 };
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Nodes, with_known_places};
+use trie::{EMPTY_ROOT, Moving, Nodes, with_known_places};
 
 use crate::heal::{Missing, Part};
 use crate::node::{KEPT_STATES, Node, SPARE_BYTES, fork_of};
@@ -389,16 +390,31 @@ impl Node {
         Ok(Round::Finish(newest))
     }
 
+    /// The nodes of states in memory, for `Copier::prepare`.
+    pub fn start_moving(&mut self) -> Moving {
+        self.runner.state.nodes().start_moving()
+    }
+
     /// Goes over to a copy after its last round and its `finish`. Returns the old files, for
     /// somebody to remove.
     pub fn use_copy(&mut self, copier: &Copier) -> Result<Disk, String> {
+        let mut prepared = copier.prepare(self.start_moving())?;
+        self.use_copy_apart(copier, &mut prepared)
+    }
+
+    /// The same after somebody has given `start_moving` to `Copier::prepare`, without the node.
+    pub fn use_copy_apart(
+        &mut self,
+        copier: &Copier,
+        prepared: &mut Prepared,
+    ) -> Result<Disk, String> {
         let oldest = match self.saves.first() {
             Some((_, first)) => *first,
             None => return Err(String::from("no state is on disk")),
         };
         // What runs just now has read the old files.
         self.forget_rehearsal();
-        let old = self.runner.state.use_copy(copier)?;
+        let old = self.runner.state.use_copy_apart(copier, prepared)?;
         self.is_going_over = false;
         // Others need some of what is gone.
         let mut gone = Vec::new();

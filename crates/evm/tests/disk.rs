@@ -194,6 +194,23 @@ fn after(states: &States, first: usize, other: usize) -> (States, usize) {
     (out, places[&other])
 }
 
+/// Adds the same block to both, after one of the last. Nobody goes back behind a state that was
+/// saved.
+fn add_block(states: &mut States, last_saved: usize, both: [&mut State; 2], random: &mut Random) {
+    let mut parent = states.len() - 1;
+    let other = parent.saturating_sub(random.below(3) as usize);
+    if comes_after(states, other, last_saved) {
+        parent = other;
+    }
+    let seed = random.below(u64::MAX) | 1;
+    let roots = both.map(|state| {
+        state.go_to(states[parent].0);
+        change(state, &mut Random(seed))
+    });
+    assert_eq!(roots[0], roots[1]);
+    states.push((roots[0], parent));
+}
+
 /// Blocks go on while the states after some of them are copied to new files. Then all that
 /// come after the first of these are still here.
 #[test]
@@ -209,18 +226,8 @@ fn copies_while_there_are_new_states() {
     let mut copier = None;
     let mut sizes = Vec::new();
     for round in 1..=1280u64 {
-        let mut parent = states.len() - 1;
-        let other = parent.saturating_sub(random.below(3) as usize);
-        // Nobody goes back behind a state that was saved.
-        if comes_after(&states, other, last_saved) {
-            parent = other;
-        }
-        let seed = random.below(u64::MAX) | 1;
-        memory.go_to(states[parent].0);
-        on_disk.go_to(states[parent].0);
-        let root = change(&mut memory, &mut Random(seed));
-        assert_eq!(change(&mut on_disk, &mut Random(seed)), root);
-        states.push((root, parent));
+        let both = [&mut memory, &mut on_disk];
+        add_block(&mut states, last_saved, both, &mut random);
         if round % 16 != 0 {
             continue;
         }
@@ -245,8 +252,26 @@ fn copies_while_there_are_new_states() {
         if round % 64 == 0 {
             let before = on_disk.nodes().disk().unwrap().len();
             let copier = copier.take().unwrap();
+            // More blocks come while somebody looks at the nodes, and while the disk works.
+            let nodes = on_disk.nodes().start_moving();
+            for _ in 0..random.below(4) {
+                let both = [&mut memory, &mut on_disk];
+                add_block(&mut states, last_saved, both, &mut random);
+            }
+            let mut prepared = copier.prepare(nodes).unwrap();
+            for _ in 0..random.below(4) {
+                let both = [&mut memory, &mut on_disk];
+                add_block(&mut states, last_saved, both, &mut random);
+            }
+            if round % 192 == 0 {
+                // Some of the nodes that somebody has looked at go away.
+                let roots: Vec<Hash> = states.iter().map(|(root, _)| *root).collect();
+                on_disk.keep(&roots).unwrap();
+            }
             copier.finish(&root).unwrap();
-            on_disk.use_copy(&copier).unwrap().remove();
+            let old = on_disk.use_copy_apart(&copier, &mut prepared).unwrap();
+            old.remove();
+            drop(prepared);
             let disk = on_disk.nodes().disk().unwrap();
             assert!(disk.len() < before);
             sizes.push(disk.len());

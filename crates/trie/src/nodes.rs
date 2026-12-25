@@ -411,7 +411,9 @@ pub struct Nodes {
     /// Those that have just gone to a disk, until it is clear that they stay there.
     written: Vec<Hash>,
     /// The last node from the disk for each value of some bits of the hash.
-    cache: Vec<Option<(Hash, Vec<u8>)>>,
+    cache: Vec<Option<Cached>>,
+    /// How many times the disk has made way for a copy.
+    moves: u32,
     /// Those that have come during the trial under way.
     added: Option<Vec<Hash>>,
     /// The first use of each hash while collecting a witness.
@@ -420,6 +422,83 @@ pub struct Nodes {
     touched: Option<HashSet<Hash>>,
     /// Where the roots of some tries are, which values of others have said.
     roots: HashMap<Hash, Near>,
+}
+
+/// A node from the disk.
+#[derive(Clone, Debug)]
+struct Cached {
+    hash: Hash,
+    /// What `moves` was then. If it has changed, the places after the node are out of date.
+    moves: u32,
+    raw: Vec<u8>,
+}
+
+/// The nodes in memory at one time, before the disk makes way for a copy.
+#[derive(Debug)]
+pub struct Moving {
+    encoded: Arc<NodeMap>,
+}
+
+impl Moving {
+    /// Makes the same nodes without places. There can be a million of them, so this doesn't
+    /// need the nodes themselves, and others can use them meanwhile.
+    pub fn run(self) -> Result<Moved, TrieError> {
+        let values = values_in(self.encoded.values())?;
+        let mut now = NodeMap::with_capacity(self.encoded.len());
+        for (hash, raw) in self.encoded.iter() {
+            now.insert(*hash, plain(raw).to_vec());
+        }
+        Ok(Moved {
+            before: self.encoded,
+            now: Arc::new(now),
+            values,
+        })
+    }
+}
+
+/// What `Moving` has made. After `Nodes::forget_places`, this has the nodes as they were. It
+/// takes long to let go of them too.
+#[derive(Debug)]
+pub struct Moved {
+    before: Arc<NodeMap>,
+    now: Arc<NodeMap>,
+    values: Vec<Vec<u8>>,
+}
+
+impl Moved {
+    /// The values of all leaves.
+    pub fn values(&self) -> &[Vec<u8>] {
+        &self.values
+    }
+}
+
+/// The values of the leaves among some nodes.
+fn values_in<'a, I>(all: I) -> Result<Vec<Vec<u8>>, TrieError>
+where
+    I: Iterator<Item = &'a Vec<u8>>,
+{
+    let mut values = Vec::new();
+    for raw in all {
+        let raw = plain(raw);
+        // Most nodes are branches, which have more than two items.
+        let mut items = Reader::of_list(raw)?;
+        items.raw()?;
+        items.raw()?;
+        if items.is_empty() {
+            if let Node::Leaf(_, value, _) = decode_node(raw)? {
+                values.push(value);
+            }
+        }
+    }
+    Ok(values)
+}
+
+/// Takes the places off all of these.
+fn strip(all: &mut NodeMap) {
+    for raw in all.values_mut() {
+        let size = plain(raw).len();
+        raw.truncate(size);
+    }
 }
 
 /// The nodes in memory at one time, to find which no trie needs.
@@ -497,6 +576,7 @@ impl Nodes {
             view: None,
             written: Vec::new(),
             cache: Vec::new(),
+            moves: 0,
             added: None,
             used: None,
             touched: None,
@@ -696,15 +776,26 @@ impl Nodes {
         }
         let place = (hash[0] as usize | (hash[1] as usize) << 8 | (hash[2] as usize) << 16)
             % self.cache.len();
-        let is_there = match &self.cache[place] {
-            Some((known, _)) => known == hash,
-            None => false,
+        let is_there = match &mut self.cache[place] {
+            Some(cached) if cached.hash == *hash => {
+                if cached.moves != self.moves {
+                    let size = plain(&cached.raw).len();
+                    cached.raw.truncate(size);
+                    cached.moves = self.moves;
+                }
+                true
+            }
+            _ => false,
         };
         if !is_there {
-            self.cache[place] = Some((*hash, self.load(hash, near)?));
+            self.cache[place] = Some(Cached {
+                hash: *hash,
+                moves: self.moves,
+                raw: self.load(hash, near)?,
+            });
         }
         match &self.cache[place] {
-            Some((_, raw)) => Ok(raw),
+            Some(cached) => Ok(&cached.raw),
             None => Err(TrieError::Disk),
         }
     }
@@ -751,20 +842,22 @@ impl Nodes {
 
     /// The values of all leaves in memory.
     pub fn values(&self) -> Result<Vec<Vec<u8>>, TrieError> {
-        let mut values = Vec::new();
-        for raw in self.encoded.values().chain(self.late.values()) {
-            let raw = plain(raw);
-            // Most nodes are branches, which have more than two items.
-            let mut items = Reader::of_list(raw)?;
-            items.raw()?;
-            items.raw()?;
-            if items.is_empty() {
-                if let Node::Leaf(_, value, _) = decode_node(raw)? {
-                    values.push(value);
-                }
-            }
+        values_in(self.encoded.values().chain(self.late.values()))
+    }
+
+    /// The nodes in memory, to get ready for `forget_places`.
+    pub fn start_moving(&self) -> Moving {
+        Moving {
+            encoded: Arc::clone(&self.encoded),
         }
-        Ok(values)
+    }
+
+    /// The values of all leaves that have come since then.
+    pub fn values_since(&self, moved: &Moved) -> Result<Vec<Vec<u8>>, TrieError> {
+        match Arc::ptr_eq(&moved.before, &self.encoded) {
+            true => values_in(self.late.values()),
+            false => self.values(),
+        }
     }
 
     /// Puts all nodes of a trie that aren't there yet on the disk that was taken from here,
@@ -814,16 +907,17 @@ impl Nodes {
     }
 
     /// Forgets where nodes on disk were, since they are somewhere else now.
-    pub fn forget_places(&mut self) {
+    pub fn forget_places(&mut self, moved: &mut Moved) {
         self.roots.clear();
-        for (_, raw) in self.cache.iter_mut().flatten() {
-            let size = plain(raw).len();
-            raw.truncate(size);
+        self.moves = self.moves.wrapping_add(1);
+        // While somebody else has them too, new nodes go to `late`, and any other change
+        // makes a copy of all.
+        if Arc::ptr_eq(&moved.before, &self.encoded) {
+            std::mem::swap(&mut self.encoded, &mut moved.now);
+        } else {
+            strip(Arc::make_mut(&mut self.encoded));
         }
-        for raw in self.join().values_mut() {
-            let size = plain(raw).len();
-            raw.truncate(size);
-        }
+        strip(Arc::make_mut(&mut self.late));
     }
 
     /// Forgets the nodes in memory that have gone to a disk since the last time, if they

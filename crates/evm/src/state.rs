@@ -14,7 +14,7 @@ use std::time::Instant;
 use disk::{Disk, Saving, View};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Nodes, Reach, TrieError};
+use trie::{EMPTY_ROOT, Moved, Nodes, Reach, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
@@ -1292,7 +1292,7 @@ impl State {
     }
 
     /// Puts a copy of the disk in its place, and returns the old one.
-    pub(crate) fn replace_disk(&mut self, copy: Disk) -> Result<Disk, String> {
+    pub(crate) fn replace_disk(&mut self, copy: Disk, moved: &mut Moved) -> Result<Disk, String> {
         let mut disk = match self.nodes.take_disk() {
             Some(disk) => disk,
             None => return Err(String::from("there is no disk for the state")),
@@ -1300,7 +1300,7 @@ impl State {
         let result = disk.replace(copy);
         self.nodes.set_disk(disk);
         if result.is_ok() {
-            self.nodes.forget_places();
+            self.nodes.forget_places(moved);
             // The copy may lack some that no state needs now. One can need it again.
             for held in &mut self.codes {
                 held.is_saved = false;
