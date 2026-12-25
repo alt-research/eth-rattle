@@ -156,8 +156,8 @@ impl Transaction {
         Transaction::decode_any(bytes, fork, None)
     }
 
-    /// The same for one that is known to come from this sender.
-    pub(crate) fn decode_from(
+    /// The same for one that is known to come from this sender. Nothing checks that here.
+    pub fn decode_from(
         bytes: &[u8],
         fork: Fork,
         sender: Address,

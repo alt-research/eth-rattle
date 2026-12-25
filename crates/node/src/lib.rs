@@ -13,6 +13,7 @@ mod metrics;
 mod node;
 mod offer;
 mod overrides;
+mod pages;
 mod parity;
 mod places;
 mod pool;
@@ -23,7 +24,9 @@ mod store;
 mod trace;
 mod users;
 
-pub use answer::{MOST_IN_BATCH, client_name, respond, respond_to, respond_to_consensus};
+pub use answer::{
+    MOST_IN_BATCH, Reply, begin, client_name, respond, respond_to, respond_to_consensus,
+};
 pub use blobs::has_right_proofs;
 pub use events::Subscriptions;
 pub use evm::Copier;

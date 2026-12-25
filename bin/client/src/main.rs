@@ -46,7 +46,7 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Planned, Round, Status, Subscriptions};
+use node::{Copier, Node, Planned, Reply, Round, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -115,6 +115,11 @@ struct Shared {
     /// Only one user at a time waits for the node, so that the consensus layer
     /// never waits for more than one of their requests.
     users: Mutex<()>,
+    /// Whoever does the part of an answer that needs no node has one of these. There are fewer
+    /// than processors, so that some are always free for the blocks.
+    writers: Vec<Mutex<()>>,
+    /// How many have waited for one.
+    waited: AtomicUsize,
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
@@ -130,6 +135,21 @@ impl Shared {
             Ok(turn) => turn,
             Err(_) => std::process::exit(1),
         }
+    }
+
+    /// Does the rest of an answer.
+    fn finish(&self, reply: Reply) -> Json {
+        if let Reply::Ready(answer) = reply {
+            return answer;
+        }
+        for place in &self.writers {
+            if let Ok(_place) = place.try_lock() {
+                return reply.finish();
+            }
+        }
+        let index = self.waited.fetch_add(1, Ordering::Relaxed) % self.writers.len();
+        let _place = self.writers[index].lock();
+        reply.finish()
     }
 
     /// The node, for the consensus layer.
@@ -369,22 +389,24 @@ fn respond(
         if is_engine {
             wait_for_build(shared, request);
             let payload = payload.take();
-            return node::respond_to_consensus(&mut shared.urgent_node(), request, payload, news);
+            let mut node = shared.urgent_node();
+            let reply = node::respond_to_consensus(&mut node, request, payload, news);
+            drop(node);
+            return reply.finish();
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
             return send_and_wait(shared, request);
         }
-        let _turn = shared.turn();
+        let turn = shared.turn();
         let mut tries = 1;
         loop {
             shared.wait_for_urgent();
             let mut node = shared.node();
-            let answer = match subscriptions.as_deref_mut() {
-                Some(subscriptions) => node::respond_to(&mut node, request, subscriptions),
-                None => node::respond(&mut node, request, false, news),
-            };
+            let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
             if !node.has_stopped || tries == MOST_TRIES {
-                return answer;
+                drop(node);
+                drop(turn);
+                return shared.finish(reply);
             }
             tries += 1;
         }
@@ -990,6 +1012,10 @@ fn run(options: &Options) -> Result<(), String> {
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),
+        writers: (0..std::cmp::max(threads::processors() / 2, 1))
+            .map(|_| Mutex::new(()))
+            .collect(),
+        waited: AtomicUsize::new(0),
         secret,
         names,
     });

@@ -15,6 +15,8 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use chain::{decode_block, transaction_hash};
@@ -255,6 +257,7 @@ pub struct Store {
     end: u64,
     /// The same for its line in the index.
     line: u64,
+    shelf: Shelf,
     writer: Crew,
     under_way: Option<UnderWay>,
     /// The numbers of blocks that were written since `take_written`, and the hashes of their
@@ -513,6 +516,7 @@ impl Store {
             end: files.end,
             line: files.index_end,
             files: Arc::new(Mutex::new(files)),
+            shelf: Shelf::open(folder)?,
             writer: Crew::new(),
             under_way: None,
             written: Vec::new(),
@@ -572,6 +576,9 @@ impl Store {
         self.settle()?;
         self.written.clear();
         let mut files = lock(&self.files)?;
+        // Before the bytes change, so that nobody takes others for a block.
+        self.shelf.known += 1;
+        self.shelf.count.store(self.shelf.known, Ordering::SeqCst);
         (files.end, files.index_end) = (0, 0);
         (self.end, self.line) = (0, 0);
         let result = files.cut();
@@ -734,13 +741,62 @@ impl Store {
 
     // Reading.
 
+    /// Reads the block here, and those before it, while others have the store.
+    pub fn shelf(&mut self, place: &Place) -> Result<Shelf, String> {
+        // It may be under way.
+        if place.start >= self.end {
+            self.settle()?;
+        }
+        Ok(self.shelf.clone())
+    }
+
     pub fn read(&mut self, place: &Place) -> Result<Stored, String> {
+        self.shelf(place)?.read(place)
+    }
+
+    pub fn access_list(&mut self, place: &Place) -> Result<Vec<u8>, String> {
+        self.shelf(place)?.access_list(place)
+    }
+
+    pub fn receipts(&mut self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
+        self.shelf(place)?.receipts(place)
+    }
+}
+
+/// Reads blocks from their file, for as many as want to at the same time.
+#[derive(Clone)]
+pub struct Shelf {
+    folder: Arc<String>,
+    blocks: Arc<File>,
+    /// How often the files have been emptied, and how often when this was made. Later the
+    /// places from then mean nothing.
+    count: Arc<AtomicU64>,
+    known: u64,
+}
+
+impl Shelf {
+    fn open(folder: &str) -> Result<Shelf, String> {
+        Ok(Shelf {
+            folder: Arc::new(String::from(folder)),
+            blocks: Arc::new(open(&format!("{folder}/blocks"))?),
+            count: Arc::new(AtomicU64::new(0)),
+            known: 0,
+        })
+    }
+
+    /// A block without its access list.
+    pub fn block(&self, place: &Place) -> Result<Vec<u8>, String> {
+        let [block, _, _] = self.parts(place, [true, false, false])?;
+        Ok(block)
+    }
+
+    pub fn read(&self, place: &Place) -> Result<Stored, String> {
         let [block, access_list, _] = self.parts(place, [true, true, false])?;
         Ok(Stored { block, access_list })
     }
 
     /// Only the access list of a block. If it has none, this reads nothing.
-    pub fn access_list(&mut self, place: &Place) -> Result<Vec<u8>, String> {
+    pub fn access_list(&self, place: &Place) -> Result<Vec<u8>, String> {
         if place.access_list_size == 0 {
             return Ok(Vec::new());
         }
@@ -748,48 +804,54 @@ impl Store {
         Ok(access_list)
     }
 
+    fn damaged(&self) -> String {
+        format!("{}: a block is damaged", self.folder)
+    }
+
     /// The parts of a block that somebody wants, as they were before packing.
-    fn parts(&mut self, place: &Place, wanted: [bool; 3]) -> Result<[Vec<u8>; 3], String> {
-        self.settle()?;
-        let fail = |error: std::io::Error| format!("{}: {error}", self.folder);
+    fn parts(&self, place: &Place, wanted: [bool; 3]) -> Result<[Vec<u8>; 3], String> {
+        let fill = |start: u64, bytes: &mut [u8]| {
+            self.blocks
+                .read_exact_at(bytes, start)
+                .map_err(|error| format!("{}: {error}", self.folder))
+        };
         let sizes = [
             place.block_size,
             place.access_list_size,
             place.receipts_size.unwrap_or(0),
         ];
+        let (mut start, mut stored) = (place.start, sizes);
+        if place.is_packed {
+            let mut head = [0; HEAD_SIZE];
+            fill(start, &mut head)?;
+            stored = sizes_of(&head);
+            start += HEAD_SIZE as u64;
+        }
         let mut found = [Vec::new(), Vec::new(), Vec::new()];
-        {
-            let mut files = lock(&self.files)?;
-            let (mut start, mut stored) = (place.start, sizes);
-            if place.is_packed {
-                let mut head = [0; HEAD_SIZE];
-                files.fill(start, &mut head).map_err(fail)?;
-                stored = sizes_of(&head);
-                start += HEAD_SIZE as u64;
+        for i in 0..3 {
+            if stored[i] > sizes[i] {
+                return Err(self.damaged());
             }
-            for i in 0..3 {
-                if stored[i] > sizes[i] {
-                    return Err(format!("{}: a block is damaged", self.folder));
-                }
-                if wanted[i] {
-                    found[i] = vec![0; stored[i]];
-                    files.fill(start, &mut found[i]).map_err(fail)?;
-                }
-                start += stored[i] as u64;
+            if wanted[i] {
+                found[i] = vec![0; stored[i]];
+                fill(start, &mut found[i])?;
             }
+            start += stored[i] as u64;
+        }
+        if self.count.load(Ordering::SeqCst) != self.known {
+            return Err(format!("{}: the blocks have left it", self.folder));
         }
         let mut out = [Vec::new(), Vec::new(), Vec::new()];
         for (i, bytes) in found.into_iter().enumerate() {
             if wanted[i] {
-                out[i] = unpack(bytes, sizes[i])
-                    .ok_or_else(|| format!("{}: a block is damaged", self.folder))?;
+                out[i] = unpack(bytes, sizes[i]).ok_or_else(|| self.damaged())?;
             }
         }
         Ok(out)
     }
 
     /// The encoded receipts of a block, if they were kept.
-    pub fn receipts(&mut self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
+    pub fn receipts(&self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
         if !place.has_receipts() {
             return Ok(None);
         }

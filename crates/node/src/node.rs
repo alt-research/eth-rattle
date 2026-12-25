@@ -31,10 +31,11 @@ use crate::blocks::{Blocks, Known};
 use crate::events::{Event, Events, Filters};
 use crate::metrics::Counts;
 use crate::offer::Offer;
+use crate::pages::Desk;
 use crate::places::Places;
 use crate::pool::Pool;
 use crate::simulate::BLOCK_TIME;
-use crate::store::{Lines, Place, Store, Stored, starts_of};
+use crate::store::{Lines, Place, Shelf, Store, Stored, starts_of};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
@@ -208,6 +209,8 @@ pub struct Node {
     pub(crate) blocks: Blocks,
     /// Where the newest transactions are.
     pub(crate) places: Places,
+    /// What users have asked for lately, and who helps to answer.
+    desk: Arc<Desk>,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -455,6 +458,7 @@ impl Node {
             runner: first,
             blocks,
             places,
+            desk: Arc::default(),
             first: hash,
             head: hash,
             safe: NO_BLOCK,
@@ -767,14 +771,31 @@ impl Node {
         }
     }
 
+    /// The blocks of the chain that may have a transaction, and its place in each. There is
+    /// hardly ever more than one.
+    pub(crate) fn may_have(&mut self, hash: &Hash) -> Vec<(Hash, usize)> {
+        self.note_written();
+        let mut out = Vec::new();
+        for (number, index) in self.places.find(hash) {
+            if let Some(block) = self.at_number(number) {
+                out.push((block, index));
+            }
+        }
+        out
+    }
+
+    /// What reads a block from the disk without this node.
+    pub(crate) fn shelf(&mut self, place: &Place) -> Result<Shelf, String> {
+        self.store.shelf(place)
+    }
+
+    pub(crate) fn desk(&self) -> &Arc<Desk> {
+        &self.desk
+    }
+
     /// The block of the chain that has a transaction, and its place in there.
     pub fn find_transaction(&mut self, hash: &Hash) -> Option<(Hash, usize)> {
-        self.note_written();
-        for (number, index) in self.places.find(hash) {
-            let block = match self.at_number(number) {
-                Some(block) => block,
-                None => continue,
-            };
+        for (block, index) in self.may_have(hash) {
             let fork = self.block(&block)?.fork;
             let body = decode_block(&self.body(&block).ok()??.block).ok()?;
             if let Some(raw) = body.transactions.get(index) {

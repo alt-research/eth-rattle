@@ -1,0 +1,610 @@
+// What users ask about blocks, transactions, receipts, logs and fees, in two steps. The first
+// one needs the node, but it only looks up where things are. The second one reads them from the
+// file and writes the answer. That is most of the work, and it needs nothing that others wait
+// for. So many users get their answers at the same time, and none holds up the consensus layer.
+//
+// What was asked for lately stays as text, by the block's hash, since what a block has never
+// changes. ethrex does that too, with more memory, and also finds the senders of a large block
+// with several threads.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use chain::{Body, Header, Receipt, decode_block, transaction_hash};
+use evm::{Fork, Hash};
+use json::{Json, write};
+use threads::{Crew, Work, processors};
+use u256::U256;
+
+use crate::answer::{Answer, Failure, broken, fail};
+use crate::node::Node;
+use crate::show;
+use crate::show::{LogPlace, Prices, View, wide};
+use crate::store::{Place, Shelf};
+use crate::users::{LogFilter, no_receipts, rewards, rules};
+
+/// How many bytes of answers stay, and how many a single one can have for that.
+const MOST_KEPT: usize = 32 << 20;
+const MOST_OF_ONE: usize = MOST_KEPT / 8;
+/// About what the maps need for each.
+const SIZE_OF_KEY: usize = 200;
+/// From how many transactions on several threads write them, and how many threads at most.
+const FEWEST: usize = 32;
+const MOST_THREADS: usize = 8;
+/// How many blocks are searched for logs before somebody looks at how many there are.
+const AT_ONCE: usize = 64;
+/// How many logs one answer can have.
+const MOST_LOGS: usize = 10_000;
+/// How many of the lowest tips of a block show which one is enough.
+const TIPS_OF_BLOCK: usize = 3;
+/// Which tip to offer when there is nothing to go by.
+const USUAL_TIP: u64 = 1_000_000;
+
+/// What the sender of each transaction has paid to the coinbase for a unit of gas, with how
+/// much gas it has used, from the lowest on.
+type Tips = Arc<Vec<(U256, u64)>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    /// A block with only the hashes of its transactions.
+    Short,
+    Whole,
+    Receipts,
+    Tips,
+}
+
+#[derive(Clone)]
+enum Value {
+    Text(Arc<String>),
+    Tips(Tips),
+}
+
+impl Value {
+    fn size(&self) -> usize {
+        let own = match self {
+            Value::Text(text) => text.len(),
+            Value::Tips(tips) => 40 * tips.len(),
+        };
+        own + SIZE_OF_KEY
+    }
+}
+
+#[derive(Default)]
+struct Kept {
+    /// With the time when somebody has asked for it last.
+    all: BTreeMap<(Hash, Kind), (Value, u64)>,
+    by_time: BTreeMap<u64, (Hash, Kind)>,
+    time: u64,
+    size: usize,
+}
+
+impl Kept {
+    fn find(&mut self, key: &(Hash, Kind)) -> Option<Value> {
+        let (value, asked) = self.all.get_mut(key)?;
+        self.by_time.remove(asked);
+        self.time += 1;
+        *asked = self.time;
+        self.by_time.insert(self.time, *key);
+        Some(value.clone())
+    }
+
+    fn add(&mut self, key: (Hash, Kind), value: Value) {
+        if value.size() > MOST_OF_ONE || self.all.contains_key(&key) {
+            return;
+        }
+        self.size += value.size();
+        self.time += 1;
+        self.by_time.insert(self.time, key);
+        self.all.insert(key, (value, self.time));
+        while self.size > MOST_KEPT {
+            let Some((_, oldest)) = self.by_time.pop_first() else {
+                return;
+            };
+            if let Some((value, _)) = self.all.remove(&oldest) {
+                self.size -= value.size();
+            }
+        }
+    }
+}
+
+/// What all answers share.
+pub struct Desk {
+    kept: Mutex<Kept>,
+    crew: Crew,
+}
+
+impl Default for Desk {
+    fn default() -> Desk {
+        Desk {
+            kept: Mutex::new(Kept::default()),
+            crew: Crew::new(),
+        }
+    }
+}
+
+impl Desk {
+    fn find(&self, hash: &Hash, kind: Kind) -> Option<Value> {
+        self.kept.lock().ok()?.find(&(*hash, kind))
+    }
+
+    fn add(&self, hash: &Hash, kind: Kind, value: Value) {
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.add((*hash, kind), value);
+        }
+    }
+
+    /// Does some work with as many threads as are good for so many pieces.
+    fn share_out<W: Work>(&self, work: W, pieces: usize, fewest: usize) -> Vec<W::Done> {
+        let threads = match pieces >= fewest {
+            true => std::cmp::min(processors() / 2, MOST_THREADS),
+            false => 1,
+        };
+        self.crew
+            .share_out(Arc::new(work), pieces, std::cmp::max(threads, 1))
+    }
+}
+
+/// A block, and what it takes to read and show it.
+#[derive(Clone)]
+pub struct Page {
+    pub header: Arc<Header>,
+    pub fork: Fork,
+    prices: Prices,
+    /// Nothing for the first block, which isn't in the file.
+    place: Option<Place>,
+    shelf: Option<Shelf>,
+    desk: Arc<Desk>,
+}
+
+/// Transactions or receipts of a block that are written one by one.
+struct Writing {
+    page: Page,
+    body: Body,
+    /// The receipts, each with the gas and the logs that come before it.
+    receipts: Option<Vec<(Receipt, u64, usize)>>,
+}
+
+impl Work for Writing {
+    type Own = ();
+    type Done = Option<String>;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) -> Option<String> {
+        let raw = self.body.transactions.get(index)?;
+        let view = self.page.view();
+        let shown = match &self.receipts {
+            None => show::transaction(raw, view.fork, Some((view, index)))?,
+            Some(all) => {
+                let (receipt, gas, logs) = all.get(index)?;
+                let place = LogPlace {
+                    block: view,
+                    transaction: transaction_hash(raw, view.fork),
+                    index,
+                    before: *logs,
+                };
+                show::receipt(raw, receipt, &place, *gas)?
+            }
+        };
+        Some(write(&shown))
+    }
+}
+
+fn damaged() -> Failure {
+    broken(String::from("a block on disk is damaged"))
+}
+
+impl Page {
+    pub fn find(node: &mut Node, hash: &Hash) -> Result<Option<Page>, Failure> {
+        let known = match node.block(hash) {
+            Some(known) => known,
+            None => return Ok(None),
+        };
+        let prices = View::of(&known.header, &rules(node, &known.header)?).prices;
+        let shelf = match &known.place {
+            Some(place) => Some(node.shelf(place).map_err(broken)?),
+            None => None,
+        };
+        Ok(Some(Page {
+            header: known.header,
+            fork: known.fork,
+            prices,
+            place: known.place,
+            shelf,
+            desk: Arc::clone(node.desk()),
+        }))
+    }
+
+    pub fn view(&self) -> View<'_> {
+        View {
+            header: &self.header,
+            fork: self.fork,
+            prices: self.prices,
+        }
+    }
+
+    /// What is in the block, and how many bytes it takes.
+    fn body(&self) -> Result<(Body, usize), Failure> {
+        let block = match (&self.shelf, &self.place) {
+            (Some(shelf), Some(place)) => shelf.block(place).map_err(broken)?,
+            _ => show::first_block(&self.header, self.fork),
+        };
+        match decode_block(&block) {
+            Ok(body) => Ok((body, block.len())),
+            Err(_) => Err(damaged()),
+        }
+    }
+
+    fn receipts(&self) -> Result<Vec<Receipt>, Failure> {
+        let (shelf, place) = match (&self.shelf, &self.place) {
+            (Some(shelf), Some(place)) => (shelf, place),
+            // The first block has no transactions.
+            _ => return Ok(Vec::new()),
+        };
+        let encoded = shelf.receipts(place).map_err(broken)?;
+        let mut out = Vec::new();
+        for bytes in &encoded.ok_or(no_receipts())? {
+            let receipt = Receipt::decode(bytes);
+            out.push(receipt.map_err(|_| broken(String::from("a receipt on disk is damaged")))?);
+        }
+        Ok(out)
+    }
+
+    /// Writes each transaction, or its receipt.
+    fn write(&self, body: Body, receipts: Option<Vec<Receipt>>) -> Result<Vec<Json>, Failure> {
+        let count = body.transactions.len();
+        let receipts = receipts.map(|receipts| {
+            let (mut gas, mut logs) = (0, 0);
+            let mut all = Vec::with_capacity(receipts.len());
+            for receipt in receipts {
+                let before = (gas, logs);
+                gas = receipt.cumulative_gas;
+                logs += receipt.logs.len();
+                all.push((receipt, before.0, before.1));
+            }
+            all
+        });
+        let writing = Writing {
+            page: self.clone(),
+            body,
+            receipts,
+        };
+        let mut out = Vec::with_capacity(count);
+        for text in self.desk.share_out(writing, count, FEWEST) {
+            out.push(Json::Written(text.ok_or_else(damaged)?));
+        }
+        Ok(out)
+    }
+
+    /// The block as text.
+    fn block(&self, is_whole: bool) -> Result<Arc<String>, Failure> {
+        let kind = match is_whole {
+            true => Kind::Whole,
+            false => Kind::Short,
+        };
+        let hash = &self.header.hash;
+        if let Some(Value::Text(text)) = self.desk.find(hash, kind) {
+            return Ok(text);
+        }
+        let (mut body, size) = self.body()?;
+        let transactions = if is_whole {
+            let all = Body {
+                header: Vec::new(),
+                transactions: std::mem::take(&mut body.transactions),
+                ommers: Vec::new(),
+                withdrawals: None,
+            };
+            self.write(all, None)?
+        } else {
+            show::transaction_hashes(&body, self.fork)
+        };
+        let shown = show::block_with(self.view(), &body, size, transactions);
+        let text = Arc::new(write(&shown));
+        self.desk.add(hash, kind, Value::Text(Arc::clone(&text)));
+        Ok(text)
+    }
+
+    /// The receipts of all transactions as text.
+    fn all_receipts(&self) -> Result<Arc<String>, Failure> {
+        let hash = &self.header.hash;
+        if let Some(Value::Text(text)) = self.desk.find(hash, Kind::Receipts) {
+            return Ok(text);
+        }
+        let receipts = self.receipts()?;
+        let list = Json::List(self.write(self.body()?.0, Some(receipts))?);
+        let text = Arc::new(write(&list));
+        let value = Value::Text(Arc::clone(&text));
+        self.desk.add(hash, Kind::Receipts, value);
+        Ok(text)
+    }
+
+    /// The receipt of one transaction.
+    fn receipt(&self, body: &Body, index: usize) -> Answer {
+        let receipts = self.receipts()?;
+        let (raw, receipt) = match (body.transactions.get(index), receipts.get(index)) {
+            (Some(raw), Some(receipt)) => (raw, receipt),
+            _ => return Ok(Json::Null),
+        };
+        let before = &receipts[..index];
+        let place = LogPlace {
+            block: self.view(),
+            transaction: transaction_hash(raw, self.fork),
+            index,
+            before: before.iter().map(|receipt| receipt.logs.len()).sum(),
+        };
+        let gas = before.last().map_or(0, |receipt| receipt.cumulative_gas);
+        let shown = show::receipt(raw, receipt, &place, gas);
+        shown.ok_or(broken(String::from("a receipt on disk is damaged")))
+    }
+
+    /// The receipts of these transactions, or of all if there are none.
+    pub fn receipts_of(&self, wanted: &BTreeSet<Hash>) -> Result<Vec<Json>, Failure> {
+        let (body, _) = self.body()?;
+        let mut out = Vec::new();
+        for (index, raw) in body.transactions.iter().enumerate() {
+            if wanted.is_empty() || wanted.contains(&transaction_hash(raw, self.fork)) {
+                out.push(self.receipt(&body, index)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// The logs that somebody wants.
+    pub fn logs(&self, filter: &LogFilter, is_removed: bool) -> Result<Vec<Json>, Failure> {
+        let receipts = self.receipts()?;
+        let mut out = Vec::new();
+        let is_wanted = |receipt: &Receipt| receipt.logs.iter().any(|log| filter.fits(log));
+        // Most blocks whose bloom fits have none.
+        if !receipts.iter().any(is_wanted) {
+            return Ok(out);
+        }
+        let (body, _) = self.body()?;
+        let mut before = 0;
+        for (index, (raw, receipt)) in body.transactions.iter().zip(&receipts).enumerate() {
+            if is_wanted(receipt) {
+                let place = LogPlace {
+                    block: self.view(),
+                    transaction: transaction_hash(raw, self.fork),
+                    index,
+                    before,
+                };
+                for (i, log) in receipt.logs.iter().enumerate() {
+                    if filter.fits(log) {
+                        out.push(show::log(log, &place, i, is_removed));
+                    }
+                }
+            }
+            before += receipt.logs.len();
+        }
+        Ok(out)
+    }
+
+    fn tips(&self) -> Result<Tips, Failure> {
+        let hash = &self.header.hash;
+        if let Some(Value::Tips(tips)) = self.desk.find(hash, Kind::Tips) {
+            return Ok(tips);
+        }
+        let receipts = self.receipts()?;
+        let mut out = Vec::with_capacity(receipts.len());
+        if !receipts.is_empty() {
+            let (body, _) = self.body()?;
+            let mut before = 0;
+            for (raw, receipt) in body.transactions.iter().zip(&receipts) {
+                let gas_used = receipt.cumulative_gas - before;
+                if let Some(price) = show::price_of(raw, self.fork, &self.prices, gas_used) {
+                    let tip = price.checked_sub(&self.prices.base_fee);
+                    out.push((tip.unwrap_or(u256::ZERO), gas_used));
+                }
+                before = receipt.cumulative_gas;
+            }
+            out.sort();
+        }
+        let tips = Arc::new(out);
+        let value = Value::Tips(Arc::clone(&tips));
+        self.desk.add(hash, Kind::Tips, value);
+        Ok(tips)
+    }
+}
+
+/// Blocks that are searched for logs.
+struct Search {
+    pages: Vec<Page>,
+    filter: Arc<LogFilter>,
+}
+
+impl Work for Search {
+    type Own = ();
+    type Done = Result<Vec<Json>, Failure>;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) -> Result<Vec<Json>, Failure> {
+        self.pages[index].logs(&self.filter, false)
+    }
+}
+
+/// Blocks whose tips somebody wants.
+struct Tipping {
+    pages: Vec<Page>,
+}
+
+impl Work for Tipping {
+    type Own = ();
+    type Done = Result<Tips, Failure>;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) -> Result<Tips, Failure> {
+        self.pages[index].tips()
+    }
+}
+
+/// The tips of some blocks. Whoever has asked gives up at some time.
+fn all_tips(pages: &[Page], until: Instant) -> Result<Vec<Tips>, Failure> {
+    let mut out = Vec::with_capacity(pages.len());
+    for some in pages.chunks(AT_ONCE) {
+        in_time(until)?;
+        let work = Tipping {
+            pages: some.to_vec(),
+        };
+        for tips in some[0].desk.share_out(work, some.len(), 2) {
+            out.push(tips?);
+        }
+    }
+    Ok(out)
+}
+
+fn in_time(until: Instant) -> Result<(), Failure> {
+    if Instant::now() > until {
+        return Err(fail(-32000, "this takes too long"));
+    }
+    Ok(())
+}
+
+/// What is left to do for an answer once the node has said where things are.
+pub enum Plan {
+    /// Nothing.
+    Ready(Json),
+    Block {
+        page: Page,
+        is_whole: bool,
+    },
+    Receipts(Page),
+    /// A transaction by its place.
+    Transaction {
+        page: Page,
+        index: usize,
+    },
+    /// A transaction by its hash, or its receipt.
+    Named {
+        hash: Hash,
+        /// Where it can be.
+        places: Vec<(Page, usize)>,
+        is_receipt: bool,
+        /// The answer if it isn't in any of them.
+        otherwise: Json,
+    },
+    Logs {
+        pages: Vec<Page>,
+        filter: LogFilter,
+        until: Instant,
+    },
+    /// The rest of a fee history: the rewards of these blocks.
+    Fees {
+        members: Vec<(&'static str, Json)>,
+        pages: Vec<Page>,
+        percentiles: Vec<u64>,
+        until: Instant,
+    },
+    /// The price that is good for a new transaction: this and a good tip.
+    Price {
+        base_fee: U256,
+        pages: Vec<Page>,
+        until: Instant,
+    },
+}
+
+/// The text of an answer that others may have too.
+fn written(text: Arc<String>) -> Json {
+    Json::Written(match Arc::try_unwrap(text) {
+        Ok(text) => text,
+        Err(text) => text.to_string(),
+    })
+}
+
+/// A tip that has been enough in some blocks.
+pub fn good_tip(pages: &[Page], until: Instant) -> Result<U256, Failure> {
+    let mut found = Vec::new();
+    for tips in all_tips(pages, until)? {
+        for (tip, _) in tips.iter().take(TIPS_OF_BLOCK) {
+            if !tip.is_zero() {
+                found.push(*tip);
+            }
+        }
+    }
+    if found.is_empty() {
+        return Ok(U256::from_u64(USUAL_TIP));
+    }
+    found.sort();
+    Ok(found[(found.len() - 1) * 6 / 10])
+}
+
+impl Plan {
+    /// Does the rest. It needs no node.
+    pub fn finish(self) -> Answer {
+        match self {
+            Plan::Ready(answer) => Ok(answer),
+            Plan::Block { page, is_whole } => Ok(written(page.block(is_whole)?)),
+            Plan::Receipts(page) => Ok(written(page.all_receipts()?)),
+            Plan::Transaction { page, index } => {
+                let (body, _) = page.body()?;
+                let raw = body.transactions.get(index);
+                let place = Some((page.view(), index));
+                let shown = raw.and_then(|raw| show::transaction(raw, page.fork, place));
+                Ok(shown.unwrap_or(Json::Null))
+            }
+            Plan::Named {
+                hash,
+                places,
+                is_receipt,
+                otherwise,
+            } => {
+                for (page, index) in &places {
+                    let (body, _) = page.body()?;
+                    let raw = match body.transactions.get(*index) {
+                        Some(raw) if transaction_hash(raw, page.fork) == hash => raw,
+                        _ => continue,
+                    };
+                    if is_receipt {
+                        return page.receipt(&body, *index);
+                    }
+                    let place = Some((page.view(), *index));
+                    let shown = show::transaction(raw, page.fork, place);
+                    return Ok(shown.unwrap_or(Json::Null));
+                }
+                Ok(otherwise)
+            }
+            Plan::Logs {
+                pages,
+                filter,
+                until,
+            } => {
+                let filter = Arc::new(filter);
+                let mut out = Vec::new();
+                for some in pages.chunks(AT_ONCE) {
+                    in_time(until)?;
+                    let search = Search {
+                        pages: some.to_vec(),
+                        filter: Arc::clone(&filter),
+                    };
+                    for logs in some[0].desk.share_out(search, some.len(), 2) {
+                        out.extend(logs?);
+                    }
+                    if out.len() > MOST_LOGS {
+                        return Err(fail(-32005, "more than 10000 logs"));
+                    }
+                }
+                Ok(Json::List(out))
+            }
+            Plan::Fees {
+                mut members,
+                pages,
+                percentiles,
+                until,
+            } => {
+                let mut all = Vec::with_capacity(pages.len());
+                for tips in all_tips(&pages, until)? {
+                    all.push(rewards(&tips, &percentiles));
+                }
+                members.push(("reward", Json::List(all)));
+                Ok(show::object(members))
+            }
+            Plan::Price {
+                base_fee,
+                pages,
+                until,
+            } => Ok(wide(&base_fee.wrapping_add(&good_tip(&pages, until)?))),
+        }
+    }
+}

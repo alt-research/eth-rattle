@@ -88,6 +88,7 @@ impl Tester {
         let request = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{parameters}}}");
         let request = parse(request.as_bytes()).unwrap();
         let answer = respond(&mut self.node, &request, true, &mut Vec::new());
+        let answer = parse(write(&answer).as_bytes()).unwrap();
         match answer.get("result") {
             Some(result) => result.clone(),
             None => panic!("{method}: {}", write(&answer)),

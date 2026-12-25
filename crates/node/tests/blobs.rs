@@ -224,7 +224,8 @@ impl Tester {
     fn ask(&mut self, method: &str, parameters: &str) -> Json {
         let request = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{parameters}}}");
         let request = parse(request.as_bytes()).unwrap();
-        respond(&mut self.node, &request, true, &mut Vec::new())
+        let answer = respond(&mut self.node, &request, true, &mut Vec::new());
+        parse(write(&answer).as_bytes()).unwrap()
     }
 
     fn call(&mut self, method: &str, parameters: &str) -> Json {

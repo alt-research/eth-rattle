@@ -27,6 +27,7 @@ dependencies = [
  "node",
  "p2p",
  "rlp",
+ "threads",
  "trie",
 ]
 

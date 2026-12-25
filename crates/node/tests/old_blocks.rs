@@ -19,6 +19,7 @@ fn ask(node: &mut Node, method: &str, parameters: &str) -> Json {
     let request = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{parameters}}}");
     let request = parse(request.as_bytes()).unwrap();
     let answer = respond(node, &request, true, &mut Vec::new());
+    let answer = parse(write(&answer).as_bytes()).unwrap();
     match answer.get("result") {
         Some(result) => result.clone(),
         None => panic!("{method}: {}", write(&answer)),

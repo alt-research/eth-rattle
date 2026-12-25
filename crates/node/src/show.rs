@@ -1,8 +1,8 @@
 // Blocks and transactions as JSON.
 
 use chain::{
-    Access, Body, Built, Header, Receipt, Rules, Transaction, frame_gas_price, logs_bloom,
-    most_frame_gas, transaction_hash,
+    Access, Body, Built, Header, Receipt, Rules, Transaction, encode_block, frame_gas_price,
+    logs_bloom, most_frame_gas, transaction_hash,
 };
 use curves::compute_cells;
 use evm::{Address, Fork, Hash, Log, TransactionFrame, create_address};
@@ -277,19 +277,37 @@ pub fn ommer(block: View) -> Json {
 
 /// A block as users see it.
 pub fn block(block: View, body: &Body, size: usize, with_transactions: bool) -> Json {
+    let mut transactions = Vec::with_capacity(body.transactions.len());
+    if with_transactions {
+        for (index, raw) in body.transactions.iter().enumerate() {
+            let shown = transaction(raw, block.fork, Some((block, index)));
+            transactions.push(shown.unwrap_or(Json::Null));
+        }
+    } else {
+        transactions = transaction_hashes(body, block.fork);
+    }
+    block_with(block, body, size, transactions)
+}
+
+pub fn transaction_hashes(body: &Body, fork: Fork) -> Vec<Json> {
+    let mut out = Vec::with_capacity(body.transactions.len());
+    for raw in &body.transactions {
+        out.push(data(&transaction_hash(raw, fork)));
+    }
+    out
+}
+
+/// The encoding of the first block of a chain, which has nothing but its header.
+pub fn first_block(header: &Header, fork: Fork) -> Vec<u8> {
+    let none: &[Vec<u8>] = &[];
+    let has_withdrawals = fork >= Fork::Shanghai;
+    encode_block(&header.encode(fork), none, has_withdrawals.then_some(none))
+}
+
+/// The same with its transactions as somebody has shown them already.
+pub fn block_with(block: View, body: &Body, size: usize, transactions: Vec<Json>) -> Json {
     let mut out = header(block);
     out.push(("size", quantity(size as u64)));
-    let mut transactions = Vec::with_capacity(body.transactions.len());
-    let mut index = 0;
-    while index < body.transactions.len() {
-        let raw = &body.transactions[index];
-        transactions.push(if with_transactions {
-            transaction(raw, block.fork, Some((block, index))).unwrap_or(Json::Null)
-        } else {
-            data(&transaction_hash(raw, block.fork))
-        });
-        index += 1;
-    }
     out.push(("transactions", Json::List(transactions)));
     let mut ommers = Vec::with_capacity(body.ommers.len());
     for ommer in &body.ommers {
@@ -413,9 +431,10 @@ fn gas_price(
 
 /// The same for an encoded transaction.
 pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Option<U256> {
+    // Nobody asks here who has sent it, and to find out would be most of the work.
     gas_price(
         fork,
-        &Transaction::decode(raw, fork).ok()?,
+        &Transaction::decode_from(raw, fork, [0; 20]).ok()?,
         prices,
         Some(gas_used),
     )
