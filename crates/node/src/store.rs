@@ -16,7 +16,6 @@
 //   out why. Each has a file with the block, one with its access list, and one with
 //   the reason.
 
-use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
@@ -37,6 +36,8 @@ use crate::places::START_SIZE;
 /// How many blocks `Store::open` checks. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
+/// How many lines of the index somebody gets at once.
+const AT_ONCE: usize = 8192;
 /// How many bytes of the index come at once.
 const READ_SIZE: usize = 1 << 20;
 /// Most lines are shorter than this.
@@ -425,10 +426,12 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
             true => bytes.to_vec(),
             // An older version wrote the whole hashes.
             false => {
-                let hashes = bytes.as_chunks::<32>().0.iter();
-                hashes
-                    .flat_map(|hash| hash[..START_SIZE].to_vec())
-                    .collect()
+                let hashes = bytes.as_chunks::<32>().0;
+                let mut starts = Vec::with_capacity(START_SIZE * hashes.len());
+                for hash in hashes {
+                    starts.extend_from_slice(&hash[..START_SIZE]);
+                }
+                starts
             }
         });
     }
@@ -486,10 +489,10 @@ impl Store {
     }
 
     /// Opens the files in a folder, which it makes if there is none, and gives away what the
-    /// index has, one line after another.
+    /// index has, many lines at once.
     pub fn open<F>(folder: &str, mut each: F) -> Result<Store, String>
     where
-        F: FnMut(Record) -> Result<(), String>,
+        F: FnMut(Vec<Record>) -> Result<(), String>,
     {
         make_folder(folder)?;
         let (mut blocks, mut index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
@@ -498,7 +501,7 @@ impl Store {
 
         // The last lines may be incomplete, or their blocks, if the node was
         // stopped while it wrote them.
-        let mut last = VecDeque::new();
+        let mut last = Vec::new();
         let (mut bytes, mut used) = (Vec::new(), 0);
         let (mut good, mut end) = (0u64, 0u64);
         loop {
@@ -524,13 +527,13 @@ impl Store {
             let line = bytes.len() - left - used;
             good += line as u64;
             used += line;
-            last.push_back(next);
-            if last.len() > CHECKED {
-                if let Some(first) = last.pop_front() {
-                    each(first)?;
-                }
+            last.push(next);
+            if last.len() >= AT_ONCE + CHECKED {
+                each(last.drain(..AT_ONCE).collect())?;
             }
         }
+        let count = last.len().saturating_sub(CHECKED);
+        each(last.drain(..count).collect())?;
         let mut files = Files {
             folder: String::from(folder),
             blocks,
@@ -542,15 +545,22 @@ impl Store {
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
-        while let Some(next) = last.pop_front() {
-            if !files.is_whole(&next).map_err(fail)? {
-                files.end = next.place.start;
-                files.index_end = next.place.line;
-                files.cut().map_err(fail)?;
+        let check = |_: &mut (), index: usize| files.is_whole(&last[index]);
+        let checks = threads::share_out(last.len(), threads::processors(), || (), check);
+        let mut good = 0;
+        for is_whole in checks {
+            if !is_whole.map_err(fail)? {
                 break;
             }
-            each(next)?;
+            good += 1;
         }
+        if let Some(next) = last.get(good) {
+            files.end = next.place.start;
+            files.index_end = next.place.line;
+            files.cut().map_err(fail)?;
+        }
+        last.truncate(good);
+        each(last)?;
         Ok(Store {
             folder: String::from(folder),
             end: files.end,
@@ -890,13 +900,13 @@ impl Shelf {
 }
 
 impl Files {
-    fn is_whole(&mut self, record: &Record) -> std::io::Result<bool> {
+    fn is_whole(&self, record: &Record) -> std::io::Result<bool> {
         let sum = match &record.sum {
             Some(sum) => sum,
             None => return Ok(true),
         };
         let mut bytes = vec![0; record.size as usize];
-        self.fill(record.place.start, &mut bytes)?;
+        self.blocks.read_exact_at(&mut bytes, record.place.start)?;
         if record.place.is_packed {
             // The head is only known after the block has run, so it comes last in the sum.
             if bytes.len() < HEAD_SIZE {
@@ -985,11 +995,6 @@ impl Files {
         self.is_torn = false;
         Ok(())
     }
-
-    fn fill(&mut self, start: u64, bytes: &mut [u8]) -> std::io::Result<()> {
-        self.blocks.seek(SeekFrom::Start(start))?;
-        self.blocks.read_exact(bytes)
-    }
 }
 
 #[cfg(test)]
@@ -999,8 +1004,8 @@ mod tests {
     /// Opens a folder, and returns all that its index has too.
     fn open(folder: &str) -> (Store, Vec<Record>) {
         let mut records = Vec::new();
-        let store = Store::open(folder, |record| {
-            records.push(record);
+        let store = Store::open(folder, |some| {
+            records.extend(some);
             Ok(())
         });
         (store.unwrap(), records)

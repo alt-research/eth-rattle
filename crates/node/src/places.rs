@@ -2,6 +2,7 @@
 // them every day, so this keeps only a part of each hash, and only the newest ones.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::thread;
 
 use evm::Hash;
 
@@ -35,6 +36,56 @@ impl Default for Places {
     }
 }
 
+/// Those that come at the start, all at once. Sorting them at the end takes much less time than
+/// keeping them in order.
+#[derive(Default)]
+pub struct Unsorted {
+    lists: VecDeque<Vec<Entry>>,
+}
+
+impl Unsorted {
+    /// Notes the transactions of a block, as `Places::add` does.
+    pub fn add(&mut self, number: u64, starts: &[u8]) {
+        let is_full = |list: &Vec<Entry>| list.len() >= IN_LIST;
+        if self.lists.back().is_none_or(is_full) {
+            self.lists.push_back(Vec::with_capacity(IN_LIST));
+            // The last one isn't full yet, so it doesn't count.
+            if self.lists.len() > MOST_LISTS + 1 {
+                self.lists.pop_front();
+            }
+        }
+        if let Some(list) = self.lists.back_mut() {
+            list.extend(entries(number, starts));
+        }
+    }
+
+    pub fn sort(mut self) -> Places {
+        thread::scope(|scope| {
+            for list in &mut self.lists {
+                scope.spawn(move || {
+                    list.sort();
+                    list.dedup();
+                });
+            }
+        });
+        let new = self.lists.pop_back().unwrap_or_default();
+        Places {
+            lists: self.lists,
+            new: new.into_iter().collect(),
+            ..Places::default()
+        }
+    }
+}
+
+/// The transactions of a block. The starts of their hashes come one after another.
+fn entries(number: u64, starts: &[u8]) -> impl Iterator<Item = Entry> + '_ {
+    let starts = starts.as_chunks::<START_SIZE>().0.iter().enumerate();
+    starts.map(move |(index, start)| {
+        let place = number << INDEX_BITS | index as u64;
+        (u64::from_be_bytes(*start), place)
+    })
+}
+
 pub(crate) fn start_of(hash: &[u8]) -> u64 {
     let mut start = [0; START_SIZE];
     start.copy_from_slice(&hash[..START_SIZE]);
@@ -49,9 +100,8 @@ impl Places {
 
     /// Notes the transactions of a block. The starts of their hashes come one after another.
     pub fn add(&mut self, number: u64, starts: &[u8]) {
-        for (index, start) in starts.as_chunks::<START_SIZE>().0.iter().enumerate() {
-            let place = number << INDEX_BITS | index as u64;
-            self.new.insert((u64::from_be_bytes(*start), place));
+        for entry in entries(number, starts) {
+            self.new.insert(entry);
         }
         if self.new.len() >= self.in_list {
             let new = std::mem::take(&mut self.new);
@@ -133,5 +183,32 @@ mod tests {
         assert_eq!(places.find(&hash(2999)), [(2000, 0), (999, 2)]);
         places.clear();
         assert!(places.find(&hash(2999)).is_empty());
+    }
+
+    #[test]
+    fn sorts_those_of_the_start() {
+        let mut unsorted = Unsorted::default();
+        let mut places = Places::default();
+        // More than one list, with some transactions in two blocks.
+        for number in 0..3000 {
+            let mut starts = Vec::new();
+            for index in 0..400 {
+                starts.extend_from_slice(&hash(number / 2 * 1000 + index)[..START_SIZE]);
+            }
+            unsorted.add(number, &starts);
+            places.add(number, &starts);
+        }
+        let sorted = unsorted.sort();
+        assert_eq!(sorted.lists.len(), 1);
+        for number in (0..3000).step_by(7) {
+            for index in [0, 77, 399] {
+                let hash = hash(number / 2 * 1000 + index);
+                let index = index as usize;
+                let both = [(number | 1, index), (number / 2 * 2, index)];
+                assert_eq!(sorted.find(&hash), both);
+                assert_eq!(places.find(&hash), both);
+            }
+        }
+        assert!(Unsorted::default().sort().find(&hash(1)).is_empty());
     }
 }

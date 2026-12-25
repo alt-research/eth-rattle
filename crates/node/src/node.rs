@@ -32,10 +32,10 @@ use crate::events::{Event, Events, Filters};
 use crate::metrics::Counts;
 use crate::offer::Offer;
 use crate::pages::Desk;
-use crate::places::Places;
+use crate::places::{Places, Unsorted};
 use crate::pool::Pool;
 use crate::simulate::BLOCK_TIME;
-use crate::store::{Lines, Place, Ran, Shelf, Store, Stored, starts_of};
+use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
 use crate::visit::{Found, Visit};
 
 /// How many blocks before the newest always keep their states.
@@ -419,37 +419,44 @@ impl Node {
         blocks.add(first.header.clone(), fork, None, true);
         // The chain begins with it, even if there are no blocks right after it.
         blocks.set_head(&hash, &config)?;
-        let mut places = Places::default();
+        let mut places = Unsorted::default();
         let mut receipts_from = 0;
         let mut order = Vec::new();
         // Those whose transactions have no hashes in the index.
         let mut without = Vec::new();
         let mut is_empty = true;
-        let mut store = Store::open(folder, |record| {
-            if is_empty {
+        let mut store = Store::open(folder, |mut records| {
+            if is_empty && !records.is_empty() {
                 is_empty = false;
-                return match record.header == first_bytes {
-                    true => Ok(()),
-                    false => Err(format!("{folder} has the blocks of another chain")),
-                };
+                if records.remove(0).header != first_bytes {
+                    return Err(format!("{folder} has the blocks of another chain"));
+                }
             }
-            let (header, rules) = Header::decode(&record.header, &config)
-                .map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
-            let (number, hash) = (header.number, header.hash);
-            match &record.starts {
-                Some(starts) => places.add(number, starts),
-                None => without.push((number, record.place, rules.fork)),
-            }
-            if !record.place.has_receipts() {
-                receipts_from = number + 1;
-            }
-            highest = std::cmp::max(highest, number);
-            order.push(hash);
-            blocks.add(header, rules.fork, Some(record.place), false);
-            if order.len() % DROP_EVERY == 0 {
-                // The chain may have gone on from another block, but that one is near.
-                blocks.set_head(&hash, &config)?;
-                blocks.drop_old(number);
+            let decode = |_: &mut (), index: usize| {
+                let record: &Record = &records[index];
+                Header::decode(&record.header, &config)
+            };
+            let count = threads::processors();
+            let headers = threads::share_out(records.len(), count, || (), decode);
+            for (record, decoded) in records.iter().zip(headers) {
+                let (header, rules) =
+                    decoded.map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
+                let (number, hash) = (header.number, header.hash);
+                match &record.starts {
+                    Some(starts) => places.add(number, starts),
+                    None => without.push((number, record.place, rules.fork)),
+                }
+                if !record.place.has_receipts() {
+                    receipts_from = number + 1;
+                }
+                highest = std::cmp::max(highest, number);
+                order.push(hash);
+                blocks.add(header, rules.fork, Some(record.place), false);
+                if order.len() % DROP_EVERY == 0 {
+                    // The chain may have gone on from another block, but that one is near.
+                    blocks.set_head(&hash, &config)?;
+                    blocks.drop_old(number);
+                }
             }
             Ok(())
         })?;
@@ -466,7 +473,7 @@ impl Node {
             is_for_tests: false,
             runner: first,
             blocks,
-            places,
+            places: places.sort(),
             desk: Arc::default(),
             first: hash,
             head: hash,
