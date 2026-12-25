@@ -482,3 +482,30 @@ fn finds_codes_before_a_block_needs_them() {
     assert_eq!(found, [1, 0]);
     assert_eq!(tester.add_block(12), 2);
 }
+
+/// Nobody can keep the node busy with transactions that use a lot of gas.
+#[test]
+fn tries_only_as_much_as_some_blocks_have() {
+    // It loops until there is no gas left.
+    let mut tester = Tester::start_with("loops", 8, 1 << 40, Some("0x5b5f56"));
+    let gas = 1 << 24;
+    for account in 0..8 {
+        for nonce in 0..16 {
+            tester
+                .send_with(account, nonce, GWEI, 10 * GWEI, gas)
+                .unwrap();
+        }
+    }
+    let most = 2 * tester.node.head_header().gas_limit;
+    let rehearsed = tester.node.start_rehearsal().unwrap().run();
+    let count = rehearsed.done.len() as u64;
+    assert_eq!(rehearsed.gas, count * gas);
+    // Those that were under way when there was no gas left are more than that.
+    assert!(rehearsed.gas >= most && count < 128, "{count}");
+    tester.node.end_rehearsal(rehearsed);
+    sleep(Duration::from_millis(600));
+    assert_eq!(rehearse(&mut tester.node), None);
+    // On the next state, others can run.
+    assert!(tester.add_block(12) > 0);
+    assert!(rehearse(&mut tester.node).is_some());
+}

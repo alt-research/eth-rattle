@@ -79,6 +79,8 @@ const BUILD_EVERY: u128 = 500;
 /// the best ones do.
 const TRY_EVERY: u128 = 500;
 const MOST_TRIED: usize = 512;
+/// How many full blocks have as much gas as those that run on one state.
+const TRIED_BLOCKS: u64 = 2;
 const MOST_BUILDING: u64 = 24;
 /// From how many blocks that leave the chain the transactions go back to the
 /// pool.
@@ -204,6 +206,8 @@ struct Tried {
     hashes: BTreeSet<Hash>,
     /// Those that run just now.
     under_way: Vec<Hash>,
+    /// How much gas all of them have used.
+    gas: u64,
     /// When some began to run last, and how many the pool had ever taken then.
     begun: Option<(Instant, u64)>,
     /// Not 0 if they have to stop.
@@ -2098,6 +2102,11 @@ impl Node {
             return None;
         }
         let parent = &self.runner.header;
+        let most_gas = parent.gas_limit.saturating_mul(TRIED_BLOCKS);
+        if self.tried.gas >= most_gas {
+            return None;
+        }
+        let gas_left = most_gas - self.tried.gas;
         let time = parent.timestamp + BLOCK_TIME;
         let wanted = Attributes {
             timestamp: time,
@@ -2124,7 +2133,10 @@ impl Node {
         self.tried.under_way.clear();
         self.tried.is_over = Arc::default();
         let is_over = &self.tried.is_over;
-        match self.runner.rehearse(&self.config, &wanted, &raw, is_over) {
+        let rehearsal = self
+            .runner
+            .rehearse(&self.config, &wanted, &raw, gas_left, is_over);
+        match rehearsal {
             Ok(Some(rehearsal)) => {
                 self.tried.under_way = hashes;
                 Some(rehearsal)
@@ -2155,6 +2167,7 @@ impl Node {
             return;
         }
         self.runner.state.keep_codes(rehearsed.codes);
+        self.tried.gas = self.tried.gas.saturating_add(rehearsed.gas);
         let has_all = rehearsed.done.len() == under_way.len();
         for index in rehearsed.done {
             if let Some(hash) = under_way.get(index) {

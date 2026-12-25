@@ -5,7 +5,7 @@
 // Nethermind and Reth do the same between two blocks.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
 use evm::{Block, Brake, Code, Fork, State};
@@ -28,6 +28,8 @@ pub struct Rehearsal {
     block: Block,
     rules: Rules,
     transactions: Incoming,
+    /// After so much gas, no other one begins.
+    most_gas: u64,
     /// Not 0 once there is something better to do.
     is_over: Arc<AtomicUsize>,
 }
@@ -36,18 +38,21 @@ pub struct Rehearsal {
 pub struct Rehearsed {
     /// The numbers of those that have run to their end, or can't run at all.
     pub done: Vec<usize>,
+    /// How much gas they have used. One that had to stop counts with all that it could use.
+    pub gas: u64,
     /// The codes that weren't in memory.
     pub codes: Vec<Arc<Code>>,
 }
 
 impl Head {
-    /// Gets ready to run these on the state after this block. It ends soon after `is_over`
-    /// isn't 0 any more. There is nothing if that couldn't help.
+    /// Gets ready to run these on the state after this block, until they have used so much gas.
+    /// It ends soon after `is_over` isn't 0 any more. There is nothing if that couldn't help.
     pub fn rehearse(
         &mut self,
         config: &Config,
         wanted: &Attributes,
         transactions: &[&[u8]],
+        most_gas: u64,
         is_over: &Arc<AtomicUsize>,
     ) -> Result<Option<Rehearsal>, String> {
         let Some(rules) = config.rules_at(wanted.timestamp) else {
@@ -70,31 +75,38 @@ impl Head {
             block: block_values(config, &header, &rules, &self.hashes),
             transactions: Incoming::new(transactions, rules.fork, u64::MAX, &self.seen),
             rules,
+            most_gas,
             is_over: Arc::clone(is_over),
         }))
     }
 }
 
 impl Rehearsal {
-    /// Runs them all, unless it is over before that.
+    /// Runs them all, unless it is over before that or there is no gas left.
     pub fn run(mut self) -> Rehearsed {
         let states = std::mem::take(&mut self.states);
-        let next = AtomicUsize::new(0);
+        let (next, gas) = (AtomicUsize::new(0), AtomicU64::new(0));
         let mut rehearsed = Rehearsed {
             done: Vec::new(),
+            gas: 0,
             codes: Vec::new(),
         };
         let run = |mut own: State| {
             let mut done = Vec::new();
             loop {
                 let index = next.fetch_add(1, Ordering::Relaxed);
-                if index >= self.transactions.len() || self.is_over.load(Ordering::Relaxed) > 0 {
+                if index >= self.transactions.len()
+                    || gas.load(Ordering::Relaxed) >= self.most_gas
+                    || self.is_over.load(Ordering::Relaxed) > 0
+                {
                     break;
                 }
                 if let Ok(transaction) = self.transactions.get(index) {
                     let brake = Brake::ahead(Arc::clone(&self.is_over), MOST_TIME);
                     own.brake = Some(Box::new(brake));
-                    run_ahead(&mut own, &self.block, &self.rules, transaction, None);
+                    let run = run_ahead(&mut own, &self.block, &self.rules, transaction, None);
+                    let used = run.map_or(transaction.gas, |finished| finished.used.gas);
+                    gas.fetch_add(used, Ordering::Relaxed);
                 }
                 if self.is_over.load(Ordering::Relaxed) > 0 {
                     break;
@@ -120,6 +132,7 @@ impl Rehearsal {
             rehearsed.done.extend(done);
             rehearsed.codes.extend(codes);
         }
+        rehearsed.gas = gas.into_inner();
         rehearsed
     }
 }
