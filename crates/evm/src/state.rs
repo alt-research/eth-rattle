@@ -9,6 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
+use std::time::Instant;
 
 use disk::{Disk, Saving, View};
 use hashes::keccak256;
@@ -24,6 +25,7 @@ use crate::jumps::destinations;
 use crate::known::Known;
 use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
+use crate::scout::{Caller, Scout, SlotName, Slots};
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
 use crate::trace::{Trace, TracedAccount};
@@ -483,6 +485,12 @@ pub struct State {
     /// What precompiled contracts have given in the block, if several threads run it. This is
     /// for one block, since other forks have other prices.
     pub known: Option<Arc<Known>>,
+    /// The slots that threads have read for this block, if others may need them too.
+    pub slots: Option<Arc<Slots>>,
+    /// Calls a scout if this waits for too many slots.
+    pub caller: Option<Caller>,
+    /// Set while this only looks for the slots that a transaction reads.
+    scout: Option<Scout>,
 }
 
 /// What a transaction leaves that ran ahead of its block, with all that this rests on.
@@ -649,6 +657,9 @@ impl State {
             saving: Vec::new(),
             starts: None,
             known: None,
+            slots: None,
+            caller: None,
+            scout: None,
         }
     }
 
@@ -753,7 +764,60 @@ impl State {
         {
             return Ok(value);
         }
-        read_slot(&mut self.nodes, &root, key)
+        // A witness needs the nodes too.
+        let slots = match &self.slots {
+            Some(slots) if self.read.is_none() && root != EMPTY_ROOT => slots,
+            _ => return read_slot(&mut self.nodes, &root, key),
+        };
+        let name = (root, *key);
+        if let Some(value) = slots.get(&name) {
+            return Ok(value);
+        }
+        if let Some(scout) = &mut self.scout {
+            return Ok(scout.ask(name));
+        }
+        let start = Instant::now();
+        let value = read_slot(&mut self.nodes, &root, key)?;
+        slots.add(name, value);
+        if let Some(caller) = &mut self.caller {
+            caller.has_waited(start.elapsed());
+        }
+        Ok(value)
+    }
+
+    // Scouts.
+
+    /// From now on, this takes a slot that nobody has read yet to hold `answer`, and notes it.
+    /// So nothing that it does counts.
+    pub fn start_scouting(&mut self, answer: U256) {
+        self.scout = Some(Scout::new(answer));
+    }
+
+    /// The slots that nobody had read.
+    pub fn end_scouting(&mut self) -> BTreeSet<SlotName> {
+        self.scout
+            .take()
+            .map(Scout::into_missing)
+            .unwrap_or_default()
+    }
+
+    /// The same state for a thread that only reads slots.
+    pub fn share_on(&self) -> State {
+        let mut state = State::new();
+        state.nodes = self.nodes.share_on();
+        state.root = self.root;
+        state.slots = self.slots.clone();
+        state.brake = self.brake.clone();
+        state
+    }
+
+    /// Reads a slot for others. If that fails, whoever needs it finds out.
+    pub fn fetch(&mut self, (root, key): &SlotName) {
+        if let (Some(slots), false) = (&self.slots, self.ends_reads()) {
+            if let Ok(value) = read_slot(&mut self.nodes, root, key) {
+                slots.add((*root, *key), value);
+            }
+        }
     }
 
     /// Whether this is only for a transaction that ran ahead of its block, which is over.

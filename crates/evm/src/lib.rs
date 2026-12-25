@@ -16,6 +16,7 @@ mod known;
 mod modexp;
 mod plan;
 mod precompiles;
+mod scout;
 mod starts;
 mod state;
 mod steps;
@@ -39,6 +40,7 @@ pub use guesses::Guesses;
 pub use known::Known;
 pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
+pub use scout::{Caller, Calls, SlotName, Slots};
 pub use state::{
     Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Lead, Left,
     Log, State, Unknown, Uses, Witness,

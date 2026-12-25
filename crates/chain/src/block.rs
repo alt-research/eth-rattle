@@ -732,6 +732,7 @@ fn run_block(
                         }
                         finished => {
                             wasted += has_waited as usize;
+                            state.caller = state.slots.is_some().then(|| turns.caller(index));
                             run.add(state, transaction).map_err(fail)?;
                             if let Some(finished) = finished {
                                 refused += 1;
@@ -819,6 +820,8 @@ fn run_block(
         (None, run_all())
     };
     state.known = None;
+    state.slots = None;
+    state.caller = None;
     if let Some(started) = started {
         started.end();
     }

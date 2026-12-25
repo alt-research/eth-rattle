@@ -6,14 +6,16 @@
 // the list is made again from what the transactions really did. If it is the same, then
 // each has run as it would have after the others.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use evm::Unknown;
 use evm::{Accesses, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
+use evm::{Caller, Calls, SlotName, Slots, Unknown};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
+use u256::U256;
 
 use crate::ahead::{Incoming, threads_to_decode};
 use crate::block::Run;
@@ -34,6 +36,16 @@ const MOST_ON_DISK: usize = 32;
 const TIMES_AHEAD: usize = 8;
 /// How many seconds a transaction may run ahead. That is a whole slot.
 const MOST_AHEAD: u64 = 12;
+
+/// How many scouts there are, and how many threads read what one has found.
+const SCOUTS: usize = 4;
+const MOST_READERS: usize = 32;
+/// How often a scout runs a transaction again with what it has found, and for how many
+/// milliseconds each time.
+const ROUNDS: usize = 8;
+const MOST_SCOUTING: u64 = 200;
+/// How many new slots are enough to read them before the next run.
+const ENOUGH: usize = 32;
 
 /// From how many threads on whoever runs a block leaves its transactions to them.
 const FEWEST_APART: usize = 8;
@@ -334,6 +346,8 @@ pub(crate) struct Turns {
     /// The first one that the block hasn't come to.
     next: AtomicUsize,
     guesses: Arc<Guesses>,
+    /// Which transactions need a scout.
+    calls: Arc<Calls>,
     /// How often a guess has changed. Threads with nothing to do wait for the next time.
     changes: Mutex<usize>,
     has_changed: Condvar,
@@ -356,6 +370,7 @@ impl Turns {
             is_under_way,
             next: AtomicUsize::new(0),
             guesses: Arc::new(Guesses::new()),
+            calls: Arc::new(Calls::new()),
             changes: Mutex::new(0),
             has_changed: Condvar::new(),
             is_once: AtomicBool::new(false),
@@ -385,6 +400,12 @@ impl Turns {
         self.is_over.store(1, Ordering::Relaxed);
         drop(changes);
         self.has_changed.notify_all();
+        self.calls.end();
+    }
+
+    /// Calls a scout if this transaction has to wait for many slots.
+    pub fn caller(&self, index: usize) -> Caller {
+        Caller::new(&self.calls, index)
     }
 
     fn has_ended(&self) -> bool {
@@ -499,6 +520,9 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     }
     let known = Arc::new(Known::new());
     state.known = Some(Arc::clone(&known));
+    if state.has_disk() {
+        state.slots = Some(Arc::new(Slots::new()));
+    }
     let most = if state.has_disk() {
         std::cmp::min(2 * processors(), MOST_ON_DISK)
     } else {
@@ -509,6 +533,7 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
         match state.share() {
             Ok(mut own) => {
                 own.known = Some(Arc::clone(&known));
+                own.slots = state.slots.clone();
                 states.push(own);
             }
             Err(_) => break,
@@ -529,20 +554,94 @@ pub(crate) fn warm_up(
     rules: &Rules,
     turns: &Turns,
 ) {
+    let ahead = |time| {
+        let is_over = Arc::clone(&turns.is_over);
+        Some(Box::new(Brake::ahead(is_over, time)))
+    };
     std::thread::scope(|scope| {
+        // Those that come from the disk are worth a scout.
+        if let Some(first) = states.first().filter(|first| first.slots.is_some()) {
+            for _ in 0..SCOUTS {
+                let (mut own, mut base) = (first.share_on(), first.share_on());
+                base.brake = ahead(Duration::from_secs(MOST_AHEAD));
+                scope.spawn(move || {
+                    while let Some(index) = turns.calls.next() {
+                        let Ok(transaction) = transactions.get(index).as_ref() else {
+                            continue;
+                        };
+                        scout(&base, |answer| {
+                            own.brake = ahead(Duration::from_millis(MOST_SCOUTING));
+                            let guesses = Some((Arc::clone(&turns.guesses), index));
+                            look(&mut own, block, rules, transaction, guesses, answer)
+                        });
+                    }
+                });
+            }
+        }
         for mut own in states {
             scope.spawn(move || {
                 turns.run_all(|index| {
                     let transaction = transactions.get(index).as_ref().ok()?;
-                    let is_over = Arc::clone(&turns.is_over);
-                    let brake = Brake::ahead(is_over, Duration::from_secs(MOST_AHEAD));
-                    own.brake = Some(Box::new(brake));
+                    own.brake = ahead(Duration::from_secs(MOST_AHEAD));
+                    own.caller = own.slots.is_some().then(|| turns.caller(index));
                     let guesses = Arc::clone(&turns.guesses);
                     run_ahead(&mut own, block, rules, transaction, Some((guesses, index)))
                 });
             });
         }
     });
+}
+
+/// What a scout takes unknown slots to hold. With 1, most checks pass. If the transaction fails,
+/// maybe it wants something that isn't there yet, or that is in another part of the slot.
+fn answers() -> [U256; 3] {
+    [u256::ONE, u256::ZERO, U256::from_be_bytes(&[1; 32])]
+}
+
+/// Reads all slots that a transaction needs, many at a time. `look` runs it with some answer for
+/// unknown slots, and gives those and whether it has worked.
+fn scout(base: &State, mut look: impl FnMut(U256) -> (BTreeSet<SlotName>, bool)) {
+    for _ in 0..ROUNDS {
+        let mut found = BTreeSet::new();
+        for answer in answers() {
+            let (mut new, has_worked) = look(answer);
+            found.append(&mut new);
+            if has_worked || found.len() >= ENOUGH {
+                break;
+            }
+        }
+        if found.is_empty() {
+            return;
+        }
+        let names: Vec<SlotName> = found.into_iter().collect();
+        let (names, next) = (&names, &AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            for _ in 0..std::cmp::min(MOST_READERS, names.len()) {
+                let mut own = base.share_on();
+                scope.spawn(move || {
+                    while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        own.fetch(name);
+                    }
+                });
+            }
+        });
+    }
+}
+
+/// Runs a transaction as if all slots that nobody has read held `answer`. Gives those, and
+/// whether it has worked.
+fn look(
+    own: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    guesses: Option<(Arc<Guesses>, usize)>,
+    answer: U256,
+) -> (BTreeSet<SlotName>, bool) {
+    own.start_scouting(answer);
+    let run = run_ahead(own, block, rules, transaction, guesses);
+    let has_worked = run.is_some_and(|run| run.receipt.success);
+    (own.end_scouting(), has_worked)
 }
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
@@ -580,6 +679,58 @@ mod tests {
 
     use super::*;
 
+    /// A list whose length and items are in slots, and each item says where another slot is.
+    #[test]
+    fn scouts_find_all_slots() {
+        let (sender, contract) = ([1; 20], [2; 20]);
+        let mut state = State::new();
+        state.set_balance(&sender, U256::from_u64(1 << 60));
+        // Reads the slot of slot n for each n from what slot 0 holds down to 1.
+        let code = [
+            0x5f, 0x54, 0x5b, 0x80, 0x15, 0x60, 19, 0x57, 0x80, 0x54, 0x54, 0x50, 0x60, 1, 0x90,
+            0x03, 0x60, 2, 0x56, 0x5b, 0x00,
+        ];
+        state.set_code(&contract, code.to_vec());
+        let number = U256::from_u64;
+        state.set_slot(&contract, u256::ZERO, number(600));
+        for i in 1..=600 {
+            state.set_slot(&contract, number(i), number(i * i + 1000));
+            state.set_slot(&contract, number(i * i + 1000), number(i));
+        }
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap();
+        let block = some_block();
+        let transaction = Transaction {
+            gas: 10_000_000,
+            to: Some(contract),
+            sender,
+            ..some_transaction(&mut Dice(1))
+        };
+        let mut rules = Rules::FRONTIER;
+        rules.fork = Fork::Osaka;
+
+        let mut own = state.share().unwrap();
+        let slots = Arc::new(Slots::new());
+        own.slots = Some(Arc::clone(&slots));
+        let base = own.share_on();
+        let mut runs = 0;
+        scout(&base, |answer| {
+            runs += 1;
+            look(&mut own, &block, &rules, &transaction, None, answer)
+        });
+        assert!(runs <= 5, "{runs}");
+        // Now it finds all of them.
+        let (missing, has_worked) = look(&mut own, &block, &rules, &transaction, None, u256::ONE);
+        assert!(missing.is_empty() && has_worked);
+        let (_, root) = state
+            .prove_account(&contract)
+            .map(|(root, _)| ((), root))
+            .unwrap();
+        assert_eq!(slots.get(&(root, u256::ZERO)), Some(number(600)));
+        assert_eq!(slots.get(&(root, number(361_000))), Some(number(600)));
+        assert_eq!(slots.get(&(root, number(601))), None);
+    }
+
     /// All transactions of a sender run ahead at the same time, and not only the first.
     #[test]
     fn runs_later_transactions_of_a_sender_ahead() {
@@ -590,19 +741,7 @@ mod tests {
         state.set_code(&contract, vec![0x60, 1, 0x54, 0]);
         state.finish_transaction(Fork::Osaka);
         state.commit().unwrap();
-        let block = Block {
-            chain_id: 1,
-            number: 1,
-            timestamp: 1,
-            coinbase: [0; 20],
-            gas_limit: 30_000_000,
-            base_fee: u256::ZERO,
-            prev_randao: [0; 32],
-            blob_base_fee: u256::ZERO,
-            slot_number: 0,
-            hashes: Vec::new(),
-            has_all_hashes: false,
-        };
+        let block = some_block();
         let transaction = Transaction {
             kind: 0,
             chain_id: Some(1),
@@ -627,6 +766,22 @@ mod tests {
         assert!(alone.is_err());
         assert!(run_ahead(&mut state, &block, &rules, &transaction, None).is_some());
     }
+    fn some_block() -> Block {
+        Block {
+            chain_id: 1,
+            number: 1,
+            timestamp: 1,
+            coinbase: [0; 20],
+            gas_limit: 30_000_000,
+            base_fee: u256::ZERO,
+            prev_randao: [0; 32],
+            blob_base_fee: u256::ZERO,
+            slot_number: 0,
+            hashes: Vec::new(),
+            has_all_hashes: false,
+        }
+    }
+
     /// Numbers that look random, but are the same each time.
     struct Dice(u64);
 
@@ -792,6 +947,20 @@ mod tests {
 
             let turns = Turns::new(transactions.len());
             let mut own = state.share().unwrap();
+            // Sometimes with values that others have read, and scouts among them.
+            if dice.below(2) == 0 {
+                state.slots = Some(Arc::new(Slots::new()));
+                own.slots = state.slots.clone();
+                let (mut scouting, base) = (own.share_on(), own.share_on());
+                for (index, transaction) in transactions.iter().enumerate() {
+                    if dice.below(3) == 0 {
+                        scout(&base, |answer| {
+                            let guesses = Some((Arc::clone(&turns.guesses), index));
+                            look(&mut scouting, &block, &rules, transaction, guesses, answer)
+                        });
+                    }
+                }
+            }
             let ahead = |own: &mut State, index: usize| {
                 let guesses = Some((Arc::clone(&turns.guesses), index));
                 turns.run(index, || {
