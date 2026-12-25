@@ -292,33 +292,26 @@ fn more(file: &mut File, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
 /// Reads single lines of the index while others use the store.
 pub struct Lines {
     path: String,
-    index: Mutex<File>,
+    index: File,
 }
 
 impl Lines {
     pub fn open(folder: &str) -> Result<Lines, String> {
         let path = format!("{folder}/index");
         let index = open(&path)?;
-        Ok(Lines {
-            path,
-            index: Mutex::new(index),
-        })
+        Ok(Lines { path, index })
     }
 
     /// The line that starts here.
     pub fn read(&self, line: u64) -> Result<Record, String> {
-        let mut index = self
-            .index
-            .lock()
-            .map_err(|_| format!("{}: a thread has died while it read", self.path))?;
         let mut bytes = Vec::new();
         let mut size = LINE_SIZE;
         loop {
             let before = bytes.len();
             bytes.resize(size, 0);
-            let count = index
-                .seek(SeekFrom::Start(line + before as u64))
-                .and_then(|_| index.read(&mut bytes[before..]))
+            let count = self
+                .index
+                .read_at(&mut bytes[before..], line + before as u64)
                 .map_err(|error| format!("{}: {error}", self.path))?;
             bytes.truncate(before + count);
             if let Ok(record) = record(&mut Reader::new(&bytes), line) {

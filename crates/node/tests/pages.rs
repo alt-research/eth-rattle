@@ -13,6 +13,8 @@ const NO_BLOCK: &str = "0x000000000000000000000000000000000000000000000000000000
 const SENDER: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 /// Its code writes a log without topics.
 const CONTRACT: &str = "0xcccccccccccccccccccccccccccccccccccccccc";
+const ONLY_CONTRACT: &str = "[{\"fromBlock\":\"0x0\",\"toBlock\":\"0x1\",\
+    \"address\":\"0xcccccccccccccccccccccccccccccccccccccccc\"}]";
 /// Enough for several threads.
 const COUNT: u64 = 40;
 
@@ -153,6 +155,7 @@ fn many_ask_while_the_node_goes_on() {
             "eth_getLogs",
             "[{\"fromBlock\":\"0x1\",\"toBlock\":\"0x1\"}]",
         ),
+        ("eth_getLogs", ONLY_CONTRACT),
         ("eth_feeHistory", "[\"0x2\",\"0x2\",[10,90]]"),
         ("eth_gasPrice", "[]"),
     ];
@@ -185,8 +188,12 @@ fn many_ask_while_the_node_goes_on() {
         }
         assert_eq!(answers[2].items(), receipts);
         assert_eq!(answers[3].items(), logs);
+        let is_own = |log: &&Json| log.get("address").and_then(Json::text) == Some(CONTRACT);
+        let own: Vec<Json> = logs.iter().filter(is_own).cloned().collect();
+        assert_eq!(own.len() as u64, COUNT.div_ceil(3));
+        assert_eq!(answers[4].items(), own);
         // All have offered 1 wei.
-        let rewards = answers[4].get("reward").unwrap().items();
+        let rewards = answers[5].get("reward").unwrap().items();
         assert_eq!(rewards.len(), 2);
         for reward in rewards {
             assert_eq!(write(reward), "[\"0x1\",\"0x1\"]");

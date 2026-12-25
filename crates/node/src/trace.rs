@@ -3,6 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::mem::take;
+use std::sync::Arc;
 
 use evm::{
     Address, Fork, Hash, REVERTED, Step, Trace, TraceOptions, TracedAccount, TracedAccounts,
@@ -318,7 +319,7 @@ fn steps(options: &TraceOptions, fork: Fork, mut trace: Trace) -> Json {
         ("gas", number(gas.paid)),
         ("failed", Json::Bool(is_failed)),
         ("returnValue", data(&output)),
-        ("structLogs", Json::Written(out)),
+        ("structLogs", Json::Written(Arc::new(out))),
     ];
     if fork >= Fork::Amsterdam {
         members.push(("regularGasUsed", number(gas.gas)));

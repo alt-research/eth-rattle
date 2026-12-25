@@ -3,16 +3,16 @@
 // file and writes the answer. That is most of the work, and it needs nothing that others wait
 // for. So many users get their answers at the same time, and none holds up the consensus layer.
 //
-// What was asked for lately stays as text, by the block's hash, since what a block has never
-// changes. ethrex does that too, with more memory, and also finds the senders of a large block
-// with several threads.
+// What was asked for lately stays by the block's hash, since what a block has never changes:
+// answers as text, and for searches the logs. ethrex does that too, with more memory, and also
+// finds the senders of a large block with several threads.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chain::{Body, Header, Receipt, decode_block, transaction_hash};
-use evm::{Fork, Hash};
+use evm::{Fork, Hash, Log};
 use json::{Json, write};
 use threads::{Crew, Work, processors};
 use u256::U256;
@@ -24,11 +24,14 @@ use crate::show::{LogPlace, Prices, View, wide};
 use crate::store::{Place, Shelf};
 use crate::users::{LogFilter, no_receipts, rewards, rules};
 
-/// How many bytes of answers stay, and how many a single one can have for that.
+/// How many bytes of answers stay, and as many again of what searches need. A single one can
+/// only have a part of that.
 const MOST_KEPT: usize = 32 << 20;
 const MOST_OF_ONE: usize = MOST_KEPT / 8;
 /// About what the maps need for each.
 const SIZE_OF_KEY: usize = 200;
+/// What a log needs besides its topics and data.
+const SIZE_OF_LOG: usize = 120;
 /// From how many transactions on several threads write them, and how many threads at most.
 const FEWEST: usize = 32;
 const MOST_THREADS: usize = 8;
@@ -45,19 +48,40 @@ const USUAL_TIP: u64 = 1_000_000;
 /// much gas it has used, from the lowest on.
 type Tips = Arc<Vec<(U256, u64)>>;
 
+/// A log, with the places of its transaction and of itself in the block.
+struct Found {
+    transaction: usize,
+    index: usize,
+    log: Log,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     /// A block with only the hashes of its transactions.
     Short,
     Whole,
     Receipts,
+    /// A fee history. Its key stands for the whole question.
+    Fees,
     Tips,
+    Logs,
+    /// The hashes of all transactions.
+    Names,
+}
+
+impl Kind {
+    /// Whether it is for searches. A long one doesn't push out the answers.
+    fn is_for_searches(self) -> bool {
+        matches!(self, Kind::Logs | Kind::Names)
+    }
 }
 
 #[derive(Clone)]
 enum Value {
     Text(Arc<String>),
     Tips(Tips),
+    Logs(Arc<Vec<Found>>),
+    Names(Arc<Vec<Hash>>),
 }
 
 impl Value {
@@ -65,6 +89,14 @@ impl Value {
         let own = match self {
             Value::Text(text) => text.len(),
             Value::Tips(tips) => 40 * tips.len(),
+            Value::Logs(logs) => {
+                let mut sum = 0;
+                for Found { log, .. } in logs.iter() {
+                    sum += SIZE_OF_LOG + 32 * log.topics.len() + log.data.len();
+                }
+                sum
+            }
+            Value::Names(names) => 32 * names.len(),
         };
         own + SIZE_OF_KEY
     }
@@ -110,38 +142,64 @@ impl Kept {
 
 /// What all answers share.
 pub struct Desk {
-    kept: Mutex<Kept>,
+    answers: Mutex<Kept>,
+    for_searches: Mutex<Kept>,
     crew: Crew,
 }
 
 impl Default for Desk {
     fn default() -> Desk {
         Desk {
-            kept: Mutex::new(Kept::default()),
+            answers: Mutex::new(Kept::default()),
+            for_searches: Mutex::new(Kept::default()),
             crew: Crew::new(),
         }
     }
 }
 
 impl Desk {
+    fn kept(&self, kind: Kind) -> &Mutex<Kept> {
+        match kind.is_for_searches() {
+            true => &self.for_searches,
+            false => &self.answers,
+        }
+    }
+
     fn find(&self, hash: &Hash, kind: Kind) -> Option<Value> {
-        self.kept.lock().ok()?.find(&(*hash, kind))
+        self.kept(kind).lock().ok()?.find(&(*hash, kind))
     }
 
     fn add(&self, hash: &Hash, kind: Kind, value: Value) {
-        if let Ok(mut kept) = self.kept.lock() {
+        if let Ok(mut kept) = self.kept(kind).lock() {
             kept.add((*hash, kind), value);
         }
     }
 
-    /// Does some work with as many threads as are good for so many pieces.
-    fn share_out<W: Work>(&self, work: W, pieces: usize, fewest: usize) -> Vec<W::Done> {
-        let threads = match pieces >= fewest {
+    /// The answer to the same question about fees, if it is still there.
+    pub fn fees(&self, name: &Hash) -> Option<Arc<String>> {
+        match self.find(name, Kind::Fees)? {
+            Value::Text(text) => Some(text),
+            _ => None,
+        }
+    }
+
+    /// Does some work, with several threads if it is long.
+    fn share_out<W: Work>(&self, work: W, pieces: usize, is_long: bool) -> Vec<W::Done> {
+        let threads = match is_long {
             true => std::cmp::min(processors() / 2, MOST_THREADS),
             false => 1,
         };
         self.crew
             .share_out(Arc::new(work), pieces, std::cmp::max(threads, 1))
+    }
+
+    /// Whether several of these blocks have to be read, so that more threads are worth it.
+    fn is_long(&self, pages: &[Page], kind: Kind) -> bool {
+        let Ok(kept) = self.kept(kind).lock() else {
+            return true;
+        };
+        let is_missing = |page: &&Page| !kept.all.contains_key(&(page.header.hash, kind));
+        pages.iter().filter(is_missing).nth(1).is_some()
     }
 }
 
@@ -271,8 +329,8 @@ impl Page {
             receipts,
         };
         let mut out = Vec::with_capacity(count);
-        for text in self.desk.share_out(writing, count, FEWEST) {
-            out.push(Json::Written(text.ok_or_else(damaged)?));
+        for text in self.desk.share_out(writing, count, count >= FEWEST) {
+            out.push(Json::Written(Arc::new(text.ok_or_else(damaged)?)));
         }
         Ok(out)
     }
@@ -350,32 +408,64 @@ impl Page {
         Ok(out)
     }
 
-    /// The logs that somebody wants.
-    pub fn logs(&self, filter: &LogFilter, is_removed: bool) -> Result<Vec<Json>, Failure> {
-        let receipts = self.receipts()?;
+    /// All logs of the block.
+    fn all_logs(&self) -> Result<Arc<Vec<Found>>, Failure> {
+        let hash = &self.header.hash;
+        if let Some(Value::Logs(logs)) = self.desk.find(hash, Kind::Logs) {
+            return Ok(logs);
+        }
         let mut out = Vec::new();
-        let is_wanted = |receipt: &Receipt| receipt.logs.iter().any(|log| filter.fits(log));
-        // Most blocks whose bloom fits have none.
-        if !receipts.iter().any(is_wanted) {
-            return Ok(out);
+        for (transaction, receipt) in self.receipts()?.into_iter().enumerate() {
+            for log in receipt.logs {
+                out.push(Found {
+                    transaction,
+                    index: out.len(),
+                    log,
+                });
+            }
+        }
+        let logs = Arc::new(out);
+        let value = Value::Logs(Arc::clone(&logs));
+        self.desk.add(hash, Kind::Logs, value);
+        Ok(logs)
+    }
+
+    /// The hashes of all transactions.
+    fn names(&self) -> Result<Arc<Vec<Hash>>, Failure> {
+        let hash = &self.header.hash;
+        if let Some(Value::Names(names)) = self.desk.find(hash, Kind::Names) {
+            return Ok(names);
         }
         let (body, _) = self.body()?;
-        let mut before = 0;
-        for (index, (raw, receipt)) in body.transactions.iter().zip(&receipts).enumerate() {
-            if is_wanted(receipt) {
+        let mut out = Vec::with_capacity(body.transactions.len());
+        for raw in &body.transactions {
+            out.push(transaction_hash(raw, self.fork));
+        }
+        let names = Arc::new(out);
+        let value = Value::Names(Arc::clone(&names));
+        self.desk.add(hash, Kind::Names, value);
+        Ok(names)
+    }
+
+    /// The logs that somebody wants.
+    pub fn logs(&self, filter: &LogFilter, is_removed: bool) -> Result<Vec<Json>, Failure> {
+        let logs = self.all_logs()?;
+        let mut out = Vec::new();
+        // Most blocks whose bloom fits have none. Then nobody needs the hashes.
+        if !logs.iter().any(|found| filter.fits(&found.log)) {
+            return Ok(out);
+        }
+        let names = self.names()?;
+        for found in logs.iter() {
+            if filter.fits(&found.log) {
                 let place = LogPlace {
                     block: self.view(),
-                    transaction: transaction_hash(raw, self.fork),
-                    index,
-                    before,
+                    transaction: *names.get(found.transaction).ok_or_else(damaged)?,
+                    index: found.transaction,
+                    before: 0,
                 };
-                for (i, log) in receipt.logs.iter().enumerate() {
-                    if filter.fits(log) {
-                        out.push(show::log(log, &place, i, is_removed));
-                    }
-                }
+                out.push(show::log(&found.log, &place, found.index, is_removed));
             }
-            before += receipt.logs.len();
         }
         Ok(out)
     }
@@ -448,7 +538,9 @@ fn all_tips(pages: &[Page], until: Instant) -> Result<Vec<Tips>, Failure> {
         let work = Tipping {
             pages: some.to_vec(),
         };
-        for tips in some[0].desk.share_out(work, some.len(), 2) {
+        let desk = &some[0].desk;
+        let is_long = desk.is_long(some, Kind::Tips);
+        for tips in desk.share_out(work, some.len(), is_long) {
             out.push(tips?);
         }
     }
@@ -492,6 +584,7 @@ pub enum Plan {
     },
     /// The rest of a fee history: the rewards of these blocks.
     Fees {
+        name: Hash,
         members: Vec<(&'static str, Json)>,
         pages: Vec<Page>,
         percentiles: Vec<u64>,
@@ -503,14 +596,6 @@ pub enum Plan {
         pages: Vec<Page>,
         until: Instant,
     },
-}
-
-/// The text of an answer that others may have too.
-fn written(text: Arc<String>) -> Json {
-    Json::Written(match Arc::try_unwrap(text) {
-        Ok(text) => text,
-        Err(text) => text.to_string(),
-    })
 }
 
 /// A tip that has been enough in some blocks.
@@ -535,8 +620,8 @@ impl Plan {
     pub fn finish(self) -> Answer {
         match self {
             Plan::Ready(answer) => Ok(answer),
-            Plan::Block { page, is_whole } => Ok(written(page.block(is_whole)?)),
-            Plan::Receipts(page) => Ok(written(page.all_receipts()?)),
+            Plan::Block { page, is_whole } => Ok(Json::Written(page.block(is_whole)?)),
+            Plan::Receipts(page) => Ok(Json::Written(page.all_receipts()?)),
             Plan::Transaction { page, index } => {
                 let (body, _) = page.body()?;
                 let raw = body.transactions.get(index);
@@ -578,7 +663,9 @@ impl Plan {
                         pages: some.to_vec(),
                         filter: Arc::clone(&filter),
                     };
-                    for logs in some[0].desk.share_out(search, some.len(), 2) {
+                    let desk = &some[0].desk;
+                    let is_long = desk.is_long(some, Kind::Logs);
+                    for logs in desk.share_out(search, some.len(), is_long) {
                         out.extend(logs?);
                     }
                     if out.len() > MOST_LOGS {
@@ -588,6 +675,7 @@ impl Plan {
                 Ok(Json::List(out))
             }
             Plan::Fees {
+                name,
                 mut members,
                 pages,
                 percentiles,
@@ -598,7 +686,12 @@ impl Plan {
                     all.push(rewards(&tips, &percentiles));
                 }
                 members.push(("reward", Json::List(all)));
-                Ok(show::object(members))
+                let text = Arc::new(write(&show::object(members)));
+                if let Some(page) = pages.first() {
+                    let value = Value::Text(Arc::clone(&text));
+                    page.desk.add(&name, Kind::Fees, value);
+                }
+                Ok(Json::Written(text))
             }
             Plan::Price {
                 base_fee,

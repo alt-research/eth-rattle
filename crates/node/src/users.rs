@@ -699,6 +699,16 @@ pub fn rewards(sorted: &[(U256, u64)], percentiles: &[u64]) -> Json {
     Json::List(out)
 }
 
+/// What stands for a question about these blocks.
+fn fees_name(newest: &Hash, count: u64, percentiles: &[u64]) -> Hash {
+    let mut bytes = newest.to_vec();
+    bytes.extend_from_slice(&count.to_be_bytes());
+    for value in percentiles {
+        bytes.extend_from_slice(&value.to_be_bytes());
+    }
+    keccak256(&bytes)
+}
+
 fn plan_fees(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
     let until = Instant::now() + node.patience;
     let count = match parameter(parameters, 0, "the count")? {
@@ -736,6 +746,10 @@ fn plan_fees(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
         ])));
     }
 
+    let name = fees_name(&newest, count, &percentiles);
+    if let Some(text) = node.desk().fees(&name) {
+        return Ok(Plan::Ready(Json::Written(text)));
+    }
     let first = last + 1 - count;
     let (mut base_fees, mut blob_fees) = (Vec::new(), Vec::new());
     let (mut ratios, mut blob_ratios, mut pages) = (Vec::new(), Vec::new(), Vec::new());
@@ -778,6 +792,7 @@ fn plan_fees(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
         return Ok(Plan::Ready(object(members)));
     }
     Ok(Plan::Fees {
+        name,
         members,
         pages,
         percentiles,

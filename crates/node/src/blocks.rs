@@ -4,7 +4,7 @@
 // after each year. Geth keeps few headers in memory too.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use chain::{Config, Header};
 use evm::{Fork, Hash};
@@ -17,6 +17,8 @@ use crate::store::{Lines, Place};
 const RECENT: u64 = 1024;
 /// How many old blocks are in one piece, so that nobody waits while a long list moves.
 const IN_PIECE: usize = 1 << 12;
+/// How many old blocks stay for a while after somebody has asked for them, at most twice.
+const ASKED: usize = 512;
 
 #[derive(Clone)]
 pub struct Known {
@@ -44,6 +46,32 @@ struct Old {
     line: u64,
 }
 
+/// Old blocks that somebody has asked for lately. When `new` is full, it takes the place of
+/// `before`.
+#[derive(Default)]
+struct Asked {
+    new: BTreeMap<Hash, Known>,
+    before: BTreeMap<Hash, Known>,
+}
+
+impl Asked {
+    fn find(&mut self, hash: &Hash) -> Option<Known> {
+        if let Some(known) = self.new.get(hash) {
+            return Some(known.clone());
+        }
+        let known = self.before.remove(hash)?;
+        self.add(known.clone());
+        Some(known)
+    }
+
+    fn add(&mut self, known: Known) {
+        if self.new.len() >= ASKED {
+            self.before = std::mem::take(&mut self.new);
+        }
+        self.new.insert(known.header.hash, known);
+    }
+}
+
 pub(crate) struct Blocks {
     /// The newest ones, all that aren't in the chain, and the first one.
     recent: BTreeMap<Hash, Known>,
@@ -58,6 +86,7 @@ pub(crate) struct Blocks {
     /// stays the same.
     works: BTreeMap<u64, U256>,
     lines: Lines,
+    asked: Mutex<Asked>,
 }
 
 impl Blocks {
@@ -70,6 +99,7 @@ impl Blocks {
             starts: BTreeSet::new(),
             works: BTreeMap::new(),
             lines,
+            asked: Mutex::new(Asked::default()),
         }
     }
 
@@ -200,6 +230,10 @@ impl Blocks {
 
     /// Reads all old blocks from this number on, for a chain that goes on from one of them.
     fn recall(&mut self, least: u64, config: &Config) -> Result<(), String> {
+        // Those that come back may get other places.
+        if let Ok(mut asked) = self.asked.lock() {
+            *asked = Asked::default();
+        }
         while self.count() > 0 {
             let number = self.from + self.count() - 1;
             if number < least {
@@ -238,8 +272,18 @@ impl Blocks {
     pub fn get(&self, hash: &Hash, config: &Config) -> Option<Known> {
         match self.recent.get(hash) {
             Some(known) => Some(known.clone()),
-            None => self.read(self.old_number(hash)?, config).ok(),
+            None => self.get_old(self.old_number(hash)?, hash, config),
         }
+    }
+
+    fn get_old(&self, number: u64, hash: &Hash, config: &Config) -> Option<Known> {
+        let mut asked = self.asked.lock().ok()?;
+        if let Some(known) = asked.find(hash) {
+            return Some(known);
+        }
+        let known = self.read(number, config).ok()?;
+        asked.add(known.clone());
+        Some(known)
     }
 
     /// How many are in memory with their headers.

@@ -607,7 +607,7 @@ pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64)
         ("contractAddress", created),
     ];
     let blobs = transaction.blob_hashes.len() as u64;
-    if blobs > 0 || transaction.frames.is_some() {
+    if blobs > 0 {
         out.push(("blobGasUsed", quantity(blobs * chain::BLOB_GAS)));
         out.push(("blobGasPrice", wide(&prices.blob_base_fee)));
     }

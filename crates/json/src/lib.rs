@@ -1,5 +1,7 @@
 // Reading and writing JSON.
 
+use std::sync::Arc;
+
 /// How deeply lists and objects may nest.
 const DEPTH_LIMIT: usize = 128;
 
@@ -15,7 +17,7 @@ pub enum Json {
     Object(Vec<(String, Json)>),
     /// Some value that is written already, since it would take much more memory as
     /// a tree. Reading gives no such thing.
-    Written(String),
+    Written(Arc<String>),
 }
 
 /// The place in the text where it isn't valid.
@@ -69,20 +71,62 @@ const DIGITS: [char; 16] = [
     '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 ];
 
+/// How many bytes become digits at once, and the other way round. The loops over so many have no
+/// branches, so that the compiler can use wide registers for them.
+const AT_ONCE: usize = 32;
+
+/// The digit for a value below 16.
+fn to_digit(value: u8) -> u8 {
+    value + b'0' + if value > 9 { b'a' - b'0' - 10 } else { 0 }
+}
+
 /// `0x` and two digits for each byte.
 pub fn to_hex(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(2 + 2 * bytes.len());
-    out.push_str("0x");
-    for byte in bytes {
-        out.push(DIGITS[(byte >> 4) as usize]);
-        out.push(DIGITS[(byte & 15) as usize]);
+    let mut out = Vec::with_capacity(2 + 2 * bytes.len());
+    out.extend_from_slice(b"0x");
+    let (chunks, rest) = bytes.as_chunks::<AT_ONCE>();
+    for chunk in chunks {
+        let mut digits = [[0; 2]; AT_ONCE];
+        for (two, byte) in digits.iter_mut().zip(chunk) {
+            *two = [to_digit(byte >> 4), to_digit(byte & 15)];
+        }
+        out.extend_from_slice(digits.as_flattened());
     }
-    out
+    for byte in rest {
+        out.extend_from_slice(&[to_digit(byte >> 4), to_digit(byte & 15)]);
+    }
+    // All of these are digits.
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// About how long a value is as text. It is a little longer if there is something to escape.
+fn length(value: &Json) -> usize {
+    match value {
+        Json::Null | Json::Bool(_) => 5,
+        Json::Number(digits) => digits.len(),
+        Json::Text(text) => text.len() + 2,
+        Json::Written(text) => text.len(),
+        Json::List(items) => {
+            let mut sum = 2 + items.len();
+            for item in items {
+                sum += length(item);
+            }
+            sum
+        }
+        Json::Object(members) => {
+            let mut sum = 2;
+            for (name, member) in members {
+                sum += name.len() + 4 + length(member);
+            }
+            sum
+        }
+    }
 }
 
 /// Writes a value, without spaces.
 pub fn write(value: &Json) -> String {
-    let mut out = String::new();
+    // A long text would be copied many times while it grows.
+    let mut out = String::with_capacity(length(value));
     put(&mut out, value);
     out
 }
@@ -155,30 +199,49 @@ fn put_text(out: &mut String, text: &str) {
 
 /// Reads hexadecimal digits, with or without `0x`.
 pub fn hex(text: &str) -> Option<Vec<u8>> {
-    let digits = text.as_bytes();
-    let mut at = 0;
+    let mut digits = text.as_bytes();
     if digits.len() >= 2 && digits[0] == b'0' && (digits[1] == b'x' || digits[1] == b'X') {
-        at = 2;
+        digits = &digits[2..];
     }
-    let mut out = Vec::with_capacity((digits.len() - at).div_ceil(2));
+    let mut out = Vec::with_capacity(digits.len().div_ceil(2));
     // All that isn't a digit has the high bits, and they stay in here.
     let mut all = 0;
-    if (digits.len() - at) % 2 == 1 {
-        all = VALUES[digits[at] as usize];
+    if digits.len() % 2 == 1 {
+        all = VALUES[digits[0] as usize];
         out.push(all);
-        at += 1;
+        digits = &digits[1..];
     }
-    while at < digits.len() {
-        let high = VALUES[digits[at] as usize];
-        let low = VALUES[digits[at + 1] as usize];
+    let (twos, _) = digits.as_chunks::<2>();
+    let (chunks, rest) = twos.as_chunks::<AT_ONCE>();
+    for chunk in chunks {
+        let mut bytes = [0; AT_ONCE];
+        let mut wrong = 0;
+        for (byte, [high, low]) in bytes.iter_mut().zip(chunk) {
+            let (high, low) = (value_of(*high), value_of(*low));
+            wrong |= high | low;
+            *byte = high << 4 | low;
+        }
+        all |= wrong;
+        out.extend_from_slice(&bytes);
+    }
+    for [high, low] in rest {
+        let (high, low) = (VALUES[*high as usize], VALUES[*low as usize]);
         all |= high | low;
         out.push(high << 4 | low);
-        at += 2;
     }
     if all > 15 {
         return None;
     }
     Some(out)
+}
+
+/// The same as `VALUES` has, without a look at the memory.
+fn value_of(byte: u8) -> u8 {
+    let number = byte.wrapping_sub(b'0');
+    // Capital letters differ from the others in one bit.
+    let letter = (byte | 0x20).wrapping_sub(b'a');
+    let of_number = if number < 10 { number } else { 255 };
+    if letter < 6 { letter + 10 } else { of_number }
 }
 
 /// What each byte is worth as a hexadecimal digit, or 255.
@@ -485,6 +548,41 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn all_lengths_of_digits() {
+        for byte in 0..=255u8 {
+            assert_eq!(value_of(byte), VALUES[byte as usize]);
+        }
+        let mut bytes = Vec::new();
+        for i in 0..200 {
+            let mut wanted = String::from("0x");
+            for byte in &bytes {
+                wanted += &format!("{byte:02x}");
+            }
+            assert_eq!(to_hex(&bytes), wanted);
+            assert_eq!(hex(&wanted).as_ref(), Some(&bytes));
+            assert_eq!(hex(&wanted[2..].to_uppercase()).as_ref(), Some(&bytes));
+            // One that isn't a digit is found wherever it is.
+            for at in 2..wanted.len() {
+                let mut other = wanted.clone();
+                other.replace_range(at..=at, "g");
+                assert_eq!(hex(&other), None);
+            }
+            bytes.push((i * 167 + 13) as u8);
+        }
+    }
+
+    #[test]
+    fn knows_how_long_the_text_is() {
+        let text = br#"{"a":[1,"b",null,{}],"c":{"d":true,"e":[]},"f":"0x00"}"#;
+        let value = parse(text).unwrap();
+        let written = write(&value);
+        assert_eq!(written.as_bytes(), text);
+        assert!(length(&value) >= written.len() && length(&value) < written.len() + 16);
+        let whole = Json::List(vec![Json::Written(Arc::new(written.clone())), Json::Null]);
+        assert_eq!(write(&whole), format!("[{written},null]"));
+    }
 
     #[test]
     fn reads_hexadecimal_digits() {

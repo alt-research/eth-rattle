@@ -422,7 +422,7 @@ fn respond(
                 // As text they take less memory.
                 let text = json::write(&one(request));
                 size += text.len();
-                out.push(Json::Written(text));
+                out.push(Json::Written(Arc::new(text)));
             }
             Json::List(out)
         }

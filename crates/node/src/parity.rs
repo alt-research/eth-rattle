@@ -5,6 +5,7 @@
 // it changes in the state, and `vmTrace` each instruction with what it leaves behind.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chain::{Transaction, rewards};
 use evm::{Effects, TRACE_SIZE, TracedCall};
@@ -476,7 +477,7 @@ fn filter(node: &mut Node, value: &Json) -> Answer {
                 if size > TRACE_SIZE {
                     return Err(too_large());
                 }
-                out.push(Json::Written(call));
+                out.push(Json::Written(Arc::new(call)));
             }
         }
     }
@@ -571,7 +572,7 @@ fn show_way(way: &[u64]) -> Json {
         out.push_str(&format!("{place}"));
     }
     out.push(']');
-    Json::Written(out)
+    Json::Written(Arc::new(out))
 }
 
 /// The calls in the order in which they started, each with its way from the first one.
@@ -849,7 +850,7 @@ fn show_steps(trace: &Trace) -> Json {
         out.push_str("]}}");
     }
     out.push_str("]}");
-    Json::Written(out)
+    Json::Written(Arc::new(out))
 }
 
 fn start_code(out: &mut String, code: &[u8]) {
