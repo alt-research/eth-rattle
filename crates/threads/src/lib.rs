@@ -4,6 +4,7 @@ mod crew;
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
@@ -86,16 +87,19 @@ pub fn beside<A: Send, B>(
 /// Reads a part of a file with several threads, since a disk behind a network does much more in
 /// the same time then.
 pub fn read_part(file: &File, from: u64, size: usize) -> std::io::Result<Vec<u8>> {
-    let read = |_: &mut (), index: usize| -> std::io::Result<Vec<u8>> {
-        let start = index * READ_SIZE;
-        let mut piece = vec![0; std::cmp::min(size - start, READ_SIZE)];
-        file.read_exact_at(&mut piece, from + start as u64)?;
-        Ok(piece)
+    // All goes to one large piece of memory, which goes back to the system as a whole.
+    let mut out = vec![0; size];
+    let pieces: Vec<Mutex<&mut [u8]>> = out.chunks_mut(READ_SIZE).map(Mutex::new).collect();
+    let read = |_: &mut (), index: usize| -> std::io::Result<()> {
+        match pieces[index].lock() {
+            Ok(mut piece) => file.read_exact_at(&mut piece, from + (index * READ_SIZE) as u64),
+            Err(_) => Err(std::io::Error::other("a thread has died while it read")),
+        }
     };
-    let mut out = Vec::with_capacity(size);
-    for piece in share_out(size.div_ceil(READ_SIZE), READERS, || (), read) {
-        out.extend_from_slice(&piece?);
+    for result in share_out(pieces.len(), READERS, || (), read) {
+        result?;
     }
+    drop(pieces);
     Ok(out)
 }
 
