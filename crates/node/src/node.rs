@@ -425,7 +425,9 @@ impl Node {
         // Those whose transactions have no hashes in the index.
         let mut without = Vec::new();
         let mut is_empty = true;
-        let mut store = Store::open(folder, |mut records| {
+        // This starts with the hash of the block that the state on disk is after.
+        let synced = label.as_ref().and_then(|label| label.first_chunk::<32>());
+        let mut store = Store::open(folder, synced, |mut records| {
             if is_empty && !records.is_empty() {
                 is_empty = false;
                 if records.remove(0).header != first_bytes {

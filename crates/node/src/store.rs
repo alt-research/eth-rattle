@@ -17,14 +17,14 @@
 //   the reason.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use chain::{decode_block, transaction_hash};
 use engine::Payload;
-use evm::Fork;
+use evm::{Fork, Hash};
 use hashes::{Keccak, keccak256};
 use json::to_hex;
 use p2p::{expand, shrink};
@@ -33,13 +33,14 @@ use threads::{Begun, Crew, Work};
 
 use crate::places::START_SIZE;
 
-/// How many blocks `Store::open` checks. The node calls `sync` more often than that.
+/// How many blocks `Store::open` checks at most. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
 /// How many lines of the index somebody gets at once.
 const AT_ONCE: usize = 8192;
-/// How many bytes of the index come at once.
+/// How many bytes of the index one thread reads at once, and how many threads read.
 const READ_SIZE: usize = 1 << 20;
+const READERS: usize = 32;
 /// Most lines are shorter than this.
 const LINE_SIZE: usize = 1 << 12;
 /// What comes before the parts of a packed block: how many bytes each of the four takes.
@@ -293,13 +294,24 @@ impl Drop for Store {
     }
 }
 
-/// Reads the next part of a file after what is here already, at least as much again. Returns
-/// how many bytes have come.
-fn more(file: &mut File, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
-    let before = bytes.len();
-    bytes.resize(before + std::cmp::max(before, READ_SIZE), 0);
-    let count = file.read(&mut bytes[before..])?;
-    bytes.truncate(before + count);
+/// Reads the next part of a file, from this place on, and adds it to what is here already.
+/// Several threads do that at once, since a disk behind a network does much more in the same
+/// time then. Returns how many bytes have come.
+fn more(file: &File, from: u64, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
+    let left = file.metadata()?.len().saturating_sub(from);
+    let pieces = std::cmp::min(left.div_ceil(READ_SIZE as u64), READERS as u64) as usize;
+    let read = |_: &mut (), index: usize| -> std::io::Result<Vec<u8>> {
+        let start = (index * READ_SIZE) as u64;
+        let mut piece = vec![0; std::cmp::min(left - start, READ_SIZE as u64) as usize];
+        file.read_exact_at(&mut piece, from + start)?;
+        Ok(piece)
+    };
+    let mut count = 0;
+    for piece in threads::share_out(pieces, READERS, || (), read) {
+        let piece = piece?;
+        count += piece.len();
+        bytes.extend_from_slice(&piece);
+    }
     Ok(count)
 }
 
@@ -489,13 +501,14 @@ impl Store {
     }
 
     /// Opens the files in a folder, which it makes if there is none, and gives away what the
-    /// index has, many lines at once.
-    pub fn open<F>(folder: &str, mut each: F) -> Result<Store, String>
+    /// index has, many lines at once. After a `sync` came the state on disk, which is the one
+    /// after the block with this hash.
+    pub fn open<F>(folder: &str, synced: Option<&Hash>, mut each: F) -> Result<Store, String>
     where
         F: FnMut(Vec<Record>) -> Result<(), String>,
     {
         make_folder(folder)?;
-        let (mut blocks, mut index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
+        let (mut blocks, index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
         let fail = |error: std::io::Error| format!("{folder}: {error}");
         let size = blocks.seek(SeekFrom::End(0)).map_err(fail)?;
 
@@ -514,7 +527,8 @@ impl Store {
                     // The rest of the line may still be in the file.
                     bytes.drain(..used);
                     used = 0;
-                    if more(&mut index, &mut bytes).map_err(fail)? == 0 {
+                    let from = good + bytes.len() as u64;
+                    if more(&index, from, &mut bytes).map_err(fail)? == 0 {
                         break;
                     }
                     continue;
@@ -545,9 +559,15 @@ impl Store {
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
-        let check = |_: &mut (), index: usize| files.is_whole(&last[index]);
-        let checks = threads::share_out(last.len(), threads::processors(), || (), check);
-        let mut good = 0;
+        let is_synced = |record: &Record| Some(&keccak256(&record.header)) == synced;
+        let safe = last
+            .iter()
+            .rposition(is_synced)
+            .map_or(0, |index| index + 1);
+        let check = |_: &mut (), index: usize| files.is_whole(&last[safe + index]);
+        let count = threads::processors();
+        let checks = threads::share_out(last.len() - safe, count, || (), check);
+        let mut good = safe;
         for is_whole in checks {
             if !is_whole.map_err(fail)? {
                 break;
@@ -999,12 +1019,14 @@ impl Files {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     /// Opens a folder, and returns all that its index has too.
     fn open(folder: &str) -> (Store, Vec<Record>) {
         let mut records = Vec::new();
-        let store = Store::open(folder, |some| {
+        let store = Store::open(folder, None, |some| {
             records.extend(some);
             Ok(())
         });
@@ -1167,6 +1189,41 @@ mod tests {
         let kept = store.bad(1000);
         assert_eq!(kept, (5..most + 5).map(|i| vec![i]).collect::<Vec<_>>());
         assert_eq!(store.bad(2), [[most + 3], [most + 4]]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Blocks from before the last `sync` aren't read at the start, and later ones are checked.
+    #[test]
+    fn checks_what_came_after_the_state() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=5 {
+            add(&mut store, number);
+        }
+        drop(store);
+        let records = open(folder).1;
+        assert_eq!(records.len(), 5);
+        let file = File::options().write(true).open(blocks_in(folder)).unwrap();
+        for index in [1, 3] {
+            let end = records[index].place.start + records[index].size - 1;
+            file.write_at(&[0xee], end).unwrap();
+        }
+        let count = |synced: Option<Hash>| {
+            let mut count = 0;
+            let add = |some: Vec<Record>| {
+                count += some.len();
+                Ok(())
+            };
+            Store::open(folder, synced.as_ref(), add).unwrap();
+            count
+        };
+        assert_eq!(count(Some(keccak256(&records[4].header))), 5);
+        assert_eq!(count(Some(keccak256(&records[2].header))), 3);
+        // Without a state that is known, all of them are checked.
+        assert_eq!(count(Some([7; 32])), 1);
+        assert_eq!(count(None), 1);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

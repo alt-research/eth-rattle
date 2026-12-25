@@ -63,7 +63,7 @@ impl Unsorted {
         thread::scope(|scope| {
             for list in &mut self.lists {
                 scope.spawn(move || {
-                    list.sort();
+                    list.sort_unstable();
                     list.dedup();
                 });
             }
