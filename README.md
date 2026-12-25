@@ -90,7 +90,10 @@ target/release/stateless blocks/*.json | python3 tools/compare_hashes.py OTHER_U
 26664418 0x236d0b040dc087cf2569acefd1ca27601fce7bda2ff5052565f8cf7f20e116bd is valid, with 53024608 gas
 ```
 
-What Cargo builds has no proof. For that, see [Checking the proofs](#checking-the-proofs).
+What Cargo builds has no proof. The programs in the
+[releases](https://github.com/alt-research/eth-rattle/releases) for x86-64 Linux were built with
+proofs, and [RELEASES.md](docs/RELEASES.md) says how to check that. To build them yourself, see
+[Checking the proofs](#checking-the-proofs).
 
 ### With an AI agent
 
@@ -172,7 +175,8 @@ The established clients have these, and this one doesn't:
 - **Some ways to ask.** There are no `txpool_` methods, no GraphQL and no IPC socket.
 - **Proofs of work.** Blocks from before the merge are run, but their proofs of work aren't
   checked.
-- **Releases.** There are no programs or images to download. It is built from source.
+- **Images and other systems.** [Releases](https://github.com/alt-research/eth-rattle/releases)
+  have programs for x86-64 Linux. There are no Docker images, and nothing for arm64 to download.
 - **An audit.** Nobody outside has reviewed it.
 
 ## Usage

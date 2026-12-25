@@ -1,7 +1,7 @@
 # Security
 
-This is research. Nobody has audited it, and there are no releases. Only the newest
-commit of `main` gets fixes. Please don't run a validator or keep money with it.
+This is research. Nobody has audited it. Only the newest commit of `main` gets fixes, and
+releases get them with the next one. Please don't run a validator or keep money with it.
 
 ## Report a problem
 
