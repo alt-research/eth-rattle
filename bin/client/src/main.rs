@@ -51,7 +51,9 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Flat, FlatPlace, Node, Reply, Round, Save, Status, Subscriptions};
+use node::{
+    Copier, DiskView, Filler, Flat, FlatPlace, Node, Reply, Round, Save, Status, Subscriptions,
+};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -688,47 +690,53 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
     }
 }
 
+/// Makes a flat state.
+fn make_flat(filler: Filler, views: Vec<DiskView>) {
+    tell(&[String::from("makes a flat state")]);
+    let flat = Arc::clone(filler.flat());
+    let start = Instant::now();
+    thread::scope(|scope| {
+        for view in views {
+            let filler = &filler;
+            scope.spawn(move || filler.work(view));
+        }
+    });
+    let (count, read) = (filler.count(), start.elapsed().as_secs());
+    match filler.finish() {
+        Ok(()) => {
+            let seconds = start.elapsed().as_secs();
+            tell(&[format!(
+                "the flat state has {count} values after {read} + {} s",
+                seconds - read
+            )]);
+        }
+        Err(problem) => flat.turn_off(&problem),
+    }
+}
+
 /// Makes a flat state if there should be one and isn't, and writes to it now and then what has
-/// changed. Neither holds the node.
+/// changed. Neither holds the node. Says too if a flat state is off.
 fn fill(shared: &Shared) {
+    let mut last: Option<Arc<Flat>> = None;
     loop {
         thread::sleep(Duration::from_secs(1));
         let (flat, filler) = {
             let mut node = shared.node_after_others();
             (node.flat(), node.take_filler(FILL_THREADS))
         };
+        if let Some(reason) = last.as_ref().and_then(|last| last.reason()) {
+            tell(&[format!("doesn't use the flat state any more: {reason}")]);
+        }
+        last = flat;
         if let Some((filler, views)) = filler {
-            tell(&[String::from("makes a flat state")]);
-            let flat = Arc::clone(filler.flat());
+            make_flat(filler, views);
+        } else if let Some(flat) = last.as_ref().filter(|flat| flat.has_much()) {
             let start = Instant::now();
-            thread::scope(|scope| {
-                for view in views {
-                    let filler = &filler;
-                    scope.spawn(move || filler.work(view));
-                }
-            });
-            let (count, read) = (filler.count(), start.elapsed().as_secs());
-            let line = match filler.finish() {
-                Ok(()) => {
-                    let seconds = start.elapsed().as_secs();
-                    format!(
-                        "the flat state has {count} values after {read} + {} s",
-                        seconds - read
-                    )
-                }
-                Err(problem) => {
-                    flat.turn_off();
-                    problem
-                }
-            };
-            tell(&[line]);
-        } else if let Some(flat) = flat.filter(|flat| flat.has_much()) {
-            let start = Instant::now();
-            let line = match flat.apply() {
-                Ok(()) => format!("wrote the flat state in {} ms", start.elapsed().as_millis()),
-                Err(problem) => problem,
-            };
-            tell(&[line]);
+            // If this fails, then it is off.
+            if let Ok(true) = flat.apply() {
+                let milliseconds = start.elapsed().as_millis();
+                tell(&[format!("wrote the flat state in {milliseconds} ms")]);
+            }
         }
     }
 }
@@ -1086,14 +1094,16 @@ fn run(options: &Options) -> Result<(), String> {
     let folder = format!("{}/flat", options.data);
     if options.flat == Wish::Off {
         // After some blocks without it, it would be too old.
-        Flat::remove(&folder)?;
+        if let Err(problem) = Flat::remove(&folder) {
+            tell(&[problem]);
+        }
     } else {
         let is_any = options.flat == Wish::On;
         node.use_flat(FlatPlace {
             folder,
             secret: random()?,
             least: if is_any { 0 } else { LARGE_STATE },
-        })?;
+        });
     }
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
@@ -1113,6 +1123,10 @@ fn run(options: &Options) -> Result<(), String> {
     if !options.import.is_empty() {
         let path = &options.import;
         let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        // Until there is one, all that the blocks change would stay in memory for it.
+        if let Some((filler, views)) = node.take_filler(FILL_THREADS) {
+            make_flat(filler, views);
+        }
         let count = node
             .import(&bytes)
             .map_err(|error| format!("{path}: {error}"))?;

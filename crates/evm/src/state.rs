@@ -312,15 +312,13 @@ impl Saving {
             codes.push(code.hash);
         }
         // Once the tries have a new state, a start needs the flat state for it too. If this
-        // fails, only the flat state is gone.
-        let problem = match &self.flat {
-            Some(flat) => flat.save(&self.root).err(),
-            None => None,
-        };
+        // fails, only the flat state is gone, and says why.
+        if let Some(flat) = &self.flat {
+            let _ = flat.save(&self.root);
+        }
         self.disk.commit(label)?;
         Ok(Saved {
             root: self.root,
-            problem,
             disk: self.disk,
             written,
             codes,
@@ -331,8 +329,6 @@ impl Saving {
 /// What `Saving` has done.
 pub struct Saved {
     root: Hash,
-    /// What was wrong with the flat state, which is off then.
-    pub problem: Option<String>,
     disk: Disk,
     written: Vec<Hash>,
     codes: Vec<Hash>,

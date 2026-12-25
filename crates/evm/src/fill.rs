@@ -1,6 +1,7 @@
 // Makes a flat state from the tries of a saved state, with any number of threads. For a large
 // state this takes hours, and others go on meanwhile.
 
+use std::cell::Cell;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
@@ -8,6 +9,7 @@ use std::time::Duration;
 use disk::View;
 use flat::{Filling, Flat};
 use rlp::Reader;
+use threads::AtEnd;
 use trie::{EMPTY_ROOT, Nodes, TrieError, Walk};
 
 use crate::Hash;
@@ -104,9 +106,17 @@ impl Filler {
 
     /// The same with nodes that may be in memory.
     pub fn work_on(&self, nodes: &Nodes) {
+        let has_ended = Cell::new(false);
+        // Otherwise the others would wait for what this one has.
+        let _over = AtEnd(|| {
+            if !has_ended.get() {
+                lock(&self.tasks).problem = Some(String::from("a thread has died"));
+            }
+        });
         if let Err(problem) = self.try_work(nodes) {
             lock(&self.tasks).problem = Some(problem);
         }
+        has_ended.set(true);
     }
 
     fn try_work(&self, nodes: &Nodes) -> Result<(), String> {
@@ -208,9 +218,14 @@ impl Filler {
 
     /// Ends this after all threads have ended. From then on the flat state has answers.
     pub fn finish(self) -> Result<(), String> {
-        if let Some(problem) = lock(&self.tasks).problem.take() {
+        let mut tasks = lock(&self.tasks);
+        if let Some(problem) = tasks.problem.take() {
             return Err(problem);
         }
+        if tasks.busy > 0 || !tasks.left.is_empty() {
+            return Err(String::from("nobody has read all of the state"));
+        }
+        drop(tasks);
         if self.flat.is_off() {
             return Err(String::from("the flat state is off"));
         }

@@ -161,7 +161,7 @@ pub(crate) fn lose_storage(
     while let Some((key, _)) = walk.next(nodes)? {
         count += 1;
         if count > MOST_LOST {
-            flat.turn_off();
+            flat.turn_off("an account with a very large storage has gone");
             return Ok(());
         }
         let mut slot = [0; 32];

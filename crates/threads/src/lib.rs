@@ -72,6 +72,16 @@ pub fn share_out<S, T: Send>(
     out
 }
 
+/// Does something at the end of a scope, even if the thread dies before that. Others may wait
+/// for it.
+pub struct AtEnd<F: FnMut()>(pub F);
+
+impl<F: FnMut()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
+}
+
 /// Does some work while another thread does `other`. Nothing comes from that one if it dies.
 pub fn beside<A: Send, B>(
     other: impl FnOnce() -> A + Send,

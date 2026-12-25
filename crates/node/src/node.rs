@@ -1566,7 +1566,9 @@ impl Node {
                 false
             }
         };
-        if !is_saved && is_full {
+        if is_saved {
+            self.write_flat();
+        } else if is_full {
             self.forget_old(Vec::new())?;
         }
         let newest = std::cmp::min(self.saved, self.head_header().number);
@@ -1758,9 +1760,6 @@ impl Node {
 
     fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
-        if let Ok(state) = &saved.state {
-            self.problems.extend(state.problem.clone());
-        }
         let written = self.runner.state.end_save(saved.state)?;
         self.saved = saved.number;
         self.saves.push((saved.number, saved.hash));

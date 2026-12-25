@@ -118,6 +118,34 @@ pub(crate) fn look(bytes: &[u8], key: &Key) -> Look {
     Look::Absent(goes_on(bytes))
 }
 
+/// Gives all values of a page that is whole to somebody. Says whether the page makes sense.
+pub(crate) fn each(bytes: &[u8], mut take: impl FnMut(Key, &[u8])) -> bool {
+    let end = used(bytes);
+    let mut at = START;
+    while at < end {
+        if at + PREFIX > end {
+            return false;
+        }
+        let start = at + PREFIX;
+        let next = start + bytes[at + 16] as usize;
+        if next > end {
+            return false;
+        }
+        let key = Key {
+            high: u64_at(bytes, at),
+            low: u64_at(bytes, at + 8),
+        };
+        take(key, &bytes[start..next]);
+        at = next;
+    }
+    true
+}
+
+/// How many bytes the values of a page take.
+pub(crate) fn taken(bytes: &[u8]) -> u64 {
+    (used(bytes) - START) as u64
+}
+
 /// Takes out what `look` has found.
 pub(crate) fn remove(bytes: &mut [u8], start: usize, next: usize) {
     let end = used(bytes);

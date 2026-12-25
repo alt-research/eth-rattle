@@ -65,7 +65,7 @@ impl Watched {
             folder: folder.clone(),
             secret: *b"any sixteen byte",
             least: 0,
-        })?;
+        });
         let (filler, views) = node.take_filler(1).ok_or("there was a flat state")?;
         for view in views {
             filler.work(view);

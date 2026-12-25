@@ -1,5 +1,6 @@
 // Running a whole block and checking it against its header.
 
+use std::cell::Cell;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
@@ -10,7 +11,7 @@ use evm::{
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
-use threads::{Crew, beside, processors};
+use threads::{AtEnd, Crew, beside, processors};
 use trie::{Nodes, TrieError, ordered_root};
 use u256::U256;
 
@@ -450,16 +451,18 @@ impl Head {
             return self.advance_once(config, bytes, extras);
         };
         self.state.lead_flat();
-        let result = self.advance_once(config, bytes, extras);
-        if result.is_ok() {
-            self.state.publish();
-            return result;
-        }
+        let error = match self.advance_once(config, bytes, extras) {
+            Ok(traces) => {
+                self.state.publish();
+                return Ok(traces);
+            }
+            Err(error) => error,
+        };
         // Only the tries say for sure that a block isn't valid.
         self.state.set_flat(None);
         let result = self.advance_once(config, bytes, extras);
         if result.is_ok() {
-            flat.turn_off();
+            flat.turn_off(&format!("only with it, a block had an error: {error:?}"));
         } else {
             self.state.set_flat(Some(flat));
         }
@@ -793,8 +796,9 @@ fn run_block(
                 }
                 Ok(())
             };
+            let over = AtEnd(|| turns.end());
             let result = one_by_one();
-            turns.end();
+            drop(over);
             result?;
         }
         let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
@@ -864,10 +868,14 @@ fn run_block(
         let block = block_values(config, &header, &rules, hashes);
         let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
         let work = || {
+            let is_fine = Cell::new(false);
+            let _over = AtEnd(|| {
+                if let Some(ways) = &ways {
+                    ways.end(is_fine.get());
+                }
+            });
             let result = work();
-            if let Some(ways) = ways {
-                ways.end(result.is_ok());
-            }
+            is_fine.set(result.is_ok());
             result
         };
         beside(ahead, work).1

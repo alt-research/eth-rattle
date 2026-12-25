@@ -47,14 +47,24 @@ impl Log {
         Ok(Log { file, end })
     }
 
-    /// Adds a record, which is on the disk when this returns.
+    /// How many bytes it has.
+    pub(crate) fn size(&self) -> u64 {
+        self.end
+    }
+
+    /// Gives back the room on the disk.
+    pub(crate) fn cut(&self) {
+        let _ = self.file.set_len(0);
+    }
+
+    /// Adds a record, which is on the disk when this returns. Says how many bytes it has.
     pub(crate) fn add(
         &mut self,
         secret: &Secret,
         from: &Hash,
         root: &Hash,
         changes: &[Change],
-    ) -> Result<(), Error> {
+    ) -> Result<u64, Error> {
         let mut bytes = vec![0; HEAD_SIZE];
         bytes.extend_from_slice(from);
         bytes.extend_from_slice(root);
@@ -77,7 +87,7 @@ impl Log {
         self.file.write_all_at(&bytes, self.end)?;
         self.file.sync_data()?;
         self.end += bytes.len() as u64;
-        Ok(())
+        Ok(bytes.len() as u64)
     }
 }
 

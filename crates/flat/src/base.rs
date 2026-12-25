@@ -7,6 +7,8 @@
 // no harm as long as somebody has all of them and makes them again, in the same order or a
 // later one: until then, whoever looks for one of these keys must not ask here. For this, a
 // page always notes that something has gone on before that something is on the next page.
+//
+// The number of pages stays the same. If the values need more, they go to a new file.
 
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind};
@@ -20,11 +22,16 @@ use crate::page::{self, Look, PAGE_SIZE, PREFIX, ROOM};
 pub(crate) const SPARE: u64 = 16;
 /// How full a new file is, in parts of 16.
 const FULL: u64 = 12;
+/// How full a file may get. With more, many values wouldn't be on their own pages, and at last
+/// they would go on from page to page until the end.
+const MOST_FULL: u64 = 14;
+/// How many pages to look at to know how full a file is.
+const LOOKED_AT: u64 = 1024;
 /// After how many changed pages to wait for the disk. Otherwise gigabytes of them would go there
 /// at once, and nobody could read anything meanwhile.
 const CHANGED_AT_ONCE: usize = 1024;
-/// How many pages of a new file are written at once.
-const WRITTEN_AT_ONCE: usize = 256;
+/// How many pages are read or written at once by somebody who goes through all.
+const AT_ONCE: usize = 256;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Found {
@@ -96,6 +103,10 @@ impl Base {
         })
     }
 
+    pub(crate) fn secret(&self) -> Secret {
+        self.secret
+    }
+
     pub(crate) fn sync(&self) -> Result<(), Error> {
         #[cfg(test)]
         self.journal.lock().unwrap().push(None);
@@ -137,6 +148,77 @@ impl Base {
             }
         }
         Found::Unknown
+    }
+
+    /// How many bytes all values take, and `more`.
+    ///
+    /// The keys are spread evenly, so some of the pages say how full all are.
+    pub(crate) fn needs(&self, more: u64) -> Result<u64, Error> {
+        let count = std::cmp::min(self.pages, LOOKED_AT);
+        let mut bytes = [0; PAGE_SIZE];
+        let (mut taken, mut whole) = (0, 0);
+        for i in 0..count {
+            let at = (i as u128 * self.pages as u128 / count as u128) as u64;
+            if self.read(at, &mut bytes)? {
+                taken += page::taken(&bytes);
+                whole += 1;
+            }
+        }
+        if whole == 0 {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        Ok((taken as u128 * self.pages as u128 / whole as u128) as u64 + more)
+    }
+
+    /// Whether so many bytes would be too much for these pages.
+    pub(crate) fn is_too_small(&self, needed: u64) -> bool {
+        needed > self.pages * (ROOM as u64 * MOST_FULL / 16)
+    }
+
+    /// All values with keys from `first` to `last`, by the first half, and sorted. If a key is
+    /// there twice, then the first one counts, as for `get`.
+    pub(crate) fn range(&self, first: u64, last: u64) -> Result<Vec<Change>, Error> {
+        let (mut at, end) = (self.page_of(first), self.page_of(last));
+        let most = std::cmp::min(end - at + 1, AT_ONCE as u64) as usize;
+        let mut all = vec![0; most * PAGE_SIZE];
+        let mut values = Vec::new();
+        let mut goes_on = false;
+        while at <= end || goes_on {
+            let left = std::cmp::max(end + 1, at + 1) - at;
+            let count = std::cmp::min(left, AT_ONCE as u64) as usize;
+            if at + count as u64 > self.pages + SPARE {
+                break;
+            }
+            let bytes = &mut all[..count * PAGE_SIZE];
+            self.file.read_exact_at(bytes, at * PAGE_SIZE as u64)?;
+            for i in 0..count {
+                let bytes = &bytes[i * PAGE_SIZE..(i + 1) * PAGE_SIZE];
+                let is_right = page::is_whole(bytes, &self.secret, at + i as u64)
+                    && page::each(bytes, |key, value| {
+                        if first <= key.high && key.high <= last {
+                            values.push(Change {
+                                key,
+                                value: Some(value.to_vec()),
+                            });
+                        }
+                    });
+                // Nobody knows what it had, so a new file would lack it.
+                if !is_right {
+                    return Err(Error::from(ErrorKind::InvalidData));
+                }
+                goes_on = page::goes_on(bytes);
+            }
+            at += count as u64;
+        }
+        values.sort_by_key(|value| value.key);
+        values.dedup_by_key(|value| value.key);
+        Ok(values)
+    }
+
+    /// Gives back the room on the disk, though somebody may still have the file open. They
+    /// can't read anything from it any more.
+    pub(crate) fn cut(&self) {
+        let _ = self.file.set_len(0);
     }
 
     /// Makes one change on a page, and says what is left to do on the next one.
@@ -241,12 +323,12 @@ impl Base {
     ) -> Result<Vec<Later>, Error> {
         let end = end.unwrap_or(self.pages + SPARE);
         let mut left: Vec<Later> = Vec::new();
-        let most = std::cmp::min(WRITTEN_AT_ONCE as u64, end.saturating_sub(first)) as usize;
+        let most = std::cmp::min(AT_ONCE as u64, end.saturating_sub(first)) as usize;
         let mut all = vec![0; most * PAGE_SIZE];
         let mut values = values.into_iter().peekable();
         let mut start = first;
         while start < end {
-            let count = std::cmp::min(WRITTEN_AT_ONCE as u64, end - start) as usize;
+            let count = std::cmp::min(AT_ONCE as u64, end - start) as usize;
             for i in 0..count {
                 let at = start + i as u64;
                 let bytes = &mut all[i * PAGE_SIZE..(i + 1) * PAGE_SIZE];

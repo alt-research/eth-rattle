@@ -44,6 +44,15 @@ fn key(flat: &Flat, i: u64) -> Key {
     }
 }
 
+/// Tells others to stop, also if the thread that has this dies. Otherwise nobody would hear why.
+struct Over<'a>(&'a AtomicBool);
+
+impl Drop for Over<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// The state after a block, and what the flat state gets to know of it.
 fn next_state(dice: &mut Dice, flat: &Flat, before: &Values) -> (Values, Vec<Change>) {
     let mut after = before.clone();
@@ -79,6 +88,8 @@ struct Tester {
     states: HashMap<Hash, (Hash, Values)>,
     saved: Hash,
     tip: Hash,
+    /// How many crashes there were just after the base got larger.
+    larger: usize,
 }
 
 fn folder(name: &str) -> String {
@@ -108,6 +119,7 @@ impl Tester {
             states: HashMap::from([(root, (root, values.clone()))]),
             saved: root,
             tip: root,
+            larger: 0,
         };
         // Blocks and saves go on while it is being made, but it can't say anything yet.
         for _ in 0..tester.dice.below(20) {
@@ -237,17 +249,20 @@ impl Tester {
         let mut before = Vec::new();
         for entry in std::fs::read_dir(&self.folder).unwrap() {
             let path = entry.unwrap().path();
-            if !path.to_str().unwrap().contains("base-") {
-                before.push((path.clone(), std::fs::read(&path).unwrap()));
-            }
+            before.push((path.clone(), std::fs::read(&path).unwrap()));
         }
         self.flat.apply().unwrap();
         if self.dice.below(3) == 0 {
             let is_named = self.dice.below(2) == 0;
             for (path, bytes) in before {
-                if !(is_named && path.ends_with("head")) {
-                    std::fs::write(path, bytes).unwrap();
+                // A base changes in place, or there is another one, and then the old one only
+                // goes after everything else.
+                let is_base = path.to_str().unwrap().contains("base-");
+                if is_base && path.exists() || is_named && path.ends_with("head") {
+                    continue;
                 }
+                self.larger += is_base as usize;
+                std::fs::write(path, bytes).unwrap();
             }
             self.open();
         }
@@ -256,6 +271,7 @@ impl Tester {
 
 #[test]
 fn random_histories() {
+    let mut larger = 0;
     for seed in 1..200 {
         let mut tester = Tester::new(seed);
         tester.check(200);
@@ -269,7 +285,9 @@ fn random_histories() {
             tester.check(20);
         }
         assert!(!tester.flat.is_off());
+        larger += tester.larger;
     }
+    assert!(larger > 20, "{larger}");
     std::fs::remove_dir_all(folder("random")).unwrap();
 }
 
@@ -458,6 +476,202 @@ fn branches_take_turns() {
     std::fs::remove_dir_all(folder).unwrap();
 }
 
+/// How many bytes the files have whose names start like this.
+fn size_of(folder: &str, start: &str) -> u64 {
+    let entries = std::fs::read_dir(folder).unwrap().map(Result::unwrap);
+    let ours = entries.filter(|entry| entry.file_name().to_str().unwrap().starts_with(start));
+    ours.map(|entry| entry.metadata().unwrap().len()).sum()
+}
+
+/// A root for each number.
+fn numbered(number: u64) -> Hash {
+    let mut root = [0; 32];
+    root[..8].copy_from_slice(&number.to_le_bytes());
+    root
+}
+
+/// The value that a key has since some step of `readers_while_it_grows`.
+fn value_at(i: u64, step: u64) -> Vec<u8> {
+    let mut value = vec![i as u8; 9 + i as usize % 40];
+    value[..8].copy_from_slice(&step.to_le_bytes());
+    value
+}
+
+/// A state that begins with nothing and gets larger and larger, while others read.
+#[test]
+fn readers_while_it_grows() {
+    const STEPS: u64 = 1_500;
+    const NEW: u64 = 60;
+    let folder = folder("grows");
+    let (flat, filling) = Flat::start(&folder, &numbered(0), [5; 16]).unwrap();
+    flat.finish(filling).unwrap();
+    let flat = Arc::new(flat);
+    let newest = AtomicUsize::new(0);
+    let known = AtomicUsize::new(0);
+    let is_over = AtomicBool::new(false);
+    // Each step adds some keys, changes one of the first and removes another one for good.
+    let wanted = |i: u64, step: u64| {
+        let has_gone = i % 7 == 3 && i / 7 < step;
+        if i >= step * NEW || has_gone {
+            return Answer::Absent;
+        }
+        let changed = step.saturating_sub((step + 20 - std::cmp::min(i, 20)) % 20);
+        let has_changed = i < 20 && changed > 20;
+        Answer::Value(value_at(i, if has_changed { changed } else { i / NEW + 1 }))
+    };
+    let check = |reader: &mut Asker, dice: &mut Dice, step: u64| {
+        for _ in 0..40 {
+            let i = dice.below(step * NEW + 100);
+            let key = key(reader.flat(), i);
+            match reader.get(&numbered(step), &key) {
+                Answer::Unknown => {}
+                answer => {
+                    assert_eq!(answer, wanted(i, step), "{i} {step}");
+                    known.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        for seed in 0..5 {
+            let mut reader = Asker::new(Arc::clone(&flat));
+            let (check, newest, is_over) = (&check, &newest, &is_over);
+            scope.spawn(move || {
+                let mut dice = Dice(seed + 1);
+                while !is_over.load(Ordering::Relaxed) {
+                    let last = newest.load(Ordering::Relaxed) as u64;
+                    let step = last.saturating_sub(dice.below(4));
+                    check(&mut reader, &mut dice, step);
+                }
+            });
+        }
+        let (flat, over) = (&flat, &is_over);
+        let applying = scope.spawn(move || {
+            while !over.load(Ordering::Relaxed) {
+                flat.apply().unwrap();
+            }
+        });
+        let ends = Over(&is_over);
+        for step in 1..STEPS + 1 {
+            let mut changes = BTreeMap::new();
+            for i in (step - 1) * NEW..step * NEW {
+                changes.insert(i, Some(value_at(i, step)));
+            }
+            if step > 20 {
+                changes.insert(step % 20, Some(value_at(step % 20, step)));
+            }
+            changes.insert((step - 1) * 7 + 3, None);
+            // Those that are gone stay so.
+            for (i, value) in &mut changes {
+                if wanted(*i, step) == Answer::Absent {
+                    *value = None;
+                }
+            }
+            let changes = changes.into_iter().map(|(i, value)| Change {
+                key: key(flat, i),
+                value,
+            });
+            let (before, after) = (numbered(step - 1), numbered(step));
+            flat.add(&before, &after, changes.collect());
+            newest.store(step as usize, Ordering::Relaxed);
+            std::thread::sleep(std::time::Duration::from_micros(300));
+            if step % 5 == 0 && step > 10 {
+                flat.save(&numbered(step - 5)).unwrap();
+                flat.has_saved(&numbered(step - 5));
+            }
+        }
+        drop(ends);
+        applying.join().unwrap();
+    });
+    let known = known.load(Ordering::Relaxed);
+    assert!(known > 100_000, "{known}");
+    let last = numbered(STEPS);
+    flat.save(&last).unwrap();
+    flat.has_saved(&last);
+    assert!(flat.apply().unwrap());
+    assert_eq!(flat.changed(), 0);
+    // There is one file, which isn't much larger than what it has.
+    let bytes = (0..STEPS * NEW).map(|i| match wanted(i, STEPS) {
+        Answer::Value(value) => value.len() as u64 + 17,
+        _ => 0,
+    });
+    let (needed, size) = (bytes.sum::<u64>(), size_of(&folder, "base-"));
+    assert!(size > needed && size < needed * 3 / 2, "{needed} {size}");
+    assert_eq!(size_of(&folder, "log-"), 0);
+    drop(flat);
+    let flat = Arc::new(Flat::open(&folder, &last).unwrap().unwrap());
+    let mut reader = Asker::new(Arc::clone(&flat));
+    for i in 0..STEPS * NEW + 100 {
+        let key = key(&flat, i);
+        assert_eq!(reader.get(&last, &key), wanted(i, STEPS), "{i}");
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// If the same few keys change all the time, then their logs get large, but not without end.
+#[test]
+fn logs_stay_small() {
+    let folder = folder("logs");
+    let (flat, filling) = Flat::start(&folder, &numbered(0), [5; 16]).unwrap();
+    flat.finish(filling).unwrap();
+    let mut saves = 0;
+    for step in 1..200 {
+        let changes = (0..30_000).map(|i| Change {
+            key: key(&flat, i),
+            value: Some(vec![step as u8; 250]),
+        });
+        flat.add(&numbered(step - 1), &numbered(step), changes.collect());
+        flat.save(&numbered(step)).unwrap();
+        // The tries may not have it yet.
+        assert!(!flat.apply().unwrap());
+        flat.has_saved(&numbered(step));
+        saves += 1;
+        if flat.has_much() {
+            break;
+        }
+    }
+    let size = size_of(&folder, "log-");
+    assert!(size > 200 << 20 && size < 300 << 20, "{saves} {size}");
+    drop(flat);
+    // A start knows how large they are too.
+    let flat = Flat::open(&folder, &numbered(saves)).unwrap().unwrap();
+    assert_eq!(flat.changed(), 30_000);
+    assert!(flat.has_much());
+    assert!(flat.apply().unwrap());
+    assert!(!flat.has_much());
+    assert_eq!(size_of(&folder, "log-"), 0);
+    let mut reader = Asker::new(Arc::new(flat));
+    let any = key(reader.flat(), 77);
+    let wanted = Answer::Value(vec![saves as u8; 250]);
+    assert_eq!(reader.get(&numbered(saves), &any), wanted);
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+/// Whoever turns it off, maybe since the disk is full, gets all the room back.
+#[test]
+fn leaves_nothing_if_it_is_off() {
+    let (flat, folder, roots) = three("off");
+    let mut reader = Asker::new(Arc::clone(&flat));
+    let one = key(&flat, 1);
+    flat.add(&roots[0], &roots[1], one_change(&flat, 1));
+    flat.save(&roots[1]).unwrap();
+    flat.has_saved(&roots[1]);
+    assert_eq!(reader.get(&roots[1], &one), Answer::Value(vec![1]));
+    flat.turn_off("a test");
+    assert_eq!(reader.get(&roots[1], &one), Answer::Unknown);
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    assert_eq!((flat.changed(), flat.reason()), (0, Some("a test")));
+    // Somebody else has begun again, and whoever still has the old one can't harm that.
+    let (new, filling) = Flat::start(&folder, &roots[1], [6; 16]).unwrap();
+    new.finish(filling).unwrap();
+    flat.turn_off("again");
+    assert_eq!(flat.reason(), Some("a test"));
+    assert!(!flat.apply().unwrap());
+    drop(new);
+    assert!(Flat::open(&folder, &roots[1]).unwrap().is_some());
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
 /// The names of the large files in a folder.
 fn large_files(folder: &str) -> Vec<String> {
     let names = std::fs::read_dir(folder).unwrap();
@@ -485,7 +699,7 @@ fn leaves_nothing_if_it_is_not_made() {
 
     let (flat, filling) = Flat::start(&folder, &[1; 32], [3; 16]).unwrap();
     filling.add(&key(&flat, 1), &[1; 40]).unwrap();
-    flat.turn_off();
+    flat.turn_off("a test");
     assert!(flat.finish(filling).is_err());
     assert!(large_files(&folder).is_empty());
     std::fs::remove_dir_all(&folder).unwrap();

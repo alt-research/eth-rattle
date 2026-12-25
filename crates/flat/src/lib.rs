@@ -2,7 +2,8 @@
 // have the same values, but there it takes a read for each level. They stay what counts:
 // this can say at any time that it doesn't know something, and then they are asked.
 //
-// - `base-N` has the values of one saved state. `base.rs` says how.
+// - `base-N` has the values of one saved state. `base.rs` says how. Once it is too full, a
+//   larger one takes its place.
 // - `log-N` has what has changed from there to later saved states.
 // - `head` names the base and the first log. It is replaced as a whole.
 // - What has changed since the base's state is in memory too, with a number for each state,
@@ -26,10 +27,10 @@ use std::io::{Error, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
-use base::{Base, Found};
+use base::{Base, Found, room_for};
 use key::Secret;
 use log::Log;
-use maker::{Maker, finish_later};
+use maker::{Maker, finish_later, rewrite};
 use threads::share_out;
 
 pub use base::Change;
@@ -41,8 +42,10 @@ pub type Hash = [u8; 32];
 const PARTS: usize = 256;
 /// How many states that aren't on the chain are remembered at most.
 const MOST_ASIDE: usize = 1024;
-/// The changes go to the base once there are more keys than this.
+/// The changes go to the base once there are more keys than this, or once their logs have more
+/// bytes than this. A start reads all of these.
 const MOST_KEYS: usize = 1 << 20;
+const MOST_LOGGED: u64 = 1 << 28;
 /// How many threads change the base. With more, blocks would wait longer for the disk.
 const CHANGERS: usize = 4;
 /// How often to ask again if the chain has changed meanwhile.
@@ -113,16 +116,19 @@ struct Head {
 pub struct Flat {
     folder: String,
     secret: Secret,
-    /// Nothing while it is being made.
-    base: OnceLock<(Base, u64)>,
+    /// The file and its number. Nothing while it is being made.
+    base: RwLock<Option<(Base, u64)>>,
+    /// How many bytes the logs have that a start would read.
+    logged: AtomicU64,
     parts: Vec<RwLock<Part>>,
     keys: AtomicUsize,
     chain: RwLock<Chain>,
     /// Goes up before anything changes for those who read a state on the chain.
     turn: AtomicU64,
     writer: Mutex<Writer>,
-    /// Whether something was wrong, so that nobody may ask this any more.
+    /// Whether something was wrong, so that nobody may ask this any more, and what.
     is_off: AtomicBool,
+    reason: OnceLock<String>,
     /// For tests: whether to compare all answers with the tries, and how many were right,
     /// wrong and unknown.
     is_checked: AtomicBool,
@@ -137,11 +143,12 @@ struct Place {
     number: Option<u64>,
 }
 
-/// What one thread asks. It remembers where the last state was.
+/// What one thread asks. It remembers where the last state was, and the file at that time.
 #[derive(Clone)]
 pub struct Asker {
     flat: Arc<Flat>,
     place: Option<Place>,
+    base: Option<Base>,
 }
 
 impl std::fmt::Debug for Asker {
@@ -237,7 +244,11 @@ fn clean(folder: &str, kept: &[String]) -> Result<(), Error> {
             || name.starts_with("base-")
             || name.starts_with("log-");
         if is_ours && !kept.contains(&path) {
-            remove_file(&path)?;
+            match remove_file(&path) {
+                // Somebody who has stopped to use it was faster.
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                removed => removed?,
+            }
         }
     }
     Ok(())
@@ -320,13 +331,15 @@ impl Flat {
         Flat {
             folder: String::from(folder),
             secret,
-            base: OnceLock::new(),
+            base: RwLock::new(None),
+            logged: AtomicU64::new(0),
             parts,
             keys: AtomicUsize::new(0),
             chain: RwLock::new(Chain::new(root)),
             turn: AtomicU64::new(0),
             writer: Mutex::new(writer),
             is_off: AtomicBool::new(false),
+            reason: OnceLock::new(),
             is_checked: AtomicBool::new(false),
             counts: [
                 AtomicUsize::new(0),
@@ -358,33 +371,31 @@ impl Flat {
         let Some(head) = Head::read(folder)? else {
             return Ok(None);
         };
-        let mut records = Vec::new();
-        let mut number = head.log;
-        loop {
-            match log::read(&log_path(folder, number), &head.secret) {
-                Ok(found) => records.extend(found.into_iter().map(|record| (number, record))),
-                Err(error) if error.kind() == ErrorKind::NotFound => break,
-                Err(error) => return Err(error),
-            }
-            number += 1;
+        // Some records lead from the base's state to the one with this root. This goes through
+        // them from the last one on, so what a key has there first is the newest.
+        let mut next = head.log;
+        while std::fs::exists(log_path(folder, next))? {
+            next += 1;
         }
-        // Those that lead from the base's state to the one with this root, the last one first.
-        let mut way = Vec::new();
+        let mut newest: HashMap<Key, Option<Vec<u8>>> = HashMap::new();
         let mut at = *root;
-        let mut last = (head.log, 0);
-        while let Some((number, record)) = records.pop() {
-            if record.root == at {
-                if way.is_empty() {
-                    last = (number, record.end);
+        let mut last = None;
+        for number in (head.log..next).rev() {
+            let mut records = log::read(&log_path(folder, number), &head.secret)?;
+            while let Some(record) = records.pop() {
+                if record.root == at {
+                    last.get_or_insert((number, record.end));
+                    at = record.from;
+                    for change in record.changes {
+                        newest.entry(change.key).or_insert(change.value);
+                    }
                 }
-                at = record.from;
-                way.push(record.changes);
             }
         }
         if at != head.root {
             return Ok(None);
         }
-        let (number, end) = last;
+        let (number, end) = last.unwrap_or((head.log, 0));
         let path = base_path(folder, head.base);
         let base = match Base::open(&path, head.pages, head.secret) {
             Ok(base) => base,
@@ -403,12 +414,15 @@ impl Flat {
             is_ahead: false,
         };
         sync_folder(folder)?;
+        let mut logged = end;
+        for number in head.log..number {
+            logged += std::fs::metadata(log_path(folder, number))?.len();
+        }
         let flat = Flat::with(folder, head.secret, *root, writer);
-        let _ = flat.base.set((base, head.base));
-        for changes in way.into_iter().rev() {
-            for change in changes {
-                flat.put(change, 1, 1);
-            }
+        flat.logged.store(logged, Ordering::Relaxed);
+        flat.set_base(Some((base, head.base)));
+        for (key, value) in newest {
+            flat.put(Change { key, value }, 1, 1);
         }
         Ok(Some(flat))
     }
@@ -459,6 +473,7 @@ impl Flat {
         let base = made.map_err(text)?;
         let writer = lock(&self.writer);
         if self.is_off() {
+            base.cut();
             let _ = remove_file(&path);
             return Err(String::from("the flat state is off"));
         }
@@ -469,18 +484,33 @@ impl Flat {
             secret: self.secret,
             root: filling.root,
         };
+        // From here on, `turn_off` removes the file.
+        self.set_base(Some((base, number)));
         sync_folder(&self.folder).map_err(text)?;
         head.write(&self.folder).map_err(text)?;
         drop(writer);
-        let _ = self.base.set((base, number));
-        // Whoever has noted that nothing is known has to ask again.
-        self.turn.fetch_add(1, Ordering::SeqCst);
         Ok(())
+    }
+
+    fn base(&self) -> Option<(Base, u64)> {
+        let base = self.base.read().unwrap_or_else(PoisonError::into_inner);
+        base.clone()
+    }
+
+    /// Uses another file from now on, or none. Returns the old one. Whoever still reads from
+    /// that has to ask again.
+    fn set_base(&self, base: Option<(Base, u64)>) -> Option<(Base, u64)> {
+        let mut now = self.base.write().unwrap_or_else(PoisonError::into_inner);
+        let old = std::mem::replace(&mut *now, base);
+        drop(now);
+        self.turn.fetch_add(1, Ordering::SeqCst);
+        old
     }
 
     /// Whether it has all values, so that it can answer.
     pub fn is_ready(&self) -> bool {
-        self.base.get().is_some() && !self.is_off()
+        let base = self.base.read().unwrap_or_else(PoisonError::into_inner);
+        base.is_some() && !self.is_off()
     }
 
     pub fn is_off(&self) -> bool {
@@ -513,13 +543,41 @@ impl Flat {
         [0, 1, 2].map(|index| self.counts[index].load(Ordering::Relaxed))
     }
 
-    /// Stops this for good. The next start doesn't use it either.
-    pub fn turn_off(&self) {
-        self.is_off.store(true, Ordering::SeqCst);
+    /// Stops this for good, and frees what it has on the disk and in memory. The next start
+    /// makes a new one.
+    pub fn turn_off(&self, reason: &str) {
+        let was_off = self.is_off.swap(true, Ordering::SeqCst);
         // Whoever writes the head has looked at this first.
-        let _writer = lock(&self.writer);
+        let writer = lock(&self.writer);
+        if was_off {
+            // By now there may be another one in the folder.
+            return;
+        }
+        let _ = self.reason.set(String::from(reason));
         let _ = remove_file(format!("{}/head", self.folder));
         let _ = sync_folder(&self.folder);
+        // Whoever has read something since then sees that this is off before they use it.
+        if let Some((base, number)) = self.set_base(None) {
+            base.cut();
+            let _ = remove_file(base_path(&self.folder, number));
+        }
+        writer.log.cut();
+        for number in writer.first..=writer.number {
+            let _ = remove_file(log_path(&self.folder, number));
+        }
+        drop(writer);
+        let mut chain = self.chain.write().unwrap_or_else(PoisonError::into_inner);
+        *chain = Chain::new([0; 32]);
+        drop(chain);
+        for part in &self.parts {
+            *part.write().unwrap_or_else(PoisonError::into_inner) = Part::new();
+        }
+        self.keys.store(0, Ordering::Relaxed);
+    }
+
+    /// Why this is off, if it is.
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.get().map(String::as_str)
     }
 
     /// How many keys have changed since the base's state.
@@ -585,7 +643,7 @@ impl Flat {
         }
     }
 
-    fn get(&self, key: &Key, number: u64) -> Answer {
+    fn get(&self, base: &Base, key: &Key, number: u64) -> Answer {
         let part = self
             .part(key)
             .read()
@@ -601,13 +659,10 @@ impl Flat {
             }
         }
         drop(part);
-        match self.base.get() {
-            Some((base, _)) => match base.get(key) {
-                Found::Value(value) => Answer::Value(value),
-                Found::Absent => Answer::Absent,
-                Found::Unknown => Answer::Unknown,
-            },
-            None => Answer::Unknown,
+        match base.get(key) {
+            Found::Value(value) => Answer::Value(value),
+            Found::Absent => Answer::Absent,
+            Found::Unknown => Answer::Unknown,
         }
     }
 
@@ -709,8 +764,8 @@ impl Flat {
             return Ok(());
         }
         let saved = self.try_save(root);
-        if saved.is_err() {
-            self.turn_off();
+        if let Err(problem) = &saved {
+            self.turn_off(problem);
         }
         saved
     }
@@ -743,10 +798,10 @@ impl Flat {
             // If the state is still on the chain, then it was there all the time.
             if self.place(root).number == Some(number) {
                 writer.is_ahead = true;
-                return writer
-                    .log
-                    .add(&self.secret, &from, root, &changes)
-                    .map_err(text);
+                let added = writer.log.add(&self.secret, &from, root, &changes);
+                let size = added.map_err(text)?;
+                self.logged.fetch_add(size, Ordering::Relaxed);
+                return Ok(());
             }
         }
         Err(String::from("the flat state doesn't have the saved state"))
@@ -785,40 +840,43 @@ impl Flat {
 
     /// Whether enough has changed for `apply`.
     pub fn has_much(&self) -> bool {
-        self.is_ready() && self.changed() > MOST_KEYS
+        let is_much =
+            self.changed() > MOST_KEYS || self.logged.load(Ordering::Relaxed) > MOST_LOGGED;
+        is_much && self.is_ready()
     }
 
-    /// Puts what has changed up to the saved state into the base. This takes long, and others
-    /// can go on meanwhile. Only one thread may do it.
-    pub fn apply(&self) -> Result<(), String> {
+    /// Puts what has changed up to the saved state into the base, or into a larger one if
+    /// there isn't enough room. This takes long, and others can go on meanwhile. Only one
+    /// thread may do it. Says whether anything was done.
+    pub fn apply(&self) -> Result<bool, String> {
         if !self.is_ready() {
-            return Ok(());
+            return Ok(false);
         }
-        let applied = self.try_apply();
-        if applied.is_err() {
-            self.turn_off();
+        let applied = self.try_apply().map_err(text);
+        if let Err(problem) = &applied {
+            self.turn_off(problem);
         }
-        applied.map_err(text)
+        applied
     }
 
-    fn try_apply(&self) -> Result<(), Error> {
-        let Some((base, base_number)) = self.base.get() else {
-            return Ok(());
+    fn try_apply(&self) -> Result<bool, Error> {
+        let Some((base, base_number)) = self.base() else {
+            return Ok(false);
         };
         // From here on, records go to another log. What is saved is in those before it.
         let mut writer = lock(&self.writer);
         if self.is_off() {
-            return Ok(());
+            return Ok(false);
         }
         if writer.is_ahead {
             // The last record isn't in what is saved, so its log has to stay. Next time.
-            return Ok(());
+            return Ok(false);
         }
         let (root, number) = {
             let chain = self.chain.read().unwrap_or_else(PoisonError::into_inner);
             match chain.steps.first() {
                 Some(step) => (step.root, step.number),
-                None => return Ok(()),
+                None => return Ok(false),
             }
         };
         let next = writer.number + 1;
@@ -847,21 +905,51 @@ impl Flat {
             }
         }
         changes.sort_unstable_by_key(|change| change.key);
-        self.change(base, &changes)?;
-        base.sync()?;
+        let values = changes.iter().filter_map(|change| change.value.as_ref());
+        let needed = base.needs(values.map(|value| room_for(value)).sum())?;
+        let larger = if base.is_too_small(needed) {
+            // No log had this number before, so no file has it.
+            let path = base_path(&self.folder, next);
+            Some(rewrite(&base, &changes, needed, &path, CHANGERS)?)
+        } else {
+            self.change(&base, &changes)?;
+            base.sync()?;
+            None
+        };
         let mut writer = lock(&self.writer);
         if self.is_off() {
-            return Ok(());
+            if let Some(larger) = larger {
+                larger.cut();
+                let _ = remove_file(base_path(&self.folder, next));
+            }
+            return Ok(false);
         }
-        Head {
-            base: *base_number,
+        let (used, used_number) = match &larger {
+            Some(larger) => (larger, next),
+            None => (&base, base_number),
+        };
+        let head = Head {
+            base: used_number,
             log: next,
-            pages: base.pages,
+            pages: used.pages,
             secret: self.secret,
             root,
+        };
+        // If this fails, the old head may still be there or not. `turn_off` removes both files.
+        if larger.is_some() {
+            sync_folder(&self.folder)?;
         }
-        .write(&self.folder)?;
+        let written = head.write(&self.folder);
+        if let Some(larger) = larger {
+            // What has changed is still in memory too, so it doesn't matter which one somebody
+            // asks.
+            self.set_base(Some((larger, next)));
+            base.cut();
+            let _ = remove_file(base_path(&self.folder, base_number));
+        }
+        written?;
         writer.first = next;
+        self.logged.store(writer.log.size(), Ordering::Relaxed);
         drop(writer);
         for number in first..next {
             remove_file(log_path(&self.folder, number))?;
@@ -880,7 +968,7 @@ impl Flat {
                 self.keys.fetch_sub(1, Ordering::Relaxed);
             }
         }
-        Ok(())
+        Ok(true)
     }
 
     /// Makes sorted changes in the base, with several threads that each have some pages.
@@ -939,7 +1027,11 @@ impl Filling {
 
 impl Asker {
     pub fn new(flat: Arc<Flat>) -> Asker {
-        Asker { flat, place: None }
+        Asker {
+            flat,
+            place: None,
+            base: None,
+        }
     }
 
     pub fn flat(&self) -> &Arc<Flat> {
@@ -948,20 +1040,26 @@ impl Asker {
 
     /// What a key has in the state with this root.
     pub fn get(&mut self, root: &Hash, key: &Key) -> Answer {
-        if !self.flat.is_ready() {
-            return Answer::Unknown;
-        }
         for _ in 0..TRIES {
             let turn = self.flat.turn();
             let place = match self.place {
                 Some(place) if place.root == *root && place.turn == turn => place,
-                _ => self.flat.place(root),
+                _ => {
+                    // If the file changes after this, then so does the turn.
+                    let place = self.flat.place(root);
+                    self.base = self.flat.base().map(|(base, _)| base);
+                    place
+                }
             };
             self.place = Some(place);
-            let Some(number) = place.number else {
+            let (Some(number), Some(base)) = (place.number, &self.base) else {
                 return Answer::Unknown;
             };
-            let answer = self.flat.get(key, number);
+            let answer = self.flat.get(base, key, number);
+            if self.flat.is_off() {
+                self.base = None;
+                return Answer::Unknown;
+            }
             if self.flat.turn() == place.turn {
                 return answer;
             }

@@ -1,6 +1,8 @@
 // Makes the file of a state for the first time. Its values come in any order and from many
 // threads. They first go to a file of their own, in blocks that each have one part of the
 // keys. Then each part is sorted by itself and written to its pages.
+//
+// `rewrite` makes a larger file from one that is too full.
 
 use std::fs::{File, OpenOptions, remove_file};
 use std::io::{Error, ErrorKind};
@@ -41,6 +43,15 @@ pub(crate) struct Maker {
 
 fn part_of(key: &Key) -> usize {
     (key.high >> (64 - PARTS_LOG)) as usize
+}
+
+/// The first half of the first and the last key that belong to a part.
+fn first_of(part: usize) -> u64 {
+    (part as u64) << (64 - PARTS_LOG)
+}
+
+fn last_of(part: usize) -> u64 {
+    first_of(part) | (u64::MAX >> PARTS_LOG)
 }
 
 impl Maker {
@@ -129,30 +140,88 @@ impl Maker {
     pub(crate) fn finish(self, path: &str, secret: Secret) -> Result<Base, Error> {
         let pages = pages_for(self.room.load(Ordering::Relaxed));
         let base = Base::new(path, pages, secret)?;
-        let first_page = |part: usize| base.page_of((part as u64) << (64 - PARTS_LOG));
-        let parts = 1 << PARTS_LOG;
-        let threads = if pages < MANY_PAGES { 1 } else { SORTERS };
-        let written: Vec<Result<Vec<Later>, Error>> = share_out(
-            parts,
-            threads,
-            || (),
-            |_, part| {
-                let end = if part + 1 < parts {
-                    Some(first_page(part + 1))
-                } else {
-                    None
-                };
-                base.fill(first_page(part), end, self.sorted(part)?)
-            },
-        );
-        for left in written {
-            for later in left? {
-                finish_later(&base, later)?;
-            }
-        }
-        base.sync()?;
+        write_all(&base, SORTERS, |part| self.sorted(part))?;
         Ok(base)
     }
+}
+
+/// Writes all pages of a new file, which are on the disk when this returns. `values_of` gives
+/// the sorted values of each part.
+fn write_all(
+    base: &Base,
+    threads: usize,
+    values_of: impl Fn(usize) -> Result<Vec<Change>, Error> + Sync,
+) -> Result<(), Error> {
+    let first_page = |part: usize| base.page_of(first_of(part));
+    let parts = 1 << PARTS_LOG;
+    let has_many = base.pages >= MANY_PAGES;
+    let written: Vec<Result<Vec<Later>, Error>> = share_out(
+        parts,
+        if has_many { threads } else { 1 },
+        || (),
+        |_, part| {
+            let end = if part + 1 < parts {
+                Some(first_page(part + 1))
+            } else {
+                None
+            };
+            let left = base.fill(first_page(part), end, values_of(part)?)?;
+            // Not all at the end, since nobody else could read anything while the disk is busy.
+            if has_many {
+                base.sync()?;
+            }
+            Ok(left)
+        },
+    );
+    for left in written {
+        for later in left? {
+            finish_later(base, later)?;
+        }
+    }
+    base.sync()
+}
+
+/// Makes a new file with the values of an old one after some changes, which are sorted. All
+/// values together take about so many bytes at most.
+pub(crate) fn rewrite(
+    old: &Base,
+    changes: &[Change],
+    room: u64,
+    path: &str,
+    threads: usize,
+) -> Result<Base, Error> {
+    let base = Base::new(path, pages_for(room), old.secret())?;
+    let written = write_all(&base, threads, |part| {
+        let (first, last) = (first_of(part), last_of(part));
+        let values = old.range(first, last)?;
+        let start = changes.partition_point(|change| change.key.high < first);
+        let end = changes.partition_point(|change| change.key.high <= last);
+        Ok(merge(values, &changes[start..end]))
+    });
+    if let Err(error) = written {
+        base.cut();
+        let _ = remove_file(path);
+        return Err(error);
+    }
+    Ok(base)
+}
+
+/// Sorted values after sorted changes.
+fn merge(values: Vec<Change>, changes: &[Change]) -> Vec<Change> {
+    let mut merged = Vec::with_capacity(values.len() + changes.len());
+    let mut i = 0;
+    for value in values {
+        while i < changes.len() && changes[i].key < value.key {
+            merged.push(changes[i].clone());
+            i += 1;
+        }
+        if i == changes.len() || changes[i].key != value.key {
+            merged.push(value);
+        }
+    }
+    merged.extend_from_slice(&changes[i..]);
+    merged.retain(|change| change.value.is_some());
+    merged
 }
 
 /// If it couldn't be finished, maybe since the disk is full, then others need the room.

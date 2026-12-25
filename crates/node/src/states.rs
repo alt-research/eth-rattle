@@ -313,7 +313,7 @@ impl Node {
         self.kept_nodes = 0;
         self.receipts_from = header.number + 1;
         if let Some(old) = self.runner.state.flat() {
-            old.turn_off();
+            old.turn_off("another state has taken its place");
         }
         self.runner = Head {
             hashes: self.hashes(&header),
@@ -325,7 +325,8 @@ impl Node {
             next: chain::Next::default(),
         };
         self.set_head(*hash);
-        self.open_flat()
+        self.open_flat();
+        Ok(())
     }
 
     // The flat state.
@@ -333,23 +334,24 @@ impl Node {
     /// Uses the flat state in a folder from now on, or begins to make one there. Then
     /// `take_filler` has something to do for somebody. No block may have been run yet since
     /// `open`.
-    pub fn use_flat(&mut self, place: FlatPlace) -> Result<(), String> {
+    pub fn use_flat(&mut self, place: FlatPlace) {
         self.flat_place = Some(place);
-        self.open_flat()
+        self.open_flat();
     }
 
-    fn open_flat(&mut self) -> Result<(), String> {
+    /// If this fails, the node goes on without it.
+    fn open_flat(&mut self) {
         let Some(FlatPlace {
             folder,
             secret,
             least,
         }) = &self.flat_place
         else {
-            return Ok(());
+            return;
         };
         if self.runner.state.disk_bytes() < *least {
             self.filler = None;
-            return Ok(());
+            return;
         }
         // This is the state on disk, and all others come after it.
         let root = self.runner.header.state_root;
@@ -358,14 +360,28 @@ impl Node {
             Ok(Some(flat)) => Arc::new(flat),
             found => {
                 self.problems.extend(found.err());
-                let filler = Filler::new(folder, &root, *secret)?;
-                let flat = Arc::clone(filler.flat());
-                self.filler = Some(filler);
-                flat
+                match Filler::new(folder, &root, *secret) {
+                    Ok(filler) => {
+                        let flat = Arc::clone(filler.flat());
+                        self.filler = Some(filler);
+                        flat
+                    }
+                    Err(problem) => {
+                        self.problems.push(problem);
+                        return;
+                    }
+                }
             }
         };
         self.runner.state.set_flat(Some(flat));
-        Ok(())
+    }
+
+    /// Writes to the flat state what has changed, if that is much. Without other threads,
+    /// nobody else does it.
+    pub(crate) fn write_flat(&mut self) {
+        if let Some(flat) = self.flat().filter(|flat| flat.has_much()) {
+            self.problems.extend(flat.apply().err());
+        }
     }
 
     /// The flat state, if there is one.
