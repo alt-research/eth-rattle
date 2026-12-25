@@ -597,6 +597,53 @@ where the state takes 488 instead of 423 MB:
 | Without places | 3.53, 3.48, 3.53 ms | 3.02, 2.95, 2.96 ms | 6.1, 6.1, 6.4 ms |
 | With places | 3.21, 3.14, 3.20 ms | 2.72, 2.74, 2.73 ms | 4.9, 4.9, 5.0 ms |
 
+### A flat state
+
+With places, each node takes one read. But an account of mainnet is still below seven or more of them,
+and each has to be there before anybody knows where the next one is. A slot's value often says which slot
+comes next, and then no thread can look ahead. With [`--flat auto`](OPERATING.md#a-flat-state), values are in
+a file of their own too. Its pages have 4 kB each, and a keyed hash of the address and the slot says which
+one to read. Others work in a similar way: Geth calls it snapshots, and ethrex FlatKeyValue.
+
+The new state root still needs the nodes above whatever has changed. While a block runs, 16 threads
+walk down to each account and slot as soon as something is written there for the first time.
+
+What has changed since the file was made stays in memory, and in a log that is on the disk before the
+tries' own files name the new state. After a million changes they go to the file. Readers may always
+hear that nothing is known, and then they use the tries.
+
+| Test | |
+|---|---|
+| Random chains with branches, saves that fail, and crashes, against maps with every state | `crates/flat/tests/random.rs` |
+| A crash at any moment while pages change, with any part of what isn't safe yet on the disk | `a_crash_does_no_harm` in `crates/flat/src/base.rs` |
+| Eight ways to break the rules for this on purpose | Each made one of these tests fail |
+| All changes of random transactions have their nodes in memory at the end of a block | `knows_the_ways_to_all_changes` in `crates/evm/tests/disk.rs` |
+| 395 blocks with and without a flat state, with four crashes in between | `keeps_a_flat_state` in `bin/client/tests/engine.rs` |
+| The official tests with a flat state of each first block, where every answer is compared with the tries: @FLATRUNS@ runs | None failed, and all of @FLATANSWERS@ answers were right |
+| The same runs with the flat state's answers alone | None failed |
+
+```sh
+conformance blockchain --compare-flat FILES
+conformance blockchain --flat FILES
+```
+
+Hoodi's 341 million accounts and slots took 18 minutes and less than 0.7 GB of memory. The file has
+14.1 GB, beside tries of 65.1 GB. The same program ran the same 211 blocks twice each with and without
+it, in turns, with no files in memory at the start:
+
+| Hoodi, on 25 December 2026 | Reads during all blocks | Average | 95 of 100 blocks | The slowest |
+|---|---|---|---|---|
+| Without a flat state | 53,300 and 53,350 | 9.8 and 9.8 ms | 17.3 and 17.1 ms | 45 and 45 ms |
+| With a flat state | 27,167 and 27,113 | 9.4 and 9.4 ms | 13.9 and 15.1 ms | 21 and 21 ms |
+
+Another program used the disk at the same time, so the times are less certain than the counts.
+
+@FLATMAIN@
+
+A state that is in memory doesn't gain anything. On hegota-devnet-0, whose tries have 42 MB, 1,201
+blocks took 2.19 and 2.29 ms on average with a flat state, and 2.09 and 2.10 ms without one. So `--flat auto`
+makes none below 16 GB.
+
 ### Packed blocks
 
 Blocks, their access lists and their receipts are packed with Snappy's format before they go to the

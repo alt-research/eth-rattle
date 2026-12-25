@@ -18,6 +18,25 @@ nobody has made blocks with it for a live network. Don't let a validator with re
 Mainnet's state is several times as large: [513 GB of files, and 1.0 to 1.6 GB of
 memory](TESTS.md#mainnet).
 
+## A flat state
+
+With `--flat auto`, accounts and slots are also in a file of their own, `flat/base-N`, where each takes
+one read instead of one for each level of a trie. [This makes blocks faster](TESTS.md#a-flat-state) if
+the state is larger than the memory. Below 16 GB of tries nothing happens, since they are in memory
+soon. `--flat on` makes the file for a state of any size.
+
+- **Making it.** The client reads the whole state once after the first start with this option, and
+  runs blocks meanwhile. If it is stopped before `the flat state has N values`, it begins again.
+- **Room.** Hoodi's state of 65 GB, with 341 million values, needs 14 GB more, and 24 GB while the file is
+  made. For mainnet it is @FLATSIZE@ GB, and @FLATMOST@ GB meanwhile. If there isn't enough, the client says so,
+  removes what it has made of it, and goes on without it.
+- **Starts without the option** remove the file. A flat state that has missed blocks is of no use.
+- **It is never needed.** The tries stay complete, and roots, proofs and what other nodes get come
+  only from them. If a block isn't valid with the flat state, it is run again without it before anybody
+  hears that. If it is valid then, the client says so and doesn't use the flat state any more.
+
+`eth_rattle_flat_state` is 2 while it is in use, and 1 while it is being made.
+
 ## As a service
 
 A file for systemd, `/etc/systemd/system/eth-rattle.service`, with your own paths and names:
@@ -99,7 +118,7 @@ a disk with slow random reads and little memory it can take more than a day. Use
 ## Copies, moves and upgrades
 
 - **Copying the folder.** Stop the client first. A copy of files that change is worthless.
-- **What is in there.** `blocks` has the blocks, `tries` the state, `nodes` the names
+- **What is in there.** `blocks` has the blocks, `tries` the state, `flat` the flat state if there is one, `nodes` the names
   of other nodes, `bad` the blocks that weren't valid, `jwt.hex` the secret, `nodekey.hex` the key that makes up the node's own name,
   and `lock` nothing. Two clients with the same `nodekey.hex` get in each other's way.
 - **Only one client for one folder.** A second one ends with `another client uses this folder`.
