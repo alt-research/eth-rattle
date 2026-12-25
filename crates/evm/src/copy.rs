@@ -19,8 +19,11 @@ use trie::{with_places, without_places};
 use crate::state::{EMPTY_CODE_HASH, other_name, parts_of};
 use crate::{Hash, State};
 
-/// How many pieces a thread collects before it writes them.
-const AT_ONCE: usize = 256;
+/// How many pieces a thread collects before it writes them. They are near each other in the
+/// tries, so whoever goes through these later finds much of what they need in one place.
+const AT_ONCE: usize = 1 << 13;
+/// How many levels of the accounts one thread copies before the others start.
+const TOP_LEVELS: usize = 3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -186,6 +189,8 @@ impl Copier {
             };
             if task.part == Part::Code {
                 self.copy_code(view, &task.hash, &mut found)?;
+            } else if task.part == Part::Accounts && task.spot.is_none() {
+                self.copy_top(view, &copied, task, &mut own, &mut found)?;
             } else {
                 self.copy_node(view, &copied, task, &mut own, &mut found)?;
             }
@@ -229,6 +234,49 @@ impl Copier {
             tasks.left = std::mem::replace(own, rest);
         }
         tasks.problem.is_none()
+    }
+
+    /// Copies the first levels of a state, and leaves the rest to all threads. A sync gets the
+    /// accounts by the first digits of their hashes, all of these at the same time, and saves what
+    /// has come. So this goes by the other digits first, and then by that one. Otherwise, only a
+    /// little of each region of the files would be of use at any time.
+    fn copy_top(
+        &self,
+        view: &View,
+        copied: &View,
+        root: Task,
+        own: &mut Vec<Task>,
+        found: &mut Vec<Found>,
+    ) -> Result<(), String> {
+        let mut level = vec![(Vec::new(), root)];
+        for _ in 0..TOP_LEVELS {
+            let mut next = Vec::new();
+            for (path, task) in level {
+                let mut below = Vec::new();
+                self.copy_node(view, copied, task, &mut below, found)?;
+                // The first one comes last there.
+                for (index, task) in below.into_iter().rev().enumerate() {
+                    if task.part == Part::Accounts {
+                        let mut path: Vec<usize> = path.clone();
+                        path.push(index);
+                        next.push((path, task));
+                    } else {
+                        own.push(task);
+                    }
+                }
+            }
+            level = next;
+        }
+        for (path, _) in &mut level {
+            path.rotate_left(1);
+        }
+        // Threads take the last one first.
+        level.sort_by(|(a, _), (b, _)| b.cmp(a));
+        let mut tasks = lock(&self.tasks);
+        for (_, task) in level {
+            tasks.left.push(task);
+        }
+        Ok(())
     }
 
     fn copy_node(
