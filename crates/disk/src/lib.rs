@@ -25,7 +25,8 @@ use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Write};
 use std::os::unix::fs::FileExt;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub type Hash = [u8; 32];
 
@@ -59,11 +60,10 @@ const MOST_MERGED: usize = 1 << 24;
 const LISTS_IN_RUN: usize = 16;
 /// How many places of a run are read or written at once.
 const RUN_READ: usize = 1 << 14;
-/// How many bytes of the pieces a wide view reads at once, how many more for a piece that
-/// begins there, and how many such parts it keeps.
-const PART_SIZE: u64 = 1 << 17;
-const PART_REST: u64 = 1 << 12;
-const PARTS: usize = 8;
+/// How many bytes of the pieces somebody reads at once who goes through most of them, and after
+/// how many others a region may have left the memory.
+const REGION_SIZE: u64 = 1 << 20;
+const REGIONS_KEPT: u64 = 1 << 13;
 /// How much higher the numbers of a copy's tables are, since there can be new tables of
 /// the old files meanwhile.
 const COPY_GAP: u64 = 1 << 20;
@@ -155,37 +155,46 @@ fn write_at(file: &File, at: u64, bytes: &[u8]) -> Result<(), Error> {
     file.write_all_at(bytes, at)
 }
 
-/// The parts of a file that somebody has read last.
-#[derive(Default)]
-struct Parts {
-    /// Where each starts, and its bytes. The last one was in use last.
-    all: Vec<(u64, Vec<u8>)>,
+/// Which regions of the pieces some threads have read as a whole, so that the system has them in
+/// memory for a while.
+#[derive(Debug)]
+struct Fetched {
+    /// For each region, how many had been read when it was, or zero.
+    all: Vec<AtomicU64>,
+    count: AtomicU64,
 }
 
-impl Parts {
-    /// Reads bytes from a file that has so many and only grows after them.
-    fn read(&mut self, file: &File, end: u64, at: u64, out: &mut [u8]) -> Result<(), Error> {
-        let start = at / PART_SIZE * PART_SIZE;
-        let size = std::cmp::min(PART_SIZE + PART_REST, end.saturating_sub(start)) as usize;
-        let from = (at - start) as usize;
-        if from + out.len() > size {
-            return read_at(file, at, out);
+impl Fetched {
+    fn new(end: u64) -> Fetched {
+        let mut all = Vec::new();
+        all.resize_with((end / REGION_SIZE) as usize + 1, || AtomicU64::new(0));
+        Fetched {
+            all,
+            count: AtomicU64::new(1),
         }
-        let part = match self.all.iter().rposition(|part| part.0 == start) {
-            Some(index) => self.all.remove(index).1,
-            None => {
-                let mut bytes = match self.all.len() {
-                    PARTS => self.all.remove(0).1,
-                    _ => Vec::new(),
-                };
-                bytes.resize(size, 0);
-                read_at(file, start, &mut bytes)?;
-                bytes
-            }
+    }
+
+    /// Reads the region with this place if nobody has done that lately. If that fails, whoever
+    /// needs a piece there hears of it.
+    fn fetch(&self, file: &File, end: u64, at: u64) {
+        let index = at / REGION_SIZE;
+        let Some(region) = self.all.get(index as usize) else {
+            return;
         };
-        out.copy_from_slice(&part[from..from + out.len()]);
-        self.all.push((start, part));
-        Ok(())
+        let (last, now) = (
+            region.load(Ordering::Relaxed),
+            self.count.load(Ordering::Relaxed),
+        );
+        if last != 0 && now.saturating_sub(last) <= REGIONS_KEPT {
+            return;
+        }
+        let swapped = region.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed);
+        if swapped.is_ok() {
+            self.count.fetch_add(1, Ordering::Relaxed);
+            let start = index * REGION_SIZE;
+            let size = std::cmp::min(REGION_SIZE, end.saturating_sub(start));
+            let _ = read_at(file, start, &mut vec![0; size as usize]);
+        }
     }
 }
 
@@ -526,8 +535,8 @@ pub struct Disk {
     end: u64,
     fresh: HashMap<Hash, u64>,
     buffer: Vec<u8>,
-    /// What a wide view has read last.
-    parts: Option<Mutex<Parts>>,
+    /// What wide views have read as a whole.
+    fetched: Option<Arc<Fetched>>,
     /// Whether no `head` names these files yet.
     is_copy: bool,
     /// Whether somebody is between `start_apart` and `end_apart`. Nothing else may come or write
@@ -584,11 +593,12 @@ impl View {
         self.disk.view()
     }
 
-    /// The same for one thread that goes through most of the pieces. Many of those that belong
-    /// together are near each other, so it reads more of them at once, and keeps that for a
-    /// while. A disk can do only so many reads in a second, however small they are.
+    /// The same for somebody who goes through most of the pieces, also with more views of this
+    /// one. What was saved together is in one place, but in the order of the hashes. So this has
+    /// the system read a whole region when somebody needs the first piece there. A disk can do
+    /// only so many reads in a second, however small they are.
     pub fn wide(mut self) -> View {
-        self.disk.parts = Some(Mutex::default());
+        self.disk.fetched = Some(Arc::new(Fetched::new(self.disk.end)));
         self
     }
 
@@ -865,7 +875,7 @@ impl Disk {
             merging: None,
             fresh: HashMap::new(),
             buffer: Vec::new(),
-            parts: None,
+            fetched: None,
             is_copy: false,
             is_saving: false,
             is_apart: false,
@@ -899,7 +909,7 @@ impl Disk {
             merging: None,
             fresh: HashMap::new(),
             buffer: Vec::new(),
-            parts: None,
+            fetched: None,
             is_copy,
             is_saving: false,
             is_apart: false,
@@ -1110,8 +1120,8 @@ impl Disk {
 
     /// Reads bytes of pieces that are in the file.
     fn read_bytes(&self, at: u64, bytes: &mut [u8]) -> Result<(), Error> {
-        if let Some(Ok(mut parts)) = self.parts.as_ref().map(Mutex::lock) {
-            return parts.read(&self.pieces, self.end, at, bytes);
+        if let Some(fetched) = &self.fetched {
+            fetched.fetch(&self.pieces, self.end, at);
         }
         read_at(&self.pieces, at, bytes)
     }
@@ -1387,7 +1397,7 @@ impl Disk {
             merging: self.merging.clone(),
             fresh: HashMap::new(),
             buffer: Vec::new(),
-            parts: None,
+            fetched: self.fetched.clone(),
             is_copy: false,
             is_saving: false,
             is_apart: false,
@@ -1799,16 +1809,15 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
-    /// A wide view reads the same as others, also pieces that are in two parts of the file, or
+    /// A wide view reads the same as others, also pieces that are in two regions of the file, or
     /// larger than one.
     #[test]
     fn wide_views_read_the_same() {
         let folder = folder("disk-wide");
         let (mut disk, _) = Disk::open(&folder).unwrap();
         let size = |number: u64| match number % 50 {
-            0 => 3 * PART_SIZE as usize + number as usize,
-            1 => PART_REST as usize + number as usize,
-            _ => number as usize * 37 % 3000,
+            0 => REGION_SIZE as usize + number as usize,
+            _ => number as usize * 37 % 9000,
         };
         let count = 600;
         for number in 0..count {
@@ -1818,19 +1827,31 @@ mod tests {
         }
         disk.commit(b"").unwrap();
         let view = disk.view().wide();
-        for step in [1, 7, count - 1] {
-            for i in 0..count {
-                let number = i * step % count;
-                let place = view.find_near(&hash(number), 0).unwrap().unwrap();
-                assert_eq!(view.read(&place).unwrap(), vec![number as u8; size(number)]);
-                assert_eq!(
-                    view.get_near(&hash(number), place.near()).unwrap().unwrap(),
-                    vec![number as u8; size(number)]
-                );
+        let others = [view.view(), view.view()];
+        std::thread::scope(|scope| {
+            for (view, step) in others.iter().zip([1, 7]) {
+                scope.spawn(move || {
+                    for i in 0..count {
+                        let number = i * step % count;
+                        let place = view.find_near(&hash(number), 0).unwrap().unwrap();
+                        let bytes = vec![number as u8; size(number)];
+                        assert_eq!(view.read(&place).unwrap(), bytes);
+                        let found = view.get_near(&hash(number), place.near()).unwrap();
+                        assert_eq!(found, Some(bytes));
+                    }
+                });
             }
-            let parts = view.disk.parts.as_ref().unwrap().lock().unwrap();
-            assert_eq!(parts.all.len(), PARTS);
-        }
+        });
+        // Every region was read once.
+        let fetched = view.disk.fetched.as_ref().unwrap();
+        assert_eq!(fetched.all.len() as u64, disk.bytes() / REGION_SIZE + 1);
+        assert!(fetched.all.iter().all(|it| it.load(Ordering::Relaxed) != 0));
+        let count_read = fetched.count.load(Ordering::Relaxed);
+        assert_eq!(count_read, fetched.all.len() as u64 + 1);
+        // After enough others, a region is read again.
+        fetched.count.fetch_add(REGIONS_KEPT, Ordering::Relaxed);
+        assert!(view.find_near(&hash(3), 0).unwrap().is_some());
+        assert!(fetched.count.load(Ordering::Relaxed) > count_read + REGIONS_KEPT);
         assert_eq!(view.find_near(&hash(count), 0).unwrap(), None);
         std::fs::remove_dir_all(&folder).unwrap();
     }

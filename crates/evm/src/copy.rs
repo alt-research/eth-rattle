@@ -450,8 +450,9 @@ impl State {
     pub fn views(&mut self, count: usize) -> Vec<View> {
         let mut views = Vec::with_capacity(count);
         if let Some(disk) = self.nodes().disk() {
+            let wide = disk.view().wide();
             while views.len() < count {
-                views.push(disk.view().wide());
+                views.push(wide.view());
             }
         }
         views
