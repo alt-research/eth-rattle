@@ -8,7 +8,7 @@ use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 
 use crate::error::TransactionError;
-use crate::transaction::Transaction;
+use crate::transaction::{Authorization, Transaction};
 
 /// What has come of the checks of a transaction.
 #[derive(Clone, Debug)]
@@ -18,6 +18,8 @@ struct Checked {
     sender: Address,
     /// Whether the proof of each frame holds, if that was checked.
     proofs: Vec<Option<bool>>,
+    /// Whoever finds out who has signed these does so for all.
+    authorizations: Vec<Authorization>,
 }
 
 /// The checked transactions, by the hash of all their bytes. The hash that names a transaction
@@ -41,6 +43,7 @@ impl Seen {
             fork,
             sender: transaction.sender,
             proofs,
+            authorizations: transaction.authorizations.clone(),
         };
         if let Ok(mut all) = self.checked.lock() {
             all.insert(whole, checked);
@@ -84,6 +87,13 @@ impl Seen {
                 frame.is_proved = is_proved;
             }
         }
+        for (one, copy) in transaction
+            .authorizations
+            .iter_mut()
+            .zip(&checked.authorizations)
+        {
+            one.share_with(copy);
+        }
         Some(transaction)
     }
 
@@ -102,6 +112,8 @@ impl Seen {
 
 #[cfg(test)]
 mod tests {
+    use u256::U256;
+
     use super::*;
 
     /// The example of EIP-155, whose sender has the private key 0x4646…46.
@@ -115,6 +127,28 @@ mod tests {
             out.push(u8::from_str_radix(&RAW[i..i + 2], 16).unwrap());
         }
         out
+    }
+
+    /// Whoever finds a signer does so for the pool and for all blocks.
+    #[test]
+    fn signers_are_found_once() {
+        let mut waiting = Transaction::decode(&raw(), Fork::Osaka).unwrap();
+        waiting.kind = 4;
+        let r = U256::from_u64(1);
+        waiting.authorizations = vec![Authorization::new(r, [3; 20], 5, 0, r, r)];
+        let seen = Seen::default();
+        seen.add([1; 32], Fork::Osaka, &waiting);
+        let checked = seen.checked.lock().unwrap()[&[1; 32]].clone();
+        let mut in_block = Authorization::new(r, [4; 20], 5, 0, r, r);
+        assert_ne!(in_block.signer(), None);
+        let signer = waiting.authorizations[0].signer();
+        in_block.share_with(&checked.authorizations[0]);
+        assert_eq!(in_block.signer(), signer);
+        // It wasn't found again for the other address.
+        assert_ne!(
+            in_block.signer(),
+            Authorization::new(r, [4; 20], 5, 0, r, r).signer()
+        );
     }
 
     #[test]

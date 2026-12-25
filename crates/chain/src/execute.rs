@@ -15,7 +15,7 @@ use crate::error::TransactionError;
 use crate::frames::{check_frames, execute_frames};
 use crate::receipt::Receipt;
 use crate::trace::{end_trace, start_trace};
-use crate::transaction::{Authorization, Transaction, has_type};
+use crate::transaction::{Authorization, Transaction, find_signers, has_type};
 
 const BASE_GAS: u64 = 21_000;
 const CREATE_GAS: u64 = 32_000;
@@ -743,6 +743,7 @@ fn run(
     };
     warm_up(state, block, rules.fork, transaction, &to);
     let mut refund = 0;
+    find_signers(&transaction.authorizations, block.chain_id);
     if rules.fork < Fork::Amsterdam {
         let all = &transaction.authorizations;
         refund = authorize(state, rules.fork, block.chain_id, all);

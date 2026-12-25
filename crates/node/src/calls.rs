@@ -56,14 +56,14 @@ fn authorizations(value: &Json) -> Result<Vec<Authorization>, Failure> {
             Some(parity) => to_number(parity)?,
             None => to_number(field("v")?)?,
         };
-        out.push(Authorization {
-            chain_id: to_wide(field("chainId")?, "the chain")?,
-            address: to_address(field("address")?)?,
-            nonce: to_number(field("nonce")?)?,
-            y_parity: u8::try_from(y_parity).map_err(|_| wrong("yParity"))?,
-            r: to_wide(field("r")?, "r")?,
-            s: to_wide(field("s")?, "s")?,
-        });
+        out.push(Authorization::new(
+            to_wide(field("chainId")?, "the chain")?,
+            to_address(field("address")?)?,
+            to_number(field("nonce")?)?,
+            u8::try_from(y_parity).map_err(|_| wrong("yParity"))?,
+            to_wide(field("r")?, "r")?,
+            to_wide(field("s")?, "s")?,
+        ));
     }
     Ok(out)
 }
