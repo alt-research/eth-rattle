@@ -1,7 +1,7 @@
 // Transactions that wait for a block. They come from this node's users and from
 // other nodes. Their blobs are kept apart.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Seen, Transaction};
@@ -759,6 +759,43 @@ impl Pool {
     /// highest tip first and then the oldest, but each sender's own by their nonces.
     /// Blobs need the proofs that the block's fork wants.
     pub fn best(&self, state: &mut State, base_fee: &U256, fork: Fork) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        self.each_best(state, base_fee, fork, |waiting| {
+            out.push(waiting.raw.clone());
+            true
+        });
+        out
+    }
+
+    /// Those of the first `most` that aren't in `known`, with the hashes of all their bytes.
+    pub fn first_unknown(
+        &self,
+        state: &mut State,
+        base_fee: &U256,
+        fork: Fork,
+        most: usize,
+        known: &BTreeSet<Hash>,
+    ) -> Vec<(Hash, &[u8])> {
+        let mut out = Vec::new();
+        let mut left = most;
+        self.each_best(state, base_fee, fork, |waiting| {
+            if !known.contains(&waiting.whole) {
+                out.push((waiting.whole, waiting.raw.as_slice()));
+            }
+            left = left.saturating_sub(1);
+            left > 0
+        });
+        out
+    }
+
+    /// Goes through them in this order until `take` has enough.
+    fn each_best<'a>(
+        &'a self,
+        state: &mut State,
+        base_fee: &U256,
+        fork: Fork,
+        mut take: impl FnMut(&'a Waiting) -> bool,
+    ) {
         // The next one of each sender, by its rank.
         let mut next: BTreeMap<((U256, u64), Address), u64> = BTreeMap::new();
         let mut last = None;
@@ -771,14 +808,14 @@ impl Pool {
                 }
             }
         }
-        let mut out = Vec::new();
         while let Some(((_, sender), nonce)) = next.pop_last() {
-            out.push(self.waiting[&(sender, nonce)].raw.clone());
+            if !take(&self.waiting[&(sender, nonce)]) {
+                return;
+            }
             if let Some(rank) = self.rank_in_block(&sender, nonce + 1, base_fee, fork) {
                 next.insert((rank, sender), nonce + 1);
             }
         }
-        out
     }
 
     /// What the coinbase gets for each unit of gas, if the transaction is here,

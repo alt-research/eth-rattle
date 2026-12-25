@@ -547,7 +547,7 @@ pub(crate) fn warm_up(
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
 /// Otherwise its nonce would be wrong, and nothing would run.
-fn run_ahead(
+pub(crate) fn run_ahead(
     state: &mut State,
     block: &Block,
     rules: &Rules,

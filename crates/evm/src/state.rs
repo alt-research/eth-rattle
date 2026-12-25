@@ -1313,6 +1313,21 @@ impl State {
         Arc::clone(&self.shelf)
     }
 
+    /// The codes that this state has got since the last time and the one that it is a copy of
+    /// lacks. That one can take them with `keep_codes`.
+    pub fn take_new_codes(&mut self) -> Vec<Arc<Code>> {
+        let mut out = Vec::new();
+        for place in std::mem::take(&mut self.off_shelf) {
+            if let Some(held) = self.codes.get(place) {
+                let hash = held.code.hash;
+                if held.is_saved && !held.code.is_missing && !self.shelf.contains_key(&hash) {
+                    out.push(Arc::clone(&held.code));
+                }
+            }
+        }
+        out
+    }
+
     /// Stores what creates a contract, until `drop_code`. Nobody can look it up, so it
     /// needs no hash.
     pub fn hold_code(&mut self, bytes: Vec<u8>) -> usize {
@@ -2422,6 +2437,16 @@ impl State {
                 },
             );
         }
+    }
+
+    /// The same with some that have come between two blocks. They stay when the state goes
+    /// elsewhere, but what isn't committed goes now.
+    pub fn keep_codes(&mut self, codes: Vec<Arc<Code>>) {
+        self.go_to(self.root);
+        for code in codes {
+            self.keep_loaded(code);
+        }
+        self.kept_codes = self.codes.len();
     }
 
     /// Adds what the next part of the block has read and changed elsewhere to the list, and

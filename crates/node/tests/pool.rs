@@ -1,5 +1,8 @@
 // Which transactions the pool takes, and which go when there is no room.
 
+use std::thread::sleep;
+use std::time::Duration;
+
 use engine::Forkchoice;
 use evm::{Fork, Hash};
 use genesis::read;
@@ -74,6 +77,11 @@ impl Drop for Tester {
 impl Tester {
     /// Starts with so many accounts, each of which has so many gwei.
     fn start(name: &str, count: u64, balance: u64) -> Tester {
+        Tester::start_with(name, count, balance, None)
+    }
+
+    /// The same, but the account that gets all transfers has this code.
+    fn start_with(name: &str, count: u64, balance: u64, code: Option<&str>) -> Tester {
         let mut random = Random::new([5; 32]);
         let mut accounts = Vec::new();
         let mut genesis = parse(GENESIS.as_bytes()).unwrap();
@@ -90,6 +98,16 @@ impl Tester {
                 }
             }
             accounts.push(account);
+        }
+        if let (Some(code), Json::Object(members)) = (code, &mut genesis) {
+            for (name, value) in members.iter_mut() {
+                if let ("alloc", Json::Object(alloc)) = (name.as_str(), value) {
+                    let members = [("balance", "0x1"), ("code", code)];
+                    let members = members
+                        .map(|(name, value)| (String::from(name), Json::Text(String::from(value))));
+                    alloc.push((json::to_hex(&[0xaa; 20]), Json::Object(members.to_vec())));
+                }
+            }
         }
         let (config, first) = read(&genesis).unwrap();
         let folder = std::env::temp_dir().join(format!("pool-{name}-{}", std::process::id()));
@@ -395,4 +413,72 @@ fn goes_on_while_it_saves() {
     // Those after the state on disk.
     assert_eq!(tester.restart(), 82 - 65);
     assert_eq!(tester.node.head, head);
+}
+
+/// How many transactions run on the state after the head, if any have to.
+fn rehearse(node: &mut Node) -> Option<usize> {
+    let rehearsed = node.start_rehearsal()?.run();
+    let count = rehearsed.done.len();
+    node.end_rehearsal(rehearsed);
+    Some(count)
+}
+
+/// What waits runs once on each new state, and nothing comes of that.
+#[test]
+fn tries_what_waits_on_each_state() {
+    let again = Duration::from_millis(600);
+    let mut tester = Tester::start("tries", 3, 1_000_000_000);
+    assert_eq!(rehearse(&mut tester.node), None);
+    // The second one of an account runs as if the first one were done.
+    for (account, nonce) in [(0, 0), (0, 1), (1, 0)] {
+        tester.send(account, nonce, GWEI).unwrap();
+    }
+    let root = tester.node.head_header().state_root;
+    assert_eq!(rehearse(&mut tester.node), Some(3));
+    assert_eq!(tester.node.head_header().state_root, root);
+    sleep(again);
+    assert_eq!(rehearse(&mut tester.node), None);
+    // A new one runs without the others, but not at once.
+    tester.send(2, 0, GWEI).unwrap();
+    assert_eq!(rehearse(&mut tester.node), Some(1));
+
+    // The consensus layer stops them, and the rest comes later.
+    tester.send(1, 1, GWEI).unwrap();
+    sleep(again);
+    let rehearsal = tester.node.start_rehearsal().unwrap();
+    tester.node.stop_rehearsal();
+    let rehearsed = rehearsal.run();
+    assert_eq!(rehearsed.done.len(), 0);
+    tester.node.end_rehearsal(rehearsed);
+    assert!(rehearse(&mut tester.node).is_none());
+    sleep(again);
+    assert_eq!(rehearse(&mut tester.node), Some(1));
+
+    // All of them are still here for a block, and what waits after that runs again.
+    tester.send(0, 2, GWEI).unwrap();
+    assert_eq!(tester.add_block(12), 6);
+    tester.send(0, 3, GWEI).unwrap();
+    assert_eq!(rehearse(&mut tester.node), Some(1));
+}
+
+/// The code of a contract is in memory after that, and nobody has to read it again.
+#[test]
+fn finds_codes_before_a_block_needs_them() {
+    let mut tester = Tester::start_with("codes", 2, 1_000_000_000, Some("0x5f5450"));
+    // Now the code is only on the disk.
+    tester.restart();
+    tester.send_with(0, 0, GWEI, 10 * GWEI, 50_000).unwrap();
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let rehearsed = tester.node.start_rehearsal().unwrap().run();
+        assert_eq!(rehearsed.done.len(), 1);
+        found.push(rehearsed.codes.len());
+        tester.node.end_rehearsal(rehearsed);
+        tester
+            .send_with(1, 0, GWEI, 10 * GWEI, 50_000)
+            .unwrap_or_default();
+        sleep(Duration::from_millis(600));
+    }
+    assert_eq!(found, [1, 0]);
+    assert_eq!(tester.add_block(12), 2);
 }

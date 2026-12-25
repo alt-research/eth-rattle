@@ -379,6 +379,8 @@ impl Node {
             (Some((_, first)), Some((_, last))) => (*first, *last),
             _ => return Err(String::from("no state is on disk")),
         };
+        // What runs just now has read the old files.
+        self.forget_rehearsal();
         let old = self.runner.state.use_copy(copier, &newest)?;
         // Others need some of what is gone.
         let mut gone = Vec::new();

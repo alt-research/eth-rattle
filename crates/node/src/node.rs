@@ -3,14 +3,15 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{
-    BLOB_GAS, Changes, Choosing, Extras, Limits, Seen, Simulated, Simulation, SimulationError,
+    BLOB_GAS, Changes, Choosing, Extras, Limits, Rehearsal, Rehearsed, Seen, Simulated, Simulation,
+    SimulationError,
 };
 use chain::{
     MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
@@ -32,6 +33,7 @@ use crate::metrics::Counts;
 use crate::offer::Offer;
 use crate::places::Places;
 use crate::pool::Pool;
+use crate::simulate::BLOCK_TIME;
 use crate::store::{Place, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
@@ -73,6 +75,10 @@ const MOST_SLOW: usize = 4096;
 /// After how many milliseconds there can be a better block with new transactions, and for how
 /// many seconds.
 const BUILD_EVERY: u128 = 500;
+/// After how many milliseconds new transactions run on the state after the head, and how many of
+/// the best ones do.
+const TRY_EVERY: u128 = 500;
+const MOST_TRIED: usize = 512;
 const MOST_BUILDING: u64 = 24;
 /// From how many blocks that leave the chain the transactions go back to the
 /// pool.
@@ -190,6 +196,20 @@ impl Builder {
     }
 }
 
+/// Those transactions that wait and have run on the state after a block, so that a block with
+/// them finds what they read in memory.
+#[derive(Default)]
+struct Tried {
+    head: Hash,
+    hashes: BTreeSet<Hash>,
+    /// Those that run just now.
+    under_way: Vec<Hash>,
+    /// When some began to run last, and how many the pool had ever taken then.
+    begun: Option<(Instant, u64)>,
+    /// Not 0 if they have to stop.
+    is_over: Arc<AtomicUsize>,
+}
+
 pub struct Node {
     pub config: Config,
     /// Whether users may make any block that they like.
@@ -255,6 +275,8 @@ pub struct Node {
     pub counts: Counts,
     pool: Pool,
     jobs: Vec<Job>,
+    /// Which transactions of the pool have run on the state after the head already.
+    tried: Tried,
     /// Whether somebody calls `start_build` all the time.
     pub has_builder: bool,
     /// Transactions that take too long for a block of this node's own.
@@ -437,6 +459,7 @@ impl Node {
             counts: Counts::new(),
             pool: Pool::new(seen),
             jobs: Vec::new(),
+            tried: Tried::default(),
             has_builder: false,
             slow: BTreeSet::new(),
             store,
@@ -2048,6 +2071,101 @@ impl Node {
                 job.built = Some((built, blobs));
             }
             return;
+        }
+    }
+
+    /// Gives somebody the best transactions of the pool to run on the state after the head, if
+    /// they haven't yet. The result has to go to `end_rehearsal`.
+    pub fn start_rehearsal(&mut self) -> Option<Rehearsal> {
+        let head = self.head;
+        // A block that has just run is probably the next head.
+        if self.pool.is_empty() || self.is_behind || self.runner.header.parent_hash == head {
+            return None;
+        }
+        if self.tried.head != head {
+            self.tried = Tried {
+                head,
+                ..Tried::default()
+            };
+        }
+        let taken = self.pool.taken;
+        if let Some((start, before)) = self.tried.begun {
+            if before == taken || start.elapsed().as_millis() < TRY_EVERY {
+                return None;
+            }
+        }
+        if !self.go_to(&head) {
+            return None;
+        }
+        let parent = &self.runner.header;
+        let time = parent.timestamp + BLOCK_TIME;
+        let wanted = Attributes {
+            timestamp: time,
+            prev_randao: parent.prev_randao,
+            coinbase: parent.coinbase,
+            withdrawals: Vec::new(),
+            parent_beacon_root: parent.parent_beacon_root,
+            slot_number: parent.slot_number + 1,
+            gas_limit: parent.gas_limit,
+            listed: Vec::new(),
+        };
+        let (rules, base_fee) = (self.config.rules_at(time)?, chain::next_base_fee(parent)?);
+        let known = &self.tried.hashes;
+        let state = &mut self.runner.state;
+        let first = self
+            .pool
+            .first_unknown(state, &base_fee, rules.fork, MOST_TRIED, known);
+        let (mut hashes, mut raw) = (Vec::with_capacity(first.len()), Vec::new());
+        for (hash, bytes) in first {
+            hashes.push(hash);
+            raw.push(bytes);
+        }
+        self.tried.begun = Some((Instant::now(), taken));
+        self.tried.under_way.clear();
+        self.tried.is_over = Arc::default();
+        let is_over = &self.tried.is_over;
+        match self.runner.rehearse(&self.config, &wanted, &raw, is_over) {
+            Ok(Some(rehearsal)) => {
+                self.tried.under_way = hashes;
+                Some(rehearsal)
+            }
+            Ok(None) => None,
+            Err(problem) => {
+                self.problems.push(problem);
+                None
+            }
+        }
+    }
+
+    /// Lets those stop that run just now, since the consensus layer wants something.
+    pub fn stop_rehearsal(&mut self) {
+        self.tried.is_over.store(1, Ordering::Relaxed);
+    }
+
+    /// The same if nobody should use what they find.
+    pub(crate) fn forget_rehearsal(&mut self) {
+        self.stop_rehearsal();
+        self.tried = Tried::default();
+    }
+
+    /// Keeps what a rehearsal has found.
+    pub fn end_rehearsal(&mut self, rehearsed: Rehearsed) {
+        let under_way = std::mem::take(&mut self.tried.under_way);
+        if under_way.is_empty() {
+            return;
+        }
+        self.runner.state.keep_codes(rehearsed.codes);
+        let has_all = rehearsed.done.len() == under_way.len();
+        for index in rehearsed.done {
+            if let Some(hash) = under_way.get(index) {
+                self.tried.hashes.insert(*hash);
+            }
+        }
+        if !has_all {
+            // The rest is for the next time.
+            if let Some((_, taken)) = &mut self.tried.begun {
+                *taken = 0;
+            }
         }
     }
 

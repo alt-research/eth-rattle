@@ -124,6 +124,7 @@ pub fn respond_to_consensus(
     payload: Option<Underway>,
     news: &mut Vec<String>,
 ) -> Json {
+    node.stop_rehearsal();
     let ahead = payload.and_then(|payload| {
         node.expect(&payload);
         payload.finish()

@@ -18,7 +18,7 @@ const MOST_BLOCKS: u64 = 256;
 const MOST_CALLS_IN_BLOCK: usize = 5000;
 const MOST_CALLS: usize = 10_000;
 /// How many seconds there are between two blocks, if nobody says otherwise.
-const BLOCK_TIME: u64 = 12;
+pub(crate) const BLOCK_TIME: u64 = 12;
 
 /// The failures that the execution APIs have numbers for.
 fn transaction_failure(error: TransactionError) -> Failure {

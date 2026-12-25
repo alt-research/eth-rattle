@@ -13,6 +13,7 @@ mod header;
 mod listed;
 mod ommers;
 mod receipt;
+mod rehearse;
 mod requests;
 mod seen;
 mod simulate;
@@ -35,6 +36,7 @@ pub use header::{FIRST_BASE_FEE, Header, NO_OMMERS, next_base_fee, next_difficul
 pub use listed::counts;
 pub use ommers::{MAX_AGE, Past, Reward, rewards};
 pub use receipt::{Receipt, add_to_bloom, logs_bloom, logs_hash};
+pub use rehearse::{Rehearsal, Rehearsed};
 pub use requests::requests_hash;
 pub use seen::Seen;
 pub use simulate::{

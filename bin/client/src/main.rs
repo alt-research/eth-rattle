@@ -530,6 +530,19 @@ fn make_blocks(shared: &Shared) {
     }
 }
 
+/// Runs what waits in the pool on the newest state, so that the next block finds in memory what
+/// its transactions read. This doesn't hold the node.
+fn rehearse(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_millis(10));
+        let rehearsal = shared.node_after_others().start_rehearsal();
+        if let Some(rehearsal) = rehearsal {
+            let rehearsed = rehearsal.run();
+            shared.node_after_others().end_rehearsal(rehearsed);
+        }
+    }
+}
+
 /// Makes new tables of what is on the disk when it is time. That takes long if there is
 /// much, so it doesn't hold the node.
 fn tidy(shared: &Shared) {
@@ -993,6 +1006,8 @@ fn run(options: &Options) -> Result<(), String> {
     thread::spawn(move || save(&other));
     let other = Arc::clone(&shared);
     thread::spawn(move || make_blocks(&other));
+    let other = Arc::clone(&shared);
+    thread::spawn(move || rehearse(&other));
     let other = Arc::clone(&shared);
     thread::spawn(move || copy(&other));
     work(&shared);
