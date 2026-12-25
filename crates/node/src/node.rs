@@ -34,7 +34,7 @@ use crate::offer::Offer;
 use crate::places::Places;
 use crate::pool::Pool;
 use crate::simulate::BLOCK_TIME;
-use crate::store::{Lines, Place, Store, Stored, hashes_of};
+use crate::store::{Lines, Place, Store, Stored, starts_of};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
@@ -424,8 +424,8 @@ impl Node {
             let (header, rules) = Header::decode(&record.header, &config)
                 .map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
             let (number, hash) = (header.number, header.hash);
-            match &record.hashes {
-                Some(hashes) => places.add(number, hashes),
+            match &record.starts {
+                Some(starts) => places.add(number, starts),
                 None => without.push((number, record.place, rules.fork)),
             }
             if !record.place.has_receipts() {
@@ -445,7 +445,7 @@ impl Node {
             store.add(&first_bytes, fork, &[], &[], Some(&[]))?;
         }
         for (number, place, fork) in without {
-            places.add(number, &hashes_of(&store.read(&place)?.block, fork));
+            places.add(number, &starts_of(&store.read(&place)?.block, fork));
         }
 
         let seen = Arc::clone(&first.seen);
@@ -762,8 +762,8 @@ impl Node {
     /// Notes where the transactions are of the blocks that have come to the store since the
     /// last time.
     fn note_written(&mut self) {
-        for (number, hashes) in self.store.take_written() {
-            self.places.add(number, &hashes);
+        for (number, starts) in self.store.take_written() {
+            self.places.add(number, &starts);
         }
     }
 
@@ -1473,8 +1473,8 @@ impl Node {
             Some(place) => place,
             None => {
                 let receipts = Some(traces.receipts.as_slice());
-                let (place, hashes) = self.store.add(&encoded, fork, block, list, receipts)?;
-                self.places.add(header.number, &hashes);
+                let (place, starts) = self.store.add(&encoded, fork, block, list, receipts)?;
+                self.places.add(header.number, &starts);
                 place
             }
         };

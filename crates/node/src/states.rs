@@ -217,10 +217,10 @@ impl Node {
             return Ok(());
         }
         let fork = fork_of(&self.config, header)?;
-        let (place, hashes) =
+        let (place, starts) =
             self.store
                 .add(&header.encode(fork), fork, &payload.block, &[], None)?;
-        self.places.add(header.number, &hashes);
+        self.places.add(header.number, &starts);
         self.add_known(header.clone(), fork, Some(place), false);
         Ok(())
     }

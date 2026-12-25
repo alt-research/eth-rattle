@@ -11,6 +11,8 @@ const IN_LIST: usize = 1 << 20;
 const MOST_LISTS: usize = 32;
 /// How many bits of a place are for the one in the block.
 const INDEX_BITS: u32 = 24;
+/// How many bytes of each hash are enough to find a few transactions that it can be.
+pub(crate) const START_SIZE: usize = 8;
 
 /// The start of a transaction's hash, and the number of its block with its place in there.
 type Entry = (u64, u64);
@@ -34,8 +36,8 @@ impl Default for Places {
 }
 
 pub(crate) fn start_of(hash: &[u8]) -> u64 {
-    let mut start = [0; 8];
-    start.copy_from_slice(&hash[..8]);
+    let mut start = [0; START_SIZE];
+    start.copy_from_slice(&hash[..START_SIZE]);
     u64::from_be_bytes(start)
 }
 
@@ -45,11 +47,11 @@ impl Places {
         self.new.clear();
     }
 
-    /// Notes the transactions of a block, whose hashes come one after another.
-    pub fn add(&mut self, number: u64, hashes: &[u8]) {
-        for (index, hash) in hashes.as_chunks::<32>().0.iter().enumerate() {
+    /// Notes the transactions of a block. The starts of their hashes come one after another.
+    pub fn add(&mut self, number: u64, starts: &[u8]) {
+        for (index, start) in starts.as_chunks::<START_SIZE>().0.iter().enumerate() {
             let place = number << INDEX_BITS | index as u64;
-            self.new.insert((start_of(hash), place));
+            self.new.insert((u64::from_be_bytes(*start), place));
         }
         if self.new.len() >= self.in_list {
             let new = std::mem::take(&mut self.new);
@@ -98,8 +100,8 @@ mod tests {
 
     /// A block of three transactions for each number.
     fn add(places: &mut Places, number: u64) {
-        let hashes = [hash(3 * number), hash(3 * number + 1), hash(3 * number + 2)];
-        places.add(number, &hashes.concat());
+        let start = |index| hash(3 * number + index)[..START_SIZE].to_vec();
+        places.add(number, &[start(0), start(1), start(2)].concat());
     }
 
     #[test]
@@ -126,8 +128,8 @@ mod tests {
         assert!(places.find(&hash(3000)).is_empty());
 
         // Two blocks with the same transaction, and once more the same block.
-        places.add(2000, &hash(2999));
-        places.add(2000, &hash(2999));
+        places.add(2000, &hash(2999)[..START_SIZE]);
+        places.add(2000, &hash(2999)[..START_SIZE]);
         assert_eq!(places.find(&hash(2999)), [(2000, 0), (999, 2)]);
         places.clear();
         assert!(places.find(&hash(2999)).is_empty());
