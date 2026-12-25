@@ -4,15 +4,15 @@
 // for. So many users get their answers at the same time, and none holds up the consensus layer.
 //
 // What was asked for lately stays by the block's hash, since what a block has never changes:
-// answers as text, and for searches the logs. ethrex does that too, with more memory, and also
-// finds the senders of a large block with several threads.
+// answers as text, as in ethrex, and the blocks and receipts that others were made from, as in
+// Reth. Many ask for one receipt of a block after another.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chain::{Body, Header, Receipt, decode_block, transaction_hash};
-use evm::{Address, Fork, Hash, Log, Stop};
+use evm::{Address, Fork, Hash, Stop};
 use json::{Json, write};
 use threads::{Crew, Work, processors};
 use u256::U256;
@@ -28,14 +28,17 @@ use crate::visit::{Question, stopped};
 /// How many bytes of answers stay. A whole block takes about 250 kB as text, so this is more
 /// than an hour of blocks. ethrex keeps as much of blocks alone, and Reth up to 3 GiB.
 const MOST_ANSWERS: usize = 128 << 20;
-/// And how many of what searches need.
-const MOST_FOR_SEARCHES: usize = 32 << 20;
+/// And how many of what answers are made from.
+const MOST_PARTS: usize = 64 << 20;
 /// A single one can only have a part of that.
-const MOST_OF_ONE: usize = MOST_FOR_SEARCHES / 8;
+const MOST_OF_ONE: usize = MOST_PARTS / 8;
 /// About what the maps need for each.
 const SIZE_OF_KEY: usize = 200;
-/// What a log needs besides its topics and data.
+/// What a log needs besides its topics and data, and a receipt besides its logs.
 const SIZE_OF_LOG: usize = 120;
+const SIZE_OF_RECEIPT: usize = 80;
+/// What a transaction needs besides its bytes.
+const SIZE_OF_TRANSACTION: usize = 24;
 /// From how many transactions on several threads write them, and how many threads at most.
 const FEWEST: usize = 32;
 const MOST_THREADS: usize = 8;
@@ -52,13 +55,6 @@ const USUAL_TIP: u64 = 1_000_000;
 /// much gas it has used, from the lowest on.
 type Tips = Arc<Vec<(U256, u64)>>;
 
-/// A log, with the places of its transaction and of itself in the block.
-struct Found {
-    transaction: usize,
-    index: usize,
-    log: Log,
-}
-
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Kind {
     /// A block with only the hashes of its transactions.
@@ -68,15 +64,18 @@ enum Kind {
     /// A fee history. Its key stands for the whole question.
     Fees,
     Tips,
-    Logs,
+    /// The block itself.
+    Inside,
+    /// Its receipts.
+    Outcomes,
     /// The hashes of all transactions.
     Names,
 }
 
 impl Kind {
-    /// Whether it is for searches. A long one doesn't push out the answers.
-    fn is_for_searches(self) -> bool {
-        matches!(self, Kind::Logs | Kind::Names)
+    /// Whether answers are made from it. A long search doesn't push out the answers.
+    fn is_part(self) -> bool {
+        matches!(self, Kind::Inside | Kind::Outcomes | Kind::Names)
     }
 }
 
@@ -84,7 +83,8 @@ impl Kind {
 enum Value {
     Text(Arc<String>),
     Tips(Tips),
-    Logs(Arc<Vec<Found>>),
+    Inside(Arc<Inside>),
+    Outcomes(Arc<Vec<Receipt>>),
     Names(Arc<Vec<Hash>>),
 }
 
@@ -93,10 +93,17 @@ impl Value {
         let own = match self {
             Value::Text(text) => text.len(),
             Value::Tips(tips) => 40 * tips.len(),
-            Value::Logs(logs) => {
-                let mut sum = 0;
-                for Found { log, .. } in logs.iter() {
-                    sum += SIZE_OF_LOG + 32 * log.topics.len() + log.data.len();
+            Value::Inside(inside) => {
+                inside.size
+                    + SIZE_OF_TRANSACTION * inside.body.transactions.len()
+                    + 20 * inside.senders.len()
+            }
+            Value::Outcomes(receipts) => {
+                let mut sum = SIZE_OF_RECEIPT * receipts.len();
+                for receipt in receipts.iter() {
+                    for log in &receipt.logs {
+                        sum += SIZE_OF_LOG + 32 * log.topics.len() + log.data.len();
+                    }
                 }
                 sum
             }
@@ -158,7 +165,7 @@ impl Kept {
 /// What all answers share.
 pub struct Desk {
     answers: Mutex<Kept>,
-    for_searches: Mutex<Kept>,
+    parts: Mutex<Kept>,
     crew: Crew,
 }
 
@@ -166,7 +173,7 @@ impl Default for Desk {
     fn default() -> Desk {
         Desk {
             answers: Mutex::new(Kept::new(MOST_ANSWERS)),
-            for_searches: Mutex::new(Kept::new(MOST_FOR_SEARCHES)),
+            parts: Mutex::new(Kept::new(MOST_PARTS)),
             crew: Crew::new(),
         }
     }
@@ -174,8 +181,8 @@ impl Default for Desk {
 
 impl Desk {
     fn kept(&self, kind: Kind) -> &Mutex<Kept> {
-        match kind.is_for_searches() {
-            true => &self.for_searches,
+        match kind.is_part() {
+            true => &self.parts,
             false => &self.answers,
         }
     }
@@ -230,12 +237,14 @@ pub struct Page {
     desk: Arc<Desk>,
 }
 
+/// The receipts of a block, and for each the gas and the logs that come before it.
+type InOrder = (Arc<Vec<Receipt>>, Vec<(u64, usize)>);
+
 /// Transactions or receipts of a block that are written one by one.
 struct Writing {
     page: Page,
-    inside: Inside,
-    /// The receipts, each with the gas and the logs that come before it.
-    receipts: Option<Vec<(Receipt, u64, usize)>>,
+    inside: Arc<Inside>,
+    receipts: Option<InOrder>,
 }
 
 /// What is in a block.
@@ -267,8 +276,8 @@ impl Work for Writing {
         let view = self.page.view();
         let shown = match &self.receipts {
             None => show::transaction(raw, view.fork, sender, Some((view, index)))?,
-            Some(all) => {
-                let (receipt, gas, logs) = all.get(index)?;
+            Some((receipts, before)) => {
+                let (receipt, (gas, logs)) = (receipts.get(index)?, before.get(index)?);
                 let place = LogPlace {
                     block: view,
                     transaction: transaction_hash(raw, view.fork),
@@ -315,30 +324,34 @@ impl Page {
         }
     }
 
-    fn inside(&self) -> Result<Inside, Failure> {
+    fn inside(&self) -> Result<Arc<Inside>, Failure> {
+        let hash = &self.header.hash;
+        if let Some(Value::Inside(inside)) = self.desk.find(hash, Kind::Inside) {
+            return Ok(inside);
+        }
         let (block, senders) = match (&self.shelf, &self.place) {
             (Some(shelf), Some(place)) => shelf.block_and_senders(place).map_err(broken)?,
             _ => (show::first_block(&self.header, self.fork), Vec::new()),
         };
-        match decode_block(&block) {
-            Ok(body) => Ok(Inside {
-                body,
-                size: block.len(),
-                senders,
-            }),
-            Err(_) => Err(damaged()),
+        let inside = Arc::new(Inside {
+            body: decode_block(&block).map_err(|_| damaged())?,
+            size: block.len(),
+            senders,
+        });
+        let value = Value::Inside(Arc::clone(&inside));
+        self.desk.add(hash, Kind::Inside, value);
+        Ok(inside)
+    }
+
+    fn receipts(&self) -> Result<Arc<Vec<Receipt>>, Failure> {
+        let hash = &self.header.hash;
+        if let Some(Value::Outcomes(receipts)) = self.desk.find(hash, Kind::Outcomes) {
+            return Ok(receipts);
         }
-    }
-
-    fn body(&self) -> Result<Body, Failure> {
-        Ok(self.inside()?.body)
-    }
-
-    fn receipts(&self) -> Result<Vec<Receipt>, Failure> {
         let (shelf, place) = match (&self.shelf, &self.place) {
             (Some(shelf), Some(place)) => (shelf, place),
             // The first block has no transactions.
-            _ => return Ok(Vec::new()),
+            _ => return Ok(Arc::default()),
         };
         let encoded = shelf.receipts(place).map_err(broken)?;
         let mut out = Vec::new();
@@ -346,22 +359,28 @@ impl Page {
             let receipt = Receipt::decode(bytes);
             out.push(receipt.map_err(|_| broken(String::from("a receipt on disk is damaged")))?);
         }
-        Ok(out)
+        let receipts = Arc::new(out);
+        let value = Value::Outcomes(Arc::clone(&receipts));
+        self.desk.add(hash, Kind::Outcomes, value);
+        Ok(receipts)
     }
 
     /// Writes each transaction, or its receipt.
-    fn write(&self, inside: Inside, receipts: Option<Vec<Receipt>>) -> Result<Vec<Json>, Failure> {
+    fn write(
+        &self,
+        inside: Arc<Inside>,
+        receipts: Option<Arc<Vec<Receipt>>>,
+    ) -> Result<Vec<Json>, Failure> {
         let count = inside.body.transactions.len();
         let receipts = receipts.map(|receipts| {
             let (mut gas, mut logs) = (0, 0);
-            let mut all = Vec::with_capacity(receipts.len());
-            for receipt in receipts {
-                let before = (gas, logs);
+            let mut before = Vec::with_capacity(receipts.len());
+            for receipt in receipts.iter() {
+                before.push((gas, logs));
                 gas = receipt.cumulative_gas;
                 logs += receipt.logs.len();
-                all.push((receipt, before.0, before.1));
             }
-            all
+            (receipts, before)
         });
         let writing = Writing {
             page: self.clone(),
@@ -385,20 +404,9 @@ impl Page {
         if let Some(Value::Text(text)) = self.desk.find(hash, kind) {
             return Ok(text);
         }
-        let mut inside = self.inside()?;
+        let inside = self.inside()?;
         let transactions = if is_whole {
-            let all = Body {
-                header: Vec::new(),
-                transactions: std::mem::take(&mut inside.body.transactions),
-                ommers: Vec::new(),
-                withdrawals: None,
-            };
-            let all = Inside {
-                body: all,
-                size: inside.size,
-                senders: std::mem::take(&mut inside.senders),
-            };
-            self.write(all, None)?
+            self.write(Arc::clone(&inside), None)?
         } else {
             show::transaction_hashes(&inside.body, self.fork)
         };
@@ -422,8 +430,8 @@ impl Page {
         Ok(text)
     }
 
-    /// The receipt of one transaction.
-    fn receipt(&self, inside: &Inside, index: usize) -> Answer {
+    /// The receipt of one transaction, whose hash whoever asks has found.
+    fn receipt(&self, inside: &Inside, index: usize, name: Hash) -> Answer {
         let receipts = self.receipts()?;
         let ((raw, sender), receipt) = match (inside.transaction(index), receipts.get(index)) {
             (Some(found), Some(receipt)) => (found, receipt),
@@ -432,7 +440,7 @@ impl Page {
         let before = &receipts[..index];
         let place = LogPlace {
             block: self.view(),
-            transaction: transaction_hash(raw, self.fork),
+            transaction: name,
             index,
             before: before.iter().map(|receipt| receipt.logs.len()).sum(),
         };
@@ -446,33 +454,12 @@ impl Page {
         let inside = self.inside()?;
         let mut out = Vec::new();
         for (index, raw) in inside.body.transactions.iter().enumerate() {
-            if wanted.is_empty() || wanted.contains(&transaction_hash(raw, self.fork)) {
-                out.push(self.receipt(&inside, index)?);
+            let name = transaction_hash(raw, self.fork);
+            if wanted.is_empty() || wanted.contains(&name) {
+                out.push(self.receipt(&inside, index, name)?);
             }
         }
         Ok(out)
-    }
-
-    /// All logs of the block.
-    fn all_logs(&self) -> Result<Arc<Vec<Found>>, Failure> {
-        let hash = &self.header.hash;
-        if let Some(Value::Logs(logs)) = self.desk.find(hash, Kind::Logs) {
-            return Ok(logs);
-        }
-        let mut out = Vec::new();
-        for (transaction, receipt) in self.receipts()?.into_iter().enumerate() {
-            for log in receipt.logs {
-                out.push(Found {
-                    transaction,
-                    index: out.len(),
-                    log,
-                });
-            }
-        }
-        let logs = Arc::new(out);
-        let value = Value::Logs(Arc::clone(&logs));
-        self.desk.add(hash, Kind::Logs, value);
-        Ok(logs)
     }
 
     /// The hashes of all transactions.
@@ -481,9 +468,9 @@ impl Page {
         if let Some(Value::Names(names)) = self.desk.find(hash, Kind::Names) {
             return Ok(names);
         }
-        let body = self.body()?;
-        let mut out = Vec::with_capacity(body.transactions.len());
-        for raw in &body.transactions {
+        let inside = self.inside()?;
+        let mut out = Vec::with_capacity(inside.body.transactions.len());
+        for raw in &inside.body.transactions {
             out.push(transaction_hash(raw, self.fork));
         }
         let names = Arc::new(out);
@@ -494,23 +481,28 @@ impl Page {
 
     /// The logs that somebody wants.
     pub fn logs(&self, filter: &LogFilter, is_removed: bool) -> Result<Vec<Json>, Failure> {
-        let logs = self.all_logs()?;
+        let receipts = self.receipts()?;
         let mut out = Vec::new();
         // Most blocks whose bloom fits have none. Then nobody needs the hashes.
-        if !logs.iter().any(|found| filter.fits(&found.log)) {
+        let has_some = |receipt: &Receipt| receipt.logs.iter().any(|log| filter.fits(log));
+        if !receipts.iter().any(has_some) {
             return Ok(out);
         }
         let names = self.names()?;
-        for found in logs.iter() {
-            if filter.fits(&found.log) {
-                let place = LogPlace {
-                    block: self.view(),
-                    transaction: *names.get(found.transaction).ok_or_else(damaged)?,
-                    index: found.transaction,
-                    before: 0,
-                };
-                out.push(show::log(&found.log, &place, found.index, is_removed));
+        let mut before = 0;
+        for (index, receipt) in receipts.iter().enumerate() {
+            let place = LogPlace {
+                block: self.view(),
+                transaction: *names.get(index).ok_or_else(damaged)?,
+                index,
+                before: 0,
+            };
+            for (at, log) in receipt.logs.iter().enumerate() {
+                if filter.fits(log) {
+                    out.push(show::log(log, &place, before + at, is_removed));
+                }
             }
+            before += receipt.logs.len();
         }
         Ok(out)
     }
@@ -523,9 +515,9 @@ impl Page {
         let receipts = self.receipts()?;
         let mut out = Vec::with_capacity(receipts.len());
         if !receipts.is_empty() {
-            let body = self.body()?;
+            let inside = self.inside()?;
             let mut before = 0;
-            for (raw, receipt) in body.transactions.iter().zip(&receipts) {
+            for (raw, receipt) in inside.body.transactions.iter().zip(receipts.iter()) {
                 let gas_used = receipt.cumulative_gas - before;
                 if let Some(price) = show::price_of(raw, self.fork, &self.prices, gas_used) {
                     let tip = price.checked_sub(&self.prices.base_fee);
@@ -698,7 +690,7 @@ impl Plan {
                         _ => continue,
                     };
                     if is_receipt {
-                        return page.receipt(&inside, *index);
+                        return page.receipt(&inside, *index, hash);
                     }
                     let place = Some((page.view(), *index));
                     let shown = show::transaction(raw, page.fork, sender, place);
@@ -720,7 +712,7 @@ impl Plan {
                         filter: Arc::clone(&filter),
                     };
                     let desk = &some[0].desk;
-                    let is_long = desk.is_long(some, Kind::Logs);
+                    let is_long = desk.is_long(some, Kind::Outcomes);
                     for logs in desk.share_out(search, some.len(), is_long) {
                         out.extend(logs?);
                     }
