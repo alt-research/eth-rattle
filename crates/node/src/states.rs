@@ -6,12 +6,17 @@ use std::sync::Arc;
 use chain::{Head, Header};
 use disk::{Disk, Merge, View};
 use engine::Payload;
-use evm::{Copier, EMPTY_CODE_HASH, Hash, State, has_code, parts_of, view_has_code, write_code};
+use evm::{
+    Copier, EMPTY_CODE_HASH, Hash, Prepared, State, has_code, parts_of, storage_of, view_has_code,
+    write_code,
+};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Nodes};
+use trie::{EMPTY_ROOT, Moving, Nodes, with_known_places};
 
 use crate::heal::{Missing, Part};
 use crate::node::{KEPT_STATES, Node, SPARE_BYTES, fork_of};
+use crate::store::Ran;
+use crate::visit::Found;
 
 /// What some accounts need that isn't on the disk.
 #[derive(Default)]
@@ -102,9 +107,9 @@ impl Node {
 
     /// From which block on all are here, besides the first one.
     pub fn blocks_from(&self) -> u64 {
-        let first = self.blocks[&self.first].header.number;
-        match self.chain.range(first + 1..).next() {
-            Some((number, _)) if *number > first + 1 => *number,
+        let first = self.blocks.number(&self.first).unwrap_or(0);
+        match self.blocks.next_after(first) {
+            Some(number) if number > first + 1 => number,
             _ => first,
         }
     }
@@ -113,24 +118,28 @@ impl Node {
 
     /// Whether this node has run no blocks yet, so that it can start anywhere.
     pub fn is_new(&self) -> bool {
-        let is_first = self.saved == self.blocks[&self.first].header.number;
+        let is_first = Some(self.saved) == self.blocks.number(&self.first);
         self.head == self.first && is_first
     }
 
     /// Forgets blocks that were only stored, if the state after the last of them never
     /// came. Returns whether there were any.
     pub fn drop_unrun(&mut self) -> Result<bool, String> {
-        if !self.is_new() || !self.blocks.values().any(|known| !known.was_run()) {
+        if !self.is_new() || !self.blocks.all_recent().any(|(_, known)| !known.was_run()) {
             return Ok(false);
         }
         self.store.clear()?;
         let first = self.first;
-        self.blocks.retain(|hash, _| *hash == first);
+        self.blocks.keep_only(&first);
         self.places.clear();
         self.receipts_from = 0;
-        let known = &self.blocks[&first];
-        let header = known.header.encode(known.fork);
-        self.store.add(&header, known.fork, &[], &[], Some(&[]))?;
+        if let Some(known) = self.block(&first) {
+            let header = known.header.encode(known.fork);
+            self.store
+                .add(&header, known.fork, &[], Some(&Ran::default()))?;
+        }
+        // A start doesn't check the block of the state on disk.
+        self.store.sync()?;
         Ok(true)
     }
 
@@ -210,14 +219,14 @@ impl Node {
     /// Stores a block that isn't going to be run, since the state after a later one comes
     /// from other nodes.
     pub fn add_unrun(&mut self, header: &Header, payload: &Payload) -> Result<(), String> {
-        if self.blocks.contains_key(&payload.hash) {
+        if self.blocks.contains(&payload.hash) {
             return Ok(());
         }
         let fork = fork_of(&self.config, header)?;
-        let (place, hashes) =
-            self.store
-                .add(&header.encode(fork), fork, &payload.block, &[], None)?;
-        self.places.add(header.number, &hashes);
+        let (place, starts) = self
+            .store
+            .add(&header.encode(fork), fork, &payload.block, None)?;
+        self.places.add(header.number, &starts);
         self.add_known(header.clone(), fork, Some(place), false);
         Ok(())
     }
@@ -278,8 +287,8 @@ impl Node {
 
     /// Goes on from a block whose state has come from other nodes.
     pub fn start_from(&mut self, hash: &Hash) -> Result<(), String> {
-        let header = match self.blocks.get(hash) {
-            Some(known) => known.header.clone(),
+        let header = match self.block(hash) {
+            Some(known) => Header::clone(&known.header),
             None => return Err(String::from("the block for the state isn't known")),
         };
         if !self.is_new() || !self.has_node(&header.state_root)? {
@@ -295,7 +304,7 @@ impl Node {
             None => return Err(String::from("there is no disk for the state")),
         };
         let state = State::at_root(header.state_root, Nodes::on(disk), Vec::new());
-        for known in self.blocks.values_mut() {
+        for known in self.blocks.all_recent_mut() {
             known.has_state = known.header.hash == *hash;
         }
         self.progress.clear();
@@ -322,8 +331,9 @@ pub enum Round {
     /// Each of these is for a thread that does `Copier::work`. After that comes
     /// `Copier::end_round`.
     Copy(Vec<View>),
-    /// The copy is in use. The old files should go.
-    Done(Disk),
+    /// All is there. What comes next is `Copier::finish` with this name, and then
+    /// `Node::use_copy`.
+    Finish(Hash),
 }
 
 impl Node {
@@ -355,6 +365,7 @@ impl Node {
     /// Gives up, or notes that the copy is in use.
     pub fn end_copy(&mut self) {
         self.copied = None;
+        self.is_going_over = false;
     }
 
     /// What somebody who copies has to do next, with so many threads.
@@ -363,7 +374,7 @@ impl Node {
         let before = copied.len();
         for (_, hash) in &self.saves {
             if !copied.contains(hash) {
-                if let Some(known) = self.blocks.get(hash) {
+                if let Some(known) = self.block(hash) {
                     copier.add(&known.header.state_root);
                     copied.push(*hash);
                 }
@@ -373,24 +384,57 @@ impl Node {
             self.copied = Some(copied);
             return Ok(Round::Copy(self.runner.state.views(threads)));
         }
-        let (oldest, newest) = match (self.saves.first(), self.saves.last()) {
-            (Some((_, first)), Some((_, last))) => (*first, *last),
-            _ => return Err(String::from("no state is on disk")),
+        let newest = match self.saves.last() {
+            Some((_, last)) => *last,
+            None => return Err(String::from("no state is on disk")),
         };
-        let old = self.runner.state.use_copy(copier, &newest)?;
+        // Until `use_copy`, nothing else may write to the disk.
+        self.is_going_over = true;
+        Ok(Round::Finish(newest))
+    }
+
+    /// The nodes of states in memory, for `Copier::prepare`.
+    pub fn start_moving(&mut self) -> Moving {
+        self.runner.state.nodes().start_moving()
+    }
+
+    /// Goes over to a copy after its last round and its `finish`. Returns the old files, for
+    /// somebody to remove.
+    pub fn use_copy(&mut self, copier: &Copier) -> Result<Disk, String> {
+        let mut prepared = copier.prepare(self.start_moving())?;
+        self.use_copy_apart(copier, &mut prepared)
+    }
+
+    /// The same after somebody has given `start_moving` to `Copier::prepare`, without the node.
+    pub fn use_copy_apart(
+        &mut self,
+        copier: &Copier,
+        prepared: &mut Prepared,
+    ) -> Result<Disk, String> {
+        let oldest = match self.saves.first() {
+            Some((_, first)) => *first,
+            None => return Err(String::from("no state is on disk")),
+        };
+        // What runs just now has read the old files.
+        self.forget_rehearsal();
+        let old = self.runner.state.use_copy_apart(copier, prepared)?;
+        self.is_going_over = false;
+        // Questions have read these codes in the old files, and the copy may lack some. Those
+        // under way still add to the old list.
+        self.codes = Found::default();
         // Others need some of what is gone.
         let mut gone = Vec::new();
-        for (hash, known) in &self.blocks {
+        for (hash, known) in self.blocks.all_recent() {
             if known.has_state && !self.is_before(&oldest, hash) {
                 gone.push(*hash);
             }
         }
         for hash in &gone {
-            if let Some(known) = self.blocks.get_mut(hash) {
+            if let Some(known) = self.blocks.recent_mut(hash) {
                 known.has_state = false;
             }
         }
-        Ok(Round::Done(old))
+        Ok(old)
     }
 }
 
@@ -417,7 +461,10 @@ fn add_parts(
     // Hardly any come twice, so it isn't worth it to look for older ones.
     for (hash, raw) in nodes {
         if !disk.is_fresh(hash) {
-            disk.add(hash, raw)?;
+            // Those below it have come before, and mostly not long ago.
+            let raw = with_known_places(raw, disk, storage_of)
+                .map_err(|error| format!("a node is damaged: {error:?}"))?;
+            disk.add(hash, &raw)?;
         }
     }
     Ok(())

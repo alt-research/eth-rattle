@@ -6,7 +6,8 @@ use std::collections::BTreeMap;
 
 use hashes::keccak256;
 
-use crate::nodes::{Link, Node, Nodes, TrieError, decode_node, joined, link_to};
+use crate::nodes::plain;
+use crate::nodes::{Link, Node, Nodes, TrieError, decode_held, decode_node, joined, link_to};
 use crate::{Entry, compact, nibbles};
 
 type Hash = [u8; 32];
@@ -67,10 +68,10 @@ impl Walk {
             let node = match &link {
                 Link::Empty => continue,
                 Link::Inline(raw) => decode_node(raw)?,
-                Link::Hash(hash) => decode_node(&nodes.raw_once(hash)?)?,
+                Link::Hash(hash, near) => decode_held(&nodes.raw_once(hash, *near)?)?,
             };
             match node {
-                Node::Leaf(rest, value) => {
+                Node::Leaf(rest, value, _) => {
                     let path = joined(&path, &rest);
                     if path.len() != self.start.len() {
                         return Err(TrieError::Node);
@@ -122,16 +123,16 @@ impl Nodes {
                 Link::Empty => return Ok(None),
                 Link::Inline(_) if at == path.len() => return Ok(None),
                 Link::Inline(raw) => raw.clone(),
-                Link::Hash(hash) => {
+                Link::Hash(hash, near) => {
                     *reads += 1;
-                    self.raw(hash)?.clone()
+                    self.raw(hash, *near)?.clone()
                 }
             };
             if at == path.len() {
-                return Ok(Some(raw));
+                return Ok(Some(plain(&raw).to_vec()));
             }
-            match decode_node(&raw)? {
-                Node::Leaf(_, _) => return Ok(None),
+            match decode_held(&raw)? {
+                Node::Leaf(_, _, _) => return Ok(None),
                 Node::Extension(part, next) => {
                     if path[at..].len() < part.len() || path[at..at + part.len()] != part[..] {
                         return Ok(None);
@@ -164,7 +165,7 @@ pub fn below(raw: &[u8], path: &[u8], key_size: usize) -> Result<Vec<Below>, Tri
     let mut inside = vec![(path.to_vec(), raw.to_vec())];
     while let Some((path, raw)) = inside.pop() {
         let links = match decode_node(&raw)? {
-            Node::Leaf(rest, value) => {
+            Node::Leaf(rest, value, _) => {
                 let path = joined(&path, &rest);
                 if path.len() != 2 * key_size {
                     return Err(TrieError::Node);
@@ -185,7 +186,7 @@ pub fn below(raw: &[u8], path: &[u8], key_size: usize) -> Result<Vec<Below>, Tri
             match link {
                 Link::Empty => (),
                 _ if path.len() > 2 * key_size => return Err(TrieError::Node),
-                Link::Hash(hash) => out.push(Below::Node(path, hash)),
+                Link::Hash(hash, _) => out.push(Below::Node(path, hash)),
                 Link::Inline(raw) => inside.push((path, raw)),
             }
         }
@@ -258,7 +259,7 @@ pub fn check_range(
     let top = link_to(root);
     if proof.is_empty() {
         let built = match check.built.build(&sorted, 0) {
-            Link::Inline(raw) => Link::Hash(check.built.add(raw)),
+            Link::Inline(raw) => link_to(&check.built.add(raw)),
             built => built,
         };
         if built != top {
@@ -340,13 +341,13 @@ impl<'a> Check<'a> {
             Link::Empty if entries.is_empty() => return Ok(true),
             Link::Empty => return Err(WrongRange),
             Link::Inline(raw) => raw.clone(),
-            Link::Hash(hash) => match self.proof.get(hash) {
+            Link::Hash(hash, _) => match self.proof.get(hash) {
                 Some(raw) => raw.to_vec(),
                 None => return Err(WrongRange),
             },
         };
         let is_whole = match decode_node(&raw)? {
-            Node::Leaf(rest, value) => self.check_leaf(&joined(path, &rest), &value, entries)?,
+            Node::Leaf(rest, value, _) => self.check_leaf(&joined(path, &rest), &value, entries)?,
             Node::Extension(part, next) => {
                 let path = joined(path, &part);
                 for entry in entries {
@@ -375,7 +376,7 @@ impl<'a> Check<'a> {
                 is_whole
             }
         };
-        if let Link::Hash(hash) = link {
+        if let Link::Hash(hash, _) = link {
             if is_whole {
                 self.whole.push((*hash, raw));
             } else {

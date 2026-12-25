@@ -1,13 +1,15 @@
 // Blocks and transactions as JSON.
 
+use std::sync::Arc;
+
 use chain::{
-    Access, Body, Built, Header, Receipt, Rules, Transaction, frame_gas_price, logs_bloom,
-    most_frame_gas, transaction_hash,
+    Access, Body, Built, Header, Receipt, Rules, Transaction, encode_block, frame_gas_price,
+    logs_bloom, most_frame_gas, transaction_hash,
 };
 use curves::compute_cells;
 use evm::{Address, Fork, Hash, Log, TransactionFrame, create_address};
 use hashes::keccak256;
-use json::{Json, to_hex};
+use json::{Json, put_hex, put_quantity, to_hex};
 use rlp::{Reader, RlpError};
 use u256::U256;
 
@@ -277,19 +279,37 @@ pub fn ommer(block: View) -> Json {
 
 /// A block as users see it.
 pub fn block(block: View, body: &Body, size: usize, with_transactions: bool) -> Json {
+    let mut transactions = Vec::with_capacity(body.transactions.len());
+    if with_transactions {
+        for (index, raw) in body.transactions.iter().enumerate() {
+            let shown = transaction(raw, block.fork, None, Some((block, index)));
+            transactions.push(shown.unwrap_or(Json::Null));
+        }
+    } else {
+        transactions = transaction_hashes(body, block.fork);
+    }
+    block_with(block, body, size, transactions)
+}
+
+pub fn transaction_hashes(body: &Body, fork: Fork) -> Vec<Json> {
+    let mut out = Vec::with_capacity(body.transactions.len());
+    for raw in &body.transactions {
+        out.push(data(&transaction_hash(raw, fork)));
+    }
+    out
+}
+
+/// The encoding of the first block of a chain, which has nothing but its header.
+pub fn first_block(header: &Header, fork: Fork) -> Vec<u8> {
+    let none: &[Vec<u8>] = &[];
+    let has_withdrawals = fork >= Fork::Shanghai;
+    encode_block(&header.encode(fork), none, has_withdrawals.then_some(none))
+}
+
+/// The same with its transactions as somebody has shown them already.
+pub fn block_with(block: View, body: &Body, size: usize, transactions: Vec<Json>) -> Json {
     let mut out = header(block);
     out.push(("size", quantity(size as u64)));
-    let mut transactions = Vec::with_capacity(body.transactions.len());
-    let mut index = 0;
-    while index < body.transactions.len() {
-        let raw = &body.transactions[index];
-        transactions.push(if with_transactions {
-            transaction(raw, block.fork, Some((block, index))).unwrap_or(Json::Null)
-        } else {
-            data(&transaction_hash(raw, block.fork))
-        });
-        index += 1;
-    }
     out.push(("transactions", Json::List(transactions)));
     let mut ommers = Vec::with_capacity(body.ommers.len());
     for ommer in &body.ommers {
@@ -413,18 +433,32 @@ fn gas_price(
 
 /// The same for an encoded transaction.
 pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Option<U256> {
+    // Nobody asks here who has sent it, and to find out would be most of the work.
     gas_price(
         fork,
-        &Transaction::decode(raw, fork).ok()?,
+        &Transaction::decode_from(raw, fork, [0; 20]).ok()?,
         prices,
         Some(gas_used),
     )
 }
 
+/// Reads a transaction. To find out who has sent it is most of the work, if nobody has kept that.
+fn decode(raw: &[u8], fork: Fork, sender: Option<Address>) -> Option<Transaction> {
+    match sender {
+        Some(sender) => Transaction::decode_from(raw, fork, sender).ok(),
+        None => Transaction::decode(raw, fork).ok(),
+    }
+}
+
 /// A transaction as users see it: one of a valid block with its place in there,
 /// or one that waits for a block.
-pub fn transaction(raw: &[u8], fork: Fork, place: Option<(View, usize)>) -> Option<Json> {
-    let transaction = Transaction::decode(raw, fork).ok()?;
+pub fn transaction(
+    raw: &[u8],
+    fork: Fork,
+    sender: Option<Address>,
+    place: Option<(View, usize)>,
+) -> Option<Json> {
+    let transaction = decode(raw, fork, sender)?;
     let signature = match transaction.frames {
         Some(_) => [u256::ZERO; 3],
         None => signature(raw).ok()?,
@@ -525,26 +559,57 @@ pub struct LogPlace<'a> {
     pub before: usize,
 }
 
+/// About how long a log is as text, besides its topics and data.
+const SIZE_OF_LOG: usize = 450;
+
+/// A log. An answer can have thousands of them, so this writes it without making a tree.
 pub fn log(log: &Log, place: &LogPlace, index: usize, is_removed: bool) -> Json {
+    let mut out = Vec::new();
+    put_log(&mut out, log, place, index, is_removed);
+    // It only has names and digits.
+    Json::Written(Arc::new(String::from_utf8(out).unwrap_or_default()))
+}
+
+/// Adds a log to a text.
+pub fn put_log(out: &mut Vec<u8>, log: &Log, place: &LogPlace, index: usize, is_removed: bool) {
     let header = place.block.header;
-    object(vec![
-        ("address", data(&log.address)),
-        ("topics", hashes(&log.topics)),
-        ("data", data(&log.data)),
-        ("blockHash", data(&header.hash)),
-        ("blockNumber", quantity(header.number)),
-        ("blockTimestamp", quantity(header.timestamp)),
-        ("transactionHash", data(&place.transaction)),
-        ("transactionIndex", quantity(place.index as u64)),
-        ("logIndex", quantity((place.before + index) as u64)),
-        ("removed", Json::Bool(is_removed)),
-    ])
+    out.reserve(SIZE_OF_LOG + 69 * log.topics.len() + 2 * log.data.len());
+    out.extend_from_slice(b"{\"address\":\"");
+    put_hex(out, &log.address);
+    out.extend_from_slice(b"\",\"topics\":[");
+    for (count, topic) in log.topics.iter().enumerate() {
+        out.extend_from_slice(if count == 0 { b"\"" } else { b",\"" });
+        put_hex(out, topic);
+        out.push(b'"');
+    }
+    out.extend_from_slice(b"],\"data\":\"");
+    put_hex(out, &log.data);
+    out.extend_from_slice(b"\",\"blockHash\":\"");
+    put_hex(out, &header.hash);
+    out.extend_from_slice(b"\",\"blockNumber\":\"");
+    put_quantity(out, header.number);
+    out.extend_from_slice(b"\",\"blockTimestamp\":\"");
+    put_quantity(out, header.timestamp);
+    out.extend_from_slice(b"\",\"transactionHash\":\"");
+    put_hex(out, &place.transaction);
+    out.extend_from_slice(b"\",\"transactionIndex\":\"");
+    put_quantity(out, place.index as u64);
+    out.extend_from_slice(b"\",\"logIndex\":\"");
+    put_quantity(out, (place.before + index) as u64);
+    out.extend_from_slice(b"\",\"removed\":");
+    out.extend_from_slice(if is_removed { b"true}" } else { b"false}" });
 }
 
 /// The receipt of a transaction as users see it. `gas_before` is what the
 /// transactions before it have used.
-pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64) -> Option<Json> {
-    let transaction = Transaction::decode(raw, place.block.fork).ok()?;
+pub fn receipt(
+    raw: &[u8],
+    sender: Option<Address>,
+    receipt: &Receipt,
+    place: &LogPlace,
+    gas_before: u64,
+) -> Option<Json> {
+    let transaction = decode(raw, place.block.fork, sender)?;
     let header = place.block.header;
     let mut logs = Vec::with_capacity(receipt.logs.len());
     for (index, item) in receipt.logs.iter().enumerate() {
@@ -588,7 +653,7 @@ pub fn receipt(raw: &[u8], receipt: &Receipt, place: &LogPlace, gas_before: u64)
         ("contractAddress", created),
     ];
     let blobs = transaction.blob_hashes.len() as u64;
-    if blobs > 0 || transaction.frames.is_some() {
+    if blobs > 0 {
         out.push(("blobGasUsed", quantity(blobs * chain::BLOB_GAS)));
         out.push(("blobGasPrice", wide(&prices.blob_base_fee)));
     }

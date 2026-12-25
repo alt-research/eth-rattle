@@ -99,16 +99,22 @@ a disk with slow random reads and little memory it can take more than a day. Use
 ## Copies, moves and upgrades
 
 - **Copying the folder.** Stop the client first. A copy of files that change is worthless.
-- **What is in there.** `blocks` and `index` have the blocks, `tries` the state, `nodes` the names
+- **What is in there.** `blocks` has the blocks, `tries` the state, `nodes` the names
   of other nodes, `bad` the blocks that weren't valid, `jwt.hex` the secret, `nodekey.hex` the key that makes up the node's own name,
   and `lock` nothing. Two clients with the same `nodekey.hex` get in each other's way.
 - **Only one client for one folder.** A second one ends with `another client uses this folder`.
   The lock goes away with the process, also after a crash, and so never has to be removed.
 - **Another version.** Stop the client, put the new program in the place of the old one, and
   start it. Newer versions read the files of older ones. The other way around doesn't always
-  work, so keep a copy of the folder if you may want to go back. Since version 3 of the files,
-  which [makes the table smaller](TESTS.md#a-smaller-table), older versions refuse a folder that a
-  newer one has written to.
+  work, so keep a copy of the folder if you may want to go back. Version 3 of the files [makes the
+  table smaller](TESTS.md#a-smaller-table), and in version 4 [nodes say where others
+  are](TESTS.md#one-read-for-each-node). Older versions refuse a folder that a newer one has written
+  to. Blocks from before are read as they are, and new ones [are packed](TESTS.md#packed-blocks). For
+  this, the files `blocks` and `index` move into a folder `blocks`, so version 0.1.0 and older ones
+  stop with `Is a directory` before they change anything.
+- **Files from before version 4.** They work as before, but only nodes that are written from now on
+  save a read. `admin_prune` copies the whole state, and after that all nodes do. The state then
+  takes about 5% more room.
 - **A new fork.** The genesis file says when forks start. Get the new file of the network and
   a version that knows the fork, before it starts.
 

@@ -7,11 +7,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use evm::Hash;
 use json::Json;
 
-use crate::answer::{Failure, broken, fail, parameter, to_hash, to_number, wrong};
+use crate::answer::{Failure, fail, parameter, to_hash, to_number, wrong};
 use crate::node::Node;
+use crate::pages::Page;
 use crate::show::{data, object, quantity, text};
-use crate::users::{LogFilter, add_logs, logs, no_receipts, progress};
-use crate::users::{read_log_filter, receipts, show_header, show_waiting};
+use crate::users::{LogFilter, progress, read_log_filter, show_header, show_waiting};
 
 /// How many events are kept.
 const MOST_EVENTS: usize = 1 << 16;
@@ -149,12 +149,10 @@ impl Filter {
                     if !node.block(&block).is_some_and(|known| known.was_run()) {
                         continue;
                     }
-                    let mut wanted = receipts(node, &block, None)?;
-                    wanted.retain(|receipt| {
-                        let hash = receipt.get("transactionHash");
-                        of.is_empty()
-                            || hash.is_some_and(|hash| to_hash(hash).is_ok_and(|h| of.contains(&h)))
-                    });
+                    let wanted = match Page::find(node, &block)? {
+                        Some(page) => page.receipts_of(of)?,
+                        None => continue,
+                    };
                     if !wanted.is_empty() {
                         out.push(Json::List(wanted));
                     }
@@ -180,10 +178,10 @@ impl Filter {
                         None => false,
                     };
                     if is_wanted {
-                        let receipts = node.receipts(&block).map_err(broken)?;
-                        let receipts = receipts.ok_or(no_receipts())?;
                         let is_removed = event == Event::Removed(block);
-                        add_logs(node, &block, filter, &receipts, is_removed, &mut out)?;
+                        if let Some(page) = Page::find(node, &block)? {
+                            out.extend(page.logs(filter, is_removed)?);
+                        }
                     }
                 }
                 _ => (),
@@ -290,19 +288,24 @@ fn answer_filter(node: &mut Node, method: &str, parameters: &[Json]) -> Result<J
     let mut filter = node.filters.kept.remove(&id).ok_or(no_filter())?;
     node.filters.asked += 1;
     filter.asked = node.filters.asked;
-    let result = if method == "eth_getFilterLogs" {
-        match &filter.kind {
-            Kind::Logs { request, .. } => logs(node, request).map(Some),
-            _ => Err(no_filter()),
-        }
-    } else {
-        filter.news(node)
-    };
+    let result = filter.news(node);
     if let Ok(None) = result {
         return Err(no_filter());
     }
     node.filters.kept.insert(id, filter);
     Ok(Json::List(result?.unwrap_or_default()))
+}
+
+/// Which logs a filter is about.
+pub fn wanted_by_filter(node: &mut Node, parameters: &[Json]) -> Result<Json, Failure> {
+    let id = to_number(parameter(parameters, 0, "the filter")?)?;
+    node.filters.asked += 1;
+    let filter = node.filters.kept.get_mut(&id).ok_or(no_filter())?;
+    filter.asked = node.filters.asked;
+    match &filter.kind {
+        Kind::Logs { request, .. } => Ok(request.clone()),
+        _ => Err(no_filter()),
+    }
 }
 
 /// What a connection waits for.

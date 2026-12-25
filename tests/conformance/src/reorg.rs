@@ -68,7 +68,8 @@ impl Run {
         let answer = respond(&mut self.node, &request, true, &mut Vec::new());
         // The client runs the blocks that waited for this one after its answer.
         while self.node.step().is_some() {}
-        answer
+        // This is what the consensus client gets.
+        json::parse(json::write(&answer).as_bytes()).unwrap_or(Json::Null)
     }
 
     fn result(&mut self, method: &str, parameters: Vec<Json>) -> Result<Json, String> {

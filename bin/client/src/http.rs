@@ -3,6 +3,8 @@
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::{Ipv4Addr, TcpStream};
 
+/// How much of an answer goes out together with its head.
+const WITH_HEAD: usize = 1 << 14;
 const MOST_HEAD: usize = 64 * 1024;
 const CHUNK: usize = 64 * 1024;
 
@@ -292,9 +294,12 @@ impl Connection {
              connection: {connection}\r\n\r\n",
             body.len()
         );
-        let mut whole = head.into_bytes();
-        whole.extend_from_slice(body);
-        self.stream.write_all(&whole)?;
+        // The start goes with the head, so that a short answer is one packet.
+        let (start, rest) = body.split_at(std::cmp::min(body.len(), WITH_HEAD));
+        let mut first = head.into_bytes();
+        first.extend_from_slice(start);
+        self.stream.write_all(&first)?;
+        self.stream.write_all(rest)?;
         self.stream.flush()
     }
 }

@@ -29,15 +29,16 @@ fn stops_for_more_urgent_things() {
     std::fs::create_dir_all(&folder).unwrap();
     let (mut node, _) = Node::open(config, first, folder.to_str().unwrap()).unwrap();
 
-    for method in ["eth_call", "eth_estimateGas", "eth_call"] {
+    for method in ["eth_call", "eth_estimateGas", "eth_createAccessList"] {
         let answer = ask(&mut node, method);
         assert!(answer.get("result").is_some(), "{answer:?}");
         assert!(!node.has_stopped);
 
-        node.urgent.fetch_add(1, Ordering::SeqCst);
+        // Calls run beside the node, so they look at how many requests are being answered.
+        node.busy.fetch_add(1, Ordering::SeqCst);
         assert!(ask(&mut node, method).get("error").is_some());
         assert!(node.has_stopped);
-        node.urgent.fetch_sub(1, Ordering::SeqCst);
+        node.busy.fetch_sub(1, Ordering::SeqCst);
 
         node.patience = Duration::ZERO;
         assert!(ask(&mut node, method).get("error").is_some());

@@ -13,6 +13,7 @@ rattle_binary(
         "//crates/json",
         "//crates/node",
         "//crates/p2p",
+        "//crates/threads",
         "//crates/trie",
     ],
 )

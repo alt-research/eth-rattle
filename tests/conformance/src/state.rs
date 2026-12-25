@@ -93,14 +93,14 @@ fn assemble(test: &Json, entry: &Json) -> Result<Transaction, String> {
             } else {
                 small(item, "v")?
             };
-            authorizations.push(Authorization {
-                chain_id: number(item, "chainId")?,
-                address: address(item, "address")?,
-                nonce: small(item, "nonce")?,
-                y_parity: parity as u8,
-                r: number(item, "r")?,
-                s: number(item, "s")?,
-            });
+            authorizations.push(Authorization::new(
+                number(item, "chainId")?,
+                address(item, "address")?,
+                small(item, "nonce")?,
+                parity as u8,
+                number(item, "r")?,
+                number(item, "s")?,
+            ));
         }
     }
     Ok(Transaction {

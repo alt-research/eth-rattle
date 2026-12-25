@@ -35,7 +35,7 @@ use crate::together::{
     Finished, Turns, run_together, start_listing, start_together, threads_for,
     threads_with_signatures, warm_up, warmers,
 };
-use crate::transaction::Transaction;
+use crate::transaction::{Transaction, find_signers};
 
 /// EIP-7934's limit.
 const MAX_BLOCK_SIZE: usize = 8 << 20;
@@ -385,6 +385,8 @@ fn collect_requests(
 pub struct Traces {
     /// Encoded.
     pub receipts: Arc<Vec<Vec<u8>>>,
+    /// Who has sent each transaction, one address after another.
+    pub senders: Arc<Vec<u8>>,
     /// Empty before Amsterdam.
     pub access_list: Arc<Vec<u8>>,
     /// Whether the block has all transactions that the consensus layer has listed, except
@@ -497,6 +499,23 @@ impl Head {
             Some(problem) => Err(Error::Unknown(problem)),
             None => result.and(witness.map_err(|error| Error::Unknown(Unknown::Trie(error)))),
         }
+    }
+
+    /// The same block for another thread, which can try transactions after it while this one
+    /// goes on, but can't run blocks.
+    pub fn share(&mut self) -> Result<Head, String> {
+        self.state.go_to(self.header.state_root);
+        let mut state = self.state.share()?;
+        state.keep_all_codes();
+        Ok(Head {
+            header: self.header.clone(),
+            hashes: self.hashes.clone(),
+            state,
+            past: Past::starting_with(&self.header),
+            crew: Arc::clone(&self.crew),
+            seen: Arc::clone(&self.seen),
+            next: Next::default(),
+        })
     }
 
     /// Finds out what a transaction would do that nobody has signed, on the state
@@ -725,6 +744,7 @@ fn run_block(
                     let (finished, has_waited) = turns.take(index, wasted < MOST_WASTED);
                     let transaction = transactions.get(index);
                     let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
+                    transactions.find_signers();
                     match finished {
                         Some(finished) if can_take && state.could_take(&finished.left) => {
                             taken += 1;
@@ -732,6 +752,7 @@ fn run_block(
                         }
                         finished => {
                             wasted += has_waited as usize;
+                            state.caller = state.slots.is_some().then(|| turns.caller(index));
                             run.add(state, transaction).map_err(fail)?;
                             if let Some(finished) = finished {
                                 refused += 1;
@@ -790,8 +811,15 @@ fn run_block(
             Some(size) => !has_room(&parts.transactions, &found, size),
             None => true,
         };
+        let mut senders = Vec::with_capacity(20 * transactions.len());
+        for index in 0..transactions.len() {
+            if let Ok(transaction) = transactions.get(index) {
+                senders.extend_from_slice(&transaction.sender);
+            }
+        }
         let traces = Traces {
             receipts,
+            senders: Arc::new(senders),
             access_list: Arc::new(if rules.fork >= Fork::Amsterdam {
                 found.access_list
             } else {
@@ -819,6 +847,8 @@ fn run_block(
         (None, run_all())
     };
     state.known = None;
+    state.slots = None;
+    state.caller = None;
     if let Some(started) = started {
         started.end();
     }
@@ -1192,6 +1222,7 @@ fn build_block(
             Ok(transaction) => transaction,
             Err(_) => continue,
         };
+        find_signers(&transaction);
         let is_in = match &choosing.time {
             None => run.add(state, &transaction).is_ok(),
             Some(limits) => match add_in_time(&mut run, state, &transaction, limits) {

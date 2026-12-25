@@ -1,11 +1,14 @@
 // Which transactions the pool takes, and which go when there is no room.
 
+use std::thread::sleep;
+use std::time::Duration;
+
 use engine::Forkchoice;
 use evm::{Fork, Hash};
 use genesis::read;
 use hashes::keccak256;
 use json::{Json, parse};
-use node::{Choice, Node};
+use node::{Choice, Node, Round, begin};
 use p2p::{Key, Random};
 use rlp::{put_bytes, put_list, put_u64};
 
@@ -74,6 +77,11 @@ impl Drop for Tester {
 impl Tester {
     /// Starts with so many accounts, each of which has so many gwei.
     fn start(name: &str, count: u64, balance: u64) -> Tester {
+        Tester::start_with(name, count, balance, None)
+    }
+
+    /// The same, but the account that gets all transfers has this code.
+    fn start_with(name: &str, count: u64, balance: u64, code: Option<&str>) -> Tester {
         let mut random = Random::new([5; 32]);
         let mut accounts = Vec::new();
         let mut genesis = parse(GENESIS.as_bytes()).unwrap();
@@ -90,6 +98,16 @@ impl Tester {
                 }
             }
             accounts.push(account);
+        }
+        if let (Some(code), Json::Object(members)) = (code, &mut genesis) {
+            for (name, value) in members.iter_mut() {
+                if let ("alloc", Json::Object(alloc)) = (name.as_str(), value) {
+                    let members = [("balance", "0x1"), ("code", code)];
+                    let members = members
+                        .map(|(name, value)| (String::from(name), Json::Text(String::from(value))));
+                    alloc.push((json::to_hex(&[0xaa; 20]), Json::Object(members.to_vec())));
+                }
+            }
         }
         let (config, first) = read(&genesis).unwrap();
         let folder = std::env::temp_dir().join(format!("pool-{name}-{}", std::process::id()));
@@ -385,8 +403,8 @@ fn goes_on_while_it_saves() {
     assert_eq!(tester.add_block(12 * 81), 1);
     let head = tester.node.head;
     tester.finalize(head, hashes[64]);
-    let result = save.run();
-    tester.node.end_save(save, result).unwrap();
+    let saved = save.run();
+    tester.node.end_save(saved).unwrap();
     assert!(!tester.node.is_saving());
     tester.send(1, 10, GWEI).unwrap();
     assert_eq!(tester.add_block(12 * 82), 1);
@@ -395,4 +413,306 @@ fn goes_on_while_it_saves() {
     // Those after the state on disk.
     assert_eq!(tester.restart(), 82 - 65);
     assert_eq!(tester.node.head, head);
+
+    // Now a block comes between all steps, and others read what was there before.
+    tester.node.saves_apart = true;
+    for number in 81..=82 {
+        hashes.push(tester.node.at_number(number).unwrap());
+    }
+    let mut add = |tester: &mut Tester, number: u64, sure: usize| {
+        tester.send(1, number - 71, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (number + 1)), 1);
+        let head = tester.node.head;
+        hashes.push(head);
+        tester.finalize(head, hashes[sure]);
+    };
+    for number in 82..140 {
+        add(&mut tester, number, 64);
+    }
+    add(&mut tester, 140, 130);
+    let save = tester.node.start_save().unwrap().unwrap();
+    add(&mut tester, 141, 130);
+    let saved = save.run();
+    add(&mut tester, 142, 130);
+    let forget = tester.node.end_save_apart(saved).unwrap().unwrap();
+    assert!(tester.node.is_saving() && tester.node.start_save().unwrap().is_none());
+    add(&mut tester, 143, 130);
+    let reached = forget.run();
+    add(&mut tester, 144, 130);
+    drop(tester.node.end_forget(reached).unwrap());
+    assert!(!tester.node.is_saving());
+    add(&mut tester, 145, 130);
+    let head = tester.node.head;
+    assert_eq!(tester.restart(), 146 - 131);
+    assert_eq!(tester.node.head, head);
+}
+
+/// Blocks come while the states go to new files, also between the last round and the change to
+/// them. If the computer stops there, the new files are in use after a restart.
+#[test]
+fn goes_on_while_it_copies() {
+    for has_crash in [false, true] {
+        let mut tester = Tester::start(&format!("copies-{has_crash}"), 1, 1_000_000_000);
+        let mut hashes = Vec::new();
+        let mut add = |tester: &mut Tester, count: u64, least_sure: usize| {
+            for _ in 0..count {
+                let number = hashes.len() as u64;
+                tester.send(0, number, GWEI).unwrap();
+                assert_eq!(tester.add_block(12 * (number + 1)), 1);
+                let head = tester.node.head;
+                hashes.push(head);
+                let sure = hashes[hashes.len().saturating_sub(least_sure)];
+                tester.finalize(head, sure);
+            }
+        };
+        add(&mut tester, 70, 2);
+        tester.node.saves_apart = true;
+        assert!(tester.node.want_copy());
+        let copier = tester.node.start_copy().unwrap().unwrap();
+        let mut rounds = 0;
+        let newest = loop {
+            match tester.node.next_round(&copier, 2).unwrap() {
+                Round::Copy(views) => {
+                    rounds += 1;
+                    for view in &views {
+                        copier.work(view);
+                    }
+                    copier.end_round().unwrap();
+                    if rounds == 1 {
+                        // There is a new state on the disk for the next round.
+                        add(&mut tester, 70, 2);
+                        assert!(tester.node.save().unwrap());
+                    }
+                }
+                Round::Finish(newest) => break newest,
+            }
+        };
+        assert_eq!(rounds, 2);
+        add(&mut tester, 70, 2);
+        // It is time for that, but it would go to the old files.
+        assert!(tester.node.is_saving());
+        assert!(!tester.node.save().unwrap());
+        copier.finish(&newest).unwrap();
+        add(&mut tester, 3, 2);
+        assert!(!tester.node.save().unwrap());
+        if !has_crash {
+            tester.node.use_copy(&copier).unwrap().remove();
+            tester.node.end_copy();
+            assert!(!tester.node.is_saving());
+            add(&mut tester, 3, 2);
+            assert!(tester.node.save().unwrap());
+            add(&mut tester, 3, 2);
+        }
+        // Somebody who gives up removes nothing that a restart needs.
+        copier.remove();
+        let head = tester.node.head;
+        tester.restart();
+        assert_eq!(tester.node.head, head);
+        add(&mut tester, 70, 2);
+    }
+}
+
+/// How many transactions run on the state after the head, if any have to.
+fn rehearse(node: &mut Node) -> Option<usize> {
+    let rehearsed = node.start_rehearsal()?.run();
+    let count = rehearsed.done.len();
+    node.end_rehearsal(rehearsed);
+    Some(count)
+}
+
+/// What waits runs once on each new state, and nothing comes of that.
+#[test]
+fn tries_what_waits_on_each_state() {
+    let again = Duration::from_millis(600);
+    let mut tester = Tester::start("tries", 3, 1_000_000_000);
+    assert_eq!(rehearse(&mut tester.node), None);
+    // The second one of an account runs as if the first one were done.
+    for (account, nonce) in [(0, 0), (0, 1), (1, 0)] {
+        tester.send(account, nonce, GWEI).unwrap();
+    }
+    let root = tester.node.head_header().state_root;
+    assert_eq!(rehearse(&mut tester.node), Some(3));
+    assert_eq!(tester.node.head_header().state_root, root);
+    sleep(again);
+    assert_eq!(rehearse(&mut tester.node), None);
+    // A new one runs without the others, but not at once.
+    tester.send(2, 0, GWEI).unwrap();
+    assert_eq!(rehearse(&mut tester.node), Some(1));
+
+    // The consensus layer stops them, and the rest comes later.
+    tester.send(1, 1, GWEI).unwrap();
+    sleep(again);
+    let rehearsal = tester.node.start_rehearsal().unwrap();
+    tester.node.stop_rehearsal();
+    let rehearsed = rehearsal.run();
+    assert_eq!(rehearsed.done.len(), 0);
+    tester.node.end_rehearsal(rehearsed);
+    assert!(rehearse(&mut tester.node).is_none());
+    sleep(again);
+    assert_eq!(rehearse(&mut tester.node), Some(1));
+
+    // All of them are still here for a block, and what waits after that runs again.
+    tester.send(0, 2, GWEI).unwrap();
+    assert_eq!(tester.add_block(12), 6);
+    tester.send(0, 3, GWEI).unwrap();
+    assert_eq!(rehearse(&mut tester.node), Some(1));
+}
+
+/// The code of a contract is in memory after that, and nobody has to read it again.
+#[test]
+fn finds_codes_before_a_block_needs_them() {
+    let mut tester = Tester::start_with("codes", 2, 1_000_000_000, Some("0x5f5450"));
+    // Now the code is only on the disk.
+    tester.restart();
+    tester.send_with(0, 0, GWEI, 10 * GWEI, 50_000).unwrap();
+    let mut found = Vec::new();
+    for _ in 0..2 {
+        let rehearsed = tester.node.start_rehearsal().unwrap().run();
+        assert_eq!(rehearsed.done.len(), 1);
+        found.push(rehearsed.codes.len());
+        tester.node.end_rehearsal(rehearsed);
+        tester
+            .send_with(1, 0, GWEI, 10 * GWEI, 50_000)
+            .unwrap_or_default();
+        sleep(Duration::from_millis(600));
+    }
+    assert_eq!(found, [1, 0]);
+    assert_eq!(tester.add_block(12), 2);
+}
+
+/// Questions can have read codes in the old files that a copy lacks. If the node took them for
+/// saved ones, no save would write them any more.
+#[test]
+fn forgets_codes_of_the_old_files() {
+    let mut tester = Tester::start_with("old-codes", 1, 1_000_000_000, Some("0x5f5450"));
+    // Now the code is only on the disk.
+    tester.restart();
+    assert_eq!(tester.add_block(12), 0);
+    let ask = |node: &mut Node, method: &str| {
+        let contract = json::to_hex(&[0xaa; 20]);
+        let text =
+            format!("{{\"id\":1,\"method\":\"{method}\",\"params\":[\"{contract}\",\"latest\"]}}");
+        let request = parse(text.as_bytes()).unwrap();
+        json::write(&begin(node, &request, None).finish().unwrap())
+    };
+    assert!(ask(&mut tester.node, "eth_getCode").contains("0x5f5450"));
+    assert!(tester.node.want_copy());
+    let copier = tester.node.start_copy().unwrap().unwrap();
+    let newest = loop {
+        match tester.node.next_round(&copier, 1).unwrap() {
+            Round::Copy(views) => copier.work(&views[0]),
+            Round::Finish(newest) => break newest,
+        }
+        copier.end_round().unwrap();
+    };
+    copier.finish(&newest).unwrap();
+    tester.node.use_copy(&copier).unwrap().remove();
+    tester.node.end_copy();
+    // The next question brings what others have read.
+    assert!(ask(&mut tester.node, "eth_getBalance").contains("0x1"));
+    tester.send_with(0, 0, GWEI, 10 * GWEI, 50_000).unwrap();
+    let rehearsed = tester.node.start_rehearsal().unwrap().run();
+    // It comes from the new files.
+    assert_eq!(rehearsed.codes.len(), 1);
+    tester.node.end_rehearsal(rehearsed);
+}
+
+/// Nobody can keep the node busy with transactions that use a lot of gas.
+#[test]
+fn tries_only_as_much_as_some_blocks_have() {
+    // It loops until there is no gas left.
+    let mut tester = Tester::start_with("loops", 8, 1 << 40, Some("0x5b5f56"));
+    let gas = 1 << 24;
+    for account in 0..8 {
+        for nonce in 0..16 {
+            tester
+                .send_with(account, nonce, GWEI, 10 * GWEI, gas)
+                .unwrap();
+        }
+    }
+    let most = 2 * tester.node.head_header().gas_limit;
+    let rehearsed = tester.node.start_rehearsal().unwrap().run();
+    let count = rehearsed.done.len() as u64;
+    assert_eq!(rehearsed.gas, count * gas);
+    // Those that were under way when there was no gas left are more than that.
+    assert!(rehearsed.gas >= most && count < 128, "{count}");
+    tester.node.end_rehearsal(rehearsed);
+    sleep(Duration::from_millis(600));
+    assert_eq!(rehearse(&mut tester.node), None);
+    // On the next state, others can run.
+    assert!(tester.add_block(12) > 0);
+    assert!(rehearse(&mut tester.node).is_some());
+}
+
+/// The numbers of blocks belong to one chain, so nobody gets its fees for a block of another.
+#[test]
+fn tells_the_fees_of_one_chain_only() {
+    let mut tester = Tester::start("fees", 1, 1_000_000_000);
+    let first = tester.node.head;
+    tester.send(0, 0, GWEI).unwrap();
+    assert_eq!(tester.add_block(12), 1);
+    let one = tester.node.head;
+    let ask = |node: &mut Node, newest: &str| {
+        let text = format!(
+            "{{\"id\":1,\"method\":\"eth_feeHistory\",\"params\":[\"0x2\",\"{newest}\",[50]]}}"
+        );
+        let request = parse(text.as_bytes()).unwrap();
+        json::write(&begin(node, &request, None).finish().unwrap())
+    };
+    let fees = ask(&mut tester.node, "latest");
+    assert!(fees.contains("\"reward\""), "{fees}");
+    assert_eq!(ask(&mut tester.node, &json::to_hex(&one)), fees);
+
+    // The other one has no transactions.
+    tester.go_to(first);
+    let wanted = chain::Attributes {
+        timestamp: GENESIS_TIME + 24,
+        prev_randao: [1; 32],
+        coinbase: [2; 20],
+        withdrawals: Vec::new(),
+        parent_beacon_root: [3; 32],
+        slot_number: 2,
+        gas_limit: 60_000_000,
+        listed: Vec::new(),
+    };
+    let (built, _) = tester
+        .node
+        .build_on(&first, &wanted, Some(&[]), Vec::new())
+        .unwrap();
+    tester.node.commit(&built).unwrap();
+    let other = tester.node.head;
+    assert_ne!(other, one);
+    let others = ask(&mut tester.node, "latest");
+    assert_ne!(others, fees);
+    let refused = ask(&mut tester.node, &json::to_hex(&one));
+    assert!(refused.contains("isn't in the chain"), "{refused}");
+    tester.go_to(one);
+    assert_eq!(ask(&mut tester.node, "latest"), fees);
+}
+
+/// A block can have many more logs than anybody gets.
+#[test]
+fn gives_no_more_logs_than_there_is_room_for() {
+    // Writes empty logs until there is little gas left.
+    let code = "0x5b5f5fa05a611000105f5700";
+    let mut tester = Tester::start_with("logs", 1, 1_000_000_000, Some(code));
+    for (nonce, gas) in [(0, 3_000_000), (1, 6_000_000)] {
+        tester.send_with(0, nonce, GWEI, 10 * GWEI, gas).unwrap();
+        assert_eq!(tester.add_block(12 * (nonce + 1)), 1);
+    }
+    let mut ask = |from: u64, to: u64| {
+        let text = format!(
+            "{{\"id\":1,\"method\":\"eth_getLogs\",\"params\":[{{\"fromBlock\":\"{from:#x}\",\
+             \"toBlock\":\"{to:#x}\"}}]}}"
+        );
+        let request = parse(text.as_bytes()).unwrap();
+        let answer = begin(&mut tester.node, &request, None).finish().unwrap();
+        json::write(&answer)
+    };
+    let some = ask(1, 1);
+    let count = some.matches("\"logIndex\"").count();
+    assert!((5_000..10_000).contains(&count), "{count}");
+    for (from, to) in [(2, 2), (1, 2)] {
+        assert!(ask(from, to).contains("more than 10000 logs"));
+    }
 }

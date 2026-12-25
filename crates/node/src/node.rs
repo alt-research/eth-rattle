@@ -3,50 +3,59 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs::File;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
-use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
+use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction};
 use chain::{
-    BLOB_GAS, Changes, Choosing, Extras, Limits, Seen, Simulated, Simulation, SimulationError,
+    BLOB_GAS, Changes, Choosing, Extras, Rehearsal, Rehearsed, Seen, Simulated, Simulation,
+    SimulationError,
 };
 use chain::{
     MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
 };
-use disk::{Disk, Saving};
+use disk::Disk;
 use engine::{Forkchoice, Payload, Underway};
 use evm::{
-    Address, Brake, CodeCheck, Fork, FoundCodes, Hash, Keeping, State, Stop, Trace, TraceOptions,
-    Uses, Witness,
+    Address, Brake, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use threads::Crew;
-use u256::U256;
+use trie::Reached;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
+use crate::blocks::{Blocks, Known};
 use crate::events::{Event, Events, Filters};
 use crate::metrics::Counts;
 use crate::offer::Offer;
-use crate::places::Places;
+use crate::pages::Desk;
+use crate::places::{Places, Unsorted};
 use crate::pool::Pool;
-use crate::store::{Place, Store, Stored, hashes_of};
+use crate::simulate::BLOCK_TIME;
+use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
+use crate::visit::{Found, Visit};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
 /// How many blocks a contract can ask about, and one more for a call in the
 /// newest block itself.
+/// From how many codes in memory on those that only questions have read don't stay.
+const MOST_CODES: usize = 8192;
 const KNOWN_HASHES: usize = 257;
 /// How many nodes of tries may pile up before the old ones go.
 const SPARE_NODES: usize = 1_000_000;
 /// After so many blocks the state goes to the disk again.
 const SAVE_EVERY: u64 = 64;
+/// After so many blocks from the index, old ones leave the memory.
+const DROP_EVERY: usize = 1024;
 /// And again after so many seconds if that has failed, such as because the disk is full.
 const SAVE_AGAIN: u64 = 10;
-/// How much larger than one state the files for it may be at a start.
-pub(crate) const SPARE_BYTES: u64 = 1 << 30;
+/// How much larger than one state the files for it may be at a start. A small network has a
+/// small state, and copying that takes less than a second.
+pub(crate) const SPARE_BYTES: u64 = 1 << 25;
 /// How many bytes of blocks may wait for their parents.
 const MOST_WAITING: usize = 512 << 20;
 /// How many blocks may run again because the chain changes before them.
@@ -73,6 +82,12 @@ const MOST_SLOW: usize = 4096;
 /// After how many milliseconds there can be a better block with new transactions, and for how
 /// many seconds.
 const BUILD_EVERY: u128 = 500;
+/// After how many milliseconds new transactions run on the state after the head, and how many of
+/// the best ones do.
+const TRY_EVERY: u128 = 500;
+const MOST_TRIED: usize = 512;
+/// How many full blocks have as much gas as those that run on one state.
+const TRIED_BLOCKS: u64 = 2;
 const MOST_BUILDING: u64 = 24;
 /// From how many blocks that leave the chain the transactions go back to the
 /// pool.
@@ -108,24 +123,6 @@ pub enum Choice {
     Invalid(Option<Hash>),
     /// The safe or finalized block isn't known or isn't before the head.
     Refused,
-}
-
-/// A valid block.
-pub struct Known {
-    pub header: Header,
-    pub fork: Fork,
-    /// Nothing for the first block.
-    pub place: Option<Place>,
-    /// The sum of all difficulties up to this block.
-    pub work: U256,
-    pub(crate) has_state: bool,
-}
-
-impl Known {
-    /// Whether this node has run the block at some time.
-    pub fn was_run(&self) -> bool {
-        self.has_state || self.place.is_none_or(|place| place.has_receipts())
-    }
 }
 
 /// Another node that this one is connected to.
@@ -190,17 +187,33 @@ impl Builder {
     }
 }
 
+/// Those transactions that wait and have run on the state after a block, so that a block with
+/// them finds what they read in memory.
+#[derive(Default)]
+struct Tried {
+    head: Hash,
+    hashes: BTreeSet<Hash>,
+    /// Those that run just now.
+    under_way: Vec<Hash>,
+    /// How much gas all of them have used.
+    gas: u64,
+    /// When some began to run last, and how many the pool had ever taken then.
+    begun: Option<(Instant, u64)>,
+    /// Not 0 if they have to stop.
+    is_over: Arc<AtomicUsize>,
+}
+
 pub struct Node {
     pub config: Config,
     /// Whether users may make any block that they like.
     pub is_for_tests: bool,
     /// Runs the blocks. It has the states after many of them, and is at one.
     pub(crate) runner: Head,
-    pub(crate) blocks: BTreeMap<Hash, Known>,
-    /// The blocks up to the head, by their numbers.
-    pub(crate) chain: BTreeMap<u64, Hash>,
+    pub(crate) blocks: Blocks,
     /// Where the newest transactions are.
     pub(crate) places: Places,
+    /// What users have asked for lately, and who helps to answer.
+    desk: Arc<Desk>,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -243,6 +256,10 @@ pub struct Node {
     /// How many requests of the consensus layer wait for this node. Questions of users
     /// stop for them.
     pub urgent: Arc<AtomicUsize>,
+    /// How many of them are being answered. Questions that don't have the node stop for those.
+    pub busy: Arc<AtomicUsize>,
+    /// Codes that have been read for such questions since the last one.
+    pub(crate) codes: Found,
     /// How long a question may take.
     pub patience: Duration,
     /// How long a transaction may take in a block of this node's own.
@@ -255,6 +272,8 @@ pub struct Node {
     pub counts: Counts,
     pool: Pool,
     jobs: Vec<Job>,
+    /// Which transactions of the pool have run on the state after the head already.
+    tried: Tried,
     /// Whether somebody calls `start_build` all the time.
     pub has_builder: bool,
     /// Transactions that take too long for a block of this node's own.
@@ -269,6 +288,8 @@ pub struct Node {
     /// When the last try to save a state began, if it has failed.
     failed: Option<Instant>,
     is_saving: bool,
+    /// Whether somebody ends a copy of the states, so that nothing may go to the old files.
+    pub(crate) is_going_over: bool,
     /// Whether another thread saves the states, so that no block has to wait for the disk.
     pub saves_apart: bool,
     /// What has gone wrong without harm to a block.
@@ -319,94 +340,137 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
     sha256(&all)
 }
 
-/// What somebody has to do between `Node::plan_save` and `Node::write_save`: look for codes
-/// on disk.
-pub struct Planned {
-    codes: CodeCheck,
+/// What somebody has to do between `Node::start_save` and `Node::end_save`.
+pub struct Save {
+    blocks: [String; 2],
+    state: evm::Saving,
     number: u64,
     hash: Hash,
-    root: Hash,
 }
 
-impl Planned {
-    /// Looks for the codes, without the node.
-    pub fn run(self) -> Ready {
-        Ready {
-            found: self.codes.run(),
+impl Save {
+    /// Writes the state and waits for the disk, without the node.
+    pub fn run(self) -> Saved {
+        Saved {
             number: self.number,
             hash: self.hash,
-            root: self.root,
+            state: sync_all(&self.blocks).and_then(|()| self.state.run(&self.hash)),
         }
     }
 }
 
-/// What `Planned` has found.
-pub struct Ready {
-    found: FoundCodes,
+/// After a power cut the state on disk has to be one after a block that is there.
+fn sync_all(blocks: &[String]) -> Result<(), String> {
+    for path in blocks {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| format!("{path}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// What `Save` has done.
+pub struct Saved {
     number: u64,
     hash: Hash,
-    root: Hash,
+    state: Result<evm::Saved, String>,
 }
 
 /// What somebody has to do between `Node::end_save_apart` and `Node::end_forget`: find the
-/// nodes in memory that no state needs any more.
+/// nodes in memory that states still need.
 pub struct Forget {
     keeping: Keeping,
 }
 
 impl Forget {
     /// Finds them, without the node.
-    pub fn run(self) -> Result<Vec<Hash>, String> {
-        self.keeping
-            .run()
-            .map_err(|problem| format!("the state is damaged: {problem:?}"))
+    pub fn run(self) -> Result<Reached, String> {
+        self.keeping.run().map_err(is_damaged)
     }
 }
 
-/// What somebody has to do between `Node::start_save` and `Node::end_save`.
-pub struct Save {
-    blocks: [String; 2],
-    state: Saving,
-    number: u64,
-    hash: Hash,
-}
-
-impl Save {
-    /// Waits for the disk, without the node.
-    pub fn run(&self) -> Result<(), String> {
-        // After a power cut the state on disk has to be one after a block that is there.
-        for path in &self.blocks {
-            File::open(path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| format!("{path}: {error}"))?;
-        }
-        self.state.run()
-    }
+fn is_damaged(problem: Unknown) -> String {
+    format!("the state is damaged: {problem:?}")
 }
 
 impl Node {
     /// Starts from the first block and what is in the folder. Then `restore`
     /// has to run the blocks that came after the saved state.
     pub fn open(config: Config, first: Head, folder: &str) -> Result<(Node, Vec<Hash>), String> {
-        let (mut store, mut records) = Store::open(folder)?;
+        // If a newer version has written the state, this says so before anything changes.
+        let tries = format!("{folder}/tries");
+        let label = Disk::label(&tries)?;
         let fork = fork_of(&config, &first.header)?;
         let first_bytes = first.header.encode(fork);
-        if records.is_empty() {
-            store.add(&first_bytes, fork, &[], &[], Some(&[]))?;
-        } else if records.remove(0).header != first_bytes {
-            return Err(format!("{folder} has the blocks of another chain"));
+        let hash = first.header.hash;
+        let mut highest = first.header.number;
+        let mut blocks = Blocks::new(Lines::open(folder)?);
+        blocks.add(first.header.clone(), fork, None, true);
+        // The chain begins with it, even if there are no blocks right after it.
+        blocks.set_head(&hash, &config)?;
+        let mut places = Unsorted::default();
+        let mut receipts_from = 0;
+        let mut order = Vec::new();
+        // Those whose transactions have no hashes in the index.
+        let mut without = Vec::new();
+        let mut is_empty = true;
+        // This starts with the hash of the block that the state on disk is after.
+        let synced = label.as_ref().and_then(|label| label.first_chunk::<32>());
+        let each = |mut records: Vec<Record>| {
+            if is_empty && !records.is_empty() {
+                is_empty = false;
+                if records.remove(0).header != first_bytes {
+                    return Err(format!("{folder} has the blocks of another chain"));
+                }
+            }
+            let decode = |_: &mut (), index: usize| {
+                let record: &Record = &records[index];
+                Header::decode(&record.header, &config)
+            };
+            let count = threads::processors();
+            let headers = threads::share_out(records.len(), count, || (), decode);
+            for (record, decoded) in records.iter().zip(headers) {
+                let (header, rules) =
+                    decoded.map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
+                let (number, hash) = (header.number, header.hash);
+                match &record.starts {
+                    Some(starts) => places.add(number, starts),
+                    None => without.push((number, record.place, rules.fork)),
+                }
+                if !record.place.has_receipts() {
+                    receipts_from = number + 1;
+                }
+                highest = std::cmp::max(highest, number);
+                order.push(hash);
+                blocks.add(header, rules.fork, Some(record.place), false);
+                if order.len() % DROP_EVERY == 0 {
+                    // The chain may have gone on from another block, but that one is near.
+                    blocks.set_head(&hash, &config)?;
+                    blocks.drop_old(number);
+                }
+            }
+            Ok(())
+        };
+        // Both have much to read.
+        let open = || Store::open(folder, synced, each);
+        let (disk, store) = threads::beside(|| Disk::open(&tries), open);
+        let (disk, label) = disk.ok_or("the thread that opens the state has died")??;
+        let mut store = store?;
+        if is_empty {
+            store.add(&first_bytes, fork, &[], Some(&Ran::default()))?;
+        }
+        for (number, place, fork) in without {
+            places.add(number, &starts_of(&store.read(&place)?.block, fork));
         }
 
-        let hash = first.header.hash;
-        let first_number = first.header.number;
         let seen = Arc::clone(&first.seen);
         let mut node = Node {
             config,
             is_for_tests: false,
             runner: first,
-            blocks: BTreeMap::new(),
-            chain: BTreeMap::new(),
-            places: Places::default(),
+            blocks,
+            places: places.sort(),
+            desk: Arc::default(),
             first: hash,
             head: hash,
             safe: NO_BLOCK,
@@ -430,13 +494,16 @@ impl Node {
             events: Events::default(),
             filters: Filters::default(),
             urgent: Arc::new(AtomicUsize::new(0)),
+            busy: Arc::new(AtomicUsize::new(0)),
+            codes: Found::default(),
             patience: Duration::from_secs(MOST_SECONDS),
             each_time: Duration::from_millis(EACH_TIME),
             has_stopped: false,
-            highest: 0,
+            highest,
             counts: Counts::new(),
             pool: Pool::new(seen),
             jobs: Vec::new(),
+            tried: Tried::default(),
             has_builder: false,
             slow: BTreeSet::new(),
             store,
@@ -445,53 +512,40 @@ impl Node {
             saves: Vec::new(),
             failed: None,
             is_saving: false,
+            is_going_over: false,
             saves_apart: false,
             problems: Vec::new(),
             copied: None,
             wants_copy: false,
-            receipts_from: 0,
+            receipts_from,
             progress: Vec::new(),
         };
-        let header = node.runner.header.clone();
-        node.saved = header.number;
-        node.saves.push((header.number, header.hash));
-        node.add_known(header, fork, None, true);
-
-        let mut order = Vec::new();
-        for record in records {
-            let (header, rules) = Header::decode(&record.header, &node.config)
-                .map_err(|error| format!("{folder}: a header is damaged: {error:?}"))?;
-            order.push(header.hash);
-            let hashes = match record.hashes {
-                Some(hashes) => hashes,
-                None => hashes_of(&node.store.read(&record.place)?.block, rules.fork),
-            };
-            node.places.add(header.number, &hashes);
-            if !record.place.has_receipts() {
-                node.receipts_from = header.number + 1;
-            }
-            node.add_known(header, rules.fork, Some(record.place), false);
-        }
-        node.load_state(folder)?;
+        node.saved = node.runner.header.number;
+        node.saves.push((node.saved, hash));
+        node.load_state(disk, label)?;
         // Those before the saved state don't have to run again.
-        order.retain(|hash| node.blocks[hash].header.number > node.saved);
+        order.retain(|hash| {
+            node.blocks
+                .number(hash)
+                .is_some_and(|number| number > node.saved)
+        });
         node.kept_nodes = node.runner.state.size();
-        // There may be no blocks right after it.
-        node.chain.insert(first_number, hash);
-        node.set_head(node.runner.header.hash);
+        node.head = node.runner.header.hash;
         Ok((node, order))
     }
 
     /// Goes on from the state on disk, if there is one, or else puts the first one
     /// there.
-    fn load_state(&mut self, folder: &str) -> Result<(), String> {
-        let (disk, label) = Disk::open(&format!("{folder}/tries"))?;
+    fn load_state(&mut self, disk: Disk, label: Option<Vec<u8>>) -> Result<(), String> {
         let first = self.first;
         let label = match label {
             Some(label) => label,
             None => {
+                self.blocks.set_head(&first, &self.config)?;
                 let root = self.runner.header.state_root;
                 self.runner.state.set_disk(disk);
+                // From then on, a start doesn't check the first block any more.
+                self.store.sync()?;
                 return self.runner.state.save(&root, &first);
             }
         };
@@ -500,13 +554,15 @@ impl Node {
             hash.copy_from_slice(&label[..32]);
             self.progress = label[32..].to_vec();
         }
-        let known = match self.blocks.get_mut(&hash) {
+        // This block and those shortly before it have to be in memory.
+        self.blocks.set_head(&hash, &self.config)?;
+        let known = match self.blocks.recent_mut(&hash) {
             Some(known) => known,
             None => return Err(String::from("the state on disk is for an unknown block")),
         };
         known.has_state = true;
-        let header = known.header.clone();
-        if let Some(known) = self.blocks.get_mut(&first) {
+        let header = Header::clone(&known.header);
+        if let Some(known) = self.blocks.recent_mut(&first) {
             known.has_state = first == hash;
         }
         let state = State::at_root(header.state_root, trie::Nodes::on(disk), Vec::new());
@@ -530,7 +586,7 @@ impl Node {
         let mut at = self.runner.header.parent_hash;
         let mut left = KEPT_STATES;
         while left > 0 {
-            let (number, root, parent) = match self.blocks.get(&at) {
+            let (number, root, parent) = match self.block(&at) {
                 Some(known) if known.was_run() => {
                     let header = &known.header;
                     (header.number, header.state_root, header.parent_hash)
@@ -539,7 +595,7 @@ impl Node {
             };
             if self.has_node(&root)? {
                 self.saves.insert(0, (number, at));
-                if let Some(known) = self.blocks.get_mut(&at) {
+                if let Some(known) = self.blocks.recent_mut(&at) {
                     known.has_state = true;
                 }
             }
@@ -555,7 +611,7 @@ impl Node {
         let mut recent = Vec::new();
         let mut at = header.hash;
         while recent.len() <= MAX_AGE as usize {
-            let header = match self.blocks.get(&at) {
+            let header = match self.block(&at) {
                 Some(known) if !known.header.difficulty.is_zero() => known.header.clone(),
                 _ => break,
             };
@@ -570,9 +626,9 @@ impl Node {
                     }
                 }
             }
-            recent.push((header, hashes));
+            recent.push((Header::clone(&header), hashes));
         }
-        let work = self.blocks.get(&header.hash).map(|known| known.work);
+        let work = self.block(&header.hash).map(|known| known.work);
         Ok(Past::of(work.unwrap_or(header.difficulty), recent))
     }
 
@@ -587,13 +643,13 @@ impl Node {
     }
 
     fn run_again(&mut self, hash: &Hash) -> Result<bool, String> {
-        let (parent, place) = match self.blocks.get(hash) {
+        let (parent, place) = match self.block(hash) {
             Some(Known {
                 header,
                 place: Some(place),
                 has_state: false,
                 ..
-            }) => (header.parent_hash, *place),
+            }) => (header.parent_hash, place),
             _ => return Ok(false),
         };
         if !self.go_to(&parent) {
@@ -610,7 +666,7 @@ impl Node {
                 },
             )
             .map_err(|error| format!("a block on disk is damaged: {error:?}"))?;
-        if let Some(known) = self.blocks.get_mut(hash) {
+        if let Some(known) = self.blocks.recent_mut(hash) {
             known.has_state = true;
         }
         Ok(true)
@@ -622,7 +678,7 @@ impl Node {
         let mut again = Vec::new();
         let mut at = *hash;
         while again.len() < MOST_AGAIN {
-            match self.blocks.get(&at) {
+            match self.block(&at) {
                 Some(known) if known.has_state => {
                     if !again.is_empty() {
                         self.again = again;
@@ -642,9 +698,9 @@ impl Node {
     /// Runs the next one of those again.
     fn step_again(&mut self) -> Option<(u64, Hash, Status)> {
         let hash = self.again.pop()?;
-        let number = self.blocks.get(&hash)?.header.number;
+        let number = self.block(&hash)?.header.number;
         let status = match self.run_again(&hash) {
-            Ok(_) if self.blocks[&hash].has_state => {
+            Ok(_) if self.block(&hash).is_some_and(|known| known.has_state) => {
                 if self.waiting.contains_key(&hash) {
                     self.ready.push(hash);
                 }
@@ -672,29 +728,23 @@ impl Node {
         if header.number > self.highest {
             self.highest = header.number;
         }
-        let mut work = header.difficulty;
-        if let Some(parent) = self.blocks.get(&header.parent_hash) {
-            work = work.wrapping_add(&parent.work);
-        }
-        let known = Known {
-            fork,
-            place,
-            work,
-            has_state,
-            header,
-        };
-        self.blocks.insert(known.header.hash, known);
+        self.blocks.add(header, fork, place, has_state);
     }
 
     // Looking things up.
 
-    pub fn block(&self, hash: &Hash) -> Option<&Known> {
-        self.blocks.get(hash)
+    pub fn block(&self, hash: &Hash) -> Option<Known> {
+        self.blocks.get(hash, &self.config)
     }
 
     /// The hash of the block with this number before the head, or of the head.
     pub fn at_number(&self, number: u64) -> Option<Hash> {
-        self.chain.get(&number).copied()
+        self.blocks.at(number)
+    }
+
+    /// How many blocks are in memory with their headers. The index has the others.
+    pub fn recent_blocks(&self) -> usize {
+        self.blocks.count_recent()
     }
 
     /// The number of the block whose state is on disk.
@@ -703,28 +753,29 @@ impl Node {
     }
 
     pub fn head_header(&self) -> &Header {
-        &self.blocks[&self.head].header
+        match self.blocks.recent(&self.head) {
+            Some(known) => &known.header,
+            // The head always is in memory.
+            None => &self.runner.header,
+        }
     }
 
     /// A block from the disk. The first one isn't there.
     pub fn body(&mut self, hash: &Hash) -> Result<Option<Stored>, String> {
-        match self.blocks.get(hash) {
+        match self.block(hash) {
             Some(Known {
                 place: Some(place), ..
-            }) => {
-                let place = *place;
-                Ok(Some(self.store.read(&place)?))
-            }
+            }) => Ok(Some(self.store.read(&place)?)),
             _ => Ok(None),
         }
     }
 
     /// The access list of a block, without the rest of it. One that has none gives nothing.
     pub fn access_list(&mut self, hash: &Hash) -> Result<Vec<u8>, String> {
-        match self.blocks.get(hash) {
+        match self.block(hash) {
             Some(Known {
                 place: Some(place), ..
-            }) => self.store.access_list(place),
+            }) => self.store.access_list(&place),
             _ => Ok(Vec::new()),
         }
     }
@@ -732,20 +783,37 @@ impl Node {
     /// Notes where the transactions are of the blocks that have come to the store since the
     /// last time.
     fn note_written(&mut self) {
-        for (number, hashes) in self.store.take_written() {
-            self.places.add(number, &hashes);
+        for (number, starts) in self.store.take_written() {
+            self.places.add(number, &starts);
         }
+    }
+
+    /// The blocks of the chain that may have a transaction, and its place in each. There is
+    /// hardly ever more than one.
+    pub(crate) fn may_have(&mut self, hash: &Hash) -> Vec<(Hash, usize)> {
+        self.note_written();
+        let mut out = Vec::new();
+        for (number, index) in self.places.find(hash) {
+            if let Some(block) = self.at_number(number) {
+                out.push((block, index));
+            }
+        }
+        out
+    }
+
+    /// What reads a block from the disk without this node.
+    pub(crate) fn shelf(&mut self, place: &Place) -> Result<Shelf, String> {
+        self.store.shelf(place)
+    }
+
+    pub(crate) fn desk(&self) -> &Arc<Desk> {
+        &self.desk
     }
 
     /// The block of the chain that has a transaction, and its place in there.
     pub fn find_transaction(&mut self, hash: &Hash) -> Option<(Hash, usize)> {
-        self.note_written();
-        for (number, index) in self.places.find(hash) {
-            let block = match self.at_number(number) {
-                Some(block) => block,
-                None => continue,
-            };
-            let fork = self.blocks.get(&block)?.fork;
+        for (block, index) in self.may_have(hash) {
+            let fork = self.block(&block)?.fork;
             let body = decode_block(&self.body(&block).ok()??.block).ok()?;
             if let Some(raw) = body.transactions.get(index) {
                 if transaction_hash(raw, fork) == *hash {
@@ -761,7 +829,7 @@ impl Node {
     /// true.
     fn has_transaction(&self, hash: &Hash) -> bool {
         for (number, _) in self.places.find(hash) {
-            if self.chain.contains_key(&number) {
+            if self.blocks.at(number).is_some() {
                 return true;
             }
         }
@@ -769,10 +837,7 @@ impl Node {
     }
 
     fn is_in_chain(&self, block: &Hash) -> bool {
-        match self.blocks.get(block) {
-            Some(known) => self.chain.get(&known.header.number) == Some(block),
-            None => false,
-        }
+        self.blocks.is_in_chain(block)
     }
 
     /// A transaction that waits for a block.
@@ -805,10 +870,10 @@ impl Node {
 
     /// The receipts of a block, unless they weren't kept.
     pub fn receipts(&mut self, hash: &Hash) -> Result<Option<Vec<Receipt>>, String> {
-        let place = match self.blocks.get(hash) {
+        let place = match self.block(hash) {
             Some(Known {
                 place: Some(place), ..
-            }) => *place,
+            }) => place,
             // The first block has no transactions.
             Some(_) => return Ok(Some(Vec::new())),
             None => return Ok(None),
@@ -826,37 +891,24 @@ impl Node {
         Ok(Some(out))
     }
 
-    /// Finds out what a transaction would do after a block. Returns nothing if
-    /// the state there isn't known.
-    pub fn attempt(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        transaction: &Transaction,
-        limits: Limits,
-    ) -> Option<Result<Trial, Error>> {
-        if self.go_to(block) {
-            let runner = &mut self.runner;
-            Some(runner.attempt(&self.config, changes, transaction, limits))
-        } else {
-            None
+    /// The state after a block for a question that others answer, or nothing if it isn't known.
+    pub(crate) fn visit(&mut self, block: &Hash) -> Option<Result<Visit, String>> {
+        let codes = match self.codes.lock() {
+            Ok(mut codes) => std::mem::take(&mut *codes),
+            Err(_) => Vec::new(),
+        };
+        // Users could name any number of contracts.
+        if !codes.is_empty() && self.runner.state.count_codes() < MOST_CODES {
+            self.runner.state.keep_codes(codes);
         }
-    }
-
-    /// The same, and adds what the call uses of the state.
-    pub fn find_uses(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        transaction: &Transaction,
-        uses: &mut Uses,
-    ) -> Option<Result<Trial, Error>> {
-        if self.go_to(block) {
-            let runner = &mut self.runner;
-            Some(runner.find_uses(&self.config, changes, transaction, uses))
-        } else {
-            None
+        if !self.go_to(block) {
+            return None;
         }
+        Some(self.runner.share().map(|mut head| {
+            let brake = Brake::new(Arc::clone(&self.busy), self.patience);
+            head.state.brake = Some(Box::new(brake));
+            Visit::new(head, self.config.clone(), Arc::clone(&self.codes))
+        }))
     }
 
     /// Makes a block on top of any other, with just these transactions, or else
@@ -918,7 +970,7 @@ impl Node {
 
     /// The fork that the head is in.
     pub fn fork(&self) -> Fork {
-        let head = self.blocks.get(&self.head);
+        let head = self.block(&self.head);
         head.map_or(Fork::Paris, |known| known.fork)
     }
 
@@ -926,11 +978,8 @@ impl Node {
     pub fn oldest_state(&self) -> u64 {
         let mut oldest = self.head_header().number;
         while oldest > 0 {
-            match self
-                .chain
-                .get(&(oldest - 1))
-                .and_then(|hash| self.blocks.get(hash))
-            {
+            let before = self.at_number(oldest - 1);
+            match before.and_then(|hash| self.blocks.recent(&hash)) {
                 Some(known) if known.has_state => oldest -= 1,
                 _ => break,
             }
@@ -960,7 +1009,7 @@ impl Node {
         }
         let mut witness = self.runner.witness(&self.config, block)?;
         let mut at = *parent;
-        while let Some(known) = self.blocks.get(&at) {
+        while let Some(known) = self.block(&at) {
             witness.headers.push(known.header.encode(known.fork));
             if has_enough_headers(&witness, &known.header) {
                 break;
@@ -1035,6 +1084,13 @@ impl Node {
         }
     }
 
+    /// Notes that a part of the question had to stop.
+    pub(crate) fn stop_question(&mut self, stop: Stop) {
+        if let Some(brake) = &mut self.runner.state.brake {
+            brake.stop = Some(stop);
+        }
+    }
+
     /// Ends what `start_question` has begun. If this says why the question was stopped,
     /// its answer is wrong.
     pub fn end_question(&mut self) -> Option<Stop> {
@@ -1057,7 +1113,7 @@ impl Node {
         let mut out = vec![(header.number, header.hash)];
         let mut parent = header.parent_hash;
         while out.len() < KNOWN_HASHES {
-            match self.blocks.get(&parent) {
+            match self.block(&parent) {
                 Some(known) => {
                     out.push((known.header.number, parent));
                     parent = known.header.parent_hash;
@@ -1070,8 +1126,8 @@ impl Node {
 
     /// Takes the runner to a block. Returns whether the state there is known.
     fn go_to(&mut self, hash: &Hash) -> bool {
-        let header = match self.blocks.get(hash) {
-            Some(known) if known.has_state => known.header.clone(),
+        let header = match self.block(hash) {
+            Some(known) if known.has_state => known.header,
             _ => return false,
         };
         if self.runner.header.hash != *hash {
@@ -1080,7 +1136,7 @@ impl Node {
                 Err(_) => return false,
             };
             self.runner.hashes = self.hashes(&header);
-            self.runner.header = header.clone();
+            self.runner.header = Header::clone(&header);
         }
         self.runner.state.go_to(header.state_root);
         true
@@ -1088,23 +1144,25 @@ impl Node {
 
     /// Whether a block is the other one or comes before it.
     pub(crate) fn is_before(&self, hash: &Hash, other: &Hash) -> bool {
-        let number = match self.blocks.get(hash) {
-            Some(known) => known.header.number,
-            None => return false,
+        let Some(number) = self.blocks.number(hash) else {
+            return false;
         };
         let mut at = *other;
         loop {
-            let header = match self.blocks.get(&at) {
-                Some(known) => &known.header,
-                None => return false,
+            let Some(last) = self.blocks.number(&at) else {
+                return false;
             };
-            if header.number <= number {
+            if last <= number {
                 return at == *hash;
             }
-            if self.chain.get(&header.number) == Some(&at) {
-                return self.chain.get(&number) == Some(hash);
+            if self.blocks.is_in_chain(&at) {
+                return self.blocks.at(number) == Some(*hash);
             }
-            at = header.parent_hash;
+            // All that aren't in the chain are in memory.
+            at = match self.blocks.recent(&at) {
+                Some(known) => known.header.parent_hash,
+                None => return false,
+            };
         }
     }
 
@@ -1129,7 +1187,7 @@ impl Node {
         if payload.number > self.highest {
             self.highest = payload.number;
         }
-        if let Some(known) = self.blocks.get(&payload.hash) {
+        if let Some(known) = self.block(&payload.hash) {
             // Until the state after a later block is here, nobody knows this of those
             // that haven't been run.
             let is_valid = known.was_run() || self.is_in_chain(&payload.hash);
@@ -1147,7 +1205,7 @@ impl Node {
                 reason: String::from("a block before this one is invalid"),
             };
         }
-        match self.blocks.get(&payload.parent_hash) {
+        match self.block(&payload.parent_hash) {
             Some(known) if known.has_state => self.run(&payload),
             Some(_) => {
                 let parent = payload.parent_hash;
@@ -1181,14 +1239,10 @@ impl Node {
             return;
         };
         let parent = self.runner.header.hash;
-        if payload.parent_hash() != Some(parent) || self.blocks.contains_key(&hash) {
+        if payload.parent_hash() != Some(parent) || self.blocks.contains(&hash) {
             return;
         }
-        if self
-            .blocks
-            .get(&parent)
-            .is_some_and(|known| known.has_state)
-        {
+        if self.block(&parent).is_some_and(|known| known.has_state) {
             self.runner.expect(list);
         }
     }
@@ -1320,7 +1374,7 @@ impl Node {
 
     /// Drops those that can't come after the finalized block any more.
     fn drop_waiting(&mut self) {
-        let least = match self.blocks.get(&self.finalized) {
+        let least = match self.block(&self.finalized) {
             Some(known) => known.header.number,
             None => return,
         };
@@ -1396,7 +1450,7 @@ impl Node {
     pub fn add_block(&mut self, block: &[u8]) -> Result<Hash, String> {
         let body = decode_block(block).map_err(|error| format!("{error:?}"))?;
         let hash = keccak256(&body.header);
-        if self.blocks.contains_key(&hash) {
+        if self.blocks.contains(&hash) {
             return Ok(hash);
         }
         let (header, _) =
@@ -1440,19 +1494,21 @@ impl Node {
         let header = self.runner.header.clone();
         let hash = header.hash;
         let fork = fork_of(&self.config, &header)?;
-        let (encoded, list) = (header.encode(fork), &traces.access_list);
+        let encoded = header.encode(fork);
+        let ran = Ran {
+            access_list: Arc::clone(&traces.access_list),
+            receipts: Arc::clone(&traces.receipts),
+            senders: Arc::clone(&traces.senders),
+        };
         let place = match has_begun {
-            true => self
-                .store
-                .end_block(encoded.clone(), list, &traces.receipts),
+            true => self.store.end_block(encoded.clone(), &ran),
             false => None,
         };
         let place = match place {
             Some(place) => place,
             None => {
-                let receipts = Some(traces.receipts.as_slice());
-                let (place, hashes) = self.store.add(&encoded, fork, block, list, receipts)?;
-                self.places.add(header.number, &hashes);
+                let (place, starts) = self.store.add(&encoded, fork, block, Some(&ran))?;
+                self.places.add(header.number, &starts);
                 place
             }
         };
@@ -1477,7 +1533,7 @@ impl Node {
             self.waiting.insert(parent, payloads);
             self.ready.push(parent);
         }
-        let status = if self.blocks.contains_key(&payload.hash) {
+        let status = if self.blocks.contains(&payload.hash) {
             Status::Valid
         } else {
             self.run(&payload)
@@ -1505,8 +1561,10 @@ impl Node {
             }
         };
         if !is_saved && is_full {
-            self.forget_old()?;
+            self.forget_old(Vec::new())?;
         }
+        let newest = std::cmp::min(self.saved, self.head_header().number);
+        self.blocks.drop_old(newest);
         Ok(())
     }
 
@@ -1515,11 +1573,13 @@ impl Node {
         std::mem::take(&mut self.problems)
     }
 
-    fn forget_old(&mut self) -> Result<(), String> {
-        match self.start_forget() {
+    /// Forgets the nodes in memory that no state needs any more, and those that a save has
+    /// brought to the disk.
+    fn forget_old(&mut self, written: Vec<Hash>) -> Result<(), String> {
+        match self.start_forget(written) {
             Some(forget) => {
-                let unneeded = forget.run();
-                self.end_forget(unneeded)
+                let reached = forget.run();
+                self.end_forget(reached).map(|_| ())
             }
             // Somebody else does it.
             None => Ok(()),
@@ -1528,17 +1588,14 @@ impl Node {
 
     /// The same in two parts. Between them, somebody has to run what this returns, and others
     /// can use the node.
-    fn start_forget(&mut self) -> Option<Forget> {
-        if self.runner.state.is_keeping() {
-            return None;
-        }
+    fn start_forget(&mut self, written: Vec<Hash>) -> Option<Forget> {
         let least = self.runner.header.number.saturating_sub(KEPT_STATES);
         // The states after one that was saved need that one.
         while self.saves.len() > 1 && self.saves[1].0 <= least {
             self.saves.remove(0);
         }
         let mut roots = Vec::new();
-        for known in self.blocks.values_mut() {
+        for known in self.blocks.all_recent_mut() {
             if known.has_state {
                 if known.header.number < least {
                     known.has_state = false;
@@ -1547,20 +1604,18 @@ impl Node {
                 }
             }
         }
-        let keeping = self.runner.state.start_keep(roots)?;
+        let keeping = self.runner.state.start_keep(roots, written)?;
         Some(Forget { keeping })
     }
 
-    /// Ends what `end_save_apart` has begun.
-    pub fn end_forget(&mut self, unneeded: Result<Vec<Hash>, String>) -> Result<(), String> {
-        let ended = match unneeded {
-            Ok(unneeded) => self
-                .runner
-                .state
-                .end_keep(Ok(unneeded))
-                .map_err(|problem| format!("the state is damaged: {problem:?}")),
+    /// Ends what `end_save_apart` has begun. It takes long to drop what this returns, but that
+    /// doesn't need the node.
+    pub fn end_forget(&mut self, reached: Result<Reached, String>) -> Result<Reached, String> {
+        let state = &mut self.runner.state;
+        let ended = match reached {
+            Ok(reached) => state.end_keep(Ok(reached)).map_err(is_damaged),
             Err(problem) => {
-                let _ = self.runner.state.end_keep(Ok(Vec::new()));
+                state.stop_keep();
                 Err(problem)
             }
         };
@@ -1572,7 +1627,7 @@ impl Node {
     /// before the head if that one is older.
     fn sure(&self) -> Option<Hash> {
         let least = self.head_header().number.saturating_sub(KEPT_STATES / 2);
-        match self.blocks.get(&self.finalized) {
+        match self.block(&self.finalized) {
             Some(known) if known.header.number >= least => Some(self.finalized),
             _ => self.at_number(least),
         }
@@ -1604,7 +1659,7 @@ impl Node {
         while let Some(parent) = parents.get(&at) {
             at = *parent;
         }
-        if self.blocks.contains_key(&at) || self.invalid.contains_key(&at) {
+        if self.blocks.contains(&at) || self.invalid.contains_key(&at) {
             None
         } else {
             Some(at)
@@ -1639,8 +1694,7 @@ impl Node {
     pub fn save(&mut self) -> Result<bool, String> {
         match self.start_save()? {
             Some(save) => {
-                let result = save.run();
-                self.end_save(save, result)?;
+                self.end_save(save.run())?;
                 Ok(true)
             }
             None => Ok(false),
@@ -1650,15 +1704,6 @@ impl Node {
     /// The same in two parts, since the disk can take long. Between them, somebody has to run
     /// what this returns, and others can use the node.
     pub fn start_save(&mut self) -> Result<Option<Save>, String> {
-        match self.plan_save()? {
-            Some(planned) => self.write_save(planned.run()),
-            None => Ok(None),
-        }
-    }
-
-    /// The first part of `start_save`, which finds what to save. Then somebody has to run what
-    /// this returns, without the node, and give that to `write_save`.
-    pub fn plan_save(&mut self) -> Result<Option<Planned>, String> {
         if self.is_saving() {
             return Ok(None);
         }
@@ -1666,7 +1711,7 @@ impl Node {
             Some(hash) => hash,
             None => return Ok(None),
         };
-        let header = match self.blocks.get(&hash) {
+        let header = match self.block(&hash) {
             Some(known) if known.has_state => known.header.clone(),
             _ => return Ok(None),
         };
@@ -1680,83 +1725,44 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let codes = self.runner.state.check_codes();
+        let blocks = self.store.paths()?;
+        let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
-        Ok(Some(Planned {
-            codes,
-            number: header.number,
-            hash: header.hash,
-            root: header.state_root,
-        }))
-    }
-
-    /// The rest of `start_save`.
-    pub fn write_save(&mut self, ready: Ready) -> Result<Option<Save>, String> {
-        if !self
-            .blocks
-            .get(&ready.hash)
-            .is_some_and(|known| known.has_state)
-        {
-            self.is_saving = false;
-            return Ok(None);
-        }
-        let blocks = match self.store.paths() {
-            Ok(blocks) => blocks,
-            Err(problem) => {
-                self.is_saving = false;
-                return Err(problem);
-            }
-        };
-        let state = match self
-            .runner
-            .state
-            .start_save(&ready.root, &ready.hash, &ready.found)
-        {
-            Ok(state) => state,
-            Err(problem) => {
-                self.is_saving = false;
-                return Err(problem);
-            }
-        };
         Ok(Some(Save {
             blocks,
             state,
-            number: ready.number,
-            hash: ready.hash,
+            number: header.number,
+            hash: header.hash,
         }))
     }
 
     /// Ends what `start_save` has begun.
-    pub fn end_save(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
-        self.end_write(save, result)?;
-        self.forget_old()
+    pub fn end_save(&mut self, saved: Saved) -> Result<(), String> {
+        let written = self.end_write(saved)?;
+        self.forget_old(written)
     }
 
     /// The same, but somebody has to run what this returns without the node, and give that
     /// to `end_forget`.
-    pub fn end_save_apart(
-        &mut self,
-        save: Save,
-        result: Result<(), String>,
-    ) -> Result<Option<Forget>, String> {
-        self.end_write(save, result)?;
-        Ok(self.start_forget())
+    pub fn end_save_apart(&mut self, saved: Saved) -> Result<Option<Forget>, String> {
+        let written = self.end_write(saved)?;
+        Ok(self.start_forget(written))
     }
 
-    fn end_write(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
+    fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
-        self.runner.state.end_save(save.state, result)?;
-        self.saved = save.number;
-        self.saves.push((save.number, save.hash));
+        let written = self.runner.state.end_save(saved.state)?;
+        self.saved = saved.number;
+        self.saves.push((saved.number, saved.hash));
         self.failed = None;
-        Ok(())
+        Ok(written)
     }
 
-    /// Whether somebody is between `plan_save` and `end_save`, or `end_forget`. New tables
-    /// and copies have to wait for that.
+    /// Whether somebody is between `start_save` and `end_save`, or `end_forget`, or ends a copy.
+    /// New tables and copies have to wait for that.
     pub fn is_saving(&self) -> bool {
-        self.is_saving || self.runner.state.is_keeping()
+        self.is_saving || self.is_going_over || self.runner.state.is_keeping()
     }
 
     // The head.
@@ -1769,7 +1775,7 @@ impl Node {
         if let Some(last_valid) = self.invalid.get(&choice.head) {
             return Choice::Invalid(Some(*last_valid));
         }
-        let number = match self.blocks.get(&choice.head) {
+        let number = match self.block(&choice.head) {
             Some(known) if known.was_run() || self.is_in_chain(&choice.head) => known.header.number,
             _ => {
                 self.is_behind = true;
@@ -1780,9 +1786,9 @@ impl Node {
         self.is_behind = false;
         self.postponed = None;
         let is_known = |hash: &Hash| *hash == NO_BLOCK || self.is_before(hash, &choice.head);
-        if self.chain.get(&number) == Some(&choice.head) {
-            if let Some(known) = self.blocks.get(&self.finalized) {
-                if number < known.header.number {
+        if self.is_in_chain(&choice.head) {
+            if let Some(finalized) = self.blocks.number(&self.finalized) {
+                if number < finalized {
                     return Choice::Old;
                 }
             }
@@ -1840,12 +1846,12 @@ impl Node {
     fn leaving(&mut self, head: &Hash) -> Vec<Vec<u8>> {
         let mut at = *head;
         while !self.is_in_chain(&at) {
-            match self.blocks.get(&at) {
+            match self.block(&at) {
                 Some(known) => at = known.header.parent_hash,
                 None => return Vec::new(),
             }
         }
-        let common = match self.blocks.get(&at) {
+        let common = match self.block(&at) {
             Some(known) => known.header.number,
             None => return Vec::new(),
         };
@@ -1874,7 +1880,7 @@ impl Node {
         let mut out = BTreeSet::new();
         let mut at = *head;
         while !self.is_in_chain(&at) {
-            let (parent, fork) = match self.blocks.get(&at) {
+            let (parent, fork) = match self.block(&at) {
                 Some(known) => (known.header.parent_hash, known.fork),
                 None => break,
             };
@@ -1891,31 +1897,14 @@ impl Node {
     }
 
     pub(crate) fn set_head(&mut self, head: Hash) {
+        let (mut added, removed) = match self.blocks.set_head(&head, &self.config) {
+            Ok(changes) => changes,
+            Err(problem) => {
+                self.problems.push(problem);
+                return;
+            }
+        };
         self.head = head;
-        let mut at = head;
-        let mut is_first = true;
-        // Both from the newest on.
-        let (mut added, mut removed) = (Vec::new(), Vec::new());
-        while let Some(known) = self.blocks.get(&at) {
-            let number = known.header.number;
-            if is_first {
-                while let Some((last, hash)) = self.chain.last_key_value() {
-                    if *last <= number {
-                        break;
-                    }
-                    removed.push(*hash);
-                    self.chain.pop_last();
-                }
-                is_first = false;
-            }
-            match self.chain.insert(number, at) {
-                Some(old) if old == at => break,
-                Some(old) => removed.push(old),
-                None => (),
-            }
-            added.push(at);
-            at = known.header.parent_hash;
-        }
         if !removed.is_empty() {
             self.counts.reorgs += 1;
         }
@@ -2051,6 +2040,110 @@ impl Node {
         }
     }
 
+    /// Gives somebody the best transactions of the pool to run on the state after the head, if
+    /// they haven't yet. The result has to go to `end_rehearsal`.
+    pub fn start_rehearsal(&mut self) -> Option<Rehearsal> {
+        let head = self.head;
+        // A block that has just run is probably the next head.
+        if self.pool.is_empty() || self.is_behind || self.runner.header.parent_hash == head {
+            return None;
+        }
+        if self.tried.head != head {
+            self.tried = Tried {
+                head,
+                ..Tried::default()
+            };
+        }
+        let taken = self.pool.taken;
+        if let Some((start, before)) = self.tried.begun {
+            if before == taken || start.elapsed().as_millis() < TRY_EVERY {
+                return None;
+            }
+        }
+        if !self.go_to(&head) {
+            return None;
+        }
+        let parent = &self.runner.header;
+        let most_gas = parent.gas_limit.saturating_mul(TRIED_BLOCKS);
+        if self.tried.gas >= most_gas {
+            return None;
+        }
+        let gas_left = most_gas - self.tried.gas;
+        let time = parent.timestamp + BLOCK_TIME;
+        let wanted = Attributes {
+            timestamp: time,
+            prev_randao: parent.prev_randao,
+            coinbase: parent.coinbase,
+            withdrawals: Vec::new(),
+            parent_beacon_root: parent.parent_beacon_root,
+            slot_number: parent.slot_number + 1,
+            gas_limit: parent.gas_limit,
+            listed: Vec::new(),
+        };
+        let (rules, base_fee) = (self.config.rules_at(time)?, chain::next_base_fee(parent)?);
+        let known = &self.tried.hashes;
+        let state = &mut self.runner.state;
+        let first = self
+            .pool
+            .first_unknown(state, &base_fee, rules.fork, MOST_TRIED, known);
+        let (mut hashes, mut raw) = (Vec::with_capacity(first.len()), Vec::new());
+        for (hash, bytes) in first {
+            hashes.push(hash);
+            raw.push(bytes);
+        }
+        self.tried.begun = Some((Instant::now(), taken));
+        self.tried.under_way.clear();
+        self.tried.is_over = Arc::default();
+        let is_over = &self.tried.is_over;
+        let rehearsal = self
+            .runner
+            .rehearse(&self.config, &wanted, &raw, gas_left, is_over);
+        match rehearsal {
+            Ok(Some(rehearsal)) => {
+                self.tried.under_way = hashes;
+                Some(rehearsal)
+            }
+            Ok(None) => None,
+            Err(problem) => {
+                self.problems.push(problem);
+                None
+            }
+        }
+    }
+
+    /// Lets those stop that run just now, since the consensus layer wants something.
+    pub fn stop_rehearsal(&mut self) {
+        self.tried.is_over.store(1, Ordering::Relaxed);
+    }
+
+    /// The same if nobody should use what they find.
+    pub(crate) fn forget_rehearsal(&mut self) {
+        self.stop_rehearsal();
+        self.tried = Tried::default();
+    }
+
+    /// Keeps what a rehearsal has found.
+    pub fn end_rehearsal(&mut self, rehearsed: Rehearsed) {
+        let under_way = std::mem::take(&mut self.tried.under_way);
+        if under_way.is_empty() {
+            return;
+        }
+        self.runner.state.keep_codes(rehearsed.codes);
+        self.tried.gas = self.tried.gas.saturating_add(rehearsed.gas);
+        let has_all = rehearsed.done.len() == under_way.len();
+        for index in rehearsed.done {
+            if let Some(hash) = under_way.get(index) {
+                self.tried.hashes.insert(*hash);
+            }
+        }
+        if !has_all {
+            // The rest is for the next time.
+            if let Some((_, taken)) = &mut self.tried.begun {
+                *taken = 0;
+            }
+        }
+    }
+
     /// Whether the block with this name isn't there yet, but somebody makes it.
     pub fn is_building(&self, id: &[u8]) -> bool {
         for job in &self.jobs {
@@ -2180,7 +2273,7 @@ impl Node {
 
     /// Whether blobs have a proof for each cell in the fork of the head.
     pub fn has_cells(&self) -> bool {
-        match self.blocks.get(&self.head) {
+        match self.block(&self.head) {
             Some(known) => wants_cells(known.fork),
             None => false,
         }

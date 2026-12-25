@@ -16,6 +16,7 @@ mod known;
 mod modexp;
 mod plan;
 mod precompiles;
+mod scout;
 mod starts;
 mod state;
 mod steps;
@@ -24,7 +25,7 @@ mod trace;
 pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
-pub use copy::Copier;
+pub use copy::{Copier, Prepared};
 pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
 pub use frames::{
@@ -39,11 +40,12 @@ pub use guesses::Guesses;
 pub use known::Known;
 pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
+pub use scout::{Caller, Calls, SlotName, Slots};
 pub use state::{
-    Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Lead, Left,
-    Log, State, Unknown, Uses, Witness,
+    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Keeping, Lead, Left, Log, Saved, Saving,
+    State, Unknown, Uses, Witness,
 };
-pub use state::{has_code, parts_of, view_has_code, write_code};
+pub use state::{has_code, parts_of, storage_of, view_has_code, write_code};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,

@@ -110,7 +110,7 @@ pub fn metrics(node: &Node) -> String {
         None => 0,
     };
     let counts = &node.counts;
-    let gauges: [(&str, &str, u64); 10] = [
+    let gauges: [(&str, &str, u64); 11] = [
         ("head_block", "Number of the newest block", head.number),
         (
             "head_time",
@@ -131,6 +131,11 @@ pub fn metrics(node: &Node) -> String {
             "saved_block",
             "Number of the block whose state is on disk",
             node.saved(),
+        ),
+        (
+            "recent_blocks",
+            "Blocks that are in memory with their headers",
+            node.recent_blocks() as u64,
         ),
         (
             "peers",

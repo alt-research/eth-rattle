@@ -13,9 +13,12 @@ use u256::U256;
 
 use crate::events::Subscriptions;
 use crate::node::{Choice, Node, Status};
+use crate::pages::Plan;
 use crate::show;
 use crate::show::{data, object, text};
-use crate::users::{encoded_witness, for_users};
+use crate::users::{encoded_witness, for_users, plan};
+use crate::visit;
+use crate::visit::stopped;
 
 /// The methods for the consensus layer. It asks for them by name before it uses
 /// them.
@@ -110,10 +113,47 @@ pub fn broken(message: String) -> Failure {
     }
 }
 
+/// An answer, or what is left to do for one. That needs no node, so that others can have it.
+pub enum Reply {
+    Ready(Json),
+    /// With the number that the request has.
+    Planned(Json, Plan),
+}
+
+impl Reply {
+    /// Does the rest. If that had to stop for the consensus layer, this fails with what to say
+    /// if nobody asks again.
+    pub fn finish(self) -> Result<Json, Json> {
+        let (id, plan) = match self {
+            Reply::Ready(answer) => return Ok(answer),
+            Reply::Planned(id, plan) => (id, plan),
+        };
+        match plan.finish() {
+            Ok(answer) => Ok(wrap(id, answer)),
+            Err(Stop::Time) => Ok(wrap(id, Err(stopped(Stop::Time)))),
+            Err(Stop::Waiting) => Err(wrap(id, Err(stopped(Stop::Waiting)))),
+        }
+    }
+
+    /// The same for somebody who has the node.
+    fn finish_at(self, node: &mut Node) -> Json {
+        self.finish().unwrap_or_else(|answer| {
+            node.has_stopped = true;
+            answer
+        })
+    }
+}
+
+/// Whether a request is for a call, which can take long and needs the node only at the start.
+pub fn is_call(request: &Json) -> bool {
+    let method = request.get("method").and_then(Json::text);
+    method.is_some_and(visit::is_call)
+}
+
 /// Answers a parsed request. Only who is trusted can use the methods for the
 /// consensus layer. What is worth a line in the log goes to `news`.
 pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec<String>) -> Json {
-    answer(node, request, is_trusted, None, None, news)
+    answer(node, request, is_trusted, None, None, news).finish_at(node)
 }
 
 /// The same for the consensus layer. `payload` is what others have begun to read, so that the
@@ -123,7 +163,8 @@ pub fn respond_to_consensus(
     request: &Json,
     payload: Option<Underway>,
     news: &mut Vec<String>,
-) -> Json {
+) -> Reply {
+    node.stop_rehearsal();
     let ahead = payload.and_then(|payload| {
         node.expect(&payload);
         payload.finish()
@@ -135,8 +176,12 @@ pub fn respond_to_consensus(
 
 /// Answers a request of a user who can also subscribe to news.
 pub fn respond_to(node: &mut Node, request: &Json, subscriptions: &mut Subscriptions) -> Json {
-    let mut news = Vec::new();
-    answer(node, request, false, None, Some(subscriptions), &mut news)
+    begin(node, request, Some(subscriptions)).finish_at(node)
+}
+
+/// Does the part of an answer to a user that needs the node.
+pub fn begin(node: &mut Node, request: &Json, subscriptions: Option<&mut Subscriptions>) -> Reply {
+    answer(node, request, false, None, subscriptions, &mut Vec::new())
 }
 
 fn answer(
@@ -146,7 +191,7 @@ fn answer(
     ahead: Option<Ahead>,
     subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
-) -> Json {
+) -> Reply {
     node.has_stopped = false;
     let id = match request.get("id") {
         Some(id) => id.clone(),
@@ -164,7 +209,11 @@ fn answer(
         Err(fail(-32600, "not a request"))
     } else if method.starts_with("engine_") {
         if is_trusted {
-            for_consensus(node, method, parameters, ahead, news)
+            let answer = for_consensus(node, method, parameters, ahead, news);
+            if let Err(failure) = &answer {
+                news.push(format!("{method}: {}", failure.message));
+            }
+            answer
         } else {
             Err(fail(-32601, "this method is only on the other port"))
         }
@@ -173,24 +222,37 @@ fn answer(
             Some(subscriptions) if method == "eth_subscribe" || method == "eth_unsubscribe" => {
                 subscriptions.answer(node, method, parameters)
             }
-            _ if is_long(method) => {
-                node.start_question();
-                let answer = for_users(node, method, parameters);
-                match node.end_question() {
-                    None => answer,
-                    Some(Stop::Waiting) => Err(fail(-32000, "the node has no time for this now")),
-                    Some(Stop::Time) => Err(fail(-32000, "this takes too long")),
+            _ => {
+                let is_long = is_long(method);
+                if is_long {
+                    node.start_question();
+                }
+                let planned = plan(node, method, parameters);
+                let answer = match planned {
+                    Some(planned) => planned,
+                    None => for_users(node, method, parameters).map(Plan::Ready),
+                };
+                let stop = match is_long {
+                    true => node.end_question(),
+                    false => None,
+                };
+                match (stop, answer) {
+                    (None, Ok(Plan::Ready(answer))) => Ok(answer),
+                    (None, Ok(plan)) => return Reply::Planned(id, plan),
+                    (None, Err(failure)) => Err(failure),
+                    (Some(stop), _) => Err(stopped(stop)),
                 }
             }
-            _ => for_users(node, method, parameters),
         }
     };
+    Reply::Ready(wrap(id, answer))
+}
+
+/// The answer to a request with this number.
+fn wrap(id: Json, answer: Answer) -> Json {
     let last = match answer {
         Ok(result) => ("result", result),
         Err(failure) => {
-            if method.starts_with("engine_") {
-                news.push(format!("{method}: {}", failure.message));
-            }
             let mut error = vec![
                 ("code", Json::Number(format!("{}", failure.code))),
                 ("message", Json::Text(failure.message)),
@@ -209,10 +271,7 @@ fn answer(
 fn is_long(method: &str) -> bool {
     matches!(
         method,
-        "eth_call"
-            | "eth_estimateGas"
-            | "eth_createAccessList"
-            | "eth_simulateV1"
+        "eth_simulateV1"
             | "eth_fillTransaction"
             | "eth_getLogs"
             | "eth_getFilterLogs"

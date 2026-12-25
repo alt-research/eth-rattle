@@ -1,9 +1,12 @@
 // Signed transactions, as they are in a block.
 
+use std::sync::{Arc, OnceLock};
+
 use curves::{is_low_s, recover};
 use evm::{Address, Fork, FrameTransaction, Hash, PROOF, TransactionFrame, claim_size};
 use hashes::{keccak256, shake256};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
+use threads::{processors, share_out};
 use u256::U256;
 
 use crate::error::TransactionError;
@@ -15,6 +18,11 @@ pub struct Access {
     pub slots: Vec<U256>,
 }
 
+/// With fewer authorizations, or fewer for each thread, the threads would cost more than they
+/// save.
+const FEWEST_SIGNERS: usize = 16;
+const SIGNERS_FOR_EACH: usize = 8;
+
 /// An account's agreement to run another one's code, from EIP-7702.
 #[derive(Clone, Debug)]
 pub struct Authorization {
@@ -24,11 +32,53 @@ pub struct Authorization {
     pub y_parity: u8,
     pub r: U256,
     pub s: U256,
+    /// Who has signed it, once somebody has found out. Copies share this.
+    signer: Arc<OnceLock<Option<Address>>>,
 }
 
 impl Authorization {
+    pub fn new(
+        chain_id: U256,
+        address: Address,
+        nonce: u64,
+        y_parity: u8,
+        r: U256,
+        s: U256,
+    ) -> Authorization {
+        Authorization {
+            chain_id,
+            address,
+            nonce,
+            y_parity,
+            r,
+            s,
+            signer: Arc::new(OnceLock::new()),
+        }
+    }
+
     /// The account that has signed this, if the signature is valid.
     pub fn signer(&self) -> Option<Address> {
+        *self.signer.get_or_init(|| self.find_signer())
+    }
+
+    /// Whether anybody has to know who has signed it: it is for this chain or for all of them, and
+    /// its nonce can still grow.
+    pub(crate) fn may_count(&self, chain_id: Option<u64>) -> bool {
+        let is_for = |chain_id| self.chain_id == U256::from_u64(chain_id);
+        self.nonce != u64::MAX && (self.chain_id.is_zero() || chain_id.is_some_and(is_for))
+    }
+
+    /// Whether somebody has looked for the signer.
+    pub(crate) fn has_signer(&self) -> bool {
+        self.signer.get().is_some()
+    }
+
+    /// Takes the signer from a copy, or gives it there, whoever finds it first.
+    pub(crate) fn share_with(&mut self, copy: &Authorization) {
+        self.signer = Arc::clone(&copy.signer);
+    }
+
+    fn find_signer(&self) -> Option<Address> {
         if self.y_parity > 1 {
             return None;
         }
@@ -39,6 +89,26 @@ impl Authorization {
         let mut message = vec![0x05];
         put_list(&mut message, &payload);
         signer(&keccak256(&message), self.y_parity == 1, &self.r, &self.s)
+    }
+}
+
+/// Finds out who has signed the authorizations of a transaction that runs by itself. That is most
+/// of the work for one with many of them, so several threads share it.
+pub(crate) fn find_signers(transaction: &Transaction) {
+    let mut wanted = Vec::new();
+    for one in &transaction.authorizations {
+        if one.may_count(transaction.chain_id) && !one.has_signer() {
+            wanted.push(one);
+        }
+    }
+    if wanted.len() >= FEWEST_SIGNERS {
+        let threads = std::cmp::min(processors(), wanted.len() / SIGNERS_FOR_EACH);
+        share_out(
+            wanted.len(),
+            threads,
+            || (),
+            |_, index| wanted[index].signer(),
+        );
     }
 }
 
@@ -156,8 +226,8 @@ impl Transaction {
         Transaction::decode_any(bytes, fork, None)
     }
 
-    /// The same for one that is known to come from this sender.
-    pub(crate) fn decode_from(
+    /// The same for one that is known to come from this sender. Nothing checks that here.
+    pub fn decode_from(
         bytes: &[u8],
         fork: Fork,
         sender: Address,
@@ -362,14 +432,14 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
     let r = item.u256()?;
     let s = item.u256()?;
     item.finish()?;
-    Ok(Authorization {
+    Ok(Authorization::new(
         chain_id,
         address,
         nonce,
-        y_parity: y_parity as u8,
+        y_parity as u8,
         r,
         s,
-    })
+    ))
 }
 
 /// Reads a transaction of EIP-8141, whose proofs aren't checked here.
@@ -536,4 +606,69 @@ fn signature_hash(
         out[..32].copy_from_slice(&keccak256(&message));
     }
     out
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A transaction on chain 1 with so many authorizations.
+    pub(crate) fn with_authorizations(count: u64) -> Transaction {
+        Transaction {
+            kind: 4,
+            chain_id: Some(1),
+            nonce: 0,
+            max_priority_fee: u256::ZERO,
+            max_fee: u256::ZERO,
+            gas: 0,
+            to: None,
+            value: u256::ZERO,
+            data: Vec::new(),
+            access_list: Vec::new(),
+            max_blob_fee: u256::ZERO,
+            blob_hashes: Vec::new(),
+            authorizations: some(count),
+            sender: [0; 20],
+            frames: None,
+        }
+    }
+
+    /// About half of all numbers are the x of a point, so half of these have a signer.
+    fn some(count: u64) -> Vec<Authorization> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            let r = U256::from_be_bytes(&keccak256(&[i as u8, (i >> 8) as u8]));
+            let chain_id = U256::from_u64([1, 0, 2][i as usize % 3]);
+            let nonce = if i % 10 == 9 { u64::MAX } else { i };
+            let s = U256::from_u64(i + 1);
+            out.push(Authorization::new(
+                chain_id,
+                [7; 20],
+                nonce,
+                i as u8 % 2,
+                r,
+                s,
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn threads_find_the_same_signers() {
+        for count in [0, 1, 15, 16, 30, 300] {
+            let transaction = with_authorizations(count);
+            find_signers(&transaction);
+            let all = &transaction.authorizations;
+            let mut found = 0;
+            for (i, one) in all.iter().enumerate() {
+                let is_wanted = i % 3 != 2 && i % 10 != 9;
+                if count > 20 || one.has_signer() {
+                    assert_eq!(one.has_signer(), is_wanted, "{i} of {count}");
+                }
+                assert_eq!(one.signer(), one.find_signer());
+                found += one.signer().is_some() as usize;
+            }
+            assert!(count < 300 || (found > 100 && found < 200), "{found}");
+        }
+    }
 }

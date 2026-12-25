@@ -2,10 +2,17 @@
 
 mod crew;
 
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 pub use crew::{Begun, Crew, Work};
+
+/// How many bytes one thread reads at once, and how many threads read a file.
+const READ_SIZE: usize = 1 << 20;
+const READERS: usize = 32;
 
 /// How many threads can really run at the same time.
 pub fn processors() -> usize {
@@ -77,9 +84,48 @@ pub fn beside<A: Send, B>(
     })
 }
 
+/// Reads a part of a file with several threads, since a disk behind a network does much more in
+/// the same time then.
+pub fn read_part(file: &File, from: u64, size: usize) -> std::io::Result<Vec<u8>> {
+    // All goes to one large piece of memory, which goes back to the system as a whole.
+    let mut out = vec![0; size];
+    let pieces: Vec<Mutex<&mut [u8]>> = out.chunks_mut(READ_SIZE).map(Mutex::new).collect();
+    let read = |_: &mut (), index: usize| -> std::io::Result<()> {
+        match pieces[index].lock() {
+            Ok(mut piece) => file.read_exact_at(&mut piece, from + (index * READ_SIZE) as u64),
+            Err(_) => Err(std::io::Error::other("a thread has died while it read")),
+        }
+    };
+    for result in share_out(pieces.len(), READERS, || (), read) {
+        result?;
+    }
+    drop(pieces);
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reads_parts_of_files() {
+        let path = std::env::temp_dir().join(format!("eth-rattle-part-{}", std::process::id()));
+        let all: Vec<u8> = (0..5 * READ_SIZE / 2).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &all).unwrap();
+        let file = File::open(&path).unwrap();
+        for (from, size) in [
+            (0, 0),
+            (7, 1),
+            (3, READ_SIZE),
+            (0, all.len()),
+            (9, all.len() - 9),
+        ] {
+            let part = read_part(&file, from as u64, size).unwrap();
+            assert!(part == all[from..from + size], "{from}, {size}");
+        }
+        assert!(read_part(&file, 1, all.len()).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn does_both() {

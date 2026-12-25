@@ -1,9 +1,14 @@
 // What a node keeps in its folder:
 //
-// - `blocks` has each block, its access list and then its receipts, one block
-//   after another.
-// - `index` has, for each of them in the same order, the header, where the block
-//   is, the hashes of its transactions, and a sum of what `blocks` has.
+// - `blocks/all` has each block, its access list, its receipts and then the senders of
+//   its transactions, one block after another. The first three are packed with Snappy's
+//   format if that makes them smaller. How long all four are then comes before them. To
+//   find a sender again would take longer than all the rest of an answer to a user, so
+//   Reth and Erigon keep them too.
+// - `blocks/index` has, for each of them in the same order, the header, where the block
+//   is, how the hashes of its transactions start, and a sum of what is there for it.
+//   Older versions had a file `blocks` and a file `index`. They would cut both at the first
+//   packed block, but give up before that if `blocks` is a folder.
 // - `tries` is a folder with the state after a finalized block, and what is left of
 //   the states before it. `crates/disk` says how. A restart has to run only the
 //   blocks since.
@@ -12,20 +17,38 @@
 //   the reason.
 
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Seek, SeekFrom, Write};
+use std::os::unix::fs::FileExt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use chain::{decode_block, transaction_hash};
 use engine::Payload;
-use evm::Fork;
+use evm::{Fork, Hash};
 use hashes::{Keccak, keccak256};
 use json::to_hex;
+use p2p::{expand, shrink};
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, size_of_bytes};
 use threads::{Begun, Crew, Work};
 
-/// How many blocks `Store::open` checks. The node calls `sync` more often than that.
+use crate::places::START_SIZE;
+
+/// How many blocks `Store::open` checks at most. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
+/// How many lines of the index somebody gets at once.
+const AT_ONCE: usize = 8192;
+/// How many bytes of the index come at once.
+const READ_SIZE: u64 = 32 << 20;
+/// Most lines are shorter than this.
+const LINE_SIZE: usize = 1 << 12;
+/// No line is longer, even with the whole hashes of 500,000 transactions.
+const MOST_LINE: usize = 1 << 24;
+/// What comes before the parts of a packed block: how many bytes each of the four takes.
+const HEAD_SIZE: usize = 16;
+const PARTS: usize = 4;
+/// No part of a block is longer than this once it is unpacked.
+const MOST_PART: usize = 1 << 30;
 /// How many blocks that weren't valid stay on the disk.
 const MOST_BAD: usize = 100;
 
@@ -38,6 +61,11 @@ pub struct Place {
     /// Nothing for a block that this node hasn't run, or that an older version has
     /// written, which didn't keep the receipts.
     receipts_size: Option<usize>,
+    /// An older version wrote the bytes as they are. These sizes are always those before
+    /// packing.
+    is_packed: bool,
+    /// Where its line in the index starts.
+    line: u64,
 }
 
 impl Place {
@@ -45,7 +73,11 @@ impl Place {
         self.receipts_size.is_some()
     }
 
-    /// How many bytes there are in all.
+    pub fn line(&self) -> u64 {
+        self.line
+    }
+
+    /// How many bytes there are in all, before packing.
     fn size(&self) -> u64 {
         let receipts = self.receipts_size.unwrap_or(0) as u64;
         self.block_size as u64 + self.access_list_size as u64 + receipts
@@ -56,11 +88,11 @@ impl Place {
 pub struct Record {
     pub header: Vec<u8>,
     pub place: Place,
-    /// Where the line starts.
-    line: u64,
-    /// Of its transactions, one hash after another. Nothing if the client that
-    /// wrote this didn't keep them.
-    pub hashes: Option<Vec<u8>>,
+    /// How many bytes it takes in the file.
+    size: u64,
+    /// The first bytes of the hashes of its transactions, one after another. Nothing if the
+    /// client that wrote this didn't keep them.
+    pub starts: Option<Vec<u8>>,
     /// The start of the hash of what `blocks` has for it. An older version didn't keep
     /// that either.
     sum: Option<Vec<u8>>,
@@ -73,31 +105,59 @@ pub struct Stored {
     pub access_list: Vec<u8>,
 }
 
-/// The hashes of a block's transactions, one after another.
-pub fn hashes_of(block: &[u8], fork: Fork) -> Vec<u8> {
+/// The first bytes of the hashes of a block's transactions, one after another. That is all
+/// that `Places` needs.
+pub fn starts_of(block: &[u8], fork: Fork) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(body) = decode_block(block) {
         for raw in &body.transactions {
-            out.extend_from_slice(&transaction_hash(raw, fork));
+            out.extend_from_slice(&transaction_hash(raw, fork)[..START_SIZE]);
         }
     }
     out
 }
 
 /// What the store needs of a block that doesn't depend on running it: the hashes of its
-/// transactions, and the start of its sum.
+/// transactions, the block as the file has it, and the start of its sum.
 struct Prepared {
-    hashes: Vec<u8>,
+    starts: Vec<u8>,
+    packed: Option<Vec<u8>>,
     sum: Keccak,
 }
 
 fn prepare(block: &[u8], fork: Fork) -> Prepared {
+    let packed = pack(block);
     let mut sum = Keccak::new();
-    sum.update(block);
+    sum.update(packed.as_deref().unwrap_or(block));
     Prepared {
-        hashes: hashes_of(block, fork),
+        starts: starts_of(block, fork),
+        packed,
         sum,
     }
+}
+
+/// Some bytes in Snappy's format, or nothing if that isn't smaller. So a part that takes as
+/// much room as it has bytes is there as it is.
+fn pack(bytes: &[u8]) -> Option<Vec<u8>> {
+    let packed = shrink(bytes);
+    (packed.len() < bytes.len()).then_some(packed)
+}
+
+/// Bytes from the file, of which there were so many before packing.
+fn unpack(bytes: Vec<u8>, size: usize) -> Option<Vec<u8>> {
+    if bytes.len() == size {
+        return Some(bytes);
+    }
+    let bytes = expand(&bytes, size).ok()?;
+    (bytes.len() == size).then_some(bytes)
+}
+
+/// The sizes in the head of a packed block.
+fn sizes_of(head: &[u8; HEAD_SIZE]) -> [usize; PARTS] {
+    let size = |at: usize| {
+        u32::from_le_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]) as usize
+    };
+    [size(0), size(4), size(8), size(12)]
 }
 
 /// The open files.
@@ -117,8 +177,16 @@ struct Files {
 struct Entry {
     header: Vec<u8>,
     place: Place,
-    access_list: Arc<Vec<u8>>,
-    receipts: Arc<Vec<Vec<u8>>>,
+    ran: Ran,
+}
+
+/// What is left of a block once it has run.
+#[derive(Clone, Default)]
+pub struct Ran {
+    pub access_list: Arc<Vec<u8>>,
+    pub receipts: Arc<Vec<Vec<u8>>>,
+    /// One address after another. Empty if nobody has looked for them.
+    pub senders: Arc<Vec<u8>>,
 }
 
 /// How long some receipts are in the files.
@@ -201,8 +269,11 @@ struct UnderWay {
 pub struct Store {
     folder: String,
     files: Arc<Mutex<Files>>,
-    /// Where the next block goes, after the one that is under way.
+    /// Where the next block goes, once the one that is under way is written.
     end: u64,
+    /// The same for its line in the index.
+    line: u64,
+    shelf: Shelf,
     writer: Crew,
     under_way: Option<UnderWay>,
     /// The numbers of blocks that were written since `take_written`, and the hashes of their
@@ -224,6 +295,85 @@ impl Drop for Store {
     }
 }
 
+/// Reads the next part of a file, from this place on, and adds it to what is here already.
+/// Returns how many bytes have come.
+fn more(file: &File, from: u64, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
+    let left = file.metadata()?.len().saturating_sub(from);
+    let part = threads::read_part(file, from, std::cmp::min(left, READ_SIZE) as usize)?;
+    bytes.extend_from_slice(&part);
+    Ok(part.len())
+}
+
+/// Reads single lines of the index while others use the store.
+pub struct Lines {
+    path: String,
+    index: File,
+}
+
+impl Lines {
+    /// Before the store itself opens the folder, or after that.
+    pub fn open(folder: &str) -> Result<Lines, String> {
+        make_folder(folder)?;
+        let path = index_in(folder);
+        let index = open(&path)?;
+        Ok(Lines { path, index })
+    }
+
+    /// The line that starts here.
+    pub fn read(&self, line: u64) -> Result<Record, String> {
+        let mut bytes = Vec::new();
+        let mut size = LINE_SIZE;
+        loop {
+            let before = bytes.len();
+            bytes.resize(size, 0);
+            let count = self
+                .index
+                .read_at(&mut bytes[before..], line + before as u64)
+                .map_err(|error| format!("{}: {error}", self.path))?;
+            bytes.truncate(before + count);
+            if let Ok(record) = record(&mut Reader::new(&bytes), line) {
+                return Ok(record);
+            }
+            if count == 0 || bytes.len() >= MOST_LINE {
+                return Err(format!("{}: the line at {line} is damaged", self.path));
+            }
+            size = 4 * bytes.len();
+        }
+    }
+}
+
+fn blocks_in(folder: &str) -> String {
+    format!("{folder}/blocks/all")
+}
+
+fn index_in(folder: &str) -> String {
+    format!("{folder}/blocks/index")
+}
+
+/// Makes the folder for the blocks, with the files of an older version if there are any. It
+/// gets its name at the end, so if this is interrupted, the next start goes on with it.
+fn make_folder(folder: &str) -> Result<(), String> {
+    move_older(folder).map_err(|error| format!("{folder}: {error}"))
+}
+
+fn move_older(folder: &str) -> std::io::Result<()> {
+    let (old, new) = (format!("{folder}/blocks"), format!("{folder}/blocks.new"));
+    if std::fs::metadata(&old).is_ok_and(|about| about.is_dir()) {
+        return Ok(());
+    }
+    std::fs::create_dir_all(&new)?;
+    let index = (format!("{folder}/index"), format!("{new}/index"));
+    for (from, to) in [index, (old.clone(), format!("{new}/all"))] {
+        match std::fs::rename(from, to) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    File::open(&new)?.sync_all()?;
+    std::fs::rename(&new, &old)?;
+    File::open(folder)?.sync_all()
+}
+
 fn open(path: &str) -> Result<File, String> {
     OpenOptions::new()
         .read(true)
@@ -242,11 +392,24 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         block_size: fields.u64()? as usize,
         access_list_size: fields.u64()? as usize,
         receipts_size: None,
+        is_packed: false,
+        line,
     };
-    // The size of the receipts, if there are any, the hashes, and the sum.
+    // The size of the receipts, if there are any, the hashes, the sum, and how many bytes
+    // the packed block takes with its head.
     let mut rest = Vec::new();
     while !fields.is_empty() {
         rest.push(fields.raw()?);
+    }
+    let mut size = None;
+    if let Some(last) = rest.last() {
+        // Neither hashes nor a sum have such a size.
+        let mut last = Reader::new(last);
+        if (1..SUM_SIZE).contains(&last.bytes()?.len()) {
+            size = Some(Reader::new(rest[rest.len() - 1]).u64()?);
+            place.is_packed = true;
+            rest.pop();
+        }
     }
     let mut sum = None;
     if let Some(last) = rest.last() {
@@ -257,9 +420,21 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
             rest.pop();
         }
     }
-    let mut hashes = None;
+    let mut starts = None;
     if let Some(last) = rest.pop() {
-        hashes = Some(Reader::new(last).bytes()?.to_vec());
+        let bytes = Reader::new(last).bytes()?;
+        starts = Some(match place.is_packed {
+            true => bytes.to_vec(),
+            // An older version wrote the whole hashes.
+            false => {
+                let hashes = bytes.as_chunks::<32>().0;
+                let mut starts = Vec::with_capacity(START_SIZE * hashes.len());
+                for hash in hashes {
+                    starts.extend_from_slice(&hash[..START_SIZE]);
+                }
+                starts
+            }
+        });
     }
     if let Some(size) = rest.pop() {
         place.receipts_size = Some(Reader::new(size).u64()? as usize);
@@ -269,9 +444,9 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     }
     Ok(Record {
         header,
+        size: size.unwrap_or(place.size()),
         place,
-        line,
-        hashes,
+        starts,
         sum,
     })
 }
@@ -310,39 +485,58 @@ fn bad_names(folder: &str) -> Vec<String> {
 
 impl Store {
     pub fn size(&self) -> u64 {
-        size_of_files(&self.folder) + size_of_files(&format!("{}/tries", self.folder))
+        let within = |name: &str| size_of_files(&format!("{}/{name}", self.folder));
+        size_of_files(&self.folder) + within("blocks") + within("tries")
     }
 
-    /// Opens the files in a folder, which it makes if there is none, and returns
-    /// what the index has.
-    pub fn open(folder: &str) -> Result<(Store, Vec<Record>), String> {
-        std::fs::create_dir_all(folder).map_err(|error| format!("{folder}: {error}"))?;
-        let mut blocks = open(&format!("{folder}/blocks"))?;
-        let mut index = open(&format!("{folder}/index"))?;
+    /// Opens the files in a folder, which it makes if there is none, and gives away what the
+    /// index has, many lines at once. After a `sync` came the state on disk, which is the one
+    /// after the block with this hash.
+    pub fn open<F>(folder: &str, synced: Option<&Hash>, mut each: F) -> Result<Store, String>
+    where
+        F: FnMut(Vec<Record>) -> Result<(), String>,
+    {
+        make_folder(folder)?;
+        let (mut blocks, index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
         let fail = |error: std::io::Error| format!("{folder}: {error}");
         let size = blocks.seek(SeekFrom::End(0)).map_err(fail)?;
-        let mut bytes = Vec::new();
-        index.read_to_end(&mut bytes).map_err(fail)?;
 
         // The last lines may be incomplete, or their blocks, if the node was
         // stopped while it wrote them.
-        let mut records = Vec::new();
-        let mut reader = Reader::new(&bytes);
-        let mut good = 0;
-        let mut end = 0u64;
-        while !reader.is_empty() {
-            let next = match record(&mut reader, good) {
+        let mut last = Vec::new();
+        let (mut bytes, mut used) = (Vec::new(), 0);
+        let (mut good, mut end) = (0u64, 0u64);
+        loop {
+            let mut reader = Reader::new(&bytes[used..]);
+            let next = record(&mut reader, good);
+            let left = reader.rest().len();
+            let next = match next {
                 Ok(next) => next,
-                Err(_) => break,
+                Err(_) => {
+                    // The rest of the line may still be in the file.
+                    bytes.drain(..used);
+                    used = 0;
+                    let from = good + bytes.len() as u64;
+                    if more(&index, from, &mut bytes).map_err(fail)? == 0 {
+                        break;
+                    }
+                    continue;
+                }
             };
-            let sizes = next.place.size();
-            if next.place.start != end || end + sizes > size {
+            if next.place.start != end || next.size > size - end {
                 break;
             }
-            end += sizes;
-            good = (bytes.len() - reader.rest().len()) as u64;
-            records.push(next);
+            end += next.size;
+            let line = bytes.len() - left - used;
+            good += line as u64;
+            used += line;
+            last.push(next);
+            if last.len() >= AT_ONCE + CHECKED {
+                each(last.drain(..AT_ONCE).collect())?;
+            }
         }
+        let count = last.len().saturating_sub(CHECKED);
+        each(last.drain(..count).collect())?;
         let mut files = Files {
             folder: String::from(folder),
             blocks,
@@ -354,25 +548,38 @@ impl Store {
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
-        let mut at = records.len().saturating_sub(CHECKED);
-        while at < records.len() {
-            if !files.is_whole(&records[at]).map_err(fail)? {
-                files.end = records[at].place.start;
-                files.index_end = records[at].line;
-                files.cut().map_err(fail)?;
-                records.truncate(at);
+        let is_synced = |record: &Record| Some(&keccak256(&record.header)) == synced;
+        let safe = last
+            .iter()
+            .rposition(is_synced)
+            .map_or(0, |index| index + 1);
+        let check = |_: &mut (), index: usize| files.is_whole(&last[safe + index]);
+        let count = threads::processors();
+        let checks = threads::share_out(last.len() - safe, count, || (), check);
+        let mut good = safe;
+        for is_whole in checks {
+            if !is_whole.map_err(fail)? {
+                break;
             }
-            at += 1;
+            good += 1;
         }
-        let store = Store {
+        if let Some(next) = last.get(good) {
+            files.end = next.place.start;
+            files.index_end = next.place.line;
+            files.cut().map_err(fail)?;
+        }
+        last.truncate(good);
+        each(last)?;
+        Ok(Store {
             folder: String::from(folder),
             end: files.end,
+            line: files.index_end,
             files: Arc::new(Mutex::new(files)),
+            shelf: Shelf::open(folder)?,
             writer: Crew::new(),
             under_way: None,
             written: Vec::new(),
-        };
-        Ok((store, records))
+        })
     }
 
     /// Keeps a block that isn't valid.
@@ -428,7 +635,11 @@ impl Store {
         self.settle()?;
         self.written.clear();
         let mut files = lock(&self.files)?;
-        (files.end, files.index_end, self.end) = (0, 0, 0);
+        // Before the bytes change, so that nobody takes others for a block.
+        self.shelf.known += 1;
+        self.shelf.count.store(self.shelf.known, Ordering::SeqCst);
+        (files.end, files.index_end) = (0, 0);
+        (self.end, self.line) = (0, 0);
         let result = files.cut();
         result.map_err(|error| format!("{}: {error}", self.folder))
     }
@@ -436,10 +647,7 @@ impl Store {
     /// The files that `sync` waits for. Somebody can do that without the store.
     pub fn paths(&mut self) -> Result<[String; 2], String> {
         self.settle()?;
-        Ok([
-            format!("{}/blocks", self.folder),
-            format!("{}/index", self.folder),
-        ])
+        Ok([blocks_in(&self.folder), index_in(&self.folder)])
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
@@ -453,43 +661,39 @@ impl Store {
             .map_err(|error| format!("{}: {error}", self.folder))
     }
 
-    /// Adds a block, without receipts if it hasn't been run.
+    /// Adds a block, with what is left of it if it has been run.
     pub fn add(
         &mut self,
         header: &[u8],
         fork: Fork,
         block: &[u8],
-        access_list: &[u8],
-        receipts: Option<&[Vec<u8>]>,
+        ran: Option<&Ran>,
     ) -> Result<(Place, Vec<u8>), String> {
         self.settle()?;
-        let has_receipts = receipts.is_some();
-        let receipts = Arc::new(receipts.unwrap_or_default().to_vec());
-        let list = Arc::new(access_list.to_vec());
-        let entry = self.entry(header.to_vec(), block, list, receipts, has_receipts);
-        let hashes = lock(&self.files)?.add(&entry, block, prepare(block, fork))?;
-        self.end += entry.place.size();
-        Ok((entry.place, hashes))
+        let entry = self.entry(header.to_vec(), block, ran);
+        let starts = lock(&self.files)?.add(&entry, block, prepare(block, fork))?;
+        self.note_end()?;
+        Ok((entry.place, starts))
     }
 
-    fn entry(
-        &self,
-        header: Vec<u8>,
-        block: &[u8],
-        access_list: Arc<Vec<u8>>,
-        receipts: Arc<Vec<Vec<u8>>>,
-        has_receipts: bool,
-    ) -> Entry {
+    fn note_end(&mut self) -> Result<(), String> {
+        let files = lock(&self.files)?;
+        (self.end, self.line) = (files.end, files.index_end);
+        Ok(())
+    }
+
+    fn entry(&self, header: Vec<u8>, block: &[u8], ran: Option<&Ran>) -> Entry {
         Entry {
             header,
             place: Place {
                 start: self.end,
                 block_size: block.len(),
-                access_list_size: access_list.len(),
-                receipts_size: has_receipts.then(|| size_of(&receipts)),
+                access_list_size: ran.map_or(0, |ran| ran.access_list.len()),
+                receipts_size: ran.map(|ran| size_of(&ran.receipts)),
+                is_packed: true,
+                line: self.line,
             },
-            access_list,
-            receipts,
+            ran: ran.cloned().unwrap_or_default(),
         }
     }
 
@@ -523,17 +727,10 @@ impl Store {
 
     /// The block that has begun is valid, so it goes to the files. Returns where it will be,
     /// or nothing if none has begun. Whatever needs the files waits until it is there.
-    pub fn end_block(
-        &mut self,
-        header: Vec<u8>,
-        access_list: &Arc<Vec<u8>>,
-        receipts: &Arc<Vec<Vec<u8>>>,
-    ) -> Option<Place> {
+    pub fn end_block(&mut self, header: Vec<u8>, ran: &Ran) -> Option<Place> {
         let keeping = Arc::clone(&self.under_way.as_ref()?.keeping);
-        let (list, receipts) = (Arc::clone(access_list), Arc::clone(receipts));
-        let entry = self.entry(header, &keeping.block, list, receipts, true);
+        let entry = self.entry(header, &keeping.block, Some(ran));
         let place = entry.place;
-        self.end += place.size();
         keeping.set(Rest::Here(Arc::new(entry)));
         Some(place)
     }
@@ -559,7 +756,10 @@ impl Store {
             None => under_way.keeping.piece(&mut (), 0),
         };
         match result {
-            Some(Ok(hashes)) => self.written.push((under_way.number, hashes)),
+            Some(Ok(starts)) => {
+                self.written.push((under_way.number, starts));
+                self.note_end()?;
+            }
             Some(Err(problem)) => {
                 self.under_way = Some(under_way);
                 return Err(problem);
@@ -579,45 +779,125 @@ impl Store {
 
     // Reading.
 
+    /// Reads the block here, and those before it, while others have the store.
+    pub fn shelf(&mut self, place: &Place) -> Result<Shelf, String> {
+        // It may be under way.
+        if place.start >= self.end {
+            self.settle()?;
+        }
+        Ok(self.shelf.clone())
+    }
+
     pub fn read(&mut self, place: &Place) -> Result<Stored, String> {
-        self.settle()?;
-        let mut stored = Stored {
-            block: vec![0; place.block_size],
-            access_list: vec![0; place.access_list_size],
-        };
-        lock(&self.files)?
-            .fill(
-                place.start,
-                &mut [&mut stored.block, &mut stored.access_list],
-            )
-            .map_err(|error| format!("{}: {error}", self.folder))?;
-        Ok(stored)
+        self.shelf(place)?.read(place)
+    }
+
+    pub fn access_list(&mut self, place: &Place) -> Result<Vec<u8>, String> {
+        self.shelf(place)?.access_list(place)
+    }
+
+    pub fn receipts(&mut self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
+        self.shelf(place)?.receipts(place)
+    }
+}
+
+/// Reads blocks from their file, for as many as want to at the same time.
+#[derive(Clone)]
+pub struct Shelf {
+    folder: Arc<String>,
+    blocks: Arc<File>,
+    /// How often the files have been emptied, and how often when this was made. Later the
+    /// places from then mean nothing.
+    count: Arc<AtomicU64>,
+    known: u64,
+}
+
+impl Shelf {
+    fn open(folder: &str) -> Result<Shelf, String> {
+        Ok(Shelf {
+            folder: Arc::new(String::from(folder)),
+            blocks: Arc::new(open(&blocks_in(folder))?),
+            count: Arc::new(AtomicU64::new(0)),
+            known: 0,
+        })
+    }
+
+    /// A block without its access list, and the senders of its transactions if they were kept.
+    pub fn block_and_senders(&self, place: &Place) -> Result<(Vec<u8>, Vec<[u8; 20]>), String> {
+        let [block, _, _, senders] = self.parts(place, [true, false, false, true])?;
+        Ok((block, senders.as_chunks::<20>().0.to_vec()))
+    }
+
+    pub fn read(&self, place: &Place) -> Result<Stored, String> {
+        let [block, access_list, _, _] = self.parts(place, [true, true, false, false])?;
+        Ok(Stored { block, access_list })
     }
 
     /// Only the access list of a block. If it has none, this reads nothing.
-    pub fn access_list(&mut self, place: &Place) -> Result<Vec<u8>, String> {
-        let mut bytes = vec![0; place.access_list_size];
-        if !bytes.is_empty() {
-            self.settle()?;
-            lock(&self.files)?
-                .fill(place.start + place.block_size as u64, &mut [&mut bytes])
-                .map_err(|error| format!("{}: {error}", self.folder))?;
+    pub fn access_list(&self, place: &Place) -> Result<Vec<u8>, String> {
+        if place.access_list_size == 0 {
+            return Ok(Vec::new());
         }
-        Ok(bytes)
+        let [_, access_list, _, _] = self.parts(place, [false, true, false, false])?;
+        Ok(access_list)
+    }
+
+    fn damaged(&self) -> String {
+        format!("{}: a block is damaged", self.folder)
+    }
+
+    /// The parts of a block that somebody wants, as they were before packing.
+    fn parts(&self, place: &Place, wanted: [bool; PARTS]) -> Result<[Vec<u8>; PARTS], String> {
+        let fill = |start: u64, bytes: &mut [u8]| {
+            self.blocks
+                .read_exact_at(bytes, start)
+                .map_err(|error| format!("{}: {error}", self.folder))
+        };
+        let mut sizes = [
+            place.block_size,
+            place.access_list_size,
+            place.receipts_size.unwrap_or(0),
+            0,
+        ];
+        let (mut start, mut stored) = (place.start, sizes);
+        if place.is_packed {
+            let mut head = [0; HEAD_SIZE];
+            fill(start, &mut head)?;
+            stored = sizes_of(&head);
+            start += HEAD_SIZE as u64;
+            // Only the head knows how many senders there are. There can't be more than the block
+            // has bytes, but a transaction can be shorter than an address.
+            sizes[3] = std::cmp::min(stored[3], 20 * sizes[0]);
+        }
+        let mut found = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for i in 0..PARTS {
+            if stored[i] > sizes[i] {
+                return Err(self.damaged());
+            }
+            if wanted[i] {
+                found[i] = vec![0; stored[i]];
+                fill(start, &mut found[i])?;
+            }
+            start += stored[i] as u64;
+        }
+        if self.count.load(Ordering::SeqCst) != self.known {
+            return Err(format!("{}: the blocks have left it", self.folder));
+        }
+        let mut out = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+        for (i, bytes) in found.into_iter().enumerate() {
+            if wanted[i] {
+                out[i] = unpack(bytes, sizes[i]).ok_or_else(|| self.damaged())?;
+            }
+        }
+        Ok(out)
     }
 
     /// The encoded receipts of a block, if they were kept.
-    pub fn receipts(&mut self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
-        let size = match place.receipts_size {
-            Some(size) => size,
-            None => return Ok(None),
-        };
-        self.settle()?;
-        let mut bytes = vec![0; size];
-        let start = place.start + place.block_size as u64 + place.access_list_size as u64;
-        lock(&self.files)?
-            .fill(start, &mut [&mut bytes])
-            .map_err(|error| format!("{}: {error}", self.folder))?;
+    pub fn receipts(&self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
+        if !place.has_receipts() {
+            return Ok(None);
+        }
+        let [_, _, bytes, _] = self.parts(place, [false, false, true, false])?;
         let damaged = |error: RlpError| format!("{}: receipts are damaged: {error:?}", self.folder);
         let mut reader = Reader::new(&bytes);
         let mut out = Vec::new();
@@ -629,14 +909,20 @@ impl Store {
 }
 
 impl Files {
-    fn is_whole(&mut self, record: &Record) -> std::io::Result<bool> {
+    fn is_whole(&self, record: &Record) -> std::io::Result<bool> {
         let sum = match &record.sum {
             Some(sum) => sum,
             None => return Ok(true),
         };
-        let mut bytes = vec![0; record.place.size() as usize];
-        self.blocks.seek(SeekFrom::Start(record.place.start))?;
-        self.blocks.read_exact(&mut bytes)?;
+        let mut bytes = vec![0; record.size as usize];
+        self.blocks.read_exact_at(&mut bytes, record.place.start)?;
+        if record.place.is_packed {
+            // The head is only known after the block has run, so it comes last in the sum.
+            if bytes.len() < HEAD_SIZE {
+                return Ok(false);
+            }
+            bytes.rotate_left(HEAD_SIZE);
+        }
         Ok(keccak256(&bytes)[..SUM_SIZE] == sum[..])
     }
 
@@ -651,28 +937,53 @@ impl Files {
 
     /// Writes a block, and returns the hashes of its transactions.
     fn add(&mut self, entry: &Entry, block: &[u8], prepared: Prepared) -> Result<Vec<u8>, String> {
-        let Prepared { hashes, mut sum } = prepared;
+        let Prepared {
+            starts,
+            packed,
+            mut sum,
+        } = prepared;
         let mut receipts = Vec::with_capacity(entry.place.receipts_size.unwrap_or(0));
-        for receipt in entry.receipts.iter() {
+        let (list, senders) = (&entry.ran.access_list, &entry.ran.senders);
+        for receipt in entry.ran.receipts.iter() {
             put_bytes(&mut receipts, receipt);
         }
         let mut fields = entry.header.clone();
         put_u64(&mut fields, entry.place.start);
         put_u64(&mut fields, block.len() as u64);
-        put_u64(&mut fields, entry.access_list.len() as u64);
+        put_u64(&mut fields, list.len() as u64);
         if entry.place.has_receipts() {
             put_u64(&mut fields, receipts.len() as u64);
         }
-        put_bytes(&mut fields, &hashes);
-        // The sum of all these bytes. Those of the block are in it already.
-        sum.update(&entry.access_list);
-        sum.update(&receipts);
+        put_bytes(&mut fields, &starts);
+        // The sum of all that is written. The block is in it already.
+        let (packed_list, few) = (pack(list), pack(&receipts));
+        let parts = [
+            packed.as_deref().unwrap_or(block),
+            packed_list.as_deref().unwrap_or(list),
+            few.as_deref().unwrap_or(&receipts),
+            // Hashes don't become smaller.
+            senders,
+        ];
+        let mut head = Vec::with_capacity(HEAD_SIZE);
+        let mut size = HEAD_SIZE;
+        for part in parts {
+            if part.len() > MOST_PART {
+                return Err(format!("{}: a block is too large", self.folder));
+            }
+            head.extend_from_slice(&(part.len() as u32).to_le_bytes());
+            size += part.len();
+        }
+        for part in &parts[1..] {
+            sum.update(part);
+        }
+        sum.update(&head);
         put_bytes(&mut fields, &sum.hash()[..SUM_SIZE]);
+        put_u64(&mut fields, size as u64);
         let mut line = Vec::new();
         put_list(&mut line, &fields);
-        self.append(&[block, &entry.access_list, &receipts], &line)
+        self.append(&[&head, parts[0], parts[1], parts[2], parts[3]], &line)
             .map_err(|error| format!("{}: {error}", self.folder))?;
-        Ok(hashes)
+        Ok(starts)
     }
 
     fn append(&mut self, parts: &[&[u8]], line: &[u8]) -> std::io::Result<()> {
@@ -693,20 +1004,31 @@ impl Files {
         self.is_torn = false;
         Ok(())
     }
-
-    /// Reads some parts that come one after another.
-    fn fill(&mut self, start: u64, parts: &mut [&mut [u8]]) -> std::io::Result<()> {
-        self.blocks.seek(SeekFrom::Start(start))?;
-        for part in parts {
-            self.blocks.read_exact(part)?;
-        }
-        Ok(())
-    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
+
+    /// Opens a folder, and returns all that its index has too.
+    fn open(folder: &str) -> (Store, Vec<Record>) {
+        let mut records = Vec::new();
+        let store = Store::open(folder, None, |some| {
+            records.extend(some);
+            Ok(())
+        });
+        (store.unwrap(), records)
+    }
+
+    fn ran(list: &[u8], receipts: &[Vec<u8>], senders: &[[u8; 20]]) -> Ran {
+        Ran {
+            access_list: Arc::new(list.to_vec()),
+            receipts: Arc::new(receipts.to_vec()),
+            senders: Arc::new(senders.concat()),
+        }
+    }
 
     /// Blocks with and without receipts, and one as an older version has written it, are
     /// the same after the files are opened again.
@@ -719,56 +1041,100 @@ mod tests {
         let header = [0xc1, 0x05];
         let block = chain::encode_block(&header, &transactions, None);
         let receipts = [vec![1, 2, 3], vec![4]];
-        let (mut store, records) = Store::open(folder).unwrap();
+        let (mut store, records) = open(folder);
         assert!(records.is_empty());
         let mut places = Vec::new();
-        for receipts in [Some(&receipts[..]), None, Some(&receipts[..])] {
-            let added = store.add(&header, Fork::Osaka, &block, &[7; 5], receipts);
+        let ran = ran(&[7; 5], &receipts, &[[1; 20], [2; 20]]);
+        for ran in [Some(&ran), None, Some(&ran)] {
+            let added = store.add(&header, Fork::Osaka, &block, ran);
             places.push(added.unwrap());
         }
-        // The old form has neither the receipts nor the hashes.
-        let mut fields = header.to_vec();
+        // The oldest form has neither the receipts nor the hashes, and the one before this
+        // version has both and a sum, but packs nothing.
         store.settle().unwrap();
-        for size in [store.end, block.len() as u64, 0] {
-            put_u64(&mut fields, size);
+        let mut old_receipts = Vec::new();
+        for receipt in &receipts {
+            put_bytes(&mut old_receipts, receipt);
         }
-        let mut line = Vec::new();
-        put_list(&mut line, &fields);
-        lock(&store.files)
-            .unwrap()
-            .append(&[&block], &line)
-            .unwrap();
+        let list = [9; 40];
+        for is_oldest in [true, false] {
+            let mut files = lock(&store.files).unwrap();
+            let mut fields = header.to_vec();
+            put_u64(&mut fields, files.end);
+            put_u64(&mut fields, block.len() as u64);
+            if is_oldest {
+                put_u64(&mut fields, 0);
+                let mut line = Vec::new();
+                put_list(&mut line, &fields);
+                files.append(&[&block], &line).unwrap();
+                continue;
+            }
+            put_u64(&mut fields, list.len() as u64);
+            put_u64(&mut fields, old_receipts.len() as u64);
+            let hashes = [
+                transaction_hash(&transactions[0], Fork::Osaka),
+                transaction_hash(&transactions[1], Fork::Osaka),
+            ];
+            put_bytes(&mut fields, &hashes.concat());
+            let all = [&block[..], &list, &old_receipts].concat();
+            put_bytes(&mut fields, &keccak256(&all)[..SUM_SIZE]);
+            let mut line = Vec::new();
+            put_list(&mut line, &fields);
+            files.append(&[&all], &line).unwrap();
+        }
+        store.end = lock(&store.files).unwrap().end;
+        // What comes after them is packed again.
+        let last = store.add(&header, Fork::Osaka, &block, Some(&ran));
         drop(store);
 
-        let (mut store, records) = Store::open(folder).unwrap();
-        assert_eq!(records.len(), 4);
-        for (record, (place, hashes)) in records.iter().zip(&places) {
-            assert_eq!(hashes.len(), 64);
-            assert_eq!(record.hashes.as_ref(), Some(hashes));
+        let (mut store, records) = open(folder);
+        assert_eq!(records.len(), 6);
+        let packed: Vec<bool> = records.iter().map(|it| it.place.is_packed).collect();
+        assert_eq!(packed, [true, true, true, false, false, true]);
+        let old = store.read(&records[4].place).unwrap();
+        assert_eq!((old.block, old.access_list), (block.clone(), list.to_vec()));
+        assert_eq!(store.access_list(&records[4].place).unwrap(), list);
+        let found = store.receipts(&records[4].place).unwrap().unwrap();
+        assert_eq!(found, receipts);
+        assert_eq!(records[4].starts.as_ref(), Some(&places[0].1));
+        let place = last.unwrap().0;
+        assert_eq!(store.receipts(&place).unwrap().unwrap(), receipts);
+        for (record, (place, starts)) in records.iter().zip(&places) {
+            assert_eq!(starts.len(), 2 * START_SIZE);
+            assert_eq!(record.starts.as_ref(), Some(starts));
             assert_eq!(record.place.has_receipts(), place.has_receipts());
             let stored = store.read(&record.place).unwrap();
-            assert_eq!(
-                (stored.block, stored.access_list),
-                (block.clone(), vec![7; 5])
-            );
+            let (list, senders) = match place.has_receipts() {
+                true => (vec![7; 5], vec![[1; 20], [2; 20]]),
+                false => (Vec::new(), Vec::new()),
+            };
+            assert_eq!((stored.block, stored.access_list), (block.clone(), list));
+            let shelf = store.shelf(&record.place).unwrap();
+            let found = shelf.block_and_senders(&record.place).unwrap();
+            assert_eq!(found, (block.clone(), senders));
             let found = store.receipts(&record.place).unwrap();
             assert_eq!(found.is_some(), place.has_receipts());
         }
         assert!(!records[1].place.has_receipts() && !records[3].place.has_receipts());
-        assert_eq!(records[3].hashes, None);
+        assert_eq!(records[3].starts, None);
+        // Nobody kept the senders then.
+        for record in &records[3..5] {
+            let shelf = store.shelf(&record.place).unwrap();
+            assert!(shelf.block_and_senders(&record.place).unwrap().1.is_empty());
+        }
         assert_eq!(store.read(&records[3].place).unwrap().block, block);
 
         store.clear().unwrap();
         store.sync().unwrap();
         drop(store);
-        assert!(Store::open(folder).unwrap().1.is_empty());
+        assert!(open(folder).1.is_empty());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Adds small blocks, and returns the headers that are there after the files are opened
     /// again.
     fn reopened(folder: &str) -> Vec<u8> {
-        let (_, records) = Store::open(folder).unwrap();
+        let (_, records) = open(folder);
         records.iter().map(|record| record.header[1]).collect()
     }
 
@@ -777,7 +1143,12 @@ mod tests {
         let block = chain::encode_block(&header, &[vec![0x02, 0xc1, number]], None);
         let receipts = [vec![number; 300]];
         store
-            .add(&header, Fork::Osaka, &block, &[7; 5], Some(&receipts))
+            .add(
+                &header,
+                Fork::Osaka,
+                &block,
+                Some(&ran(&[7; 5], &receipts, &[])),
+            )
             .unwrap();
     }
 
@@ -788,7 +1159,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (store, _) = Store::open(folder).unwrap();
+        let (store, _) = open(folder);
         let bad = |index: u8| Payload {
             hash: [index; 32],
             parent_hash: [0; 32],
@@ -803,10 +1174,45 @@ mod tests {
             store.add_bad(&bad(index), "a reason").unwrap();
             store.add_bad(&bad(index), "a reason").unwrap();
         }
-        let (store, _) = Store::open(folder).unwrap();
+        let (store, _) = open(folder);
         let kept = store.bad(1000);
         assert_eq!(kept, (5..most + 5).map(|i| vec![i]).collect::<Vec<_>>());
         assert_eq!(store.bad(2), [[most + 3], [most + 4]]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Blocks from before the last `sync` aren't read at the start, and later ones are checked.
+    #[test]
+    fn checks_what_came_after_the_state() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-check-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=5 {
+            add(&mut store, number);
+        }
+        drop(store);
+        let records = open(folder).1;
+        assert_eq!(records.len(), 5);
+        let file = File::options().write(true).open(blocks_in(folder)).unwrap();
+        for index in [1, 3] {
+            let end = records[index].place.start + records[index].size - 1;
+            file.write_at(&[0xee], end).unwrap();
+        }
+        let count = |synced: Option<Hash>| {
+            let mut count = 0;
+            let add = |some: Vec<Record>| {
+                count += some.len();
+                Ok(())
+            };
+            Store::open(folder, synced.as_ref(), add).unwrap();
+            count
+        };
+        assert_eq!(count(Some(keccak256(&records[4].header))), 5);
+        assert_eq!(count(Some(keccak256(&records[2].header))), 3);
+        // Without a state that is known, all of them are checked.
+        assert_eq!(count(Some([7; 32])), 1);
+        assert_eq!(count(None), 1);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -817,7 +1223,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-torn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         add(&mut store, 1);
         add(&mut store, 2);
         // This is what a full disk leaves.
@@ -839,22 +1245,25 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-cut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         for number in 1..=9 {
             add(&mut store, number);
         }
         // The last byte of block 7, which is one of its receipts.
-        let (_, records) = Store::open(folder).unwrap();
+        let (_, records) = open(folder);
         let place = records[7].place;
         {
             let mut files = lock(&store.files).unwrap();
             files.blocks.seek(SeekFrom::Start(place.start - 1)).unwrap();
-            files.blocks.write_all(&[0]).unwrap();
+            let mut last = [0];
+            files.blocks.read_exact(&mut last).unwrap();
+            files.blocks.seek(SeekFrom::Start(place.start - 1)).unwrap();
+            files.blocks.write_all(&[!last[0]]).unwrap();
         }
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6]);
 
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         add(&mut store, 10);
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6, 10]);
@@ -868,8 +1277,8 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-apart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let [one, two] = ["one", "two"].map(|name| folder.join(name).display().to_string());
-        let (mut store, _) = Store::open(&one).unwrap();
-        let (mut wanted, _) = Store::open(&two).unwrap();
+        let (mut store, _) = open(&one);
+        let (mut wanted, _) = open(&two);
         let mut places = Vec::new();
         let (mut hashes, mut taken) = (Vec::new(), Vec::new());
         for number in 0..60u8 {
@@ -877,7 +1286,7 @@ mod tests {
             let raw = [vec![2; 1 + 700 * number as usize], vec![3, number]];
             let block = Arc::new(chain::encode_block(&header, &raw, None));
             let receipts = Arc::new(vec![vec![number; 300], vec![1], vec![number], vec![1; 56]]);
-            let list = Arc::new(vec![number; 9]);
+            let ran = ran(&[number; 9], &receipts, &[[number; 20], [1; 20]]);
             store
                 .begin_block(number as u64, &block, Fork::Osaka)
                 .unwrap();
@@ -890,9 +1299,9 @@ mod tests {
             if let Some(place) = places.last() {
                 assert_eq!(store.read(place).unwrap().access_list.len(), 9);
             }
-            let place = store.end_block(header.to_vec(), &list, &receipts).unwrap();
+            let place = store.end_block(header.to_vec(), &ran).unwrap();
             let (same, found) = wanted
-                .add(&header, Fork::Osaka, &block, &list, Some(&receipts))
+                .add(&header, Fork::Osaka, &block, Some(&ran))
                 .unwrap();
             assert_eq!(place.start, same.start);
             hashes.push((number as u64, found));
@@ -910,11 +1319,42 @@ mod tests {
         assert_eq!(taken, hashes);
         assert!(store.take_written().is_empty());
         drop((store, wanted));
-        for name in ["blocks", "index"] {
-            let read = |folder: &str| std::fs::read(format!("{folder}/{name}")).unwrap();
+        for path in [blocks_in, index_in] {
+            let read = |folder: &str| std::fs::read(path(folder)).unwrap();
             assert_eq!(read(&one), read(&two));
         }
-        assert_eq!(Store::open(&one).unwrap().1.len(), places.len());
+        assert_eq!(open(&one).1.len(), places.len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The files of an older version move into a folder, also if that was interrupted.
+    #[test]
+    fn moves_the_files_of_an_older_version() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=5 {
+            add(&mut store, number);
+        }
+        store.sync().unwrap();
+        drop(store);
+        let (blocks, new) = (format!("{folder}/blocks"), format!("{folder}/blocks.new"));
+        for moved in 0..3 {
+            // As it was, but for the first files, which have moved already.
+            std::fs::rename(&blocks, &new).unwrap();
+            if moved < 2 {
+                std::fs::rename(format!("{new}/all"), &blocks).unwrap();
+            }
+            if moved < 1 {
+                std::fs::rename(format!("{new}/index"), format!("{folder}/index")).unwrap();
+                std::fs::remove_dir(&new).unwrap();
+            }
+            assert_eq!(open(folder).1.len(), 5, "{moved}");
+            assert!(!std::path::Path::new(&new).exists());
+        }
+        // This is what an older version does first.
+        assert!(super::open(&blocks).is_err());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -924,9 +1364,9 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-again-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         add(&mut store, 1);
-        let path = format!("{folder}/index");
+        let path = index_in(folder);
         // Nobody can write to a file that is only open for reading.
         let real = {
             let mut files = lock(&store.files).unwrap();
@@ -934,8 +1374,8 @@ mod tests {
         };
         let block = Arc::new(chain::encode_block(&[0xc1, 2], &[vec![2, 0xc1, 2]], None));
         store.begin_block(2, &block, Fork::Osaka).unwrap();
-        let (list, none) = (Arc::new(vec![7; 5]), Arc::new(Vec::new()));
-        let place = store.end_block(vec![0xc1, 2], &list, &none).unwrap();
+        let ran = ran(&[7; 5], &[], &[[3; 20]]);
+        let place = store.end_block(vec![0xc1, 2], &ran).unwrap();
         for _ in 0..3 {
             assert!(store.begin_block(3, &block, Fork::Osaka).is_err());
             assert!(store.read(&place).is_err());
@@ -947,6 +1387,88 @@ mod tests {
         add(&mut store, 3);
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Parts of all sizes come back as they were, whether packing makes them smaller or not,
+    /// and take less room if it does.
+    #[test]
+    fn packs_each_part() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-pack-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        let mut random = 1u32;
+        let mut noise = |size: usize| -> Vec<u8> {
+            let mut out = Vec::new();
+            for _ in 0..size {
+                random = random.wrapping_mul(0x41c64e6d).wrapping_add(12345);
+                out.push((random >> 24) as u8);
+            }
+            out
+        };
+        let mut all = Vec::new();
+        for size in [0, 1, 5, 60, 300, 5000, 70_000] {
+            for kind in 0..4 {
+                let bytes = |is_even: bool, noise: &mut dyn FnMut(usize) -> Vec<u8>| match is_even {
+                    true => vec![0; size],
+                    false => noise(size),
+                };
+                let raw = [&[2][..], &bytes(kind & 1 == 0, &mut noise)].concat();
+                let block = chain::encode_block(&[0xc1, 1], &[raw], None);
+                let list = bytes(kind & 2 == 0, &mut noise);
+                let receipts = vec![bytes(kind == 0, &mut noise), vec![1; size / 7]];
+                let (end, ran) = (store.end, ran(&list, &receipts, &[]));
+                let added = store.add(&[0xc1, 1], Fork::Osaka, &block, Some(&ran));
+                let (place, _) = added.unwrap();
+                assert_eq!(place.start, end);
+                let most = place.size() + HEAD_SIZE as u64;
+                assert!(store.end - end <= most);
+                if kind == 0 && size >= 300 {
+                    assert!(store.end - end < most / 3);
+                }
+                all.push((place, block, list, receipts));
+            }
+        }
+        for is_new in [true, false] {
+            if !is_new {
+                drop(store);
+                store = open(folder).0;
+            }
+            for (place, block, list, receipts) in &all {
+                let stored = store.read(place).unwrap();
+                assert!(stored.block == *block && stored.access_list == *list);
+                assert!(store.access_list(place).unwrap() == *list);
+                assert!(store.receipts(place).unwrap().unwrap() == *receipts);
+            }
+        }
+
+        // Sizes that can't be, and bytes that aren't packed ones.
+        let place = all[all.len() - 4].0;
+        for (at, bytes) in [
+            (0, [0xff; 4]),
+            (4, [0xff; 4]),
+            (HEAD_SIZE as u64, [0xff; 4]),
+        ] {
+            let mut files = lock(&store.files).unwrap();
+            files
+                .blocks
+                .seek(SeekFrom::Start(place.start + at))
+                .unwrap();
+            let mut old = [0; 4];
+            files.blocks.read_exact(&mut old).unwrap();
+            for (is_bad, bytes) in [(true, bytes), (false, old)] {
+                files
+                    .blocks
+                    .seek(SeekFrom::Start(place.start + at))
+                    .unwrap();
+                files.blocks.write_all(&bytes).unwrap();
+                drop(files);
+                assert_eq!(store.read(&place).is_err(), is_bad, "{at}");
+                files = lock(&store.files).unwrap();
+            }
+        }
+        drop(store);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

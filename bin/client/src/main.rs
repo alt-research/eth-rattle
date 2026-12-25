@@ -46,7 +46,7 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Planned, Round, Status, Subscriptions};
+use node::{Copier, Node, Reply, Round, Save, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -112,9 +112,16 @@ struct Shared {
     /// How many requests of the consensus layer wait for the node. What users ask stops for
     /// them.
     urgent: Arc<AtomicUsize>,
+    /// How many of them are being answered. Calls that run beside the node stop for them too.
+    busy: Arc<AtomicUsize>,
     /// Only one user at a time waits for the node, so that the consensus layer
     /// never waits for more than one of their requests.
     users: Mutex<()>,
+    /// Whoever does the part of an answer that needs no node has one of these. There are fewer
+    /// than processors, so that some are always free for the blocks.
+    writers: Vec<Mutex<()>>,
+    /// How many have waited for one.
+    waited: AtomicUsize,
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
@@ -129,6 +136,57 @@ impl Shared {
         match self.users.lock() {
             Ok(turn) => turn,
             Err(_) => std::process::exit(1),
+        }
+    }
+
+    /// Waits for one of these places.
+    fn place<'a>(&self, places: &'a [Mutex<()>]) -> Option<MutexGuard<'a, ()>> {
+        for place in places {
+            if let Ok(place) = place.try_lock() {
+                return Some(place);
+            }
+        }
+        let index = self.waited.fetch_add(1, Ordering::Relaxed) % places.len();
+        places[index].lock().ok()
+    }
+
+    /// Does the rest of an answer. If that had to stop for the consensus layer, this fails with
+    /// what to say if nobody asks again.
+    fn finish(&self, reply: Reply) -> Result<Json, Json> {
+        if let Reply::Ready(answer) = reply {
+            return Ok(answer);
+        }
+        let _place = self.place(&self.writers);
+        reply.finish()
+    }
+
+    /// Answers a user's request that is no list.
+    fn answer(&self, request: &Json, mut subscriptions: Option<&mut Subscriptions>) -> Json {
+        // A call has the state from its start on, so it waits for a place before that. Some are
+        // left for answers that never take long.
+        let place = match node::is_call(request) {
+            true => self.place(&self.writers[self.writers.len() / 4..]),
+            false => None,
+        };
+        let mut tries = 1;
+        loop {
+            let turn = self.turn();
+            self.wait_for_urgent();
+            let mut node = self.node();
+            let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
+            let has_stopped = node.has_stopped;
+            drop(node);
+            drop(turn);
+            let answer = match (has_stopped, &place) {
+                (true, _) => reply.finish().and_then(Err),
+                (false, Some(_)) => reply.finish(),
+                (false, None) => self.finish(reply),
+            };
+            match answer {
+                Ok(answer) => return answer,
+                Err(answer) if tries == MOST_TRIES => return answer,
+                Err(_) => tries += 1,
+            }
         }
     }
 
@@ -369,25 +427,17 @@ fn respond(
         if is_engine {
             wait_for_build(shared, request);
             let payload = payload.take();
-            return node::respond_to_consensus(&mut shared.urgent_node(), request, payload, news);
+            shared.busy.fetch_add(1, Ordering::SeqCst);
+            let mut node = shared.urgent_node();
+            let reply = node::respond_to_consensus(&mut node, request, payload, news);
+            drop(node);
+            shared.busy.fetch_sub(1, Ordering::SeqCst);
+            return reply.finish().unwrap_or_else(|answer| answer);
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
             return send_and_wait(shared, request);
         }
-        let _turn = shared.turn();
-        let mut tries = 1;
-        loop {
-            shared.wait_for_urgent();
-            let mut node = shared.node();
-            let answer = match subscriptions.as_deref_mut() {
-                Some(subscriptions) => node::respond_to(&mut node, request, subscriptions),
-                None => node::respond(&mut node, request, false, news),
-            };
-            if !node.has_stopped || tries == MOST_TRIES {
-                return answer;
-            }
-            tries += 1;
-        }
+        shared.answer(request, subscriptions.as_deref_mut())
     };
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
@@ -400,7 +450,7 @@ fn respond(
                 // As text they take less memory.
                 let text = json::write(&one(request));
                 size += text.len();
-                out.push(Json::Written(text));
+                out.push(Json::Written(Arc::new(text)));
             }
             Json::List(out)
         }
@@ -530,6 +580,19 @@ fn make_blocks(shared: &Shared) {
     }
 }
 
+/// Runs what waits in the pool on the newest state, so that the next block finds in memory what
+/// its transactions read. This doesn't hold the node.
+fn rehearse(shared: &Shared) {
+    loop {
+        thread::sleep(Duration::from_millis(10));
+        let rehearsal = shared.node_after_others().start_rehearsal();
+        if let Some(rehearsal) = rehearsal {
+            let rehearsed = rehearsal.run();
+            shared.node_after_others().end_rehearsal(rehearsed);
+        }
+    }
+}
+
 /// Makes new tables of what is on the disk when it is time. That takes long if there is
 /// much, so it doesn't hold the node.
 fn tidy(shared: &Shared) {
@@ -587,8 +650,16 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
                 let seconds = start.elapsed().as_secs();
                 tell(&[format!("has copied {count} parts after {seconds} s more")]);
             }
-            Round::Done(old) => {
+            Round::Finish(newest) => {
+                let nodes = shared.node_after_others().start_moving();
+                let mut prepared = copier.prepare(nodes)?;
+                copier.finish(&newest)?;
+                let mut node = shared.node_after_others();
+                let start = Instant::now();
+                let old = node.use_copy_apart(copier, &mut prepared)?;
+                drop(node);
                 let milliseconds = start.elapsed().as_millis();
+                drop(prepared);
                 old.remove();
                 tell(&[format!("uses the new files after {milliseconds} ms")]);
                 return Ok(());
@@ -623,45 +694,50 @@ fn work(shared: &Shared) {
     }
 }
 
+/// Ends the client if a thread dies that it can't do without. Without this, the state would never go
+/// to the disk again.
+fn needed(work: thread::JoinHandle<()>) {
+    thread::spawn(move || {
+        if work.join().is_err() {
+            std::process::exit(1);
+        }
+    });
+}
+
 /// Saves the state now and then. Others can use the node while the disk works.
 fn save(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(100));
         let start = Instant::now();
-        let (planned, problems) = {
+        let (save, problems) = {
             let mut node = shared.node_after_others();
-            (node.plan_save(), node.take_problems())
+            (node.start_save(), node.take_problems())
         };
         tell(&problems);
-        let ended = match planned {
+        let ended = match save {
             Ok(None) => continue,
-            Ok(Some(planned)) => save_apart(shared, planned),
+            Ok(Some(save)) => save_apart(shared, save),
             Err(problem) => Err(problem),
         };
         let milliseconds = start.elapsed().as_millis();
         tell(&[match ended {
-            Ok(true) => format!("saved the state in {milliseconds} ms"),
-            Ok(false) => continue,
+            Ok(()) => format!("saved the state in {milliseconds} ms"),
             Err(problem) => problem,
         }]);
     }
 }
 
-/// The parts of a save that need the node are short, and the rest runs without it: looking for
-/// codes on disk, writing, and finding which nodes in memory no state needs any more.
-fn save_apart(shared: &Shared, planned: Planned) -> Result<bool, String> {
-    let ready = planned.run();
-    let save = match shared.node_after_others().write_save(ready)? {
-        Some(save) => save,
-        None => return Ok(false),
-    };
-    let result = save.run();
-    let forget = shared.node_after_others().end_save_apart(save, result)?;
+/// The parts of a save that need the node are short, and the rest runs without it: writing the
+/// state, finding which nodes in memory are still needed, and dropping the others.
+fn save_apart(shared: &Shared, save: Save) -> Result<(), String> {
+    let saved = save.run();
+    let forget = shared.node_after_others().end_save_apart(saved)?;
     if let Some(forget) = forget {
-        let unneeded = forget.run();
-        shared.node_after_others().end_forget(unneeded)?;
+        let reached = forget.run();
+        let old = shared.node_after_others().end_forget(reached)?;
+        drop(old);
     }
-    Ok(true)
+    Ok(())
 }
 
 fn options(arguments: &[String]) -> Option<Options> {
@@ -973,10 +1049,15 @@ fn run(options: &Options) -> Result<(), String> {
     let shared = Arc::new(Shared {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
+        busy: Arc::clone(&node.busy),
         config: node.config.clone(),
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),
+        writers: (0..std::cmp::max(threads::processors() / 2, 1))
+            .map(|_| Mutex::new(()))
+            .collect(),
+        waited: AtomicUsize::new(0),
         secret,
         names,
     });
@@ -987,14 +1068,16 @@ fn run(options: &Options) -> Result<(), String> {
     let other = Arc::clone(&shared);
     thread::spawn(move || listen(other, rpc, false));
     let other = Arc::clone(&shared);
-    thread::spawn(move || tidy(&other));
+    needed(thread::spawn(move || tidy(&other)));
     shared.node().saves_apart = true;
     let other = Arc::clone(&shared);
-    thread::spawn(move || save(&other));
+    needed(thread::spawn(move || save(&other)));
     let other = Arc::clone(&shared);
     thread::spawn(move || make_blocks(&other));
     let other = Arc::clone(&shared);
-    thread::spawn(move || copy(&other));
+    thread::spawn(move || rehearse(&other));
+    let other = Arc::clone(&shared);
+    needed(thread::spawn(move || copy(&other)));
     work(&shared);
     Ok(())
 }

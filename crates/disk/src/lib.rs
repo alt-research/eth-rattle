@@ -41,6 +41,8 @@ const PREFIX: usize = 36;
 const MAX_SIZE: usize = (1 << 24) - 1;
 /// How much to collect before writing it.
 const BUFFER_SIZE: usize = 1 << 20;
+/// How many bytes of the pieces come at once when the files are opened.
+const READ_SIZE: u64 = 32 << 20;
 /// How many entries of a table to move at once.
 const MOVED_AT_ONCE: usize = 1 << 20;
 /// How many buckets are read and written at once if entries go into most of them.
@@ -55,7 +57,9 @@ const MOST_MERGED: usize = 1 << 24;
 const COPY_GAP: u64 = 1 << 20;
 /// No piece takes less than this in the file, since it starts with its prefix.
 const LEAST_ROOM: u64 = 3 * STEP;
-const VERSION: u64 = 3;
+/// Since version 4, nodes can have the places of others after them, which this file knows
+/// nothing of. Older programs would take them for damaged.
+const VERSION: u64 = 4;
 const HEAD_SIZE: usize = 64;
 /// Files from before version 3 have tables with 2 to the power of some number of buckets,
 /// and those from before version 2 no place of their own for how much the table has.
@@ -88,6 +92,14 @@ fn key_of(hash: &Hash) -> u64 {
         i += 1;
     }
     key
+}
+
+/// Where a piece may be. Nobody has to be right about that.
+fn near_slot(hash: &Hash, near: u64) -> Slot {
+    Slot {
+        key: key_of(hash),
+        place: near,
+    }
 }
 
 fn u64_at(bytes: &[u8], at: usize) -> u64 {
@@ -372,38 +384,12 @@ pub struct Disk {
     buffer: Vec<u8>,
     /// Whether no `head` names these files yet.
     is_copy: bool,
-    /// Whether what is fresh is on its way to the disk. Nothing else may come or write `head`
-    /// meanwhile.
+    /// Whether somebody is between `start_apart` and `end_apart`. Nothing else may come or write
+    /// `head` meanwhile.
     is_saving: bool,
+    /// Whether these are the files of another one, from `start_apart`.
+    is_apart: bool,
     least_merged: usize,
-}
-
-/// What somebody has to do between `start_commit` and `end_commit`.
-pub struct Saving {
-    folder: String,
-    path: String,
-    /// What comes to the end of the file with the pieces, and where.
-    start: u64,
-    bytes: Vec<u8>,
-    summary: Summary,
-    label: Vec<u8>,
-}
-
-impl Saving {
-    /// Waits for the disk, which can take long if others use it a lot. This doesn't need the
-    /// `Disk`.
-    pub fn run(&self) -> Result<(), String> {
-        self.try_run()
-            .map_err(|error| format!("{}: {error}", self.folder))
-    }
-
-    fn try_run(&self) -> Result<(), Error> {
-        let pieces = open(&self.path)?;
-        write_at(&pieces, self.start, &self.bytes)?;
-        // These have to be there before something names them.
-        pieces.sync_all()?;
-        write_head(&self.folder, &self.summary, &self.label)
-    }
 }
 
 fn write_head(folder: &str, summary: &Summary, label: &[u8]) -> Result<(), Error> {
@@ -412,9 +398,16 @@ fn write_head(folder: &str, summary: &Summary, label: &[u8]) -> Result<(), Error
     let mut file = File::create(&new)?;
     file.write_all(&head_bytes(summary, label))?;
     file.sync_all()?;
+    // Before the new name, since nothing may fail after it.
+    let folder = File::open(folder)?;
     std::fs::rename(&new, &path)?;
     // This is for the new name, before the files that the old one needs go.
-    File::open(folder)?.sync_all()
+    if let Err(error) = folder.sync_all() {
+        // A restart may find the old one or the new one, and both are right now. They wouldn't be
+        // if this went on.
+        panic!("{path}: {error}");
+    }
+    Ok(())
 }
 
 /// What was on a disk at some time. It stays as it is while others add to the disk.
@@ -431,6 +424,11 @@ impl Place {
     /// Each piece has another number, and all are less than the `numbers` of the view.
     pub fn number(&self) -> u64 {
         self.0.start() / LEAST_ROOM
+    }
+
+    /// The same for `get_near`.
+    pub fn near(&self) -> u64 {
+        self.0.place
     }
 }
 
@@ -455,9 +453,24 @@ impl View {
             .map_err(|error| self.disk.fail(error))
     }
 
+    /// The same if somebody knows where it was once.
+    pub fn find_near(&self, hash: &Hash, near: u64) -> Result<Option<Place>, String> {
+        let slot = near_slot(hash, near);
+        match self.disk.is_at(&slot, hash) {
+            Ok(true) => Ok(Some(Place(slot))),
+            Ok(false) => self.find(hash),
+            Err(error) => Err(self.disk.fail(error)),
+        }
+    }
+
     /// A piece, if it is here.
     pub fn get(&self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
         self.disk.get(hash)
+    }
+
+    /// The same if somebody knows where it was once.
+    pub fn get_near(&self, hash: &Hash, near: u64) -> Result<Option<Vec<u8>>, String> {
+        self.disk.get_near(hash, near)
     }
 
     pub fn numbers(&self) -> u64 {
@@ -546,7 +559,7 @@ fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
     let size = match version {
         1 => HEAD_SIZE_1,
         2 => HEAD_SIZE_2,
-        VERSION => HEAD_SIZE,
+        3 | VERSION => HEAD_SIZE,
         _ => return None,
     };
     if bytes.len() < size {
@@ -554,8 +567,8 @@ fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
     }
     let bits = first & 0xffff_ffff;
     let buckets = match version {
-        VERSION if bits == 0 => u64_at(bytes, 56),
-        VERSION => return None,
+        3 | VERSION if bits == 0 => u64_at(bytes, 56),
+        3 | VERSION => return None,
         _ if bits > 40 => return None,
         _ => 1 << bits,
     };
@@ -606,9 +619,7 @@ fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
     while at < end {
         let mut i = (at - first) as usize;
         if i + PREFIX > bytes.len() {
-            let size = std::cmp::min(end - at, BUFFER_SIZE as u64) as usize;
-            bytes.resize(size, 0);
-            read_at(pieces, at, &mut bytes)?;
+            bytes = threads::read_part(pieces, at, std::cmp::min(end - at, READ_SIZE) as usize)?;
             first = at;
             i = 0;
         }
@@ -632,20 +643,34 @@ fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
     Ok(slots)
 }
 
+/// What the head in a folder says, if there is one.
+fn head_in(folder: &str) -> Result<Option<(Summary, Vec<u8>)>, String> {
+    let head = format!("{folder}/head");
+    let fail = |error: Error| format!("{folder}: {error}");
+    if !std::fs::exists(&head).map_err(fail)? {
+        return Ok(None);
+    }
+    match read_head(&std::fs::read(&head).map_err(fail)?) {
+        Some(found) => Ok(Some(found)),
+        None => Err(format!("{head}: this file is damaged")),
+    }
+}
+
 impl Disk {
+    /// The text that came with the last `commit` to the files in a folder, if there was one.
+    /// Nothing changes, and this also fails if a newer version has written them.
+    pub fn label(folder: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(head_in(folder)?.map(|(_, label)| label))
+    }
+
     /// Opens the files in a folder, which it makes if there is none. Also returns the
     /// text that came with the last `commit`, if there was one.
     pub fn open(folder: &str) -> Result<(Disk, Option<Vec<u8>>), String> {
         let fail = |error: Error| format!("{folder}: {error}");
         std::fs::create_dir_all(folder).map_err(fail)?;
-        let head = format!("{folder}/head");
-        if !std::fs::exists(&head).map_err(fail)? {
-            return Ok((Disk::new(folder, 0, 0, false).map_err(fail)?, None));
-        }
-        let bytes = std::fs::read(&head).map_err(fail)?;
-        let (summary, label) = match read_head(&bytes) {
+        let (summary, label) = match head_in(folder)? {
             Some(found) => found,
-            None => return Err(format!("{head}: this file is damaged")),
+            None => return Ok((Disk::new(folder, 0, 0, false).map_err(fail)?, None)),
         };
         let pieces = open(&format!("{folder}/pieces-{}", summary.pieces)).map_err(fail)?;
         let table =
@@ -678,6 +703,7 @@ impl Disk {
             buffer: Vec::new(),
             is_copy: false,
             is_saving: false,
+            is_apart: false,
             least_merged: LEAST_MERGED,
         };
         Ok((disk, Some(label)))
@@ -709,6 +735,7 @@ impl Disk {
             buffer: Vec::new(),
             is_copy,
             is_saving: false,
+            is_apart: false,
             least_merged: LEAST_MERGED,
         })
     }
@@ -759,6 +786,36 @@ impl Disk {
             None => self.look(hash, |slot| self.piece_at(slot, hash)),
         };
         found.map_err(|error| self.fail(error))
+    }
+
+    /// The same if somebody knows where it was once, which `recall` has said. That takes one
+    /// read less if it is still there. Files that have come from a copy have other places.
+    pub fn get_near(&self, hash: &Hash, near: u64) -> Result<Option<Vec<u8>>, String> {
+        if near != 0 {
+            match self.piece_at(&near_slot(hash, near), hash) {
+                Ok(None) => (),
+                Ok(found) => return Ok(found),
+                Err(error) => return Err(self.fail(error)),
+            }
+        }
+        self.get(hash)
+    }
+
+    /// Where a piece probably is, for `get_near`, or zero if that isn't in memory. This never
+    /// reads anything.
+    pub fn recall(&self, hash: &Hash) -> u64 {
+        if let Some(place) = self.fresh.get(hash) {
+            return *place;
+        }
+        let key = key_of(hash);
+        let merging = self.merging.iter().map(|(list, _)| list);
+        for list in self.recent.lists.iter().chain(merging) {
+            let at = first_at(list, key);
+            if at < list.len() && list[at].key == key {
+                return list[at].place;
+            }
+        }
+        0
     }
 
     /// Whether a piece is here.
@@ -926,52 +983,76 @@ impl Disk {
     /// Makes everything so far last, with a text that says what it is. If this fails,
     /// nothing has come since the last `commit`.
     pub fn commit(&mut self, label: &[u8]) -> Result<(), String> {
-        let commit = self.start_commit(label)?;
-        let result = commit.run();
-        self.end_commit(commit, result)?;
+        if self.is_saving {
+            return Err(format!("{}: somebody else saves something", self.folder));
+        }
+        if let Err(error) = self.try_commit(label) {
+            self.forget();
+            return Err(self.fail(error));
+        }
         // Nobody else does this.
-        if self.recent.count >= 2 * self.most_recent() && self.merging.is_none() {
+        let is_full = self.recent.count >= 2 * self.most_recent();
+        if is_full && self.merging.is_none() && !self.is_apart {
             return self.settle();
         }
         Ok(())
     }
 
-    /// The same in two parts, so that others can read meanwhile. Between them, somebody has to
-    /// run what this returns.
-    pub fn start_commit(&mut self, label: &[u8]) -> Result<Saving, String> {
-        if self.is_saving {
-            return Err(format!("{}: somebody else saves something", self.folder));
-        }
-        self.is_saving = true;
+    fn try_commit(&mut self, label: &[u8]) -> Result<(), Error> {
+        let start = self.end - self.buffer.len() as u64;
+        write_at(&self.pieces, start, &self.buffer)?;
+        // These have to be there before something names them.
+        self.pieces.sync_all()?;
         let mut summary = self.summary.clone();
         summary.end = self.end;
-        Ok(Saving {
-            folder: self.folder.clone(),
-            path: self.path(),
-            start: self.end - self.buffer.len() as u64,
-            bytes: self.buffer.clone(),
-            summary,
-            label: label.to_vec(),
-        })
-    }
-
-    /// Ends what `start_commit` has begun. If it hasn't worked, nothing has come since the last
-    /// `commit`.
-    pub fn end_commit(&mut self, commit: Saving, result: Result<(), String>) -> Result<(), String> {
-        self.is_saving = false;
-        if result.is_err() {
-            self.forget();
-            return result;
-        }
+        write_head(&self.folder, &summary, label)?;
         self.buffer.clear();
-        self.summary.end = commit.summary.end;
-        self.label = commit.label;
+        self.summary = summary;
+        self.label = label.to_vec();
         self.is_copy = false;
         self.freeze();
         Ok(())
     }
 
-    /// Whether somebody is between `start_commit` and `end_commit`. `end_merge` and `replace`
+    /// The same files for somebody else, who adds pieces and commits them, while others read
+    /// here. The result has to go to `end_apart`. Until then, nothing else may come, and the
+    /// table stays as it is.
+    pub fn start_apart(&mut self) -> Result<Disk, String> {
+        if self.is_saving {
+            return Err(format!("{}: somebody else saves something", self.folder));
+        }
+        self.flush()?;
+        let mut other = self.view().disk;
+        other.label = self.label.clone();
+        other.fresh = self.fresh.clone();
+        other.end = self.end;
+        other.is_copy = self.is_copy;
+        other.is_apart = true;
+        self.is_saving = true;
+        Ok(other)
+    }
+
+    /// Ends what `start_apart` has begun, with what it has returned if a `commit` there has
+    /// worked. If not, nothing has come since the last `commit` here.
+    pub fn end_apart(&mut self, committed: Option<Disk>) {
+        self.is_saving = false;
+        let other = match committed {
+            Some(other) => other,
+            None => return self.forget(),
+        };
+        self.fresh.clear();
+        self.end = other.end;
+        self.summary = other.summary;
+        self.label = other.label;
+        self.recent = other.recent;
+        self.is_copy = other.is_copy;
+        // A merge that wanted to end meanwhile has given its places back.
+        if let (None, Some((entries, _))) = (&self.merging, other.merging) {
+            self.recent.add(entries.to_vec());
+        }
+    }
+
+    /// Whether somebody is between `start_apart` and `end_apart`. `end_merge` and `replace`
     /// have to wait for that.
     pub fn is_saving(&self) -> bool {
         self.is_saving
@@ -1001,7 +1082,7 @@ impl Disk {
     /// Starts to make a new table if many places are in memory and nobody does that yet.
     /// The result has to go to `end_merge`.
     pub fn start_merge(&mut self) -> Option<Merge> {
-        if self.merging.is_some() || self.recent.count < self.most_recent() {
+        if self.is_saving || self.merging.is_some() || self.recent.count < self.most_recent() {
             return None;
         }
         Some(self.merge())
@@ -1086,6 +1167,7 @@ impl Disk {
             buffer: Vec::new(),
             is_copy: false,
             is_saving: false,
+            is_apart: false,
             least_merged: self.least_merged,
         };
         View { disk }
@@ -1110,21 +1192,30 @@ impl Disk {
         Ok(())
     }
 
-    /// Puts a finished copy in the place of these files, and returns them. Somebody should
-    /// remove them.
-    pub fn replace(&mut self, mut copy: Disk, label: &[u8]) -> Result<Disk, String> {
-        if self.is_saving {
+    /// Makes a copy last. After a restart, it is what is there. Until `replace`, the old files
+    /// stay in use, and nobody may save anything to them. This waits for the disk, and needs
+    /// only the copy.
+    pub fn finish(&mut self, label: &[u8]) -> Result<(), String> {
+        self.need_all();
+        self.commit(label)
+    }
+
+    /// Puts a copy that has come to its end in the place of these files, and returns them.
+    /// Somebody should remove them.
+    pub fn replace(&mut self, copy: Disk) -> Result<Disk, String> {
+        if copy.is_copy {
             copy.remove();
+            return Err(format!("{}: the copy isn't complete", self.folder));
+        }
+        if self.is_saving {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
-        copy.need_all();
-        match copy.commit(label) {
-            Ok(()) => Ok(std::mem::replace(self, copy)),
-            Err(problem) => {
-                copy.remove();
-                Err(problem)
-            }
-        }
+        Ok(std::mem::replace(self, copy))
+    }
+
+    /// Whether these are new files that no restart would find.
+    pub fn is_copy(&self) -> bool {
+        self.is_copy
     }
 
     /// Removes the files. This can take some time if they are large.
@@ -1168,6 +1259,65 @@ mod tests {
         assert_eq!(disk.get(&hash(to)).unwrap(), None);
     }
 
+    /// Somebody who knows where a piece was gets it, also if it isn't there any more.
+    #[test]
+    fn knows_where_pieces_are() {
+        let folder = folder("disk-near");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        disk.least_merged = 1000;
+        assert_eq!(disk.recall(&hash(1)), 0);
+        add(&mut disk, 0, 500);
+        let first = disk.recall(&hash(7));
+        assert_eq!(disk.get_near(&hash(7), first).unwrap(), Some(piece(7)));
+        disk.commit(b"").unwrap();
+        assert_eq!(disk.recall(&hash(7)), first);
+        let view = disk.view();
+        let place = view.find_near(&hash(7), first).unwrap().unwrap();
+        assert_eq!(
+            (place.near(), view.read(&place).unwrap()),
+            (first, piece(7))
+        );
+
+        // Wrong places, also behind the end, and those of others.
+        let last = disk.recall(&hash(499));
+        for near in [
+            0,
+            1,
+            1 << 24,
+            last,
+            last + 1,
+            last + (1 << 24),
+            1 << 60,
+            u64::MAX,
+        ] {
+            assert_eq!(disk.get_near(&hash(7), near).unwrap(), Some(piece(7)));
+            assert_eq!(view.get_near(&hash(7), near).unwrap(), Some(piece(7)));
+            assert_eq!(view.find_near(&hash(7), near).unwrap(), Some(place));
+            assert_eq!(disk.get_near(&hash(500), near).unwrap(), None);
+        }
+
+        // Once it is only in the table, nobody knows it without a read.
+        add(&mut disk, 500, 3000);
+        disk.commit(b"").unwrap();
+        disk.settle().unwrap();
+        assert_eq!(disk.recall(&hash(7)), 0);
+        assert_eq!(disk.get_near(&hash(7), first).unwrap(), Some(piece(7)));
+
+        // Files from before version 4 differ in nothing else.
+        drop((disk, view));
+        let head = format!("{folder}/head");
+        let mut bytes = std::fs::read(&head).unwrap();
+        assert_eq!(u64_at(&bytes, 0), VERSION << 32);
+        put_u64(&mut bytes, 0, 3 << 32);
+        std::fs::write(&head, &bytes).unwrap();
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        check(&disk, 0, 3000);
+        add(&mut disk, 3000, 3001);
+        disk.commit(b"").unwrap();
+        assert_eq!(u64_at(&std::fs::read(&head).unwrap(), 0), VERSION << 32);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Others can read everything while somebody saves it, but nothing else changes.
     #[test]
     fn commits_in_two_parts() {
@@ -1190,11 +1340,11 @@ mod tests {
         }
         assert!(!disk.buffer.is_empty());
         assert!(disk.end - disk.buffer.len() as u64 > disk.summary.end);
-        let saving = disk.start_commit(b"third").unwrap();
-        assert!(disk.add(&hash(5000), b"").is_err());
-        assert!(disk.start_commit(b"fourth").is_err());
+        let mut other = disk.start_apart().unwrap();
+        assert!(disk.add(&hash(6000), b"").is_err());
+        assert!(disk.commit(b"other").is_err() && disk.start_apart().is_err());
         let copy = disk.start_copy().unwrap();
-        assert!(disk.replace(copy, b"copy").is_err());
+        assert!(disk.replace(copy).is_err());
         let result = merge.run();
         assert!(disk.end_merge(merge, result).is_err());
         check(&disk, 0, 5000);
@@ -1204,28 +1354,50 @@ mod tests {
                 .1
         };
         assert_eq!(label(), b"second");
-        let result = saving.run();
-        assert_eq!(label(), b"third");
-        disk.end_commit(saving, result).unwrap();
-        check(&disk, 0, 5000);
-        disk.settle().unwrap();
-        check(&disk, 0, 5000);
-
-        // One that fails.
         for number in 5000..6000 {
+            other.add(&hash(number), &piece(number)).unwrap();
+        }
+        check(&other, 0, 6000);
+        other.commit(b"third").unwrap();
+        assert_eq!(label(), b"third");
+        // This one doesn't know of the others yet.
+        check(&disk, 0, 5000);
+        assert!(!disk.has(&hash(5000)).unwrap());
+        assert!(disk.start_merge().is_none());
+        disk.end_apart(Some(other));
+        check(&disk, 0, 6000);
+        disk.settle().unwrap();
+        check(&disk, 0, 6000);
+
+        // While a merge goes on, and one that fails.
+        for number in 6000..7000 {
             disk.add(&hash(number), &piece(number)).unwrap();
         }
-        let mut saving = disk.start_commit(b"fourth").unwrap();
-        saving.path = format!("{folder}/nothing/pieces");
-        let result = saving.run();
-        assert!(disk.end_commit(saving, result).is_err());
-        check(&disk, 0, 5000);
-        disk.add(&hash(5000), &piece(5000)).unwrap();
+        let mut other = disk.start_apart().unwrap();
+        other.commit(b"fourth").unwrap();
+        disk.end_apart(Some(other));
+        let merge = disk.start_merge().unwrap();
+        let mut other = disk.start_apart().unwrap();
+        for number in 7000..8000 {
+            other.add(&hash(number), &piece(number)).unwrap();
+        }
+        let folder_2 = format!("{folder}/nothing");
+        let right = std::mem::replace(&mut other.folder, folder_2);
+        assert!(other.commit(b"fifth").is_err());
+        check(&other, 0, 7000);
+        other.folder = right;
+        disk.end_apart(None);
+        check(&disk, 0, 7000);
+        assert!(!disk.has(&hash(7000)).unwrap());
+        let result = merge.run();
+        disk.end_merge(merge, result).unwrap();
+        check(&disk, 0, 7000);
+        disk.add(&hash(7000), &piece(7000)).unwrap();
         disk.commit(b"fifth").unwrap();
         drop(disk);
         let (disk, label) = Disk::open(&folder).unwrap();
         assert_eq!(label.unwrap(), b"fifth");
-        check(&disk, 0, 5001);
+        check(&disk, 0, 7001);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -1266,7 +1438,10 @@ mod tests {
             copy.add(&hash(number), &piece(number)).unwrap();
         }
         let view = disk.view();
-        disk.replace(copy, b"fewer").unwrap().remove();
+        copy.finish(b"fewer").unwrap();
+        // The old files stay as they are for now.
+        check(&disk, 0, done + 1);
+        disk.replace(copy).unwrap().remove();
         check(&disk, 100, 200);
         assert_eq!(disk.len(), 100);
         check(&view.disk, 0, done + 1);
@@ -1374,7 +1549,8 @@ mod tests {
                 merge.run().unwrap();
                 copy.prepare().unwrap();
                 assert!(copy.recent.count < copy.most_recent());
-                disk.replace(copy, b"fewer").unwrap().remove();
+                copy.finish(b"fewer").unwrap();
+                disk.replace(copy).unwrap().remove();
                 disk.end_merge(merge, Ok(())).unwrap();
                 check(&disk, 2000, 19_700);
                 assert_eq!(count(), 3);
@@ -1497,7 +1673,7 @@ mod tests {
             (2 << 32 | 41, 0),
             (2 << 32 | 70, 0),
             (3 << 32 | 6, 64),
-            (4 << 32, 64),
+            (5 << 32, 64),
             (3 << 32, 0),
             (3 << 32, 32),
             (3 << 32, 65),
