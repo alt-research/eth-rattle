@@ -33,7 +33,7 @@ impl Default for Places {
     }
 }
 
-fn start_of(hash: &[u8]) -> u64 {
+pub(crate) fn start_of(hash: &[u8]) -> u64 {
     let mut start = [0; 8];
     start.copy_from_slice(&hash[..8]);
     u64::from_be_bytes(start)

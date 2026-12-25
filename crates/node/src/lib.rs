@@ -4,6 +4,7 @@
 
 mod answer;
 mod blobs;
+mod blocks;
 mod calls;
 mod events;
 mod forks;

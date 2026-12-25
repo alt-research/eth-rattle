@@ -220,10 +220,10 @@ pub fn read_with(
     block: BlockChange,
 ) -> Result<(Call, Changes, Fork), Failure> {
     let header = match node.block(at) {
-        Some(known) => &known.header,
+        Some(known) => known.header,
         None => return Err(no_state()),
     };
-    let fork = match block.rules(&node.config, header) {
+    let fork = match block.rules(&node.config, &header) {
         Some(rules) => rules.fork,
         None => return Err(fail(-32000, "no fork is known for this block")),
     };

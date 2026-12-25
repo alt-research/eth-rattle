@@ -235,7 +235,7 @@ pub fn simulate(node: &mut Node, parameters: &[Json]) -> Answer {
     }
     let at = need_block(node, parameters.get(1))?;
     let header = match node.block(&at) {
-        Some(known) => &known.header,
+        Some(known) => known.header,
         None => return Err(no_state()),
     };
     let start = (header.number, header.timestamp);

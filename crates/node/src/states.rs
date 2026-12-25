@@ -104,9 +104,9 @@ impl Node {
 
     /// From which block on all are here, besides the first one.
     pub fn blocks_from(&self) -> u64 {
-        let first = self.blocks[&self.first].header.number;
-        match self.chain.range(first + 1..).next() {
-            Some((number, _)) if *number > first + 1 => *number,
+        let first = self.blocks.number(&self.first).unwrap_or(0);
+        match self.blocks.next_after(first) {
+            Some(number) if number > first + 1 => number,
             _ => first,
         }
     }
@@ -115,24 +115,25 @@ impl Node {
 
     /// Whether this node has run no blocks yet, so that it can start anywhere.
     pub fn is_new(&self) -> bool {
-        let is_first = self.saved == self.blocks[&self.first].header.number;
+        let is_first = Some(self.saved) == self.blocks.number(&self.first);
         self.head == self.first && is_first
     }
 
     /// Forgets blocks that were only stored, if the state after the last of them never
     /// came. Returns whether there were any.
     pub fn drop_unrun(&mut self) -> Result<bool, String> {
-        if !self.is_new() || !self.blocks.values().any(|known| !known.was_run()) {
+        if !self.is_new() || !self.blocks.all_recent().any(|(_, known)| !known.was_run()) {
             return Ok(false);
         }
         self.store.clear()?;
         let first = self.first;
-        self.blocks.retain(|hash, _| *hash == first);
+        self.blocks.keep_only(&first);
         self.places.clear();
         self.receipts_from = 0;
-        let known = &self.blocks[&first];
-        let header = known.header.encode(known.fork);
-        self.store.add(&header, known.fork, &[], &[], Some(&[]))?;
+        if let Some(known) = self.block(&first) {
+            let header = known.header.encode(known.fork);
+            self.store.add(&header, known.fork, &[], &[], Some(&[]))?;
+        }
         Ok(true)
     }
 
@@ -212,7 +213,7 @@ impl Node {
     /// Stores a block that isn't going to be run, since the state after a later one comes
     /// from other nodes.
     pub fn add_unrun(&mut self, header: &Header, payload: &Payload) -> Result<(), String> {
-        if self.blocks.contains_key(&payload.hash) {
+        if self.blocks.contains(&payload.hash) {
             return Ok(());
         }
         let fork = fork_of(&self.config, header)?;
@@ -280,8 +281,8 @@ impl Node {
 
     /// Goes on from a block whose state has come from other nodes.
     pub fn start_from(&mut self, hash: &Hash) -> Result<(), String> {
-        let header = match self.blocks.get(hash) {
-            Some(known) => known.header.clone(),
+        let header = match self.block(hash) {
+            Some(known) => Header::clone(&known.header),
             None => return Err(String::from("the block for the state isn't known")),
         };
         if !self.is_new() || !self.has_node(&header.state_root)? {
@@ -297,7 +298,7 @@ impl Node {
             None => return Err(String::from("there is no disk for the state")),
         };
         let state = State::at_root(header.state_root, Nodes::on(disk), Vec::new());
-        for known in self.blocks.values_mut() {
+        for known in self.blocks.all_recent_mut() {
             known.has_state = known.header.hash == *hash;
         }
         self.progress.clear();
@@ -365,7 +366,7 @@ impl Node {
         let before = copied.len();
         for (_, hash) in &self.saves {
             if !copied.contains(hash) {
-                if let Some(known) = self.blocks.get(hash) {
+                if let Some(known) = self.block(hash) {
                     copier.add(&known.header.state_root);
                     copied.push(*hash);
                 }
@@ -384,13 +385,13 @@ impl Node {
         let old = self.runner.state.use_copy(copier, &newest)?;
         // Others need some of what is gone.
         let mut gone = Vec::new();
-        for (hash, known) in &self.blocks {
+        for (hash, known) in self.blocks.all_recent() {
             if known.has_state && !self.is_before(&oldest, hash) {
                 gone.push(*hash);
             }
         }
         for hash in &gone {
-            if let Some(known) = self.blocks.get_mut(hash) {
+            if let Some(known) = self.blocks.recent_mut(hash) {
                 known.has_state = false;
             }
         }

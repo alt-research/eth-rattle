@@ -12,6 +12,7 @@
 //   out why. Each has a file with the block, one with its access list, and one with
 //   the reason.
 
+use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
@@ -28,6 +29,10 @@ use threads::{Begun, Crew, Work};
 /// How many blocks `Store::open` checks. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
+/// How many bytes of the index come at once.
+const READ_SIZE: usize = 1 << 20;
+/// Most lines are shorter than this.
+const LINE_SIZE: usize = 1 << 12;
 /// What comes before the parts of a packed block: how many bytes each of the three takes.
 const HEAD_SIZE: usize = 12;
 /// No part of a block is longer than this once it is unpacked.
@@ -47,11 +52,17 @@ pub struct Place {
     /// An older version wrote the bytes as they are. These sizes are always those before
     /// packing.
     is_packed: bool,
+    /// Where its line in the index starts.
+    line: u64,
 }
 
 impl Place {
     pub fn has_receipts(&self) -> bool {
         self.receipts_size.is_some()
+    }
+
+    pub fn line(&self) -> u64 {
+        self.line
     }
 
     /// How many bytes there are in all, before packing.
@@ -67,8 +78,6 @@ pub struct Record {
     pub place: Place,
     /// How many bytes it takes in the file.
     size: u64,
-    /// Where the line starts.
-    line: u64,
     /// Of its transactions, one hash after another. Nothing if the client that
     /// wrote this didn't keep them.
     pub hashes: Option<Vec<u8>>,
@@ -241,6 +250,8 @@ pub struct Store {
     files: Arc<Mutex<Files>>,
     /// Where the next block goes, once the one that is under way is written.
     end: u64,
+    /// The same for its line in the index.
+    line: u64,
     writer: Crew,
     under_way: Option<UnderWay>,
     /// The numbers of blocks that were written since `take_written`, and the hashes of their
@@ -259,6 +270,59 @@ impl Drop for Store {
     fn drop(&mut self) {
         self.give_up();
         let _ = self.settle();
+    }
+}
+
+/// Reads the next part of a file after what is here already, at least as much again. Returns
+/// how many bytes have come.
+fn more(file: &mut File, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
+    let before = bytes.len();
+    bytes.resize(before + std::cmp::max(before, READ_SIZE), 0);
+    let count = file.read(&mut bytes[before..])?;
+    bytes.truncate(before + count);
+    Ok(count)
+}
+
+/// Reads single lines of the index while others use the store.
+pub struct Lines {
+    path: String,
+    index: Mutex<File>,
+}
+
+impl Lines {
+    pub fn open(folder: &str) -> Result<Lines, String> {
+        let path = format!("{folder}/index");
+        let index = open(&path)?;
+        Ok(Lines {
+            path,
+            index: Mutex::new(index),
+        })
+    }
+
+    /// The line that starts here.
+    pub fn read(&self, line: u64) -> Result<Record, String> {
+        let mut index = self
+            .index
+            .lock()
+            .map_err(|_| format!("{}: a thread has died while it read", self.path))?;
+        let mut bytes = Vec::new();
+        let mut size = LINE_SIZE;
+        loop {
+            let before = bytes.len();
+            bytes.resize(size, 0);
+            let count = index
+                .seek(SeekFrom::Start(line + before as u64))
+                .and_then(|_| index.read(&mut bytes[before..]))
+                .map_err(|error| format!("{}: {error}", self.path))?;
+            bytes.truncate(before + count);
+            if let Ok(record) = record(&mut Reader::new(&bytes), line) {
+                return Ok(record);
+            }
+            if count == 0 {
+                return Err(format!("{}: the line at {line} is damaged", self.path));
+            }
+            size = 4 * bytes.len();
+        }
     }
 }
 
@@ -281,6 +345,7 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         access_list_size: fields.u64()? as usize,
         receipts_size: None,
         is_packed: false,
+        line,
     };
     // The size of the receipts, if there are any, the hashes, the sum, and how many bytes
     // the packed block takes with its head.
@@ -321,7 +386,6 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         header,
         size: size.unwrap_or(place.size()),
         place,
-        line,
         hashes,
         sum,
     })
@@ -364,34 +428,52 @@ impl Store {
         size_of_files(&self.folder) + size_of_files(&format!("{}/tries", self.folder))
     }
 
-    /// Opens the files in a folder, which it makes if there is none, and returns
-    /// what the index has.
-    pub fn open(folder: &str) -> Result<(Store, Vec<Record>), String> {
+    /// Opens the files in a folder, which it makes if there is none, and gives away what the
+    /// index has, one line after another.
+    pub fn open<F>(folder: &str, mut each: F) -> Result<Store, String>
+    where
+        F: FnMut(Record) -> Result<(), String>,
+    {
         std::fs::create_dir_all(folder).map_err(|error| format!("{folder}: {error}"))?;
         let mut blocks = open(&format!("{folder}/blocks"))?;
         let mut index = open(&format!("{folder}/index"))?;
         let fail = |error: std::io::Error| format!("{folder}: {error}");
         let size = blocks.seek(SeekFrom::End(0)).map_err(fail)?;
-        let mut bytes = Vec::new();
-        index.read_to_end(&mut bytes).map_err(fail)?;
 
         // The last lines may be incomplete, or their blocks, if the node was
         // stopped while it wrote them.
-        let mut records = Vec::new();
-        let mut reader = Reader::new(&bytes);
-        let mut good = 0;
-        let mut end = 0u64;
-        while !reader.is_empty() {
-            let next = match record(&mut reader, good) {
+        let mut last = VecDeque::new();
+        let (mut bytes, mut used) = (Vec::new(), 0);
+        let (mut good, mut end) = (0u64, 0u64);
+        loop {
+            let mut reader = Reader::new(&bytes[used..]);
+            let next = record(&mut reader, good);
+            let left = reader.rest().len();
+            let next = match next {
                 Ok(next) => next,
-                Err(_) => break,
+                Err(_) => {
+                    // The rest of the line may still be in the file.
+                    bytes.drain(..used);
+                    used = 0;
+                    if more(&mut index, &mut bytes).map_err(fail)? == 0 {
+                        break;
+                    }
+                    continue;
+                }
             };
             if next.place.start != end || next.size > size - end {
                 break;
             }
             end += next.size;
-            good = (bytes.len() - reader.rest().len()) as u64;
-            records.push(next);
+            let line = bytes.len() - left - used;
+            good += line as u64;
+            used += line;
+            last.push_back(next);
+            if last.len() > CHECKED {
+                if let Some(first) = last.pop_front() {
+                    each(first)?;
+                }
+            }
         }
         let mut files = Files {
             folder: String::from(folder),
@@ -404,25 +486,24 @@ impl Store {
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
-        let mut at = records.len().saturating_sub(CHECKED);
-        while at < records.len() {
-            if !files.is_whole(&records[at]).map_err(fail)? {
-                files.end = records[at].place.start;
-                files.index_end = records[at].line;
+        while let Some(next) = last.pop_front() {
+            if !files.is_whole(&next).map_err(fail)? {
+                files.end = next.place.start;
+                files.index_end = next.place.line;
                 files.cut().map_err(fail)?;
-                records.truncate(at);
+                break;
             }
-            at += 1;
+            each(next)?;
         }
-        let store = Store {
+        Ok(Store {
             folder: String::from(folder),
             end: files.end,
+            line: files.index_end,
             files: Arc::new(Mutex::new(files)),
             writer: Crew::new(),
             under_way: None,
             written: Vec::new(),
-        };
-        Ok((store, records))
+        })
     }
 
     /// Keeps a block that isn't valid.
@@ -478,7 +559,8 @@ impl Store {
         self.settle()?;
         self.written.clear();
         let mut files = lock(&self.files)?;
-        (files.end, files.index_end, self.end) = (0, 0, 0);
+        (files.end, files.index_end) = (0, 0);
+        (self.end, self.line) = (0, 0);
         let result = files.cut();
         result.map_err(|error| format!("{}: {error}", self.folder))
     }
@@ -518,8 +600,14 @@ impl Store {
         let list = Arc::new(access_list.to_vec());
         let entry = self.entry(header.to_vec(), block, list, receipts, has_receipts);
         let hashes = lock(&self.files)?.add(&entry, block, prepare(block, fork))?;
-        self.end = lock(&self.files)?.end;
+        self.note_end()?;
         Ok((entry.place, hashes))
+    }
+
+    fn note_end(&mut self) -> Result<(), String> {
+        let files = lock(&self.files)?;
+        (self.end, self.line) = (files.end, files.index_end);
+        Ok(())
     }
 
     fn entry(
@@ -538,6 +626,7 @@ impl Store {
                 access_list_size: access_list.len(),
                 receipts_size: has_receipts.then(|| size_of(&receipts)),
                 is_packed: true,
+                line: self.line,
             },
             access_list,
             receipts,
@@ -611,7 +700,7 @@ impl Store {
         match result {
             Some(Ok(hashes)) => {
                 self.written.push((under_way.number, hashes));
-                self.end = lock(&self.files)?.end;
+                self.note_end()?;
             }
             Some(Err(problem)) => {
                 self.under_way = Some(under_way);
@@ -805,6 +894,16 @@ impl Files {
 mod tests {
     use super::*;
 
+    /// Opens a folder, and returns all that its index has too.
+    fn open(folder: &str) -> (Store, Vec<Record>) {
+        let mut records = Vec::new();
+        let store = Store::open(folder, |record| {
+            records.push(record);
+            Ok(())
+        });
+        (store.unwrap(), records)
+    }
+
     /// Blocks with and without receipts, and one as an older version has written it, are
     /// the same after the files are opened again.
     #[test]
@@ -816,7 +915,7 @@ mod tests {
         let header = [0xc1, 0x05];
         let block = chain::encode_block(&header, &transactions, None);
         let receipts = [vec![1, 2, 3], vec![4]];
-        let (mut store, records) = Store::open(folder).unwrap();
+        let (mut store, records) = open(folder);
         assert!(records.is_empty());
         let mut places = Vec::new();
         for receipts in [Some(&receipts[..]), None, Some(&receipts[..])] {
@@ -857,7 +956,7 @@ mod tests {
         let last = store.add(&header, Fork::Osaka, &block, &[7; 5], Some(&receipts));
         drop(store);
 
-        let (mut store, records) = Store::open(folder).unwrap();
+        let (mut store, records) = open(folder);
         assert_eq!(records.len(), 6);
         let packed: Vec<bool> = records.iter().map(|it| it.place.is_packed).collect();
         assert_eq!(packed, [true, true, true, false, false, true]);
@@ -888,14 +987,14 @@ mod tests {
         store.clear().unwrap();
         store.sync().unwrap();
         drop(store);
-        assert!(Store::open(folder).unwrap().1.is_empty());
+        assert!(open(folder).1.is_empty());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Adds small blocks, and returns the headers that are there after the files are opened
     /// again.
     fn reopened(folder: &str) -> Vec<u8> {
-        let (_, records) = Store::open(folder).unwrap();
+        let (_, records) = open(folder);
         records.iter().map(|record| record.header[1]).collect()
     }
 
@@ -915,7 +1014,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-bad-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (store, _) = Store::open(folder).unwrap();
+        let (store, _) = open(folder);
         let bad = |index: u8| Payload {
             hash: [index; 32],
             parent_hash: [0; 32],
@@ -930,7 +1029,7 @@ mod tests {
             store.add_bad(&bad(index), "a reason").unwrap();
             store.add_bad(&bad(index), "a reason").unwrap();
         }
-        let (store, _) = Store::open(folder).unwrap();
+        let (store, _) = open(folder);
         let kept = store.bad(1000);
         assert_eq!(kept, (5..most + 5).map(|i| vec![i]).collect::<Vec<_>>());
         assert_eq!(store.bad(2), [[most + 3], [most + 4]]);
@@ -944,7 +1043,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-torn-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         add(&mut store, 1);
         add(&mut store, 2);
         // This is what a full disk leaves.
@@ -966,12 +1065,12 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-cut-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         for number in 1..=9 {
             add(&mut store, number);
         }
         // The last byte of block 7, which is one of its receipts.
-        let (_, records) = Store::open(folder).unwrap();
+        let (_, records) = open(folder);
         let place = records[7].place;
         {
             let mut files = lock(&store.files).unwrap();
@@ -984,7 +1083,7 @@ mod tests {
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6]);
 
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         add(&mut store, 10);
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6, 10]);
@@ -998,8 +1097,8 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-apart-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let [one, two] = ["one", "two"].map(|name| folder.join(name).display().to_string());
-        let (mut store, _) = Store::open(&one).unwrap();
-        let (mut wanted, _) = Store::open(&two).unwrap();
+        let (mut store, _) = open(&one);
+        let (mut wanted, _) = open(&two);
         let mut places = Vec::new();
         let (mut hashes, mut taken) = (Vec::new(), Vec::new());
         for number in 0..60u8 {
@@ -1044,7 +1143,7 @@ mod tests {
             let read = |folder: &str| std::fs::read(format!("{folder}/{name}")).unwrap();
             assert_eq!(read(&one), read(&two));
         }
-        assert_eq!(Store::open(&one).unwrap().1.len(), places.len());
+        assert_eq!(open(&one).1.len(), places.len());
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1054,7 +1153,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-again-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         add(&mut store, 1);
         let path = format!("{folder}/index");
         // Nobody can write to a file that is only open for reading.
@@ -1087,7 +1186,7 @@ mod tests {
         let folder = std::env::temp_dir().join(format!("eth-rattle-pack-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
-        let (mut store, _) = Store::open(folder).unwrap();
+        let (mut store, _) = open(folder);
         let mut random = 1u32;
         let mut noise = |size: usize| -> Vec<u8> {
             let mut out = Vec::new();
@@ -1123,7 +1222,7 @@ mod tests {
         for is_new in [true, false] {
             if !is_new {
                 drop(store);
-                store = Store::open(folder).unwrap().0;
+                store = open(folder).0;
             }
             for (place, block, list, receipts) in &all {
                 let stored = store.read(place).unwrap();

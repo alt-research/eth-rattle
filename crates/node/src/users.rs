@@ -13,10 +13,11 @@ use crate::answer::{
     to_number, to_wide, wrong,
 };
 use crate::blobs::Sidecar;
+use crate::blocks::Known;
 use crate::calls::{call, create_access_list, estimate, read_request};
 use crate::events::answer_filters;
 use crate::forks::{capabilities, show_config};
-use crate::node::{Known, Node};
+use crate::node::Node;
 use crate::parity::answer_traces;
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text, wide};
@@ -140,7 +141,7 @@ fn show_block(node: &mut Node, hash: Option<Hash>, parameters: &[Json]) -> Answe
     };
     match node.block(&hash) {
         Some(known) => Ok(show::block(
-            view(node, known)?,
+            view(node, &known)?,
             &body,
             bytes.len(),
             with_transactions,
@@ -286,7 +287,7 @@ fn show_transaction(node: &mut Node, block: &Hash, index: usize) -> Answer {
     };
     match (body.transactions.get(index), node.block(block)) {
         (Some(raw), Some(known)) => {
-            let place = Some((view(node, known)?, index));
+            let place = Some((view(node, &known)?, index));
             Ok(show::transaction(raw, known.fork, place).unwrap_or(Json::Null))
         }
         _ => Ok(Json::Null),
@@ -442,7 +443,7 @@ pub fn receipts(node: &mut Node, block: &Hash, only: Option<usize>) -> Result<Ve
     for (index, (raw, receipt)) in body.transactions.iter().zip(&all).enumerate() {
         if only.is_none() || only == Some(index) {
             let place = LogPlace {
-                block: view(node, known)?,
+                block: view(node, &known)?,
                 transaction: transaction_hash(raw, known.fork),
                 index,
                 before: logs,
@@ -612,14 +613,9 @@ pub fn logs(node: &mut Node, value: &Json) -> Result<Vec<Json>, Failure> {
             return Err(stopped());
         }
         match node.block(&hash) {
+            Some(known) if known.header.gas_used == 0 => continue,
             Some(known) if filter.may_be_in(&known.header.logs_bloom) => {}
             _ => continue,
-        }
-        if node
-            .block(&hash)
-            .is_none_or(|known| known.header.gas_used == 0)
-        {
-            continue;
         }
         searched += 1;
         if searched > MOST_SEARCHED {
@@ -660,7 +656,7 @@ pub fn add_logs(
     for (index, (raw, receipt)) in body.transactions.iter().zip(receipts).enumerate() {
         if receipt.logs.iter().any(|log| filter.fits(log)) {
             let place = LogPlace {
-                block: view(node, known)?,
+                block: view(node, &known)?,
                 transaction: transaction_hash(raw, known.fork),
                 index,
                 before,
@@ -693,7 +689,7 @@ fn tips(node: &mut Node, hash: &Hash) -> Result<Vec<(U256, u64)>, Failure> {
         None => return Ok(Vec::new()),
     };
     let (fork, prices) = match node.block(hash) {
-        Some(known) => (known.fork, view(node, known)?.prices),
+        Some(known) => (known.fork, view(node, &known)?.prices),
         None => return Ok(Vec::new()),
     };
     let mut out = Vec::with_capacity(receipts.len());
@@ -1050,7 +1046,7 @@ fn build_for_tests(
 ) -> Result<(Built, Sidecar), Failure> {
     let value = parameter(parameters, 0, "the attributes")?;
     let header = match node.block(parent) {
-        Some(known) => &known.header,
+        Some(known) => known.header,
         None => return Err(fail(-32000, "this block isn't known")),
     };
     // Which version it is shows in its fields.
@@ -1063,7 +1059,7 @@ fn build_for_tests(
     } else {
         1
     };
-    let wanted = engine::read_attributes(&node.config, version, value, header)?;
+    let wanted = engine::read_attributes(&node.config, version, value, &header)?;
     let transactions = match parameters.get(1) {
         None | Some(Json::Null) => None,
         Some(list) => {
@@ -1118,7 +1114,7 @@ fn named(node: &Node, method: &str, parameters: &[Json]) -> Result<Option<Hash>,
 /// The header of a block that the node knows.
 pub fn show_header(node: &Node, hash: &Hash) -> Result<Option<Json>, Failure> {
     Ok(match node.block(hash) {
-        Some(known) => Some(object(show::header(view(node, known)?))),
+        Some(known) => Some(object(show::header(view(node, &known)?))),
         None => None,
     })
 }
