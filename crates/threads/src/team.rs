@@ -4,7 +4,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
+use std::thread::{self, Thread};
+
+/// How many threads one thread wakes. Waking all of a team would hold up whoever has work
+/// for longer than some of that work takes.
+const WAKES: usize = 4;
 
 /// Work in pieces that can be done in any order, each once.
 pub trait Work: Send + Sync + 'static {
@@ -165,9 +169,24 @@ struct Newest<W: Work> {
 
 struct Shared<W: Work> {
     newest: Mutex<Newest<W>>,
-    has_new: Condvar,
-    /// Which places have a thread that waits for jobs.
-    threads: Mutex<Vec<bool>>,
+    /// The thread in each place, which waits for jobs, unless it has died.
+    threads: Mutex<Vec<Option<Thread>>>,
+}
+
+impl<W: Work> Shared<W> {
+    /// Wakes the threads in some of the first `count` places.
+    fn wake(&self, first: usize, count: usize) {
+        let mut some = Vec::with_capacity(WAKES);
+        if let Ok(threads) = self.threads.lock() {
+            let end = std::cmp::min(std::cmp::min(first + WAKES, count), threads.len());
+            for at in first..end {
+                some.push(threads[at].clone());
+            }
+        }
+        for thread in some.iter().flatten() {
+            thread.unpark();
+        }
+    }
 }
 
 /// Gives back a thread's place when it ends.
@@ -179,7 +198,7 @@ struct Place<W: Work> {
 impl<W: Work> Drop for Place<W> {
     fn drop(&mut self) {
         if let Ok(mut threads) = self.shared.threads.lock() {
-            threads[self.at] = false;
+            threads[self.at] = None;
         }
     }
 }
@@ -187,24 +206,23 @@ impl<W: Work> Drop for Place<W> {
 fn serve<W: Work>(place: Place<W>) {
     let mut seen = 0;
     loop {
-        let job = match place.shared.newest.lock() {
-            Ok(mut newest) => {
-                while newest.count == seen && !newest.is_closing {
-                    newest = match place.shared.has_new.wait(newest) {
-                        Ok(newest) => newest,
-                        Err(_) => return,
-                    };
-                }
-                if newest.is_closing {
-                    return;
-                }
+        let (is_new, job) = match place.shared.newest.lock() {
+            Ok(newest) if newest.is_closing => return,
+            Ok(newest) if newest.count == seen => (false, None),
+            Ok(newest) => {
                 seen = newest.count;
-                newest.job.clone()
+                (true, newest.job.clone())
             }
             Err(_) => return,
         };
+        if !is_new {
+            // If a job has come since, this returns at once.
+            thread::park();
+            continue;
+        }
         if let Some(job) = job {
             if place.at < job.helpers {
+                place.shared.wake(WAKES * (place.at + 1), job.helpers);
                 help(&job);
             }
         }
@@ -227,7 +245,11 @@ impl<W: Work> Drop for Team<W> {
     fn drop(&mut self) {
         if let Ok(mut newest) = self.shared.newest.lock() {
             newest.is_closing = true;
-            self.shared.has_new.notify_all();
+        }
+        if let Ok(threads) = self.shared.threads.lock() {
+            for thread in threads.iter().flatten() {
+                thread.unpark();
+            }
         }
     }
 }
@@ -247,7 +269,6 @@ impl<W: Work> Team<W> {
                     count: 0,
                     is_closing: false,
                 }),
-                has_new: Condvar::new(),
                 threads: Mutex::new(Vec::new()),
             }),
         }
@@ -260,17 +281,19 @@ impl<W: Work> Team<W> {
             Err(_) => return,
         };
         while threads.len() < count {
-            threads.push(false);
+            threads.push(None);
         }
         for at in 0..count {
-            if threads[at] {
+            if threads[at].is_some() {
                 continue;
             }
             let place = Place {
                 shared: Arc::clone(&self.shared),
                 at,
             };
-            threads[at] = thread::Builder::new().spawn(move || serve(place)).is_ok();
+            if let Ok(new) = thread::Builder::new().spawn(move || serve(place)) {
+                threads[at] = Some(new.thread().clone());
+            }
         }
     }
 
@@ -307,8 +330,8 @@ impl<W: Work> Team<W> {
                 newest.job = Some(Arc::clone(&job));
                 newest.count += 1;
                 mine = Some(newest.count);
-                self.shared.has_new.notify_all();
             }
+            self.shared.wake(0, helpers);
         }
         Begun { job, mine }
     }
