@@ -102,6 +102,7 @@ impl Rehearsal {
                     break;
                 }
                 if let Ok(transaction) = self.transactions.get(index) {
+                    self.transactions.find_signers();
                     let brake =
                         Brake::ahead(Arc::clone(&self.is_over), Duration::from_millis(MOST_TIME));
                     own.brake = Some(Box::new(brake));

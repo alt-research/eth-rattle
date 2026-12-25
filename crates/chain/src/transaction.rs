@@ -18,10 +18,10 @@ pub struct Access {
     pub slots: Vec<U256>,
 }
 
-/// With fewer authorizations, the threads would cost more than they save. A thread takes so many
-/// at a time.
-const FEWEST_SIGNERS: usize = 8;
-const SIGNERS_AT_ONCE: usize = 4;
+/// With fewer authorizations, or fewer for each thread, the threads would cost more than they
+/// save.
+const FEWEST_SIGNERS: usize = 16;
+const SIGNERS_FOR_EACH: usize = 8;
 
 /// An account's agreement to run another one's code, from EIP-7702.
 #[derive(Clone, Debug)]
@@ -61,6 +61,18 @@ impl Authorization {
         *self.signer.get_or_init(|| self.find_signer())
     }
 
+    /// Whether anybody has to know who has signed it: it is for this chain or for all of them, and
+    /// its nonce can still grow.
+    pub(crate) fn may_count(&self, chain_id: Option<u64>) -> bool {
+        let is_for = |chain_id| self.chain_id == U256::from_u64(chain_id);
+        self.nonce != u64::MAX && (self.chain_id.is_zero() || chain_id.is_some_and(is_for))
+    }
+
+    /// Whether somebody has looked for the signer.
+    pub(crate) fn has_signer(&self) -> bool {
+        self.signer.get().is_some()
+    }
+
     /// Takes the signer from a copy, or gives it there, whoever finds it first.
     pub(crate) fn share_with(&mut self, copy: &Authorization) {
         self.signer = Arc::clone(&copy.signer);
@@ -80,31 +92,24 @@ impl Authorization {
     }
 }
 
-/// Finds out who has signed the authorizations for this chain. That is most of the work for a
-/// transaction with many of them, so several threads share it.
-pub(crate) fn find_signers(all: &[Authorization], chain_id: u64) {
-    let chain_id = U256::from_u64(chain_id);
+/// Finds out who has signed the authorizations of a transaction that runs by itself. That is most
+/// of the work for one with many of them, so several threads share it.
+pub(crate) fn find_signers(transaction: &Transaction) {
     let mut wanted = Vec::new();
-    for one in all {
-        let is_for_here = one.chain_id.is_zero() || one.chain_id == chain_id;
-        if is_for_here && one.nonce != u64::MAX && one.signer.get().is_none() {
+    for one in &transaction.authorizations {
+        if one.may_count(transaction.chain_id) && !one.has_signer() {
             wanted.push(one);
         }
     }
-    if wanted.len() < FEWEST_SIGNERS {
-        return;
+    if wanted.len() >= FEWEST_SIGNERS {
+        let threads = std::cmp::min(processors(), wanted.len() / SIGNERS_FOR_EACH);
+        share_out(
+            wanted.len(),
+            threads,
+            || (),
+            |_, index| wanted[index].signer(),
+        );
     }
-    let pieces: Vec<&[&Authorization]> = wanted.chunks(SIGNERS_AT_ONCE).collect();
-    share_out(
-        pieces.len(),
-        processors(),
-        || (),
-        |_, index| {
-            for one in pieces[index] {
-                one.signer();
-            }
-        },
-    );
 }
 
 /// Any type of transaction. The fields that its type doesn't have are empty
@@ -604,8 +609,29 @@ fn signature_hash(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// A transaction on chain 1 with so many authorizations.
+    pub(crate) fn with_authorizations(count: u64) -> Transaction {
+        Transaction {
+            kind: 4,
+            chain_id: Some(1),
+            nonce: 0,
+            max_priority_fee: u256::ZERO,
+            max_fee: u256::ZERO,
+            gas: 0,
+            to: None,
+            value: u256::ZERO,
+            data: Vec::new(),
+            access_list: Vec::new(),
+            max_blob_fee: u256::ZERO,
+            blob_hashes: Vec::new(),
+            authorizations: some(count),
+            sender: [0; 20],
+            frames: None,
+        }
+    }
 
     /// About half of all numbers are the x of a point, so half of these have a signer.
     fn some(count: u64) -> Vec<Authorization> {
@@ -629,14 +655,15 @@ mod tests {
 
     #[test]
     fn threads_find_the_same_signers() {
-        for count in [0, 1, 7, 8, 13, 300] {
-            let all = some(count);
-            find_signers(&all, 1);
+        for count in [0, 1, 15, 16, 30, 300] {
+            let transaction = with_authorizations(count);
+            find_signers(&transaction);
+            let all = &transaction.authorizations;
             let mut found = 0;
             for (i, one) in all.iter().enumerate() {
                 let is_wanted = i % 3 != 2 && i % 10 != 9;
-                if count > 20 || one.signer.get().is_some() {
-                    assert_eq!(one.signer.get().is_some(), is_wanted, "{i} of {count}");
+                if count > 20 || one.has_signer() {
+                    assert_eq!(one.has_signer(), is_wanted, "{i} of {count}");
                 }
                 assert_eq!(one.signer(), one.find_signer());
                 found += one.signer().is_some() as usize;

@@ -35,7 +35,7 @@ use crate::together::{
     Finished, Turns, run_together, start_listing, start_together, threads_for,
     threads_with_signatures, warm_up, warmers,
 };
-use crate::transaction::Transaction;
+use crate::transaction::{Transaction, find_signers};
 
 /// EIP-7934's limit.
 const MAX_BLOCK_SIZE: usize = 8 << 20;
@@ -725,6 +725,7 @@ fn run_block(
                     let (finished, has_waited) = turns.take(index, wasted < MOST_WASTED);
                     let transaction = transactions.get(index);
                     let transaction = transaction.as_ref().map_err(|error| fail(*error))?;
+                    transactions.find_signers();
                     match finished {
                         Some(finished) if can_take && state.could_take(&finished.left) => {
                             taken += 1;
@@ -1195,6 +1196,7 @@ fn build_block(
             Ok(transaction) => transaction,
             Err(_) => continue,
         };
+        find_signers(&transaction);
         let is_in = match &choosing.time {
             None => run.add(state, &transaction).is_ok(),
             Some(limits) => match add_in_time(&mut run, state, &transaction, limits) {

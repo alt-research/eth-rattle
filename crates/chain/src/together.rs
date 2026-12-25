@@ -169,6 +169,7 @@ impl Work for Together {
             Ok(transaction) => transaction,
             Err(error) => return stop(Outcome::Invalid(*error)),
         };
+        self.transactions.find_signers();
         let own = match own {
             Ok(own) => own,
             Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
@@ -582,6 +583,7 @@ pub(crate) fn warm_up(
             scope.spawn(move || {
                 turns.run_all(|index| {
                     let transaction = transactions.get(index).as_ref().ok()?;
+                    transactions.find_signers();
                     own.brake = ahead(Duration::from_secs(MOST_AHEAD));
                     own.caller = own.slots.is_some().then(|| turns.caller(index));
                     let guesses = Arc::clone(&turns.guesses);
