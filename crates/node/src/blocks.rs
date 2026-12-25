@@ -17,8 +17,10 @@ use crate::store::{Lines, Place};
 const RECENT: u64 = 1024;
 /// How many old blocks are in one piece, so that nobody waits while a long list moves.
 const IN_PIECE: usize = 1 << 12;
-/// How many old blocks stay for a while after somebody has asked for them, at most twice.
-const ASKED: usize = 512;
+/// How many old blocks stay for a while after somebody has asked for them, at most twice as
+/// many. Each takes about a kilobyte, and a search through a range asks for many of them while
+/// nobody else can use the node.
+const ASKED: usize = 4096;
 
 #[derive(Clone)]
 pub struct Known {

@@ -564,35 +564,40 @@ const SIZE_OF_LOG: usize = 450;
 
 /// A log. An answer can have thousands of them, so this writes it without making a tree.
 pub fn log(log: &Log, place: &LogPlace, index: usize, is_removed: bool) -> Json {
+    let mut out = Vec::new();
+    put_log(&mut out, log, place, index, is_removed);
+    // It only has names and digits.
+    Json::Written(Arc::new(String::from_utf8(out).unwrap_or_default()))
+}
+
+/// Adds a log to a text.
+pub fn put_log(out: &mut Vec<u8>, log: &Log, place: &LogPlace, index: usize, is_removed: bool) {
     let header = place.block.header;
-    let size = SIZE_OF_LOG + 69 * log.topics.len() + 2 * log.data.len();
-    let mut out = Vec::with_capacity(size);
+    out.reserve(SIZE_OF_LOG + 69 * log.topics.len() + 2 * log.data.len());
     out.extend_from_slice(b"{\"address\":\"");
-    put_hex(&mut out, &log.address);
+    put_hex(out, &log.address);
     out.extend_from_slice(b"\",\"topics\":[");
     for (count, topic) in log.topics.iter().enumerate() {
         out.extend_from_slice(if count == 0 { b"\"" } else { b",\"" });
-        put_hex(&mut out, topic);
+        put_hex(out, topic);
         out.push(b'"');
     }
     out.extend_from_slice(b"],\"data\":\"");
-    put_hex(&mut out, &log.data);
+    put_hex(out, &log.data);
     out.extend_from_slice(b"\",\"blockHash\":\"");
-    put_hex(&mut out, &header.hash);
+    put_hex(out, &header.hash);
     out.extend_from_slice(b"\",\"blockNumber\":\"");
-    put_quantity(&mut out, header.number);
+    put_quantity(out, header.number);
     out.extend_from_slice(b"\",\"blockTimestamp\":\"");
-    put_quantity(&mut out, header.timestamp);
+    put_quantity(out, header.timestamp);
     out.extend_from_slice(b"\",\"transactionHash\":\"");
-    put_hex(&mut out, &place.transaction);
+    put_hex(out, &place.transaction);
     out.extend_from_slice(b"\",\"transactionIndex\":\"");
-    put_quantity(&mut out, place.index as u64);
+    put_quantity(out, place.index as u64);
     out.extend_from_slice(b"\",\"logIndex\":\"");
-    put_quantity(&mut out, (place.before + index) as u64);
+    put_quantity(out, (place.before + index) as u64);
     out.extend_from_slice(b"\",\"removed\":");
     out.extend_from_slice(if is_removed { b"true}" } else { b"false}" });
-    // It only has names and digits.
-    Json::Written(Arc::new(String::from_utf8(out).unwrap_or_default()))
 }
 
 /// The receipt of a transaction as users see it. `gas_before` is what the

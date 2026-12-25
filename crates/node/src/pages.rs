@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use chain::{Body, Header, Receipt, decode_block, transaction_hash};
-use evm::{Address, Fork, Hash, Stop};
+use evm::{Address, Fork, Hash, Log, Stop};
 use json::{Json, write};
 use threads::{Crew, Work, processors};
 use u256::U256;
@@ -494,12 +494,23 @@ impl Page {
 
     /// The logs that somebody wants.
     pub fn logs(&self, filter: &LogFilter, is_removed: bool) -> Result<Vec<Json>, Failure> {
-        let receipts = self.receipts()?;
         let mut out = Vec::new();
+        self.each_log(filter, |log, place, index| {
+            out.push(show::log(log, place, index, is_removed))
+        })?;
+        Ok(out)
+    }
+
+    /// Gives away each log that somebody wants, with its place in the block.
+    fn each_log<F>(&self, filter: &LogFilter, mut each: F) -> Result<(), Failure>
+    where
+        F: FnMut(&Log, &LogPlace, usize),
+    {
+        let receipts = self.receipts()?;
         // Most blocks whose bloom fits have none. Then nobody needs the hashes.
         let has_some = |receipt: &Receipt| receipt.logs.iter().any(|log| filter.fits(log));
         if !receipts.iter().any(has_some) {
-            return Ok(out);
+            return Ok(());
         }
         let names = self.names()?;
         let mut before = 0;
@@ -512,12 +523,12 @@ impl Page {
             };
             for (at, log) in receipt.logs.iter().enumerate() {
                 if filter.fits(log) {
-                    out.push(show::log(log, &place, before + at, is_removed));
+                    each(log, &place, before + at);
                 }
             }
             before += receipt.logs.len();
         }
-        Ok(out)
+        Ok(())
     }
 
     fn tips(&self) -> Result<Tips, Failure> {
@@ -553,14 +564,23 @@ struct Search {
     filter: Arc<LogFilter>,
 }
 
+/// The logs of a block as text, with a comma after each, and how many there are.
+type Logs = (Vec<u8>, usize);
+
 impl Work for Search {
     type Own = ();
-    type Done = Result<Vec<Json>, Failure>;
+    type Done = Result<Logs, Failure>;
 
     fn start(&self) {}
 
-    fn piece(&self, _: &mut (), index: usize) -> Result<Vec<Json>, Failure> {
-        self.pages[index].logs(&self.filter, false)
+    fn piece(&self, _: &mut (), index: usize) -> Result<Logs, Failure> {
+        let (mut out, mut count) = (Vec::new(), 0);
+        self.pages[index].each_log(&self.filter, |log, place, at| {
+            show::put_log(&mut out, log, place, at, false);
+            out.push(b',');
+            count += 1;
+        })?;
+        Ok((out, count))
     }
 }
 
@@ -717,7 +737,7 @@ impl Plan {
                 until,
             } => {
                 let filter = Arc::new(filter);
-                let mut out = Vec::new();
+                let (mut parts, mut size, mut count) = (Vec::new(), 2, 0);
                 for some in pages.chunks(AT_ONCE) {
                     in_time(until)?;
                     let search = Search {
@@ -727,13 +747,28 @@ impl Plan {
                     let desk = &some[0].desk;
                     let is_long = desk.is_long(some, Kind::Outcomes);
                     for logs in desk.share_out(search, some.len(), is_long) {
-                        out.extend(logs?);
+                        let (part, more) = logs?;
+                        size += part.len();
+                        count += more;
+                        parts.push(part);
                     }
-                    if out.len() > MOST_LOGS {
+                    if count > MOST_LOGS {
                         return Err(fail(-32005, "more than 10000 logs"));
                     }
                 }
-                Ok(Json::List(out))
+                let mut out = Vec::with_capacity(size);
+                out.push(b'[');
+                for part in &parts {
+                    out.extend_from_slice(part);
+                }
+                // The last comma.
+                if count > 0 {
+                    out.pop();
+                }
+                out.push(b']');
+                // Logs only have names and digits.
+                let text = String::from_utf8(out).unwrap_or_default();
+                Ok(Json::Written(Arc::new(text)))
             }
             Plan::Fees {
                 name,
