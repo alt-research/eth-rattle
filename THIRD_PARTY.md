@@ -26,6 +26,6 @@ into them.
   download them yourself, and they keep their own licenses.
 - **Blocks.** [docs/mainnet-blocks.csv](docs/mainnet-blocks.csv) has only numbers and
   hashes of public blocks.
-- **Rattle**, with its standard library, which ends up in the programs that you build.
-  It is under the
+- **Rattle**, with its standard library, which ends up in the programs that you build and in
+  those of the releases, whose archives have all these licenses. It is under the
   [Apache License 2.0](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/LICENSE).

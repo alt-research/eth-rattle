@@ -90,7 +90,10 @@ target/release/stateless blocks/*.json | python3 tools/compare_hashes.py OTHER_U
 26664418 0x236d0b040dc087cf2569acefd1ca27601fce7bda2ff5052565f8cf7f20e116bd is valid, with 53024608 gas
 ```
 
-What Cargo builds has no proof. For that, see [Checking the proofs](#checking-the-proofs).
+What Cargo builds has no proof. The programs in the
+[releases](https://github.com/alt-research/eth-rattle/releases) for x86-64 Linux were built with
+proofs, and [RELEASES.md](docs/RELEASES.md) says how to check that. To build them yourself, see
+[Checking the proofs](#checking-the-proofs).
 
 ### With an AI agent
 
@@ -172,7 +175,8 @@ The established clients have these, and this one doesn't:
 - **Some ways to ask.** There are no `txpool_` methods, no GraphQL and no IPC socket.
 - **Proofs of work.** Blocks from before the merge are run, but their proofs of work aren't
   checked.
-- **Releases.** There are no programs or images to download. It is built from source.
+- **Images and other systems.** [Releases](https://github.com/alt-research/eth-rattle/releases)
+  have programs for x86-64 Linux. There are no Docker images, and nothing for arm64 to download.
 - **An audit.** Nobody outside has reviewed it.
 
 ## Usage
@@ -352,15 +356,21 @@ network disk. That is 7.9 billion gas per second with 32 processors. Reth and Ne
 for the same blocks, Erigon 18 ms and Besu 57 ms. It needs the least memory of the five, 0.2 GB of
 its own where Reth has 0.5 GB and Besu 4.3 GB, and the least processor time: 0.10 s for a block,
 where Nethermind takes 0.21 s and Reth 0.33 s.
-[The table](docs/TESTS.md#beside-other-clients) has all of these.
+[The table](docs/TESTS.md#beside-other-clients) has all of these. But full blocks of Hoodi mostly repeat one
+loop and change few slots, and their access lists let the client read the state ahead and run
+transactions at the same time. Mainnet has no such lists before Amsterdam.
 
-**This says little about mainnet.** Full blocks of Hoodi mostly repeat one loop and change few slots,
-and their access lists let the client read the state ahead and run transactions at the same time.
-Blocks of mainnet have no such lists before Amsterdam. New blocks of
-mainnet, one a second, took a version of 24 December [0.28 seconds on
-average](docs/TESTS.md#a-smaller-table) on a network disk. The slowest of 2,100 took 5 seconds. Most of
-that is reading from the disk: with the state in memory, a block took [29
-ms](docs/TESTS.md#the-longest-transactions). No other client was measured on mainnet.
+**On hegota-devnet-0**, a public test network with the rules of Bogota, all eight clients that
+have an image for it ran the same blocks. eth-rattle checks a block in 3.3 ms on average, and
+the next one, ethrex, in 7.0 ms. [The table](docs/TESTS.md#on-hegota-devnet-0) also has the
+times of answers to users, where some others are ahead. These blocks and this state are small.
+
+**On mainnet, ethrex takes a quarter of the time.** The same 300 new blocks took ethrex 52 ms on
+average and eth-rattle [207 ms](docs/TESTS.md#beside-ethrex-on-mainnet), with the state on a network
+disk. The slowest one took eth-rattle 1.7 seconds. Most of that is reading from the disk: with the
+state in memory, a block took [29 ms](docs/TESTS.md#the-longest-transactions). On the other hand,
+eth-rattle needs a tenth of ethrex's memory and half of its processor time there. No other client was
+measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
