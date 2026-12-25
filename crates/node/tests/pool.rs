@@ -403,8 +403,8 @@ fn goes_on_while_it_saves() {
     assert_eq!(tester.add_block(12 * 81), 1);
     let head = tester.node.head;
     tester.finalize(head, hashes[64]);
-    let result = save.run();
-    tester.node.end_save(save, result).unwrap();
+    let saved = save.run();
+    tester.node.end_save(saved).unwrap();
     assert!(!tester.node.is_saving());
     tester.send(1, 10, GWEI).unwrap();
     assert_eq!(tester.add_block(12 * 82), 1);
@@ -412,6 +412,38 @@ fn goes_on_while_it_saves() {
     tester.finalize(head, hashes[64]);
     // Those after the state on disk.
     assert_eq!(tester.restart(), 82 - 65);
+    assert_eq!(tester.node.head, head);
+
+    // Now a block comes between all steps, and others read what was there before.
+    tester.node.saves_apart = true;
+    for number in 81..=82 {
+        hashes.push(tester.node.at_number(number).unwrap());
+    }
+    let mut add = |tester: &mut Tester, number: u64, sure: usize| {
+        tester.send(1, number - 71, GWEI).unwrap();
+        assert_eq!(tester.add_block(12 * (number + 1)), 1);
+        let head = tester.node.head;
+        hashes.push(head);
+        tester.finalize(head, hashes[sure]);
+    };
+    for number in 82..140 {
+        add(&mut tester, number, 64);
+    }
+    add(&mut tester, 140, 130);
+    let save = tester.node.start_save().unwrap().unwrap();
+    add(&mut tester, 141, 130);
+    let saved = save.run();
+    add(&mut tester, 142, 130);
+    let forget = tester.node.end_save_apart(saved).unwrap().unwrap();
+    assert!(tester.node.is_saving() && tester.node.start_save().unwrap().is_none());
+    add(&mut tester, 143, 130);
+    let reached = forget.run();
+    add(&mut tester, 144, 130);
+    drop(tester.node.end_forget(reached).unwrap());
+    assert!(!tester.node.is_saving());
+    add(&mut tester, 145, 130);
+    let head = tester.node.head;
+    assert_eq!(tester.restart(), 146 - 131);
     assert_eq!(tester.node.head, head);
 }
 

@@ -16,15 +16,15 @@ use chain::{
 use chain::{
     MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
 };
-use disk::{Disk, Saving};
+use disk::Disk;
 use engine::{Forkchoice, Payload, Underway};
 use evm::{
-    Address, Brake, CodeCheck, Fork, FoundCodes, Hash, Keeping, State, Stop, Trace, TraceOptions,
-    Witness,
+    Address, Brake, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
 use threads::Crew;
+use trie::Reached;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
 use crate::blocks::{Blocks, Known};
@@ -340,69 +340,57 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
     sha256(&all)
 }
 
-/// What somebody has to do between `Node::plan_save` and `Node::write_save`: look for codes
-/// on disk.
-pub struct Planned {
-    codes: CodeCheck,
+/// What somebody has to do between `Node::start_save` and `Node::end_save`.
+pub struct Save {
+    blocks: [String; 2],
+    state: evm::Saving,
     number: u64,
     hash: Hash,
-    root: Hash,
 }
 
-impl Planned {
-    /// Looks for the codes, without the node.
-    pub fn run(self) -> Ready {
-        Ready {
-            found: self.codes.run(),
+impl Save {
+    /// Writes the state and waits for the disk, without the node.
+    pub fn run(self) -> Saved {
+        Saved {
             number: self.number,
             hash: self.hash,
-            root: self.root,
+            state: sync_all(&self.blocks).and_then(|()| self.state.run(&self.hash)),
         }
     }
 }
 
-/// What `Planned` has found.
-pub struct Ready {
-    found: FoundCodes,
+/// After a power cut the state on disk has to be one after a block that is there.
+fn sync_all(blocks: &[String]) -> Result<(), String> {
+    for path in blocks {
+        File::open(path)
+            .and_then(|file| file.sync_all())
+            .map_err(|error| format!("{path}: {error}"))?;
+    }
+    Ok(())
+}
+
+/// What `Save` has done.
+pub struct Saved {
     number: u64,
     hash: Hash,
-    root: Hash,
+    state: Result<evm::Saved, String>,
 }
 
 /// What somebody has to do between `Node::end_save_apart` and `Node::end_forget`: find the
-/// nodes in memory that no state needs any more.
+/// nodes in memory that states still need.
 pub struct Forget {
     keeping: Keeping,
 }
 
 impl Forget {
     /// Finds them, without the node.
-    pub fn run(self) -> Result<Vec<Hash>, String> {
-        self.keeping
-            .run()
-            .map_err(|problem| format!("the state is damaged: {problem:?}"))
+    pub fn run(self) -> Result<Reached, String> {
+        self.keeping.run().map_err(is_damaged)
     }
 }
 
-/// What somebody has to do between `Node::start_save` and `Node::end_save`.
-pub struct Save {
-    blocks: [String; 2],
-    state: Saving,
-    number: u64,
-    hash: Hash,
-}
-
-impl Save {
-    /// Waits for the disk, without the node.
-    pub fn run(&self) -> Result<(), String> {
-        // After a power cut the state on disk has to be one after a block that is there.
-        for path in &self.blocks {
-            File::open(path)
-                .and_then(|file| file.sync_all())
-                .map_err(|error| format!("{path}: {error}"))?;
-        }
-        self.state.run()
-    }
+fn is_damaged(problem: Unknown) -> String {
+    format!("the state is damaged: {problem:?}")
 }
 
 impl Node {
@@ -1573,7 +1561,7 @@ impl Node {
             }
         };
         if !is_saved && is_full {
-            self.forget_old()?;
+            self.forget_old(Vec::new())?;
         }
         let newest = std::cmp::min(self.saved, self.head_header().number);
         self.blocks.drop_old(newest);
@@ -1585,11 +1573,13 @@ impl Node {
         std::mem::take(&mut self.problems)
     }
 
-    fn forget_old(&mut self) -> Result<(), String> {
-        match self.start_forget() {
+    /// Forgets the nodes in memory that no state needs any more, and those that a save has
+    /// brought to the disk.
+    fn forget_old(&mut self, written: Vec<Hash>) -> Result<(), String> {
+        match self.start_forget(written) {
             Some(forget) => {
-                let unneeded = forget.run();
-                self.end_forget(unneeded)
+                let reached = forget.run();
+                self.end_forget(reached).map(|_| ())
             }
             // Somebody else does it.
             None => Ok(()),
@@ -1598,10 +1588,7 @@ impl Node {
 
     /// The same in two parts. Between them, somebody has to run what this returns, and others
     /// can use the node.
-    fn start_forget(&mut self) -> Option<Forget> {
-        if self.runner.state.is_keeping() {
-            return None;
-        }
+    fn start_forget(&mut self, written: Vec<Hash>) -> Option<Forget> {
         let least = self.runner.header.number.saturating_sub(KEPT_STATES);
         // The states after one that was saved need that one.
         while self.saves.len() > 1 && self.saves[1].0 <= least {
@@ -1617,20 +1604,18 @@ impl Node {
                 }
             }
         }
-        let keeping = self.runner.state.start_keep(roots)?;
+        let keeping = self.runner.state.start_keep(roots, written)?;
         Some(Forget { keeping })
     }
 
-    /// Ends what `end_save_apart` has begun.
-    pub fn end_forget(&mut self, unneeded: Result<Vec<Hash>, String>) -> Result<(), String> {
-        let ended = match unneeded {
-            Ok(unneeded) => self
-                .runner
-                .state
-                .end_keep(Ok(unneeded))
-                .map_err(|problem| format!("the state is damaged: {problem:?}")),
+    /// Ends what `end_save_apart` has begun. It takes long to drop what this returns, but that
+    /// doesn't need the node.
+    pub fn end_forget(&mut self, reached: Result<Reached, String>) -> Result<Reached, String> {
+        let state = &mut self.runner.state;
+        let ended = match reached {
+            Ok(reached) => state.end_keep(Ok(reached)).map_err(is_damaged),
             Err(problem) => {
-                let _ = self.runner.state.end_keep(Ok(Vec::new()));
+                state.stop_keep();
                 Err(problem)
             }
         };
@@ -1709,8 +1694,7 @@ impl Node {
     pub fn save(&mut self) -> Result<bool, String> {
         match self.start_save()? {
             Some(save) => {
-                let result = save.run();
-                self.end_save(save, result)?;
+                self.end_save(save.run())?;
                 Ok(true)
             }
             None => Ok(false),
@@ -1720,15 +1704,6 @@ impl Node {
     /// The same in two parts, since the disk can take long. Between them, somebody has to run
     /// what this returns, and others can use the node.
     pub fn start_save(&mut self) -> Result<Option<Save>, String> {
-        match self.plan_save()? {
-            Some(planned) => self.write_save(planned.run()),
-            None => Ok(None),
-        }
-    }
-
-    /// The first part of `start_save`, which finds what to save. Then somebody has to run what
-    /// this returns, without the node, and give that to `write_save`.
-    pub fn plan_save(&mut self) -> Result<Option<Planned>, String> {
         if self.is_saving() {
             return Ok(None);
         }
@@ -1750,76 +1725,41 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let codes = self.runner.state.check_codes();
+        let blocks = self.store.paths()?;
+        let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
-        Ok(Some(Planned {
-            codes,
-            number: header.number,
-            hash: header.hash,
-            root: header.state_root,
-        }))
-    }
-
-    /// The rest of `start_save`.
-    pub fn write_save(&mut self, ready: Ready) -> Result<Option<Save>, String> {
-        if !self.block(&ready.hash).is_some_and(|known| known.has_state) {
-            self.is_saving = false;
-            return Ok(None);
-        }
-        let blocks = match self.store.paths() {
-            Ok(blocks) => blocks,
-            Err(problem) => {
-                self.is_saving = false;
-                return Err(problem);
-            }
-        };
-        let state = match self
-            .runner
-            .state
-            .start_save(&ready.root, &ready.hash, &ready.found)
-        {
-            Ok(state) => state,
-            Err(problem) => {
-                self.is_saving = false;
-                return Err(problem);
-            }
-        };
         Ok(Some(Save {
             blocks,
             state,
-            number: ready.number,
-            hash: ready.hash,
+            number: header.number,
+            hash: header.hash,
         }))
     }
 
     /// Ends what `start_save` has begun.
-    pub fn end_save(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
-        self.end_write(save, result)?;
-        self.forget_old()
+    pub fn end_save(&mut self, saved: Saved) -> Result<(), String> {
+        let written = self.end_write(saved)?;
+        self.forget_old(written)
     }
 
     /// The same, but somebody has to run what this returns without the node, and give that
     /// to `end_forget`.
-    pub fn end_save_apart(
-        &mut self,
-        save: Save,
-        result: Result<(), String>,
-    ) -> Result<Option<Forget>, String> {
-        self.end_write(save, result)?;
-        Ok(self.start_forget())
+    pub fn end_save_apart(&mut self, saved: Saved) -> Result<Option<Forget>, String> {
+        let written = self.end_write(saved)?;
+        Ok(self.start_forget(written))
     }
 
-    fn end_write(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
+    fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
-        self.runner.state.end_save(save.state, result)?;
-        self.saved = save.number;
-        self.saves.push((save.number, save.hash));
+        let written = self.runner.state.end_save(saved.state)?;
+        self.saved = saved.number;
+        self.saves.push((saved.number, saved.hash));
         self.failed = None;
-        Ok(())
+        Ok(written)
     }
 
-    /// Whether somebody is between `plan_save` and `end_save`, or `end_forget`, or ends a copy.
+    /// Whether somebody is between `start_save` and `end_save`, or `end_forget`, or ends a copy.
     /// New tables and copies have to wait for that.
     pub fn is_saving(&self) -> bool {
         self.is_saving || self.is_going_over || self.runner.state.is_keeping()

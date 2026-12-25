@@ -384,38 +384,12 @@ pub struct Disk {
     buffer: Vec<u8>,
     /// Whether no `head` names these files yet.
     is_copy: bool,
-    /// Whether what is fresh is on its way to the disk. Nothing else may come or write `head`
-    /// meanwhile.
+    /// Whether somebody is between `start_apart` and `end_apart`. Nothing else may come or write
+    /// `head` meanwhile.
     is_saving: bool,
+    /// Whether these are the files of another one, from `start_apart`.
+    is_apart: bool,
     least_merged: usize,
-}
-
-/// What somebody has to do between `start_commit` and `end_commit`.
-pub struct Saving {
-    folder: String,
-    path: String,
-    /// What comes to the end of the file with the pieces, and where.
-    start: u64,
-    bytes: Vec<u8>,
-    summary: Summary,
-    label: Vec<u8>,
-}
-
-impl Saving {
-    /// Waits for the disk, which can take long if others use it a lot. This doesn't need the
-    /// `Disk`.
-    pub fn run(&self) -> Result<(), String> {
-        self.try_run()
-            .map_err(|error| format!("{}: {error}", self.folder))
-    }
-
-    fn try_run(&self) -> Result<(), Error> {
-        let pieces = open(&self.path)?;
-        write_at(&pieces, self.start, &self.bytes)?;
-        // These have to be there before something names them.
-        pieces.sync_all()?;
-        write_head(&self.folder, &self.summary, &self.label)
-    }
 }
 
 fn write_head(folder: &str, summary: &Summary, label: &[u8]) -> Result<(), Error> {
@@ -722,6 +696,7 @@ impl Disk {
             buffer: Vec::new(),
             is_copy: false,
             is_saving: false,
+            is_apart: false,
             least_merged: LEAST_MERGED,
         };
         Ok((disk, Some(label)))
@@ -753,6 +728,7 @@ impl Disk {
             buffer: Vec::new(),
             is_copy,
             is_saving: false,
+            is_apart: false,
             least_merged: LEAST_MERGED,
         })
     }
@@ -1000,52 +976,76 @@ impl Disk {
     /// Makes everything so far last, with a text that says what it is. If this fails,
     /// nothing has come since the last `commit`.
     pub fn commit(&mut self, label: &[u8]) -> Result<(), String> {
-        let commit = self.start_commit(label)?;
-        let result = commit.run();
-        self.end_commit(commit, result)?;
+        if self.is_saving {
+            return Err(format!("{}: somebody else saves something", self.folder));
+        }
+        if let Err(error) = self.try_commit(label) {
+            self.forget();
+            return Err(self.fail(error));
+        }
         // Nobody else does this.
-        if self.recent.count >= 2 * self.most_recent() && self.merging.is_none() {
+        let is_full = self.recent.count >= 2 * self.most_recent();
+        if is_full && self.merging.is_none() && !self.is_apart {
             return self.settle();
         }
         Ok(())
     }
 
-    /// The same in two parts, so that others can read meanwhile. Between them, somebody has to
-    /// run what this returns.
-    pub fn start_commit(&mut self, label: &[u8]) -> Result<Saving, String> {
-        if self.is_saving {
-            return Err(format!("{}: somebody else saves something", self.folder));
-        }
-        self.is_saving = true;
+    fn try_commit(&mut self, label: &[u8]) -> Result<(), Error> {
+        let start = self.end - self.buffer.len() as u64;
+        write_at(&self.pieces, start, &self.buffer)?;
+        // These have to be there before something names them.
+        self.pieces.sync_all()?;
         let mut summary = self.summary.clone();
         summary.end = self.end;
-        Ok(Saving {
-            folder: self.folder.clone(),
-            path: self.path(),
-            start: self.end - self.buffer.len() as u64,
-            bytes: self.buffer.clone(),
-            summary,
-            label: label.to_vec(),
-        })
-    }
-
-    /// Ends what `start_commit` has begun. If it hasn't worked, nothing has come since the last
-    /// `commit`.
-    pub fn end_commit(&mut self, commit: Saving, result: Result<(), String>) -> Result<(), String> {
-        self.is_saving = false;
-        if result.is_err() {
-            self.forget();
-            return result;
-        }
+        write_head(&self.folder, &summary, label)?;
         self.buffer.clear();
-        self.summary.end = commit.summary.end;
-        self.label = commit.label;
+        self.summary = summary;
+        self.label = label.to_vec();
         self.is_copy = false;
         self.freeze();
         Ok(())
     }
 
-    /// Whether somebody is between `start_commit` and `end_commit`. `end_merge` and `replace`
+    /// The same files for somebody else, who adds pieces and commits them, while others read
+    /// here. The result has to go to `end_apart`. Until then, nothing else may come, and the
+    /// table stays as it is.
+    pub fn start_apart(&mut self) -> Result<Disk, String> {
+        if self.is_saving {
+            return Err(format!("{}: somebody else saves something", self.folder));
+        }
+        self.flush()?;
+        let mut other = self.view().disk;
+        other.label = self.label.clone();
+        other.fresh = self.fresh.clone();
+        other.end = self.end;
+        other.is_copy = self.is_copy;
+        other.is_apart = true;
+        self.is_saving = true;
+        Ok(other)
+    }
+
+    /// Ends what `start_apart` has begun, with what it has returned if a `commit` there has
+    /// worked. If not, nothing has come since the last `commit` here.
+    pub fn end_apart(&mut self, committed: Option<Disk>) {
+        self.is_saving = false;
+        let other = match committed {
+            Some(other) => other,
+            None => return self.forget(),
+        };
+        self.fresh.clear();
+        self.end = other.end;
+        self.summary = other.summary;
+        self.label = other.label;
+        self.recent = other.recent;
+        self.is_copy = other.is_copy;
+        // A merge that wanted to end meanwhile has given its places back.
+        if let (None, Some((entries, _))) = (&self.merging, other.merging) {
+            self.recent.add(entries.to_vec());
+        }
+    }
+
+    /// Whether somebody is between `start_apart` and `end_apart`. `end_merge` and `replace`
     /// have to wait for that.
     pub fn is_saving(&self) -> bool {
         self.is_saving
@@ -1075,7 +1075,7 @@ impl Disk {
     /// Starts to make a new table if many places are in memory and nobody does that yet.
     /// The result has to go to `end_merge`.
     pub fn start_merge(&mut self) -> Option<Merge> {
-        if self.merging.is_some() || self.recent.count < self.most_recent() {
+        if self.is_saving || self.merging.is_some() || self.recent.count < self.most_recent() {
             return None;
         }
         Some(self.merge())
@@ -1160,6 +1160,7 @@ impl Disk {
             buffer: Vec::new(),
             is_copy: false,
             is_saving: false,
+            is_apart: false,
             least_merged: self.least_merged,
         };
         View { disk }
@@ -1332,9 +1333,9 @@ mod tests {
         }
         assert!(!disk.buffer.is_empty());
         assert!(disk.end - disk.buffer.len() as u64 > disk.summary.end);
-        let saving = disk.start_commit(b"third").unwrap();
-        assert!(disk.add(&hash(5000), b"").is_err());
-        assert!(disk.start_commit(b"fourth").is_err());
+        let mut other = disk.start_apart().unwrap();
+        assert!(disk.add(&hash(6000), b"").is_err());
+        assert!(disk.commit(b"other").is_err() && disk.start_apart().is_err());
         let copy = disk.start_copy().unwrap();
         assert!(disk.replace(copy).is_err());
         let result = merge.run();
@@ -1346,28 +1347,50 @@ mod tests {
                 .1
         };
         assert_eq!(label(), b"second");
-        let result = saving.run();
-        assert_eq!(label(), b"third");
-        disk.end_commit(saving, result).unwrap();
-        check(&disk, 0, 5000);
-        disk.settle().unwrap();
-        check(&disk, 0, 5000);
-
-        // One that fails.
         for number in 5000..6000 {
+            other.add(&hash(number), &piece(number)).unwrap();
+        }
+        check(&other, 0, 6000);
+        other.commit(b"third").unwrap();
+        assert_eq!(label(), b"third");
+        // This one doesn't know of the others yet.
+        check(&disk, 0, 5000);
+        assert!(!disk.has(&hash(5000)).unwrap());
+        assert!(disk.start_merge().is_none());
+        disk.end_apart(Some(other));
+        check(&disk, 0, 6000);
+        disk.settle().unwrap();
+        check(&disk, 0, 6000);
+
+        // While a merge goes on, and one that fails.
+        for number in 6000..7000 {
             disk.add(&hash(number), &piece(number)).unwrap();
         }
-        let mut saving = disk.start_commit(b"fourth").unwrap();
-        saving.path = format!("{folder}/nothing/pieces");
-        let result = saving.run();
-        assert!(disk.end_commit(saving, result).is_err());
-        check(&disk, 0, 5000);
-        disk.add(&hash(5000), &piece(5000)).unwrap();
+        let mut other = disk.start_apart().unwrap();
+        other.commit(b"fourth").unwrap();
+        disk.end_apart(Some(other));
+        let merge = disk.start_merge().unwrap();
+        let mut other = disk.start_apart().unwrap();
+        for number in 7000..8000 {
+            other.add(&hash(number), &piece(number)).unwrap();
+        }
+        let folder_2 = format!("{folder}/nothing");
+        let right = std::mem::replace(&mut other.folder, folder_2);
+        assert!(other.commit(b"fifth").is_err());
+        check(&other, 0, 7000);
+        other.folder = right;
+        disk.end_apart(None);
+        check(&disk, 0, 7000);
+        assert!(!disk.has(&hash(7000)).unwrap());
+        let result = merge.run();
+        disk.end_merge(merge, result).unwrap();
+        check(&disk, 0, 7000);
+        disk.add(&hash(7000), &piece(7000)).unwrap();
         disk.commit(b"fifth").unwrap();
         drop(disk);
         let (disk, label) = Disk::open(&folder).unwrap();
         assert_eq!(label.unwrap(), b"fifth");
-        check(&disk, 0, 5001);
+        check(&disk, 0, 7001);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

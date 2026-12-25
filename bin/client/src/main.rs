@@ -46,7 +46,7 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Planned, Reply, Round, Status, Subscriptions};
+use node::{Copier, Node, Reply, Round, Save, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -699,40 +699,35 @@ fn save(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(100));
         let start = Instant::now();
-        let (planned, problems) = {
+        let (save, problems) = {
             let mut node = shared.node_after_others();
-            (node.plan_save(), node.take_problems())
+            (node.start_save(), node.take_problems())
         };
         tell(&problems);
-        let ended = match planned {
+        let ended = match save {
             Ok(None) => continue,
-            Ok(Some(planned)) => save_apart(shared, planned),
+            Ok(Some(save)) => save_apart(shared, save),
             Err(problem) => Err(problem),
         };
         let milliseconds = start.elapsed().as_millis();
         tell(&[match ended {
-            Ok(true) => format!("saved the state in {milliseconds} ms"),
-            Ok(false) => continue,
+            Ok(()) => format!("saved the state in {milliseconds} ms"),
             Err(problem) => problem,
         }]);
     }
 }
 
-/// The parts of a save that need the node are short, and the rest runs without it: looking for
-/// codes on disk, writing, and finding which nodes in memory no state needs any more.
-fn save_apart(shared: &Shared, planned: Planned) -> Result<bool, String> {
-    let ready = planned.run();
-    let save = match shared.node_after_others().write_save(ready)? {
-        Some(save) => save,
-        None => return Ok(false),
-    };
-    let result = save.run();
-    let forget = shared.node_after_others().end_save_apart(save, result)?;
+/// The parts of a save that need the node are short, and the rest runs without it: writing the
+/// state, finding which nodes in memory are still needed, and dropping the others.
+fn save_apart(shared: &Shared, save: Save) -> Result<(), String> {
+    let saved = save.run();
+    let forget = shared.node_after_others().end_save_apart(saved)?;
     if let Some(forget) = forget {
-        let unneeded = forget.run();
-        shared.node_after_others().end_forget(unneeded)?;
+        let reached = forget.run();
+        let old = shared.node_after_others().end_forget(reached)?;
+        drop(old);
     }
-    Ok(true)
+    Ok(())
 }
 
 fn options(arguments: &[String]) -> Option<Options> {

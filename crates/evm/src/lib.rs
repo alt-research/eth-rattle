@@ -42,8 +42,8 @@ pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use scout::{Caller, Calls, SlotName, Slots};
 pub use state::{
-    Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Lead, Left,
-    Log, State, Unknown, Uses, Witness,
+    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Keeping, Lead, Left, Log, Saved, Saving,
+    State, Unknown, Uses, Witness,
 };
 pub use state::{has_code, parts_of, storage_of, view_has_code, write_code};
 pub use trace::{

@@ -11,10 +11,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use disk::{Disk, Saving, View};
+use disk::{Disk, View};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Moved, Nodes, Reach, TrieError};
+use trie::{EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
@@ -248,40 +248,39 @@ fn code_name(hash: &Hash, bytes: &[u8]) -> Hash {
     }
 }
 
-/// The codes that the next save has to look for on disk, and a view of that, to look
-/// without the state.
-pub struct CodeCheck {
-    names: Vec<(Hash, Hash)>,
-    view: Option<View>,
+/// What `State::start_save` has begun, to go on with without the state.
+pub struct Saving {
+    disk: Disk,
+    nodes: Nodes,
+    root: Hash,
+    codes: Vec<Arc<Code>>,
 }
 
-impl CodeCheck {
-    /// Finds which of the codes are on disk. Those that it can't find out about are
-    /// looked for again during the save.
-    pub fn run(self) -> FoundCodes {
-        let mut found = FoundCodes::default();
-        if let Some(view) = &self.view {
-            for (hash, name) in &self.names {
-                match view.find(name) {
-                    Ok(Some(_)) => {
-                        found.on_disk.insert(*hash);
-                    }
-                    Ok(None) => {
-                        found.absent.insert(*hash);
-                    }
-                    Err(_) => (),
-                }
-            }
+impl Saving {
+    /// Writes the state to the disk, with a text that says what it is. This can take long.
+    pub fn run(mut self, label: &[u8]) -> Result<Saved, String> {
+        let written = self
+            .nodes
+            .write(&mut self.disk, &self.root, Some(storage_of))?;
+        let mut codes = Vec::with_capacity(self.codes.len());
+        for code in &self.codes {
+            write_code(&mut self.disk, &code.hash, &code.bytes)?;
+            codes.push(code.hash);
         }
-        found
+        self.disk.commit(label)?;
+        Ok(Saved {
+            disk: self.disk,
+            written,
+            codes,
+        })
     }
 }
 
-/// What `CodeCheck` has found.
-#[derive(Debug, Default)]
-pub struct FoundCodes {
-    on_disk: BTreeSet<Hash>,
-    absent: BTreeSet<Hash>,
+/// What `Saving` has done.
+pub struct Saved {
+    disk: Disk,
+    written: Vec<Hash>,
+    codes: Vec<Hash>,
 }
 
 /// What `State::start_keep` has begun, to go on with without the state.
@@ -292,8 +291,8 @@ pub struct Keeping {
 }
 
 impl Keeping {
-    /// Finds the nodes in memory that no state with these roots needs.
-    pub fn run(mut self) -> Result<Vec<Hash>, Unknown> {
+    /// Finds the nodes in memory that states with these roots need.
+    pub fn run(mut self) -> Result<Reached, Unknown> {
         for root in &self.roots {
             let accounts = self.reach.reach(root).map_err(Unknown::Trie)?;
             for account in accounts {
@@ -301,7 +300,7 @@ impl Keeping {
                 self.reach.reach(&storage_root).map_err(Unknown::Trie)?;
             }
         }
-        Ok(self.reach.unneeded())
+        Ok(self.reach.end())
     }
 }
 
@@ -476,7 +475,6 @@ pub struct State {
     /// Whether something has asked for what isn't in the plan.
     is_off_plan: bool,
     /// The hashes of the codes that are on their way to the disk.
-    saving: Vec<Hash>,
     /// What somebody has read of the state with this root already. Unlike a plan, it says
     /// nothing about what comes later.
     ahead: Option<(Hash, Arc<Plan>)>,
@@ -654,7 +652,6 @@ impl State {
             part: 0,
             is_off_plan: false,
             ahead: None,
-            saving: Vec::new(),
             starts: None,
             known: None,
             slots: None,
@@ -1126,62 +1123,51 @@ impl State {
     /// Forgets all states but those with these roots, and those on disk. If somebody is
     /// between `start_keep` and `end_keep`, that one does it.
     pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
-        match self.start_keep(roots.to_vec()) {
+        match self.start_keep(roots.to_vec(), Vec::new()) {
             Some(keeping) => {
-                let unneeded = keeping.run();
-                self.end_keep(unneeded)
+                let reached = keeping.run();
+                self.end_keep(reached).map(|_| ())
             }
             None => Ok(()),
         }
     }
 
     /// The same in two parts. Between them, somebody has to run what this returns, and others
-    /// can use the state.
-    pub fn start_keep(&mut self, roots: Vec<Hash>) -> Option<Keeping> {
+    /// can use the state. `written` are nodes that a save has brought to the disk.
+    pub fn start_keep(&mut self, roots: Vec<Hash>, written: Vec<Hash>) -> Option<Keeping> {
         if self.nodes.is_forgetting() {
+            self.nodes.forget(&written);
             return None;
         }
-        Some(Keeping {
-            reach: self.nodes.start_forgetting(),
-            roots,
-        })
+        let mut reach = self.nodes.start_forgetting();
+        reach.leave_out(written);
+        Some(Keeping { reach, roots })
     }
 
-    /// Ends what `start_keep` has begun.
-    pub fn end_keep(&mut self, unneeded: Result<Vec<Hash>, Unknown>) -> Result<(), Unknown> {
-        match unneeded {
-            Ok(unneeded) => {
-                self.nodes.end_forgetting(Some(unneeded));
-                Ok(())
+    /// Ends what `start_keep` has begun. It takes long to drop what this returns, but that
+    /// doesn't need the state.
+    pub fn end_keep(&mut self, reached: Result<Reached, Unknown>) -> Result<Reached, Unknown> {
+        match reached {
+            Ok(mut reached) => {
+                self.nodes.end_forgetting(Some(&mut reached));
+                Ok(reached)
             }
             Err(problem) => {
-                self.nodes.end_forgetting(None);
+                self.stop_keep();
                 Err(problem)
             }
         }
+    }
+
+    /// Ends it without a result, so that all nodes stay.
+    pub fn stop_keep(&mut self) {
+        self.nodes.end_forgetting(None);
     }
 
     /// Whether somebody is between `start_keep` and `end_keep`.
     pub fn is_keeping(&self) -> bool {
         self.nodes.is_forgetting()
     }
-
-    /// The codes that the next save has to look for on disk.
-    pub fn check_codes(&self) -> CodeCheck {
-        let mut names = Vec::new();
-        for held in &self.codes {
-            if !held.is_saved && !held.code.is_missing {
-                let hash = held.code.hash;
-                names.push((hash, code_name(&hash, &held.code.bytes)));
-            }
-        }
-        CodeCheck {
-            names,
-            view: self.nodes.disk_view(),
-        }
-    }
-
-    // The disk.
 
     /// Takes a disk, from which and to which states can go.
     pub fn set_disk(&mut self, disk: Disk) {
@@ -1191,73 +1177,46 @@ impl State {
     /// Moves the state with this root to the disk, with a text that says what it is, and
     /// forgets what isn't committed.
     pub fn save(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
-        let commit = self.start_save(root, label, &FoundCodes::default())?;
-        let result = commit.run();
-        self.end_save(commit, result)
+        let saved = self.start_save(root)?.run(label);
+        let written = self.end_save(saved)?;
+        self.nodes.forget(&written);
+        Ok(())
     }
 
     /// The same in two parts. Between them, somebody has to run what this returns, and others
     /// can use the state.
-    /// `found` says which codes are on disk already, as far as that is known.
-    pub fn start_save(
-        &mut self,
-        root: &Hash,
-        label: &[u8],
-        found: &FoundCodes,
-    ) -> Result<Saving, String> {
+    pub fn start_save(&mut self, root: &Hash) -> Result<Saving, String> {
         self.go_to(self.root);
-        let mut disk = match self.nodes.take_disk() {
-            Some(disk) => disk,
+        let disk = match self.nodes.disk() {
+            Some(disk) => disk.start_apart()?,
             None => return Err(String::from("there is no disk for the state")),
         };
-        if disk.is_saving() {
-            self.nodes.set_disk(disk);
-            return Err(String::from("the state is being saved already"));
-        }
-        let mut result = self.nodes.write(&mut disk, root, Some(storage_of));
         // All code goes there, also that of other states.
         let mut codes = Vec::new();
         for held in &self.codes {
-            if result.is_ok() && !held.is_saved && !held.code.is_missing {
-                let hash = held.code.hash;
-                if found.absent.contains(&hash) {
-                    // Nothing has written since somebody looked.
-                    result = disk.add(&code_name(&hash, &held.code.bytes), &held.code.bytes);
-                } else if !found.on_disk.contains(&hash) {
-                    result = write_code(&mut disk, &hash, &held.code.bytes);
-                }
-                codes.push(hash);
+            if !held.is_saved && !held.code.is_missing {
+                codes.push(Arc::clone(&held.code));
             }
         }
-        let commit = match result {
-            Ok(()) => disk.start_commit(label),
-            Err(problem) => {
-                disk.forget();
-                Err(problem)
-            }
-        };
-        self.nodes.set_disk(disk);
-        match commit {
-            Ok(commit) => {
-                self.saving = codes;
-                Ok(commit)
-            }
-            Err(problem) => {
-                self.nodes.end_write(false);
-                Err(problem)
-            }
-        }
+        Ok(Saving {
+            disk,
+            nodes: self.nodes.clone(),
+            root: *root,
+            codes,
+        })
     }
 
-    /// Ends what `start_save` has begun.
-    pub fn end_save(&mut self, commit: Saving, result: Result<(), String>) -> Result<(), String> {
-        let codes = std::mem::take(&mut self.saving);
-        let result = match self.nodes.disk() {
-            Some(disk) => disk.end_commit(commit, result),
-            None => Err(String::from("there is no disk for the state")),
+    /// Ends what `start_save` has begun. The nodes that this returns are on the disk now, but
+    /// also still in memory, until `start_keep` or `Nodes::forget` gets them.
+    pub fn end_save(&mut self, saved: Result<Saved, String>) -> Result<Vec<Hash>, String> {
+        let (disk, saved) = match saved {
+            Ok(saved) => (Some(saved.disk), Ok((saved.written, saved.codes))),
+            Err(problem) => (None, Err(problem)),
         };
-        self.nodes.end_write(result.is_ok());
-        result?;
+        if let Some(old) = self.nodes.disk() {
+            old.end_apart(disk);
+        }
+        let (written, codes) = saved?;
         for hash in &codes {
             if let Some(place) = self.places.get(hash) {
                 self.codes[*place].is_saved = true;
@@ -1278,7 +1237,7 @@ impl State {
             self.off_shelf.clear();
             self.kept_codes = 1;
         }
-        Ok(())
+        Ok(written)
     }
 
     /// The nodes of all tries.
