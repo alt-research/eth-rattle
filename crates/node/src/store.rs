@@ -13,6 +13,7 @@
 
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
 use chain::{decode_block, transaction_hash};
 use engine::Payload;
@@ -20,6 +21,7 @@ use evm::Fork;
 use hashes::{Keccak, keccak256};
 use json::to_hex;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
+use threads::{Begun, Team, Work};
 
 /// How many blocks `Store::open` checks. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
@@ -83,13 +85,13 @@ pub fn hashes_of(block: &[u8], fork: Fork) -> Vec<u8> {
 }
 
 /// What the store needs of a block that doesn't depend on running it: the hashes of its
-/// transactions, and the start of its sum. It can be made while the block runs.
-pub struct Prepared {
+/// transactions, and the start of its sum.
+struct Prepared {
     hashes: Vec<u8>,
     sum: Keccak,
 }
 
-pub fn prepare(block: &[u8], fork: Fork) -> Prepared {
+fn prepare(block: &[u8], fork: Fork) -> Prepared {
     let mut sum = Keccak::new();
     sum.update(block);
     Prepared {
@@ -98,7 +100,8 @@ pub fn prepare(block: &[u8], fork: Fork) -> Prepared {
     }
 }
 
-pub struct Store {
+/// The open files.
+struct Files {
     folder: String,
     blocks: File,
     index: File,
@@ -108,6 +111,113 @@ pub struct Store {
     index_end: u64,
     /// Whether something that isn't a whole line may come after that.
     is_torn: bool,
+}
+
+/// What a line of the index says about a block, besides what comes from the block itself.
+struct Entry {
+    header: Vec<u8>,
+    place: Place,
+    access_list: Vec<u8>,
+    /// Encoded, one after another.
+    receipts: Vec<u8>,
+}
+
+/// What comes with a block that a thread takes care of while the block runs.
+enum Rest {
+    /// The block still runs.
+    Missing,
+    /// It isn't valid.
+    Unwanted,
+    Here(Arc<Entry>),
+}
+
+/// A block for the store. A thread hashes it while it runs, and writes it after that, so that
+/// nobody has to wait for either.
+struct Keeping {
+    files: Arc<Mutex<Files>>,
+    block: Arc<Vec<u8>>,
+    fork: Fork,
+    rest: Mutex<Rest>,
+    has_rest: Condvar,
+}
+
+impl Keeping {
+    fn set(&self, new: Rest) {
+        if let Ok(mut rest) = self.rest.lock() {
+            if let Rest::Missing = *rest {
+                *rest = new;
+                self.has_rest.notify_all();
+            }
+        }
+    }
+
+    fn runs(&self) -> bool {
+        match self.rest.lock() {
+            Ok(rest) => matches!(*rest, Rest::Missing),
+            Err(_) => false,
+        }
+    }
+
+    /// Waits until the block has run.
+    fn entry(&self) -> Option<Arc<Entry>> {
+        let mut rest = self.rest.lock().ok()?;
+        loop {
+            match &*rest {
+                Rest::Missing => rest = self.has_rest.wait(rest).ok()?,
+                Rest::Unwanted => return None,
+                Rest::Here(entry) => return Some(Arc::clone(entry)),
+            }
+        }
+    }
+}
+
+impl Work for Keeping {
+    type Own = ();
+    /// The hashes of its transactions, or why it couldn't be written. Nothing if it wasn't
+    /// valid.
+    type Done = Option<Result<Vec<u8>, String>>;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), _: usize) -> Option<Result<Vec<u8>, String>> {
+        let prepared = prepare(&self.block, self.fork);
+        let entry = self.entry()?;
+        Some(lock(&self.files).and_then(|mut files| files.add(&entry, &self.block, prepared)))
+    }
+}
+
+/// The block that is under way.
+struct UnderWay {
+    keeping: Arc<Keeping>,
+    number: u64,
+    /// Nothing once it couldn't be written. It stays here, and somebody tries again.
+    begun: Option<Begun<Keeping>>,
+}
+
+pub struct Store {
+    folder: String,
+    files: Arc<Mutex<Files>>,
+    /// Where the next block goes, after the one that is under way.
+    end: u64,
+    writer: Team<Keeping>,
+    under_way: Option<UnderWay>,
+    /// The numbers of blocks that were written since `take_written`, and the hashes of their
+    /// transactions.
+    written: Vec<(u64, Vec<u8>)>,
+}
+
+fn lock(files: &Mutex<Files>) -> Result<MutexGuard<'_, Files>, String> {
+    files
+        .lock()
+        .map_err(|_| String::from("a thread has died while it had the files"))
+}
+
+/// Whoever drops the store may open its files again.
+impl Drop for Store {
+    fn drop(&mut self) {
+        self.give_up();
+        let _ = self.settle();
+    }
 }
 
 fn open(path: &str) -> Result<File, String> {
@@ -229,7 +339,7 @@ impl Store {
             good = (bytes.len() - reader.rest().len()) as u64;
             records.push(next);
         }
-        let mut store = Store {
+        let mut files = Files {
             folder: String::from(folder),
             blocks,
             index,
@@ -237,40 +347,28 @@ impl Store {
             index_end: good,
             is_torn: false,
         };
-        store.cut().map_err(fail)?;
+        files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
         let mut at = records.len().saturating_sub(CHECKED);
         while at < records.len() {
-            if !store.is_whole(&records[at]).map_err(fail)? {
-                store.end = records[at].place.start;
-                store.index_end = records[at].line;
-                store.cut().map_err(fail)?;
+            if !files.is_whole(&records[at]).map_err(fail)? {
+                files.end = records[at].place.start;
+                files.index_end = records[at].line;
+                files.cut().map_err(fail)?;
                 records.truncate(at);
             }
             at += 1;
         }
-        Ok((store, records))
-    }
-
-    fn is_whole(&mut self, record: &Record) -> std::io::Result<bool> {
-        let sum = match &record.sum {
-            Some(sum) => sum,
-            None => return Ok(true),
+        let store = Store {
+            folder: String::from(folder),
+            end: files.end,
+            files: Arc::new(Mutex::new(files)),
+            writer: Team::new(),
+            under_way: None,
+            written: Vec::new(),
         };
-        let mut bytes = vec![0; record.place.size() as usize];
-        self.blocks.seek(SeekFrom::Start(record.place.start))?;
-        self.blocks.read_exact(&mut bytes)?;
-        Ok(keccak256(&bytes)[..SUM_SIZE] == sum[..])
-    }
-
-    /// Cuts off what comes after the good part of both files.
-    fn cut(&mut self) -> std::io::Result<()> {
-        self.index.set_len(self.index_end)?;
-        self.index.seek(SeekFrom::Start(self.index_end))?;
-        self.blocks.set_len(self.end)?;
-        self.is_torn = false;
-        Ok(())
+        Ok((store, records))
     }
 
     /// Keeps a block that isn't valid.
@@ -294,7 +392,7 @@ impl Store {
         );
         let write = || {
             std::fs::create_dir_all(&folder)?;
-            std::fs::write(format!("{name}.rlp"), &payload.block)?;
+            std::fs::write(format!("{name}.rlp"), payload.block.as_slice())?;
             std::fs::write(format!("{name}.list.rlp"), &payload.access_list)?;
             std::fs::write(format!("{name}.txt"), text)?;
             let names = bad_names(&folder);
@@ -323,25 +421,31 @@ impl Store {
 
     /// Empties both files.
     pub fn clear(&mut self) -> Result<(), String> {
-        self.end = 0;
-        self.index_end = 0;
-        self.cut()
-            .map_err(|error| format!("{}: {error}", self.folder))
+        self.settle()?;
+        self.written.clear();
+        let mut files = lock(&self.files)?;
+        (files.end, files.index_end, self.end) = (0, 0, 0);
+        let result = files.cut();
+        result.map_err(|error| format!("{}: {error}", self.folder))
     }
 
     /// The files that `sync` waits for. Somebody can do that without the store.
-    pub fn paths(&self) -> [String; 2] {
-        [
+    pub fn paths(&mut self) -> Result<[String; 2], String> {
+        self.settle()?;
+        Ok([
             format!("{}/blocks", self.folder),
             format!("{}/index", self.folder),
-        ]
+        ])
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
-    pub fn sync(&self) -> Result<(), String> {
-        self.blocks
+    pub fn sync(&mut self) -> Result<(), String> {
+        self.settle()?;
+        let files = lock(&self.files)?;
+        files
+            .blocks
             .sync_all()
-            .and_then(|_| self.index.sync_all())
+            .and_then(|_| files.index.sync_all())
             .map_err(|error| format!("{}: {error}", self.folder))
     }
 
@@ -354,73 +458,133 @@ impl Store {
         access_list: &[u8],
         receipts: Option<&[Vec<u8>]>,
     ) -> Result<(Place, Vec<u8>), String> {
-        let prepared = prepare(block, fork);
-        self.add_prepared(header, block, access_list, receipts, prepared)
+        self.settle()?;
+        let entry = self.entry(header, block, access_list, receipts);
+        let hashes = lock(&self.files)?.add(&entry, block, prepare(block, fork))?;
+        self.end += entry.place.size();
+        Ok((entry.place, hashes))
     }
 
-    /// The same, with what was prepared of this block.
-    pub fn add_prepared(
-        &mut self,
+    fn entry(
+        &self,
         header: &[u8],
         block: &[u8],
         access_list: &[u8],
         receipts: Option<&[Vec<u8>]>,
-        prepared: Prepared,
-    ) -> Result<(Place, Vec<u8>), String> {
-        let Prepared { hashes, mut sum } = prepared;
+    ) -> Entry {
         let mut encoded = Vec::new();
         for receipt in receipts.unwrap_or_default() {
             put_bytes(&mut encoded, receipt);
         }
-        let place = Place {
-            start: self.end,
-            block_size: block.len(),
-            access_list_size: access_list.len(),
-            receipts_size: receipts.map(|_| encoded.len()),
-        };
-        let mut fields = header.to_vec();
-        put_u64(&mut fields, place.start);
-        put_u64(&mut fields, block.len() as u64);
-        put_u64(&mut fields, access_list.len() as u64);
-        if receipts.is_some() {
-            put_u64(&mut fields, encoded.len() as u64);
+        Entry {
+            header: header.to_vec(),
+            place: Place {
+                start: self.end,
+                block_size: block.len(),
+                access_list_size: access_list.len(),
+                receipts_size: receipts.map(|_| encoded.len()),
+            },
+            access_list: access_list.to_vec(),
+            receipts: encoded,
         }
-        put_bytes(&mut fields, &hashes);
-        let mut bytes = block.to_vec();
-        bytes.extend_from_slice(access_list);
-        bytes.extend_from_slice(&encoded);
-        // The sum of all these bytes. Those of the block are in it already.
-        sum.update(access_list);
-        sum.update(&encoded);
-        put_bytes(&mut fields, &sum.hash()[..SUM_SIZE]);
-        let mut line = Vec::new();
-        put_list(&mut line, &fields);
-        self.append(&bytes, &line)
-            .map_err(|error| format!("{}: {error}", self.folder))?;
-        Ok((place, hashes))
     }
 
-    fn append(&mut self, bytes: &[u8], line: &[u8]) -> std::io::Result<()> {
-        // If the disk was full in the middle of a line, nobody could read what comes after.
-        if self.is_torn {
-            self.cut()?;
-        }
-        self.is_torn = true;
-        self.blocks.seek(SeekFrom::Start(self.end))?;
-        self.blocks.write_all(bytes)?;
-        self.index.write_all(line)?;
-        self.end += bytes.len() as u64;
-        self.index_end += line.len() as u64;
-        self.is_torn = false;
+    // Blocks that go to the files while others go on.
+
+    /// Lets a thread prepare a block that is about to run. The one before it is written then.
+    /// If that can't be, nothing else can be added.
+    pub fn begin_block(
+        &mut self,
+        number: u64,
+        block: &Arc<Vec<u8>>,
+        fork: Fork,
+    ) -> Result<(), String> {
+        self.give_up();
+        self.settle()?;
+        let keeping = Arc::new(Keeping {
+            files: Arc::clone(&self.files),
+            block: Arc::clone(block),
+            fork,
+            rest: Mutex::new(Rest::Missing),
+            has_rest: Condvar::new(),
+        });
+        let begun = self.writer.begin(Arc::clone(&keeping), 1, 1);
+        self.under_way = Some(UnderWay {
+            keeping,
+            number,
+            begun: Some(begun),
+        });
         Ok(())
     }
 
+    /// The block that has begun is valid, so it goes to the files. Returns where it will be,
+    /// or nothing if none has begun. Whatever needs the files waits until it is there.
+    pub fn end_block(
+        &mut self,
+        header: &[u8],
+        access_list: &[u8],
+        receipts: &[Vec<u8>],
+    ) -> Option<Place> {
+        let keeping = Arc::clone(&self.under_way.as_ref()?.keeping);
+        let entry = self.entry(header, &keeping.block, access_list, Some(receipts));
+        let place = entry.place;
+        self.end += place.size();
+        keeping.set(Rest::Here(Arc::new(entry)));
+        Some(place)
+    }
+
+    /// The block that has begun isn't wanted if it still runs.
+    pub fn give_up(&mut self) {
+        if let Some(under_way) = &self.under_way {
+            under_way.keeping.set(Rest::Unwanted);
+        }
+    }
+
+    /// Waits until the block that has ended last is in the files. If it can't be written, it
+    /// stays here, and the next call tries again. One that still runs may go on.
+    fn settle(&mut self) -> Result<(), String> {
+        if self.under_way.as_ref().is_some_and(|it| it.keeping.runs()) {
+            return Ok(());
+        }
+        let Some(mut under_way) = self.under_way.take() else {
+            return Ok(());
+        };
+        let result = match under_way.begun.take() {
+            Some(begun) => self.writer.finish(begun).pop().flatten(),
+            None => under_way.keeping.piece(&mut (), 0),
+        };
+        match result {
+            Some(Ok(hashes)) => self.written.push((under_way.number, hashes)),
+            Some(Err(problem)) => {
+                self.under_way = Some(under_way);
+                return Err(problem);
+            }
+            None => (),
+        }
+        Ok(())
+    }
+
+    /// The numbers of the blocks that `end_block` was called for since the last time, and the hashes
+    /// of their transactions, once they are written.
+    pub fn take_written(&mut self) -> Vec<(u64, Vec<u8>)> {
+        // Whoever adds the next one hears of a problem.
+        let _ = self.settle();
+        std::mem::take(&mut self.written)
+    }
+
+    // Reading.
+
     pub fn read(&mut self, place: &Place) -> Result<Stored, String> {
+        self.settle()?;
         let mut stored = Stored {
             block: vec![0; place.block_size],
             access_list: vec![0; place.access_list_size],
         };
-        self.fill(place.start, &mut stored)
+        lock(&self.files)?
+            .fill(
+                place.start,
+                &mut [&mut stored.block, &mut stored.access_list],
+            )
             .map_err(|error| format!("{}: {error}", self.folder))?;
         Ok(stored)
     }
@@ -429,9 +593,9 @@ impl Store {
     pub fn access_list(&mut self, place: &Place) -> Result<Vec<u8>, String> {
         let mut bytes = vec![0; place.access_list_size];
         if !bytes.is_empty() {
-            self.blocks
-                .seek(SeekFrom::Start(place.start + place.block_size as u64))
-                .and_then(|_| self.blocks.read_exact(&mut bytes))
+            self.settle()?;
+            lock(&self.files)?
+                .fill(place.start + place.block_size as u64, &mut [&mut bytes])
                 .map_err(|error| format!("{}: {error}", self.folder))?;
         }
         Ok(bytes)
@@ -443,11 +607,11 @@ impl Store {
             Some(size) => size,
             None => return Ok(None),
         };
+        self.settle()?;
         let mut bytes = vec![0; size];
         let start = place.start + place.block_size as u64 + place.access_list_size as u64;
-        self.blocks
-            .seek(SeekFrom::Start(start))
-            .and_then(|_| self.blocks.read_exact(&mut bytes))
+        lock(&self.files)?
+            .fill(start, &mut [&mut bytes])
             .map_err(|error| format!("{}: {error}", self.folder))?;
         let damaged = |error: RlpError| format!("{}: receipts are damaged: {error:?}", self.folder);
         let mut reader = Reader::new(&bytes);
@@ -457,11 +621,77 @@ impl Store {
         }
         Ok(Some(out))
     }
+}
 
-    fn fill(&mut self, start: u64, stored: &mut Stored) -> std::io::Result<()> {
+impl Files {
+    fn is_whole(&mut self, record: &Record) -> std::io::Result<bool> {
+        let sum = match &record.sum {
+            Some(sum) => sum,
+            None => return Ok(true),
+        };
+        let mut bytes = vec![0; record.place.size() as usize];
+        self.blocks.seek(SeekFrom::Start(record.place.start))?;
+        self.blocks.read_exact(&mut bytes)?;
+        Ok(keccak256(&bytes)[..SUM_SIZE] == sum[..])
+    }
+
+    /// Cuts off what comes after the good part of both files.
+    fn cut(&mut self) -> std::io::Result<()> {
+        self.index.set_len(self.index_end)?;
+        self.index.seek(SeekFrom::Start(self.index_end))?;
+        self.blocks.set_len(self.end)?;
+        self.is_torn = false;
+        Ok(())
+    }
+
+    /// Writes a block, and returns the hashes of its transactions.
+    fn add(&mut self, entry: &Entry, block: &[u8], prepared: Prepared) -> Result<Vec<u8>, String> {
+        let Prepared { hashes, mut sum } = prepared;
+        let mut fields = entry.header.clone();
+        put_u64(&mut fields, entry.place.start);
+        put_u64(&mut fields, block.len() as u64);
+        put_u64(&mut fields, entry.access_list.len() as u64);
+        if entry.place.has_receipts() {
+            put_u64(&mut fields, entry.receipts.len() as u64);
+        }
+        put_bytes(&mut fields, &hashes);
+        // The sum of all these bytes. Those of the block are in it already.
+        sum.update(&entry.access_list);
+        sum.update(&entry.receipts);
+        put_bytes(&mut fields, &sum.hash()[..SUM_SIZE]);
+        let mut line = Vec::new();
+        put_list(&mut line, &fields);
+        self.append(&[block, &entry.access_list, &entry.receipts], &line)
+            .map_err(|error| format!("{}: {error}", self.folder))?;
+        Ok(hashes)
+    }
+
+    fn append(&mut self, parts: &[&[u8]], line: &[u8]) -> std::io::Result<()> {
+        // If the disk was full in the middle of a line, nobody could read what comes after.
+        if self.is_torn {
+            self.cut()?;
+        }
+        self.is_torn = true;
+        self.blocks.seek(SeekFrom::Start(self.end))?;
+        let mut size = 0;
+        for part in parts {
+            self.blocks.write_all(part)?;
+            size += part.len() as u64;
+        }
+        self.index.write_all(line)?;
+        self.end += size;
+        self.index_end += line.len() as u64;
+        self.is_torn = false;
+        Ok(())
+    }
+
+    /// Reads some parts that come one after another.
+    fn fill(&mut self, start: u64, parts: &mut [&mut [u8]]) -> std::io::Result<()> {
         self.blocks.seek(SeekFrom::Start(start))?;
-        self.blocks.read_exact(&mut stored.block)?;
-        self.blocks.read_exact(&mut stored.access_list)
+        for part in parts {
+            self.blocks.read_exact(part)?;
+        }
+        Ok(())
     }
 }
 
@@ -489,12 +719,16 @@ mod tests {
         }
         // The old form has neither the receipts nor the hashes.
         let mut fields = header.to_vec();
+        store.settle().unwrap();
         for size in [store.end, block.len() as u64, 0] {
             put_u64(&mut fields, size);
         }
         let mut line = Vec::new();
         put_list(&mut line, &fields);
-        store.append(&block, &line).unwrap();
+        lock(&store.files)
+            .unwrap()
+            .append(&[&block], &line)
+            .unwrap();
         drop(store);
 
         let (mut store, records) = Store::open(folder).unwrap();
@@ -550,10 +784,10 @@ mod tests {
             hash: [index; 32],
             parent_hash: [0; 32],
             number: 1000 - index as u64,
-            block: vec![index],
+            block: Arc::new(vec![index]),
             access_list: Vec::new(),
             listed: Vec::new(),
-            transactions_root: None,
+            made: chain::Made::default(),
         };
         let most = MOST_BAD as u8;
         for index in 0..most + 5 {
@@ -578,8 +812,11 @@ mod tests {
         add(&mut store, 1);
         add(&mut store, 2);
         // This is what a full disk leaves.
-        store.index.write_all(&[0xf8, 0x99, 0x01]).unwrap();
-        store.is_torn = true;
+        {
+            let mut files = lock(&store.files).unwrap();
+            files.index.write_all(&[0xf8, 0x99, 0x01]).unwrap();
+            files.is_torn = true;
+        }
         add(&mut store, 3);
         add(&mut store, 4);
         drop(store);
@@ -600,8 +837,11 @@ mod tests {
         // The last byte of block 7, which is one of its receipts.
         let (_, records) = Store::open(folder).unwrap();
         let place = records[7].place;
-        store.blocks.seek(SeekFrom::Start(place.start - 1)).unwrap();
-        store.blocks.write_all(&[0]).unwrap();
+        {
+            let mut files = lock(&store.files).unwrap();
+            files.blocks.seek(SeekFrom::Start(place.start - 1)).unwrap();
+            files.blocks.write_all(&[0]).unwrap();
+        }
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6]);
 
@@ -609,6 +849,93 @@ mod tests {
         add(&mut store, 10);
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6, 10]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// Blocks that a thread writes while others go on are the same as those that somebody has
+    /// waited for, and one that isn't valid leaves nothing.
+    #[test]
+    fn writes_blocks_apart() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-apart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let [one, two] = ["one", "two"].map(|name| folder.join(name).display().to_string());
+        let (mut store, _) = Store::open(&one).unwrap();
+        let (mut wanted, _) = Store::open(&two).unwrap();
+        let mut places = Vec::new();
+        let (mut hashes, mut taken) = (Vec::new(), Vec::new());
+        for number in 0..60u8 {
+            let header = [0xc1, number];
+            let raw = [vec![2; 1 + 700 * number as usize], vec![3, number]];
+            let block = Arc::new(chain::encode_block(&header, &raw, None));
+            let receipts = [vec![number; 300], vec![1]];
+            store
+                .begin_block(number as u64, &block, Fork::Osaka)
+                .unwrap();
+            if number % 7 == 3 {
+                store.give_up();
+                continue;
+            }
+            // Whoever needs older ones meanwhile doesn't stop it.
+            taken.extend(store.take_written());
+            if let Some(place) = places.last() {
+                assert_eq!(store.read(place).unwrap().access_list.len(), 9);
+            }
+            let place = store.end_block(&header, &[number; 9], &receipts).unwrap();
+            let (same, found) = wanted
+                .add(&header, Fork::Osaka, &block, &[number; 9], Some(&receipts))
+                .unwrap();
+            assert_eq!(place.start, same.start);
+            hashes.push((number as u64, found));
+            if number % 4 == 0 {
+                let stored = store.read(&place).unwrap();
+                assert_eq!(
+                    (&stored.block, stored.access_list),
+                    (&*block, vec![number; 9])
+                );
+                assert_eq!(store.receipts(&place).unwrap().unwrap(), receipts);
+            }
+            places.push(place);
+        }
+        taken.extend(store.take_written());
+        assert_eq!(taken, hashes);
+        assert!(store.take_written().is_empty());
+        drop((store, wanted));
+        for name in ["blocks", "index"] {
+            let read = |folder: &str| std::fs::read(format!("{folder}/{name}")).unwrap();
+            assert_eq!(read(&one), read(&two));
+        }
+        assert_eq!(Store::open(&one).unwrap().1.len(), places.len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A block that can't be written stays until it can, and no other comes before it.
+    #[test]
+    fn tries_again_to_write_a_block() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = Store::open(folder).unwrap();
+        add(&mut store, 1);
+        let path = format!("{folder}/index");
+        // Nobody can write to a file that is only open for reading.
+        let real = {
+            let mut files = lock(&store.files).unwrap();
+            std::mem::replace(&mut files.index, File::open(&path).unwrap())
+        };
+        let block = Arc::new(chain::encode_block(&[0xc1, 2], &[vec![2, 0xc1, 2]], None));
+        store.begin_block(2, &block, Fork::Osaka).unwrap();
+        let place = store.end_block(&[0xc1, 2], &[7; 5], &[]).unwrap();
+        for _ in 0..3 {
+            assert!(store.begin_block(3, &block, Fork::Osaka).is_err());
+            assert!(store.read(&place).is_err());
+            assert!(store.take_written().is_empty());
+        }
+        lock(&store.files).unwrap().index = real;
+        assert_eq!(store.read(&place).unwrap().block, *block);
+        assert_eq!(store.take_written()[0].0, 2);
+        add(&mut store, 3);
+        drop(store);
+        assert_eq!(reopened(folder), [1, 2, 3]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 }

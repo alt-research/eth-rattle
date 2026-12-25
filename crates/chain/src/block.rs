@@ -393,9 +393,19 @@ pub struct Extras<'a> {
     pub access_list: &'a [u8],
     /// How many threads to use then at least, even if the block isn't worth so many.
     pub threads: usize,
-    /// The root of the block's transactions, if whoever has the block has made it from them
-    /// already. Else the block's own is checked.
+    /// What somebody has made of the block already.
+    pub made: Option<&'a Made>,
+}
+
+/// What whoever has a block has made of it and of its access list, so that nobody has to do
+/// that again.
+#[derive(Clone, Debug, Default)]
+pub struct Made {
+    /// The root of its transactions.
     pub transactions_root: Option<Hash>,
+    pub access_list_hash: Option<Hash>,
+    /// The access list, decoded.
+    pub list: Option<Arc<Accesses>>,
 }
 
 /// Runs an encoded block on top of `parent`, and checks everything that its
@@ -602,9 +612,13 @@ fn run_block(
     if threads < extras.threads {
         threads = extras.threads;
     }
+    let made = extras.made.cloned().unwrap_or_default();
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
-        && keccak256(extras.access_list) == header.access_list_hash;
+        && made
+            .access_list_hash
+            .unwrap_or_else(|| keccak256(extras.access_list))
+            == header.access_list_hash;
     let goes_by_plan = is_known && (threads > 1 || state.has_disk()) && state.takes_plan();
     let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
     let mut warm = Vec::new();
@@ -621,7 +635,13 @@ fn run_block(
     let mut started = None;
     if goes_by_plan {
         // There is only one way to write the right list.
-        let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
+        let list = match made.list {
+            Some(list) => list,
+            None => match Accesses::decode(extras.access_list) {
+                Ok(list) => Arc::new(list),
+                Err(_) => return Err(Error::AccessListHash),
+            },
+        };
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
@@ -713,9 +733,15 @@ fn run_block(
         if found.access_list_count > most_items {
             return Err(Error::AccessListSize);
         }
-        if rules.fork >= Fork::Amsterdam && keccak256(&found.access_list) != header.access_list_hash
-        {
-            return Err(Error::AccessListHash);
+        if rules.fork >= Fork::Amsterdam {
+            // The one that has come with the block has the right hash if it is known.
+            let is_right = match is_known {
+                true => found.access_list == extras.access_list,
+                false => keccak256(&found.access_list) == header.access_list_hash,
+            };
+            if !is_right {
+                return Err(Error::AccessListHash);
+            }
         }
         if found.used.in_header() != header.gas_used {
             return Err(Error::GasUsed);
@@ -749,9 +775,8 @@ fn run_block(
     };
     // The root of the transactions depends on nothing else. If they are few, it comes later.
     let find_transactions = || ordered_root(&to_vectors(raw));
-    let is_root_known = extras.transactions_root.is_some();
-    let (transactions_root, (early, traces)) = if is_root_known {
-        (extras.transactions_root, run_all())
+    let (transactions_root, (early, traces)) = if made.transactions_root.is_some() {
+        (made.transactions_root, run_all())
     } else if has_beside(raw.len()) {
         beside(find_transactions, run_all)
     } else {

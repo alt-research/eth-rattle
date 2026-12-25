@@ -40,7 +40,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use discovery::Discovery;
-use engine::{Readers, Transactions};
+use engine::{Ahead, Readers};
 use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
@@ -359,7 +359,7 @@ fn respond(
     shared: &Shared,
     request: &Json,
     is_engine: bool,
-    mut ahead: Option<Transactions>,
+    mut ahead: Option<Ahead>,
     mut subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {

@@ -18,7 +18,7 @@ mod together;
 mod trace;
 mod transaction;
 
-pub use block::{Attributes, Body, Built, Choosing, Extras, Head, TimeLimits, Traces};
+pub use block::{Attributes, Body, Built, Choosing, Extras, Head, Made, TimeLimits, Traces};
 pub use block::{decode_block, encode_block, execute_block, has_enough_headers, system_contracts};
 pub use changes::{AccountChange, BlockChange, Changes};
 pub use config::{BLOB_GAS, Config, MAINNET_DEPOSIT_CONTRACT, Rules};

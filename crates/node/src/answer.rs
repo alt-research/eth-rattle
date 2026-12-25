@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use chain::decode_block;
 use curves::CELLS;
-use engine::{PayloadError, Transactions, gives, read_attributes, read_forkchoice, read_payload};
+use engine::{Ahead, PayloadError, gives, read_attributes, read_forkchoice, read_payload};
 use evm::{Address, Hash, Stop};
 use json::{Json, to_hex};
 use u256::U256;
@@ -119,7 +119,7 @@ pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec
 pub fn respond_to_consensus(
     node: &mut Node,
     request: &Json,
-    ahead: Option<Transactions>,
+    ahead: Option<Ahead>,
     news: &mut Vec<String>,
 ) -> Json {
     answer(node, request, true, ahead, None, news)
@@ -135,7 +135,7 @@ fn answer(
     node: &mut Node,
     request: &Json,
     is_trusted: bool,
-    ahead: Option<Transactions>,
+    ahead: Option<Ahead>,
     subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
@@ -293,7 +293,7 @@ fn for_consensus(
     node: &mut Node,
     method: &str,
     parameters: &[Json],
-    ahead: Option<Transactions>,
+    ahead: Option<Ahead>,
     news: &mut Vec<String>,
 ) -> Answer {
     if !ENGINE_METHODS.contains(&method) {
@@ -410,7 +410,7 @@ fn new_payload(
     node: &mut Node,
     version: u64,
     parameters: &[Json],
-    ahead: Option<Transactions>,
+    ahead: Option<Ahead>,
     needs_witness: bool,
     news: &mut Vec<String>,
 ) -> Answer {
@@ -428,7 +428,7 @@ fn take_payload(
     node: &mut Node,
     version: u64,
     parameters: &[Json],
-    ahead: Option<Transactions>,
+    ahead: Option<Ahead>,
     news: &mut Vec<String>,
 ) -> Result<(Json, Option<Hash>), Failure> {
     let start = Instant::now();

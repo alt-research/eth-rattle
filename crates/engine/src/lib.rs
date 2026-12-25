@@ -4,11 +4,13 @@
 mod ahead;
 mod guest;
 
-pub use ahead::{Readers, Transactions};
+use std::sync::Arc;
+
+pub use ahead::{Ahead, Readers};
 pub use guest::run_guest;
 
 use chain::requests_hash;
-use chain::{Attributes, Config, Header, NO_OMMERS, Transaction, blob_hashes, encode_block};
+use chain::{Attributes, Config, Header, Made, NO_OMMERS, Transaction, blob_hashes, encode_block};
 use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
@@ -51,13 +53,13 @@ pub struct Payload {
     pub parent_hash: Hash,
     pub number: u64,
     /// The encoded block, for `chain::execute_block`.
-    pub block: Vec<u8>,
+    pub block: Arc<Vec<u8>>,
     /// What the block reads and changes, from Amsterdam on.
     pub access_list: Vec<u8>,
     /// Transactions that the consensus layer wants to see in there (EIP-7805).
     pub listed: Vec<Vec<u8>>,
-    /// The root of the transactions, if it was made from them for this block.
-    pub transactions_root: Option<Hash>,
+    /// What was made of the block and its access list on the way.
+    pub made: Made,
 }
 
 /// A member, where null is the same as missing.
@@ -218,7 +220,7 @@ pub fn read_payload(
     config: &Config,
     version: u64,
     parameters: &[Json],
-    ahead: Option<Transactions>,
+    ahead: Option<Ahead>,
 ) -> Result<Payload, PayloadError> {
     let count = match version {
         1 | 2 => 1,
@@ -245,13 +247,17 @@ pub fn read_payload(
         return Err(PayloadError::Parameters("slotNumber or blockAccessList"));
     }
 
-    let (transactions, transactions_root) = match ahead {
-        Some(ahead) => (ahead.raw, ahead.root),
+    let (transactions, transactions_root, read_list) = match ahead {
+        Some(ahead) => (ahead.raw, ahead.root, ahead.list),
         None => {
             let read = list_of_bytes(member(payload, "transactions"), "transactions")?;
             let root = ordered_root(&read);
-            (read, root)
+            (read, root, None)
         }
+    };
+    let mut made = Made {
+        transactions_root: Some(transactions_root),
+        ..Made::default()
     };
     let mut header = Header {
         hash: hash(payload, "blockHash")?,
@@ -299,8 +305,18 @@ pub fn read_payload(
     }
     let mut access_list = Vec::new();
     if version >= 5 {
-        access_list = bytes(payload, "blockAccessList")?;
-        header.access_list_hash = keccak256(&access_list);
+        (access_list, header.access_list_hash) = match read_list {
+            Some(read) => {
+                made.list = read.decoded;
+                (read.bytes, read.hash)
+            }
+            None => {
+                let read = bytes(payload, "blockAccessList")?;
+                let hash = keccak256(&read);
+                (read, hash)
+            }
+        };
+        made.access_list_hash = Some(header.access_list_hash);
         header.slot_number = small(payload, "slotNumber")?;
     }
 
@@ -331,10 +347,10 @@ pub fn read_payload(
         hash: header.hash,
         parent_hash: header.parent_hash,
         number: header.number,
-        block: encode_block(&encoded, &transactions, withdrawals),
+        block: Arc::new(encode_block(&encoded, &transactions, withdrawals)),
         access_list,
         listed,
-        transactions_root: Some(header.transactions_root),
+        made,
     })
 }
 

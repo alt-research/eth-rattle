@@ -27,7 +27,7 @@ use crate::metrics::Counts;
 use crate::offer::Offer;
 use crate::places::Places;
 use crate::pool::Pool;
-use crate::store::{Place, Prepared, Store, Stored, hashes_of, prepare};
+use crate::store::{Place, Store, Stored, hashes_of};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
@@ -286,12 +286,12 @@ pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> 
     }
 }
 
-/// What the store needs of an encoded block before it has run, and the fork that this is for.
-fn prepare_block(config: &Config, block: &[u8]) -> Option<(Fork, Prepared)> {
-    let body = decode_block(block).ok()?;
-    let (header, _) = Header::decode(&body.header, config).ok()?;
+/// The number and the fork of an encoded block, unless something is wrong with its header.
+fn about_block(config: &Config, block: &[u8]) -> Option<(u64, Fork)> {
+    let raw = Reader::of_list(block).ok()?.raw().ok()?;
+    let (header, _) = Header::decode(raw, config).ok()?;
     let fork = fork_of(config, &header).ok()?;
-    Some((fork, prepare(block, fork)))
+    Some((header.number, fork))
 }
 
 /// What has come with a block.
@@ -299,7 +299,7 @@ fn extras_of(payload: &Payload) -> Extras<'_> {
     Extras {
         listed: &payload.listed,
         access_list: &payload.access_list,
-        transactions_root: payload.transactions_root,
+        made: Some(&payload.made),
         ..Extras::default()
     }
 }
@@ -721,8 +721,17 @@ impl Node {
         }
     }
 
+    /// Notes where the transactions are of the blocks that have come to the store since the
+    /// last time.
+    fn note_written(&mut self) {
+        for (number, hashes) in self.store.take_written() {
+            self.places.add(number, &hashes);
+        }
+    }
+
     /// The block of the chain that has a transaction, and its place in there.
     pub fn find_transaction(&mut self, hash: &Hash) -> Option<(Hash, usize)> {
+        self.note_written();
         for (number, index) in self.places.find(hash) {
             let block = match self.at_number(number) {
                 Some(block) => block,
@@ -1289,12 +1298,19 @@ impl Node {
             return Status::Waiting;
         }
         let start = Instant::now();
-        // What the store needs of the block that doesn't depend on its run comes beside it.
-        let (runner, config, block) = (&mut self.runner, &self.config, &payload.block);
-        let (prepared, result) = threads::beside(
-            || prepare_block(config, block),
-            || runner.advance(config, block, extras_of(payload)),
-        );
+        if let Some((number, fork)) = about_block(&self.config, &payload.block) {
+            // The last block has to be on the disk before this one can count.
+            if let Err(problem) = self.store.begin_block(number, &payload.block, fork) {
+                return Status::Failed(problem);
+            }
+            self.note_written();
+        }
+        let result = self
+            .runner
+            .advance(&self.config, &payload.block, extras_of(payload));
+        if result.is_err() {
+            self.store.give_up();
+        }
         let traces = match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
@@ -1311,7 +1327,7 @@ impl Node {
                 if self.bad_blocks.len() >= MOST_BAD_BLOCKS {
                     self.bad_blocks.pop_front();
                 }
-                self.bad_blocks.push_back(payload.block.clone());
+                self.bad_blocks.push_back(payload.block.to_vec());
                 let reason = format!("{error:?}");
                 // The node can go on without it.
                 if let Err(problem) = self.store.add_bad(payload, &reason) {
@@ -1323,7 +1339,7 @@ impl Node {
                 };
             }
         };
-        match self.keep_block(&payload.block, &traces, prepared.flatten()) {
+        match self.keep_block(&payload.block, &traces, true) {
             Ok(()) => Status::Valid,
             Err(problem) => Status::Failed(problem),
         }
@@ -1347,7 +1363,7 @@ impl Node {
             .runner
             .advance(&self.config, block, Extras::default())
             .map_err(|error| format!("{error:?}"))?;
-        self.keep_block(block, &traces, None)?;
+        self.keep_block(block, &traces, false)?;
         Ok(hash)
     }
 
@@ -1375,27 +1391,24 @@ impl Node {
 
     /// Keeps the block that has just been run. `prepared` is what `prepare_block` has made of
     /// it, if anybody has.
-    fn keep_block(
-        &mut self,
-        block: &[u8],
-        traces: &Traces,
-        prepared: Option<(Fork, Prepared)>,
-    ) -> Result<(), String> {
+    fn keep_block(&mut self, block: &[u8], traces: &Traces, has_begun: bool) -> Result<(), String> {
         let header = self.runner.header.clone();
         let hash = header.hash;
         let fork = fork_of(&self.config, &header)?;
-        let prepared = match prepared {
-            Some((made_for, prepared)) if made_for == fork => prepared,
-            _ => prepare(block, fork),
+        let (encoded, list) = (header.encode(fork), &traces.access_list);
+        let place = match has_begun {
+            true => self.store.end_block(&encoded, list, &traces.receipts),
+            false => None,
         };
-        let (place, hashes) = self.store.add_prepared(
-            &header.encode(fork),
-            block,
-            &traces.access_list,
-            Some(&traces.receipts),
-            prepared,
-        )?;
-        self.places.add(header.number, &hashes);
+        let place = match place {
+            Some(place) => place,
+            None => {
+                let receipts = Some(traces.receipts.as_slice());
+                let (place, hashes) = self.store.add(&encoded, fork, block, list, receipts)?;
+                self.places.add(header.number, &hashes);
+                place
+            }
+        };
         self.add_known(header, fork, Some(place), true);
         if self.waiting.contains_key(&hash) {
             self.ready.push(hash);
@@ -1641,6 +1654,13 @@ impl Node {
             self.is_saving = false;
             return Ok(None);
         }
+        let blocks = match self.store.paths() {
+            Ok(blocks) => blocks,
+            Err(problem) => {
+                self.is_saving = false;
+                return Err(problem);
+            }
+        };
         let state = match self
             .runner
             .state
@@ -1653,7 +1673,7 @@ impl Node {
             }
         };
         Ok(Some(Save {
-            blocks: self.store.paths(),
+            blocks,
             state,
             number: ready.number,
             hash: ready.hash,
