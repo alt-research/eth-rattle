@@ -470,19 +470,26 @@ fn take_block(lanes: &mut [[u64; 4]; 25], j: usize, block: &[u8]) {
     }
 }
 
-/// Keccak-256 of each input, four at a time.
+/// Keccak-256 of each input, four at a time. Four take as long as the longest of them, so those
+/// of about the same length go together.
 pub fn keccak256_many(inputs: &[&[u8]]) -> Vec<[u8; 32]> {
-    let mut out = Vec::with_capacity(inputs.len());
+    let mut order: Vec<usize> = (0..inputs.len()).collect();
+    order.sort_by_key(|&index| inputs[index].len());
+    let mut out = vec![[0u8; 32]; inputs.len()];
     let mut i = 0;
-    while i < inputs.len() {
+    while i < order.len() {
         let mut four: [&[u8]; 4] = [&[], &[], &[], &[]];
         let mut j = 0;
-        while j < 4 && i + j < inputs.len() {
-            four[j] = inputs[i + j];
+        while j < 4 && i + j < order.len() {
+            four[j] = inputs[order[i + j]];
             j += 1;
         }
         let hashes = keccak256_four(four);
-        out.extend_from_slice(&hashes[..j]);
+        let mut k = 0;
+        while k < j {
+            out[order[i + k]] = hashes[k];
+            k += 1;
+        }
         i += j;
     }
     out
