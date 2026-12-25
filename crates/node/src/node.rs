@@ -35,6 +35,7 @@ use crate::pages::Desk;
 use crate::places::{Places, Unsorted};
 use crate::pool::Pool;
 use crate::simulate::BLOCK_TIME;
+use crate::states::FlatPlace;
 use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
 use crate::visit::{Found, Visit};
 
@@ -303,8 +304,7 @@ pub struct Node {
     /// How far a state from other nodes had come when it was last made safe, as whoever
     /// gets it has put it.
     pub(crate) progress: Vec<u8>,
-    /// The folder for a flat state, and a secret for a new one, if there should be any.
-    pub(crate) flat_place: Option<(String, [u8; 16])>,
+    pub(crate) flat_place: Option<FlatPlace>,
     /// Makes it, once somebody has time for that.
     pub(crate) filler: Option<Filler>,
 }

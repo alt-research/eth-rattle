@@ -910,6 +910,11 @@ impl Nodes {
         self.disk.as_ref().is_some_and(|disk| disk.is_large(spare))
     }
 
+    /// How many bytes the nodes on disk take.
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk.as_ref().map_or(0, Disk::bytes)
+    }
+
     /// Takes the disk away, to write to it. What is on it can't be found meanwhile.
     pub fn take_disk(&mut self) -> Option<Disk> {
         self.disk.take()

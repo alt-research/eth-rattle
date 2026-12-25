@@ -332,16 +332,25 @@ impl Node {
 
     /// Uses the flat state in a folder from now on, or begins to make one there. Then
     /// `take_filler` has something to do for somebody. No block may have been run yet since
-    /// `open`. The secret has to be random, and is only for a new one.
-    pub fn use_flat(&mut self, folder: String, secret: [u8; 16]) -> Result<(), String> {
-        self.flat_place = Some((folder, secret));
+    /// `open`.
+    pub fn use_flat(&mut self, place: FlatPlace) -> Result<(), String> {
+        self.flat_place = Some(place);
         self.open_flat()
     }
 
     fn open_flat(&mut self) -> Result<(), String> {
-        let Some((folder, secret)) = &self.flat_place else {
+        let Some(FlatPlace {
+            folder,
+            secret,
+            least,
+        }) = &self.flat_place
+        else {
             return Ok(());
         };
+        if self.runner.state.disk_bytes() < *least {
+            self.filler = None;
+            return Ok(());
+        }
         // This is the state on disk, and all others come after it.
         let root = self.runner.header.state_root;
         self.filler = None;
@@ -370,6 +379,15 @@ impl Node {
         let filler = self.filler.take()?;
         Some((filler, self.runner.state.views(threads)))
     }
+}
+
+/// Where a flat state is, and when there is one.
+pub struct FlatPlace {
+    pub folder: String,
+    /// It has to be random, and is only for a new one.
+    pub secret: [u8; 16],
+    /// There is one only if the tries take at least so many bytes on the disk.
+    pub least: u64,
 }
 
 /// What comes next when somebody copies states.

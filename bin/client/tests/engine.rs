@@ -1365,6 +1365,11 @@ fn keeps_a_flat_state() {
             // Without it for some blocks, it is too old, and has to be made again.
             client.restart(&[]);
             assert_eq!(flat_state(&client), 0);
+            assert!(!client.folder.join("flat").exists());
+            // The state is far too small for one.
+            client.restart(&["--flat", "auto"]);
+            assert_eq!(flat_state(&client), 0);
+            assert!(!client.folder.join("flat").exists());
             for _ in 0..130 {
                 slot += 1;
                 let made = client.make(&parent, slot);

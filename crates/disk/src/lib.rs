@@ -770,6 +770,11 @@ impl Disk {
         self.summary.end / 2 > self.summary.base + spare
     }
 
+    /// How many bytes all pieces take, with those that no state needs any more.
+    pub fn bytes(&self) -> u64 {
+        self.summary.end
+    }
+
     fn fail(&self, error: Error) -> String {
         format!("{}: {error}", self.folder)
     }

@@ -4,7 +4,7 @@
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
-//            [--testing on|off] [--flat on|off]
+//            [--testing on|off] [--flat auto|on|off]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -20,7 +20,8 @@
 //
 // With `--flat on`, the client also keeps the accounts and slots of recent states in a flat
 // file, where it finds each with one read. It makes that file when it starts for the first
-// time with this, which can take hours for a large state, and does its work meanwhile.
+// time with this, which can take hours for a large state, and does its work meanwhile. With
+// `--flat auto` it does so only if the state is large, since a small one is in memory anyway.
 //
 // With `--testing on`, users can make any block the head, which only a network for tests
 // should allow.
@@ -50,7 +51,7 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Reply, Round, Save, Status, Subscriptions};
+use node::{Copier, Flat, FlatPlace, Node, Reply, Round, Save, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -83,9 +84,21 @@ const MOST_WAIT: u64 = 50;
 const MOST_FIRST: usize = 32;
 /// How many threads copy the state, and how many seconds after a failure they try again.
 const COPY_THREADS: usize = 8;
+/// From how many bytes of tries on, `--flat auto` means a flat state. Smaller ones are in
+/// memory after a while, where they are as fast.
+const LARGE_STATE: u64 = 16 << 30;
 /// How many threads read the tries to make a flat state.
 const FILL_THREADS: usize = 16;
 const COPY_AGAIN: u64 = 3600;
+
+/// Whether there should be a flat state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    Off,
+    /// If the state is large.
+    Auto,
+    On,
+}
 
 struct Options {
     genesis: String,
@@ -106,7 +119,7 @@ struct Options {
     is_snap: bool,
     /// Whether users may make blocks as they like.
     is_for_tests: bool,
-    has_flat: bool,
+    flat: Wish,
     /// How many blocks before that state it gets.
     history: usize,
 }
@@ -806,7 +819,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         hosts: String::new(),
         is_snap: false,
         is_for_tests: false,
-        has_flat: false,
+        flat: Wish::Off,
         history: usize::MAX,
     };
     let mut i = 1;
@@ -838,9 +851,10 @@ fn options(arguments: &[String]) -> Option<Options> {
                 }
             }
             "--flat" => {
-                options.has_flat = match value.as_str() {
-                    "off" => false,
-                    "on" => true,
+                options.flat = match value.as_str() {
+                    "off" => Wish::Off,
+                    "on" => Wish::On,
+                    "auto" => Wish::Auto,
                     _ => return None,
                 }
             }
@@ -1069,8 +1083,17 @@ fn run(options: &Options) -> Result<(), String> {
     let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
     node.is_for_tests = options.is_for_tests;
-    if options.has_flat {
-        node.use_flat(format!("{}/flat", options.data), random()?)?;
+    let folder = format!("{}/flat", options.data);
+    if options.flat == Wish::Off {
+        // After some blocks without it, it would be too old.
+        Flat::remove(&folder)?;
+    } else {
+        let is_any = options.flat == Wish::On;
+        node.use_flat(FlatPlace {
+            folder,
+            secret: random()?,
+            least: if is_any { 0 } else { LARGE_STATE },
+        })?;
     }
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
@@ -1168,7 +1191,7 @@ fn main() {
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
                  \x20             [--sync full|snap] [--history BLOCKS]\n\
-                 \x20             [--testing on|off] [--flat on|off]"
+                 \x20             [--testing on|off] [--flat auto|on|off]"
             );
             std::process::exit(2);
         }

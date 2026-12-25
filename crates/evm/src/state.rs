@@ -1477,6 +1477,11 @@ impl State {
         self.nodes.is_large(spare)
     }
 
+    /// How many bytes the tries on disk take.
+    pub fn disk_bytes(&self) -> u64 {
+        self.nodes.disk_bytes()
+    }
+
     /// Puts a copy of the disk in its place, and returns the old one.
     pub(crate) fn replace_disk(&mut self, copy: Disk, moved: &mut Moved) -> Result<Disk, String> {
         let mut disk = match self.nodes.take_disk() {

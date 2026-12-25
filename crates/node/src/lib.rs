@@ -30,11 +30,11 @@ pub use answer::{
 };
 pub use blobs::has_right_proofs;
 pub use events::Subscriptions;
-pub use evm::Copier;
+pub use evm::{Copier, Flat};
 pub use forks::Forks;
 pub use heal::{Healer, Missing, Part, Parts};
 pub use metrics::metrics;
 pub use node::{Builder, Choice, Forget, Neighbor, Node, Save, Saved, Status};
 pub use offer::Offer;
 pub use pool::may_pass;
-pub use states::{Lacking, Round, has_all, slim, whole};
+pub use states::{FlatPlace, Lacking, Round, has_all, slim, whole};

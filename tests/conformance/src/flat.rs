@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use evm::{Flat, State};
-use node::Node;
+use node::{FlatPlace, Node};
 
 /// Zero without a flat state, one to use it, and two to compare all that it says.
 static WAY: AtomicUsize = AtomicUsize::new(0);
@@ -61,7 +61,11 @@ impl Watched {
         if way == 0 {
             return Ok(Watched { flat: None, folder });
         }
-        node.use_flat(folder.clone(), *b"any sixteen byte")?;
+        node.use_flat(FlatPlace {
+            folder: folder.clone(),
+            secret: *b"any sixteen byte",
+            least: 0,
+        })?;
         let (filler, views) = node.take_filler(1).ok_or("there was a flat state")?;
         for view in views {
             filler.work(view);

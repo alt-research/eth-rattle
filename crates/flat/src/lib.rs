@@ -21,7 +21,7 @@ mod maker;
 mod page;
 
 use std::collections::HashMap;
-use std::fs::{File, create_dir_all, read_dir, remove_file, rename};
+use std::fs::{File, create_dir_all, read_dir, remove_dir, remove_file, rename};
 use std::io::{Error, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
@@ -334,6 +334,18 @@ impl Flat {
                 AtomicUsize::new(0),
             ],
         }
+    }
+
+    /// Removes what was made in the folder, if there is anything. Nobody may use it.
+    pub fn remove(folder: &str) -> Result<(), String> {
+        match clean(folder, &[]) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(text(error)),
+        }
+        // It stays if there is something else in it.
+        let _ = remove_dir(folder);
+        Ok(())
     }
 
     /// Opens what is in the folder, if it can go on from the state with this root. That has
