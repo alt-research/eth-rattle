@@ -34,6 +34,7 @@ use crate::offer::Offer;
 use crate::pages::Desk;
 use crate::places::{Places, Unsorted};
 use crate::pool::Pool;
+use crate::quick::Quick;
 use crate::simulate::BLOCK_TIME;
 use crate::states::FlatPlace;
 use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
@@ -215,6 +216,7 @@ pub struct Node {
     pub(crate) places: Places,
     /// What users have asked for lately, and who helps to answer.
     desk: Arc<Desk>,
+    quick: Arc<Quick>,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -468,6 +470,7 @@ impl Node {
         }
 
         let seen = Arc::clone(&first.seen);
+        let quick = Quick::new(config.chain_id, first.header.number);
         let mut node = Node {
             config,
             is_for_tests: false,
@@ -475,6 +478,7 @@ impl Node {
             blocks,
             places: places.sort(),
             desk: Arc::default(),
+            quick: Arc::new(quick),
             first: hash,
             head: hash,
             safe: NO_BLOCK,
@@ -537,6 +541,7 @@ impl Node {
         });
         node.kept_nodes = node.runner.state.size();
         node.head = node.runner.header.hash;
+        node.quick.set_number(node.runner.header.number);
         Ok((node, order))
     }
 
@@ -1904,6 +1909,11 @@ impl Node {
         out
     }
 
+    /// Answers some questions without the node.
+    pub fn quick(&self) -> &Arc<Quick> {
+        &self.quick
+    }
+
     pub(crate) fn set_head(&mut self, head: Hash) {
         let (mut added, removed) = match self.blocks.set_head(&head, &self.config) {
             Ok(changes) => changes,
@@ -1913,6 +1923,7 @@ impl Node {
             }
         };
         self.head = head;
+        self.quick.set_number(self.head_header().number);
         if !removed.is_empty() {
             self.counts.reorgs += 1;
         }

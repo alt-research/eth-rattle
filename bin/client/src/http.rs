@@ -34,6 +34,8 @@ pub struct Connection {
     stream: TcpStream,
     /// What has been read and not used yet.
     buffer: Vec<u8>,
+    /// Where the next bytes go first.
+    chunk: Vec<u8>,
 }
 
 fn bad(message: &str) -> Error {
@@ -161,6 +163,7 @@ impl Connection {
         Connection {
             stream,
             buffer: Vec::new(),
+            chunk: Vec::new(),
         }
     }
 
@@ -171,9 +174,9 @@ impl Connection {
 
     /// Reads some more. Returns whether there was more.
     fn fill(&mut self) -> Result<bool> {
-        let mut chunk = vec![0; CHUNK];
-        let count = self.stream.read(&mut chunk)?;
-        self.buffer.extend_from_slice(&chunk[..count]);
+        self.chunk.resize(CHUNK, 0);
+        let count = self.stream.read(&mut self.chunk)?;
+        self.buffer.extend_from_slice(&self.chunk[..count]);
         Ok(count > 0)
     }
 

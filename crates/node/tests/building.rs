@@ -1,5 +1,6 @@
 // This node's own blocks have to be ready in time, whatever waits in the pool.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hashes::keccak256;
@@ -323,4 +324,58 @@ fn makes_better_blocks_until_one_is_fetched() {
     tester.ask(&one, 3);
     assert_eq!(tester.choose(&two), two);
     assert_eq!(build(&mut tester.node), None);
+}
+
+/// Whether some answers without the node are the same as with it, and the head's number is right.
+fn check_quick(node: &mut Node, number: &str) {
+    let quick = Arc::clone(node.quick());
+    for method in [
+        "eth_blockNumber",
+        "eth_chainId",
+        "net_version",
+        "web3_clientVersion",
+    ] {
+        for id in ["", "\"id\":7,", "\"id\":\"a\","] {
+            let request = format!("{{{id}\"method\":\"{method}\",\"params\":[]}}");
+            let request = parse(request.as_bytes()).unwrap();
+            let answer = write(&quick.answer(&request).unwrap());
+            assert_eq!(
+                answer,
+                write(&respond(node, &request, false, &mut Vec::new()))
+            );
+            if method == "eth_blockNumber" {
+                assert!(answer.contains(&format!("\"{number}\"")), "{answer}");
+            }
+        }
+    }
+    for request in [
+        "{}",
+        "[]",
+        "{\"method\":1}",
+        "{\"method\":\"eth_getBalance\"}",
+    ] {
+        assert!(quick.answer(&parse(request.as_bytes()).unwrap()).is_none());
+    }
+}
+
+#[test]
+fn answers_without_the_node() {
+    let mut tester = Tester::start("quick");
+    let first = tester.head();
+    check_quick(&mut tester.node, "0x0");
+    let id = tester.ask(&first, 1);
+    let one = tester.fetch(&id).0;
+    let id = tester.ask(&first, 3);
+    let other = tester.fetch(&id).0;
+    // They are here, but none is the head yet.
+    check_quick(&mut tester.node, "0x0");
+    assert_eq!(tester.choose(&one), one);
+    check_quick(&mut tester.node, "0x1");
+    let id = tester.ask(&one, 2);
+    let two = tester.fetch(&id).0;
+    assert_eq!(tester.choose(&two), two);
+    check_quick(&mut tester.node, "0x2");
+    // The chain goes over to a branch.
+    assert_eq!(tester.choose(&other), other);
+    check_quick(&mut tester.node, "0x1");
 }

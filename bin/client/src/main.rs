@@ -52,7 +52,8 @@ use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
 use node::{
-    Copier, DiskView, Filler, Flat, FlatPlace, Node, Reply, Round, Save, Status, Subscriptions,
+    Copier, DiskView, Filler, Flat, FlatPlace, Node, Quick, Reply, Round, Save, Status,
+    Subscriptions,
 };
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
@@ -147,6 +148,7 @@ struct Shared {
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
+    quick: Arc<Quick>,
     config: Config,
     /// What users may call this machine.
     names: Vec<String>,
@@ -184,6 +186,9 @@ impl Shared {
 
     /// Answers a user's request that is no list.
     fn answer(&self, request: &Json, mut subscriptions: Option<&mut Subscriptions>) -> Json {
+        if let Some(answer) = self.quick.answer(request) {
+            return answer;
+        }
         // A call has the state from its start on, so it waits for a place before that. Some are
         // left for answers that never take long.
         let place = match node::is_call(request) {
@@ -1160,6 +1165,7 @@ fn run(options: &Options) -> Result<(), String> {
         urgent: Arc::clone(&node.urgent),
         busy: Arc::clone(&node.busy),
         config: node.config.clone(),
+        quick: Arc::clone(node.quick()),
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),

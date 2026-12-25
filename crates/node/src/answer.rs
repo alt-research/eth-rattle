@@ -249,7 +249,7 @@ fn answer(
 }
 
 /// The answer to a request with this number.
-fn wrap(id: Json, answer: Answer) -> Json {
+pub(crate) fn wrap(id: Json, answer: Answer) -> Json {
     let last = match answer {
         Ok(result) => ("result", result),
         Err(failure) => {
