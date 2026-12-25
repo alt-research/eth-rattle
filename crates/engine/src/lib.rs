@@ -6,7 +6,7 @@ mod guest;
 
 use std::sync::Arc;
 
-pub use ahead::{Ahead, Readers};
+pub use ahead::{Ahead, Readers, Underway};
 pub use guest::run_guest;
 
 use chain::requests_hash;

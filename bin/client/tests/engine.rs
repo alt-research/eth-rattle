@@ -381,6 +381,10 @@ fn makes_blocks_and_takes_them() {
     assert_eq!(status(&client.insert(&three)), "VALID");
     client.choose(&hash_of(&three), "null");
     assert_eq!(client.text("eth_blockNumber", "[]"), "0x3");
+    // Whoever reads a block waits until it is in the files.
+    let of_three = format!("[\"{}\"]", hash_of(&three));
+    let bodies = client.engine("engine_getPayloadBodiesByHashV2", &format!("[{of_three}]"));
+    assert_eq!(at(&bodies, &["result"]).items().len(), 1);
 
     // All of it is still there after a crash.
     client.stop();

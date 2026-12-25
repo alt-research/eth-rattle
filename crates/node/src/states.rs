@@ -1,6 +1,7 @@
 // States that go to other nodes or come from them, in parts.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use chain::{Head, Header};
 use disk::{Disk, Merge, View};
@@ -307,7 +308,8 @@ impl Node {
             past: self.past(&header)?,
             header,
             state,
-            helpers: self.runner.helpers.clone(),
+            crew: Arc::clone(&self.runner.crew),
+            next: chain::Next::default(),
         };
         self.set_head(*hash);
         Ok(())

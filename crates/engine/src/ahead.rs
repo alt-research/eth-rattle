@@ -7,13 +7,13 @@ use std::fmt;
 use std::sync::Arc;
 
 use chain::{Config, Incoming};
-use evm::Accesses;
+use evm::{Accesses, Hash};
 use hashes::keccak256;
 use json::Json;
-use threads::{Team, Work, processors};
+use threads::{Begun, Crew, Work, processors};
 use trie::{Leaf, ordered_leaves, root_of_leaves};
 
-use crate::small;
+use crate::{hash, small};
 
 /// With less text, waking the threads would cost more than they save.
 const LEAST_TEXT: usize = 32 * 1024;
@@ -39,11 +39,10 @@ pub(crate) struct List {
     pub decoded: Option<Arc<Accesses>>,
 }
 
-/// Threads that read much of a payload, and wait for the next payload between them. Copies
-/// share them, and they end with the last copy.
+/// Threads that read much of a payload. Copies share them.
 #[derive(Clone, Default)]
 pub struct Readers {
-    team: Arc<Team<Reading>>,
+    crew: Arc<Crew>,
 }
 
 impl fmt::Debug for Readers {
@@ -170,9 +169,13 @@ fn pieces_of(texts: &[Json], order: &[usize]) -> Vec<Vec<usize>> {
 }
 
 impl Readers {
-    /// Reads what it can if this is a call with a payload that is worth it. Whatever is wrong
-    /// with that is left for `read_payload` to say. Some threads go on after this returns.
-    pub fn read(&self, config: &Config, call: &Arc<Json>) -> Option<Ahead> {
+    pub fn new(crew: Arc<Crew>) -> Readers {
+        Readers { crew }
+    }
+
+    /// Begins to read what it can if this is a call with a payload that is worth it. Whatever is
+    /// wrong with that is left for `read_payload` to say.
+    pub fn read(&self, config: &Config, call: &Arc<Json>) -> Option<Underway> {
         let texts = texts_of(call);
         let size: usize = texts.iter().map(length).sum();
         if size < LEAST_TEXT && texts.len() < ENOUGH {
@@ -182,46 +185,81 @@ impl Readers {
     }
 
     /// The same for each call with a payload.
-    pub fn read_any(&self, config: &Config, call: &Arc<Json>) -> Option<Ahead> {
+    pub fn read_any(&self, config: &Config, call: &Arc<Json>) -> Option<Underway> {
         let texts = texts_of(call);
         let payload = payload_of(call)?;
         let fork = config.rules_at(small(payload, "timestamp").ok()?)?.fork;
         let most_gas = small(payload, "gasLimit").ok()?;
-        let transactions = Arc::new(Incoming::expect(texts.len(), fork, most_gas));
         let order = order_of(texts);
-        let pieces = pieces_of(texts, &order);
-        let last = pieces.len();
-        let count = 1 + last + order.len();
-        let work = Arc::new(Reading {
+        let reading = Arc::new(Reading {
             call: Arc::clone(call),
-            transactions: Arc::clone(&transactions),
-            pieces,
+            transactions: Arc::new(Incoming::expect(texts.len(), fork, most_gas)),
+            pieces: pieces_of(texts, &order),
             order,
         });
+        let count = 1 + reading.pieces.len() + reading.order.len();
         let threads = processors().min(MOST_THREADS + 1) - 1;
-        let begun = self.team.begin(work, count, threads);
-        let mut found = Vec::with_capacity(texts.len());
+        let begun = self.crew.begin(Arc::clone(&reading), count, threads);
         let mut list = None;
-        self.team.each(&begun, false, |index, read| {
-            match read {
-                Read::Transactions(some) => found.extend(some),
-                Read::List(whole) => list = Some(whole),
-                Read::Nothing => (),
+        begun.each(0..1, false, |_, read| {
+            if let Read::List(whole) = read {
+                list = Some(whole);
             }
-            index < last
+            false
         });
-        if found.len() != texts.len() {
+        Some(Underway {
+            reading,
+            begun,
+            list,
+        })
+    }
+}
+
+/// A payload of which only the access list has been read, while threads read the rest.
+pub struct Underway {
+    reading: Arc<Reading>,
+    begun: Begun<Reading>,
+    list: Option<List>,
+}
+
+impl Underway {
+    /// The access list, if there is one.
+    pub fn list(&self) -> Option<&Arc<Accesses>> {
+        self.list.as_ref()?.decoded.as_ref()
+    }
+
+    /// What the payload says is its block's hash. Nobody has looked whether that is so.
+    pub fn hash(&self) -> Option<Hash> {
+        hash(payload_of(&self.reading.call)?, "blockHash").ok()
+    }
+
+    pub fn parent_hash(&self) -> Option<Hash> {
+        hash(payload_of(&self.reading.call)?, "parentHash").ok()
+    }
+
+    /// Waits for the rest. Some threads go on with the signatures after this returns.
+    pub fn finish(self) -> Option<Ahead> {
+        let count = self.reading.order.len();
+        let mut found = Vec::with_capacity(count);
+        let pieces = 1..1 + self.reading.pieces.len();
+        self.begun.each(pieces, false, |_, read| {
+            if let Read::Transactions(some) = read {
+                found.extend(some);
+            }
+            true
+        });
+        if found.len() != count {
             return None;
         }
         found.sort_by_key(|(index, _)| *index);
-        let mut leaves = Vec::with_capacity(found.len());
+        let mut leaves = Vec::with_capacity(count);
         for (_, leaf) in found {
             leaves.push(leaf);
         }
         Some(Ahead {
             root: root_of_leaves(&leaves),
-            transactions,
-            list,
+            transactions: Arc::clone(&self.reading.transactions),
+            list: self.list,
         })
     }
 }
@@ -270,7 +308,7 @@ mod tests {
             let size: usize = raw.iter().map(|raw| 2 * raw.len() + 2).sum();
             let found = readers.read(&config, &call("engine_newPayloadV5", texts.clone()));
             assert_eq!(found.is_some(), size >= LEAST_TEXT || count >= ENOUGH);
-            if let Some(found) = found {
+            if let Some(found) = found.and_then(Underway::finish) {
                 assert_eq!(found.root, ordered_root(&raw));
                 assert_eq!(found.transactions.all_bytes().unwrap(), raw);
                 let list = found.list.unwrap();
@@ -283,11 +321,9 @@ mod tests {
             // Nothing comes of those with something wrong.
             for wrong in [Json::Null, Json::Text(String::from("0x0g"))] {
                 texts[count / 2] = wrong;
-                assert!(
-                    readers
-                        .read(&config, &call("engine_newPayloadV5", texts.clone()))
-                        .is_none()
-                );
+                let wrong = call("engine_newPayloadV5", texts.clone());
+                let found = readers.read(&config, &wrong);
+                assert!(found.and_then(Underway::finish).is_none());
             }
         }
     }

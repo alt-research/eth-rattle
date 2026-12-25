@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use disk::Disk;
 use evm::{Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Making, Plan, State, has_code};
-use threads::Team;
+use threads::Crew;
 use trie::{EMPTY_ROOT, Nodes};
 use u256::U256;
 
@@ -354,7 +354,7 @@ fn reads_ahead() {
     other.commit().unwrap();
     let plan = Arc::new(Plan::new(&list, &mut state));
     let mut reader = other.lead(&plan).unwrap().follow().unwrap();
-    reader.read_ahead(&plan.pieces()[0]).unwrap();
+    reader.read_ahead(0).unwrap();
     state.use_ahead(&plan);
     assert_eq!(state.balance(&[7; 20]), U256::from_u64(2000));
     assert_eq!(state.slot(&[7; 20], &key), U256::from_u64(78));
@@ -413,7 +413,7 @@ fn makes_the_state_early() {
     let make = |state: &State| {
         let lead = Arc::new(state.lead(&plan).unwrap());
         let making = Arc::new(Making::new(&list, &plan, &lead));
-        let made = Team::new().share_out(Arc::clone(&making), making.pieces(), 4);
+        let made = Crew::new().share_out(Arc::clone(&making), making.pieces(), 4);
         making.end();
         (making, made)
     };
@@ -473,7 +473,7 @@ fn makes_states_early() {
         seed ^= seed << 17;
         seed % most
     };
-    let team = Team::new();
+    let crew = Crew::new();
     let mut early = 0;
     for run in 0..40 {
         let mut state = State::new();
@@ -512,7 +512,7 @@ fn makes_states_early() {
         for threads in [1, 2, 9] {
             let lead = Arc::new(state.lead(&plan).unwrap());
             let making = Arc::new(Making::new(&list, &plan, &lead));
-            let made = team.share_out(Arc::clone(&making), making.pieces(), threads);
+            let made = crew.share_out(Arc::clone(&making), making.pieces(), threads);
             making.end();
             drop(lead);
             // It may give up if only one part of a trie is left.
@@ -524,9 +524,9 @@ fn makes_states_early() {
         // Nobody needs the rest of this one.
         let lead = Arc::new(state.lead(&plan).unwrap());
         let making = Arc::new(Making::new(&list, &plan, &lead));
-        let begun = team.begin(Arc::clone(&making), making.pieces(), 5);
+        let begun = crew.begin(Arc::clone(&making), making.pieces(), 5);
         making.stop();
-        team.end(begun);
+        begun.end();
         assert!(making.pieces() > 16 || accounts == 0);
     }
     assert!(early > 100, "{early}");
@@ -571,11 +571,11 @@ fn reads_for_all_threads() {
         let mut state = State::at_root(root, Nodes::on(disk), Vec::new());
         let plan = Arc::new(Plan::new(&list, &mut state));
         let pieces = plan.pieces();
-        assert_eq!(pieces.len(), 5);
+        assert_eq!(pieces, 5);
         if reads_first {
             // The last piece first, which lacks its account then.
             let mut reader = state.lead(&plan).unwrap().follow().unwrap();
-            for piece in pieces.iter().rev() {
+            for piece in (0..pieces).rev() {
                 reader.read_ahead(piece).unwrap();
             }
         }

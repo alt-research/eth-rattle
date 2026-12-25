@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chain::{Config, Error, Extras, Head, Rules};
-use engine::{Ahead, Readers, read_payload};
+use engine::{Ahead, Readers, Underway, read_payload};
 use evm::Hash;
 use json::Json;
 
@@ -37,7 +37,8 @@ fn take(
         (String::from("method"), Json::Text(method)),
         (String::from("params"), parameters),
     ]);
-    let ahead = readers.read_any(config, &Arc::new(call));
+    let payload = readers.read_any(config, &Arc::new(call));
+    let ahead = payload.and_then(Underway::finish);
     if head.is_some() && ahead.is_none() {
         return Err(String::from("valid, but nobody could read it ahead"));
     }
@@ -83,6 +84,9 @@ fn take_with(
         Some(parent) => {
             // As a client does, if the block is worth it.
             let mut next = parent.clone();
+            if let (true, Some(list)) = (is_ahead, &payload.made.list) {
+                next.expect(list);
+            }
             let extras = Extras {
                 access_list: &payload.access_list,
                 threads: 2,

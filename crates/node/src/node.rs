@@ -10,15 +10,18 @@ use std::time::{Duration, Instant};
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
 use chain::{BLOB_GAS, Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
-use chain::{MAX_AGE, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers};
+use chain::{
+    MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
+};
 use disk::{Disk, Saving};
-use engine::{Forkchoice, Payload};
+use engine::{Forkchoice, Payload, Underway};
 use evm::{
     Address, Brake, CodeCheck, Fork, FoundCodes, Hash, Keeping, State, Stop, Trace, TraceOptions,
     Uses, Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
+use threads::Crew;
 use u256::U256;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
@@ -511,7 +514,8 @@ impl Node {
             past: self.past(&header)?,
             header,
             state,
-            helpers: self.runner.helpers.clone(),
+            crew: Arc::clone(&self.runner.crew),
+            next: Next::default(),
         };
         self.find_older_states()
     }
@@ -1153,6 +1157,35 @@ impl Node {
                 Status::Waiting
             }
         }
+    }
+
+    /// The threads that run blocks, which can do other work for them too.
+    pub fn crew(&self) -> &Arc<Crew> {
+        &self.runner.crew
+    }
+
+    /// Lets the crew begin with a payload that somebody still reads, if its block comes right
+    /// after the one that has run last. `expect_nothing` has to come before anything but
+    /// `insert`.
+    pub fn expect(&mut self, payload: &Underway) {
+        let (Some(list), Some(hash)) = (payload.list(), payload.hash()) else {
+            return;
+        };
+        let parent = self.runner.header.hash;
+        if payload.parent_hash() != Some(parent) || self.blocks.contains_key(&hash) {
+            return;
+        }
+        if self
+            .blocks
+            .get(&parent)
+            .is_some_and(|known| known.has_state)
+        {
+            self.runner.expect(list);
+        }
+    }
+
+    pub fn expect_nothing(&mut self) {
+        self.runner.expect_nothing();
     }
 
     /// Whether a valid block has all transactions that the consensus layer has listed for
@@ -1960,7 +1993,8 @@ impl Node {
             hashes: self.runner.hashes.clone(),
             past: self.runner.past.clone(),
             state,
-            helpers: self.runner.helpers.clone(),
+            crew: Arc::clone(&self.runner.crew),
+            next: Next::default(),
         };
         Some(Builder {
             id,

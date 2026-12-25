@@ -21,7 +21,7 @@ use evm::Fork;
 use hashes::{Keccak, keccak256};
 use json::to_hex;
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, size_of_bytes};
-use threads::{Begun, Team, Work};
+use threads::{Begun, Crew, Work};
 
 /// How many blocks `Store::open` checks. The node calls `sync` more often than that.
 const CHECKED: usize = 1024;
@@ -203,7 +203,7 @@ pub struct Store {
     files: Arc<Mutex<Files>>,
     /// Where the next block goes, after the one that is under way.
     end: u64,
-    writer: Team<Keeping>,
+    writer: Crew,
     under_way: Option<UnderWay>,
     /// The numbers of blocks that were written since `take_written`, and the hashes of their
     /// transactions.
@@ -368,7 +368,7 @@ impl Store {
             folder: String::from(folder),
             end: files.end,
             files: Arc::new(Mutex::new(files)),
-            writer: Team::new(),
+            writer: Crew::new(),
             under_way: None,
             written: Vec::new(),
         };
@@ -555,7 +555,7 @@ impl Store {
             return Ok(());
         };
         let result = match under_way.begun.take() {
-            Some(begun) => self.writer.finish(begun).pop().flatten(),
+            Some(begun) => begun.finish().pop().flatten(),
             None => under_way.keeping.piece(&mut (), 0),
         };
         match result {

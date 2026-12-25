@@ -37,7 +37,7 @@ pub use gas::{
 };
 pub use guesses::Guesses;
 pub use known::Known;
-pub use plan::{Piece, Plan};
+pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
 pub use state::{
     Code, CodeCheck, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, FoundCodes, Keeping, Lead, Left,

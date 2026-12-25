@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use chain::decode_block;
 use curves::CELLS;
-use engine::{Ahead, PayloadError, gives, read_attributes, read_forkchoice, read_payload};
+use engine::{
+    Ahead, PayloadError, Underway, gives, read_attributes, read_forkchoice, read_payload,
+};
 use evm::{Address, Hash, Stop};
 use json::{Json, to_hex};
 use u256::U256;
@@ -114,15 +116,21 @@ pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec
     answer(node, request, is_trusted, None, None, news)
 }
 
-/// The same for the consensus layer. `ahead` is what has been read of a payload, so that the
+/// The same for the consensus layer. `payload` is what others have begun to read, so that the
 /// node isn't needed for that.
 pub fn respond_to_consensus(
     node: &mut Node,
     request: &Json,
-    ahead: Option<Ahead>,
+    payload: Option<Underway>,
     news: &mut Vec<String>,
 ) -> Json {
-    answer(node, request, true, ahead, None, news)
+    let ahead = payload.and_then(|payload| {
+        node.expect(&payload);
+        payload.finish()
+    });
+    let answer = answer(node, request, true, ahead, None, news);
+    node.expect_nothing();
+    answer
 }
 
 /// Answers a request of a user who can also subscribe to news.

@@ -7,6 +7,7 @@ mod config;
 mod dao;
 mod error;
 mod execute;
+mod expected;
 mod frames;
 mod header;
 mod listed;
@@ -27,6 +28,7 @@ pub use error::{ChangeError, Error, TransactionError};
 pub use execute::{
     BLOB_CAP, GAS_CAP, Limits, Trial, Usage, check_alone, execute_transaction, try_transaction,
 };
+pub use expected::Next;
 pub use frames::{frame_gas_price, most_frame_gas};
 pub use header::{FIRST_BASE_FEE, Header, NO_OMMERS, next_base_fee, next_difficulty};
 pub use listed::counts;
@@ -36,7 +38,6 @@ pub use requests::requests_hash;
 pub use simulate::{
     Simulated, SimulatedBlock, SimulatedCall, Simulation, SimulationError, encode_unsigned,
 };
-pub use together::Helpers;
 pub use transaction::{
     Access, Authorization, Transaction, blob_hashes, payload_hash, transaction_hash,
 };

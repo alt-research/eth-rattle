@@ -22,7 +22,7 @@ use crate::early::{Made, Making};
 use crate::guesses::{Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
-use crate::plan::{PLANNED_ROOT, Piece, Plan};
+use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
@@ -2253,7 +2253,7 @@ impl State {
     }
 
     /// Reads what a piece of the plan needs, for all that follow it.
-    pub fn read_ahead(&mut self, piece: &Piece) -> Result<(), TrieError> {
+    pub fn read_ahead(&mut self, piece: usize) -> Result<(), TrieError> {
         match &self.plan {
             Some(plan) => plan.read(piece, &mut self.nodes, &self.root),
             None => Ok(()),

@@ -41,7 +41,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chain::Config;
 use discovery::Discovery;
-use engine::{Ahead, Readers};
+use engine::{Readers, Underway};
 use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
@@ -299,11 +299,11 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let answer = match json::parse(&body) {
             Ok(request) => {
                 let request = Arc::new(request);
-                let ahead = match is_engine {
+                let payload = match is_engine {
                     true => shared.readers.read(&shared.config, &request),
                     false => None,
                 };
-                respond(shared, &request, is_engine, ahead, None, &mut news)
+                respond(shared, &request, is_engine, payload, None, &mut news)
             }
             Err(_) => problem("-32700", "not valid JSON"),
         };
@@ -361,15 +361,15 @@ fn respond(
     shared: &Shared,
     request: &Json,
     is_engine: bool,
-    mut ahead: Option<Ahead>,
+    mut payload: Option<Underway>,
     mut subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
     let mut one = |request: &Json| {
         if is_engine {
             wait_for_build(shared, request);
-            let ahead = ahead.take();
-            return node::respond_to_consensus(&mut shared.urgent_node(), request, ahead, news);
+            let payload = payload.take();
+            return node::respond_to_consensus(&mut shared.urgent_node(), request, payload, news);
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
             return send_and_wait(shared, request);
@@ -974,10 +974,10 @@ fn run(options: &Options) -> Result<(), String> {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
         config: node.config.clone(),
+        readers: Readers::new(Arc::clone(node.crew())),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,
-        readers: Readers::default(),
         names,
     });
     // First, so that whoever asks gets the name of this node.

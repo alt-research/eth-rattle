@@ -1,14 +1,30 @@
 // Threads that wait for the next work, so that it doesn't have to start them. Starting one takes
 // long while others run, since they all change the same table of memory, and a new one also
 // has none of the memory that the old one had set up.
+//
+// Different kinds of work share the same threads, so that those that have just done one can go on
+// with the next. A thread that finds nothing to do sleeps at once. We have tried to keep some
+// awake for a while, but they slow down the threads that share a core with them.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::fmt;
+use std::ops::Range;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, Thread};
+use std::time::{Duration, Instant};
 
-/// How many threads one thread wakes. Waking all of a team would hold up whoever has work
+use crate::processors;
+
+/// How many threads one thread wakes. Waking all that a work wants would hold up whoever has it
 /// for longer than some of that work takes.
-const WAKES: usize = 4;
+const WAKES: usize = 3;
+/// How long somebody stays awake who waits for a piece that a thread does.
+const PATIENCE: Duration = Duration::from_micros(200);
+/// How often to look for a change before the next look at the clock.
+const LOOKS: usize = 16;
+/// Threads that wait for a disk leave their processors to others, so there may be so many more
+/// than processors.
+const MORE_THREADS: usize = 32;
 
 /// Work in pieces that can be done in any order, each once.
 pub trait Work: Send + Sync + 'static {
@@ -19,13 +35,29 @@ pub trait Work: Send + Sync + 'static {
     fn piece(&self, own: &mut Self::Own, index: usize) -> Self::Done;
 }
 
+/// Looks again and again whether something is so, for so long. Returns whether it is.
+fn watch(time: Duration, is_so: impl Fn() -> bool) -> bool {
+    let mut start = None;
+    loop {
+        for _ in 0..LOOKS {
+            if is_so() {
+                return true;
+            }
+            std::hint::spin_loop();
+        }
+        if start.get_or_insert_with(Instant::now).elapsed() >= time {
+            return false;
+        }
+    }
+}
+
 /// One work, as the threads that help share it.
 struct Job<W: Work> {
     work: Arc<W>,
     pieces: usize,
-    /// How many of the team's threads help.
-    helpers: usize,
     next: AtomicUsize,
+    /// Whether something has come of each piece.
+    is_there: Vec<AtomicBool>,
     found: Mutex<Found<W::Done>>,
     has_changed: Condvar,
 }
@@ -66,12 +98,28 @@ impl<T> Found<T> {
 }
 
 impl<W: Work> Job<W> {
+    fn new(work: Arc<W>, pieces: usize) -> Job<W> {
+        let mut is_there = Vec::with_capacity(pieces);
+        for _ in 0..pieces {
+            is_there.push(AtomicBool::new(false));
+        }
+        Job {
+            work,
+            pieces,
+            next: AtomicUsize::new(0),
+            is_there,
+            found: Mutex::new(Found::new(pieces)),
+            has_changed: Condvar::new(),
+        }
+    }
+
     fn add(&self, index: usize, done: Option<W::Done>) {
         if let Ok(mut found) = self.found.lock() {
             found.places[index] = match done {
                 Some(done) => Piece::Done(done),
                 None => Piece::Lost,
             };
+            self.is_there[index].store(true, Ordering::Release);
             if found.wanted == Some(index) {
                 self.has_changed.notify_all();
             }
@@ -109,7 +157,19 @@ impl<W: Work> Job<W> {
             return;
         };
         found.is_over = true;
+        let start = Instant::now();
         while found.inside > 0 {
+            if start.elapsed() < PATIENCE {
+                drop(found);
+                for _ in 0..LOOKS {
+                    std::hint::spin_loop();
+                }
+                found = match self.found.lock() {
+                    Ok(found) => found,
+                    Err(_) => return,
+                };
+                continue;
+            }
             found = match self.has_changed.wait(found) {
                 Ok(found) => found,
                 Err(_) => return,
@@ -123,6 +183,7 @@ impl<W: Work> Job<W> {
 
     /// Waits for a piece that a thread has taken. Returns nothing if that has died.
     fn wait_for(&self, index: usize) -> Option<W::Done> {
+        watch(PATIENCE, || self.has(index));
         let mut found = self.found.lock().ok()?;
         loop {
             match std::mem::replace(&mut found.places[index], Piece::Taken) {
@@ -136,10 +197,7 @@ impl<W: Work> Job<W> {
     }
 
     fn has(&self, index: usize) -> bool {
-        match self.found.lock() {
-            Ok(found) => !matches!(found.places[index], Piece::Missing),
-            Err(_) => true,
-        }
+        self.is_there[index].load(Ordering::Acquire)
     }
 
     /// Does the next piece that nobody has taken. Says whether there was one.
@@ -185,209 +243,285 @@ impl<W: Work> Drop for Inside<'_, W> {
     }
 }
 
-/// Does pieces until there are none left.
-fn help<W: Work>(job: &Job<W>) {
-    if !job.enter() {
-        return;
-    }
-    let inside = Inside { job };
-    let mut own = None;
-    while job.do_next(&mut own) {}
-    // Nobody waits for this thread any more once it has nothing of the work.
-    drop(own);
-    drop(inside);
+/// A job, whatever its kind.
+trait Task: Send + Sync {
+    /// Does pieces until there are none left.
+    fn help(&self);
+    /// Whether there are pieces that nobody has taken.
+    fn is_open(&self) -> bool;
 }
 
-struct Newest<W: Work> {
-    job: Option<Arc<Job<W>>>,
+impl<W: Work> Task for Job<W> {
+    fn help(&self) {
+        if !self.enter() {
+            return;
+        }
+        let inside = Inside { job: self };
+        let mut own = None;
+        while self.do_next(&mut own) {}
+        // Nobody waits for this thread any more once it has nothing of the work.
+        drop(own);
+        drop(inside);
+    }
+
+    fn is_open(&self) -> bool {
+        self.next.load(Ordering::Relaxed) < self.pieces
+    }
+}
+
+/// A job that threads may come to.
+struct Posted {
+    task: Arc<dyn Task>,
+    /// Which one it is.
+    count: u64,
+    /// How many more threads it wants.
+    wants: usize,
+}
+
+struct Line {
+    /// The oldest first, since later ones often need what comes of it.
+    jobs: Vec<Posted>,
     /// How many jobs there have been.
     count: u64,
-    /// Whether the team's threads should end.
+    /// The thread in each place, unless it has died.
+    threads: Vec<Option<Thread>>,
+    /// The places of the threads that sleep.
+    asleep: Vec<usize>,
+    /// Whether the crew's threads should end.
     is_closing: bool,
 }
 
-struct Shared<W: Work> {
-    newest: Mutex<Newest<W>>,
-    /// The thread in each place, which waits for jobs, unless it has died.
-    threads: Mutex<Vec<Option<Thread>>>,
+struct Shared {
+    line: Mutex<Line>,
 }
 
-impl<W: Work> Shared<W> {
-    /// Wakes the threads in some of the first `count` places.
-    fn wake(&self, first: usize, count: usize) {
-        let mut some = Vec::with_capacity(WAKES);
-        if let Ok(threads) = self.threads.lock() {
-            let end = std::cmp::min(std::cmp::min(first + WAKES, count), threads.len());
-            for at in first..end {
-                some.push(threads[at].clone());
+impl Line {
+    /// Takes away the jobs with nothing left to do. Whoever has the line lets go of them after
+    /// that.
+    fn clean(&mut self) -> Vec<Posted> {
+        let mut over = Vec::new();
+        let mut at = 0;
+        while at < self.jobs.len() {
+            if self.jobs[at].task.is_open() {
+                at += 1;
+            } else {
+                over.push(self.jobs.remove(at));
             }
         }
-        for thread in some.iter().flatten() {
-            thread.unpark();
+        over
+    }
+
+    /// The first job that wants another thread.
+    fn take(&mut self) -> Option<Arc<dyn Task>> {
+        for job in &mut self.jobs {
+            if job.wants > 0 {
+                job.wants -= 1;
+                return Some(Arc::clone(&job.task));
+            }
         }
+        None
+    }
+
+    fn wanted(&self) -> usize {
+        let mut wanted = 0;
+        for job in &self.jobs {
+            wanted += job.wants;
+        }
+        wanted
+    }
+
+    /// Some of the threads that sleep, if the jobs want any. Whoever has them wakes them after it
+    /// has let go of the line, and they wake more.
+    fn sleepers(&mut self) -> Vec<Thread> {
+        let count = self.wanted();
+        let mut some = Vec::with_capacity(WAKES);
+        while some.len() < std::cmp::min(count, WAKES) {
+            let Some(at) = self.asleep.pop() else {
+                break;
+            };
+            if let Some(thread) = &self.threads[at] {
+                some.push(thread.clone());
+            }
+        }
+        some
     }
 }
 
 /// Gives back a thread's place when it ends.
-struct Place<W: Work> {
-    shared: Arc<Shared<W>>,
+struct Place {
+    shared: Arc<Shared>,
     at: usize,
 }
 
-impl<W: Work> Drop for Place<W> {
+impl Drop for Place {
     fn drop(&mut self) {
-        if let Ok(mut threads) = self.shared.threads.lock() {
-            threads[self.at] = None;
+        if let Ok(mut line) = self.shared.line.lock() {
+            line.threads[self.at] = None;
+            line.asleep.retain(|at| *at != self.at);
         }
     }
 }
 
-fn serve<W: Work>(place: Place<W>) {
-    let mut seen = 0;
+fn serve(place: Place) {
     loop {
-        let (is_new, job) = match place.shared.newest.lock() {
-            Ok(newest) if newest.is_closing => return,
-            Ok(newest) if newest.count == seen => (false, None),
-            Ok(newest) => {
-                seen = newest.count;
-                (true, newest.job.clone())
+        let (over, task, others) = {
+            let Ok(mut line) = place.shared.line.lock() else {
+                return;
+            };
+            if line.is_closing {
+                return;
             }
-            Err(_) => return,
+            line.asleep.retain(|at| *at != place.at);
+            let over = line.clean();
+            let task = line.take();
+            let others = line.sleepers();
+            if task.is_none() {
+                // Whoever posts a job from now on wakes this thread, also if that is before it
+                // sleeps.
+                line.asleep.push(place.at);
+            }
+            (over, task, others)
         };
-        if !is_new {
-            // If a job has come since, this returns at once.
-            thread::park();
-            continue;
+        drop(over);
+        for thread in others {
+            thread.unpark();
         }
-        if let Some(job) = job {
-            if place.at < job.helpers {
-                place.shared.wake(WAKES * (place.at + 1), job.helpers);
-                help(&job);
-            }
+        match task {
+            Some(task) => task.help(),
+            None => thread::park(),
         }
     }
 }
 
-/// Work that the team has begun, for `Team::finish`.
+/// Work that a crew has begun. `finish` or `end` comes at its end. Work that nobody finishes is
+/// no harm: the crew does what is left of it.
 pub struct Begun<W: Work> {
     job: Arc<Job<W>>,
-    /// Its count, if the team's threads have it.
-    mine: Option<u64>,
+    shared: Arc<Shared>,
+    /// Which job it is, if the crew has it.
+    count: Option<u64>,
 }
 
-/// Threads that wait for work between pieces of work. They end with the team.
-pub struct Team<W: Work> {
-    shared: Arc<Shared<W>>,
+/// Threads that wait for work between pieces of work. They end with the crew.
+pub struct Crew {
+    shared: Arc<Shared>,
+    most_threads: usize,
 }
 
-impl<W: Work> Drop for Team<W> {
+impl fmt::Debug for Crew {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Crew")
+    }
+}
+
+impl Drop for Crew {
     fn drop(&mut self) {
-        if let Ok(mut newest) = self.shared.newest.lock() {
-            newest.is_closing = true;
-        }
-        if let Ok(threads) = self.shared.threads.lock() {
-            for thread in threads.iter().flatten() {
+        if let Ok(mut line) = self.shared.line.lock() {
+            line.is_closing = true;
+            for thread in line.threads.iter().flatten() {
                 thread.unpark();
             }
         }
     }
 }
 
-impl<W: Work> Default for Team<W> {
-    fn default() -> Team<W> {
-        Team::new()
+impl Default for Crew {
+    fn default() -> Crew {
+        Crew::new()
     }
 }
 
-impl<W: Work> Team<W> {
-    pub fn new() -> Team<W> {
-        Team {
+impl Crew {
+    pub fn new() -> Crew {
+        Crew {
             shared: Arc::new(Shared {
-                newest: Mutex::new(Newest {
-                    job: None,
+                line: Mutex::new(Line {
+                    jobs: Vec::new(),
                     count: 0,
+                    threads: Vec::new(),
+                    asleep: Vec::new(),
                     is_closing: false,
                 }),
-                threads: Mutex::new(Vec::new()),
             }),
+            most_threads: processors() + MORE_THREADS,
         }
     }
 
-    /// Starts threads for the first `count` places that have none.
-    fn fill(&self, count: usize) {
-        let mut threads = match self.shared.threads.lock() {
-            Ok(threads) => threads,
-            Err(_) => return,
-        };
-        while threads.len() < count {
-            threads.push(None);
-        }
-        for at in 0..count {
-            if threads[at].is_some() {
-                continue;
+    /// Starts more threads if fewer than `count` sleep.
+    fn fill(&self, line: &mut Line, count: usize) {
+        let mut free = line.asleep.len();
+        let mut at = 0;
+        while free < count && at < self.most_threads {
+            if at == line.threads.len() {
+                line.threads.push(None);
             }
-            let place = Place {
-                shared: Arc::clone(&self.shared),
-                at,
-            };
-            if let Ok(new) = thread::Builder::new().spawn(move || serve(place)) {
-                threads[at] = Some(new.thread().clone());
+            if line.threads[at].is_none() {
+                let shared = Arc::clone(&self.shared);
+                // Only the new thread makes its place, since that wants the line when it goes.
+                match thread::Builder::new().spawn(move || serve(Place { shared, at })) {
+                    Ok(new) => line.threads[at] = Some(new.thread().clone()),
+                    Err(_) => return,
+                }
+                free += 1;
             }
+            at += 1;
         }
     }
 
     /// Does all pieces of `work`, each once, and returns the results in order. This thread does
-    /// them too, with up to `threads - 1` of the team. When it returns, the team's threads have
-    /// nothing of the work but `work` itself, and they let go of that when the next comes.
-    /// Others may share out work at the same time, but then they help each other less.
-    pub fn share_out(&self, work: Arc<W>, pieces: usize, threads: usize) -> Vec<W::Done> {
+    /// them too, with up to `threads - 1` of the crew. When it returns, the crew's threads have
+    /// nothing of the work. Others may share out work at the same time.
+    pub fn share_out<W: Work>(&self, work: Arc<W>, pieces: usize, threads: usize) -> Vec<W::Done> {
         let helpers = std::cmp::min(threads, pieces).saturating_sub(1);
-        let begun = self.post(work, pieces, helpers);
-        self.finish(begun)
+        self.begin(work, pieces, helpers).finish()
     }
 
-    /// Lets up to `threads` of the team begin `work`, while this thread does something else.
-    /// `finish` gives the results. Work that nobody finishes is no harm: the team does what is
-    /// left of it, and lets go of it when the next comes.
-    pub fn begin(&self, work: Arc<W>, pieces: usize, threads: usize) -> Begun<W> {
-        self.post(work, pieces, std::cmp::min(threads, pieces))
-    }
-
-    fn post(&self, work: Arc<W>, pieces: usize, helpers: usize) -> Begun<W> {
-        self.fill(helpers);
-        let job = Arc::new(Job {
-            work,
-            pieces,
-            helpers,
-            next: AtomicUsize::new(0),
-            found: Mutex::new(Found::new(pieces)),
-            has_changed: Condvar::new(),
-        });
-        let mut mine = None;
+    /// Lets up to `threads` of the crew begin `work`, while this thread does something else.
+    pub fn begin<W: Work>(&self, work: Arc<W>, pieces: usize, threads: usize) -> Begun<W> {
+        let helpers = std::cmp::min(threads, pieces);
+        let job = Arc::new(Job::new(work, pieces));
+        let shared = Arc::clone(&self.shared);
+        let mut count = None;
         if helpers > 0 {
-            if let Ok(mut newest) = self.shared.newest.lock() {
-                newest.job = Some(Arc::clone(&job));
-                newest.count += 1;
-                mine = Some(newest.count);
+            let task: Arc<dyn Task> = Arc::clone(&job) as Arc<dyn Task>;
+            let (mut over, mut others) = (Vec::new(), Vec::new());
+            if let Ok(mut line) = shared.line.lock() {
+                over = line.clean();
+                line.count += 1;
+                let new = line.count;
+                line.jobs.push(Posted {
+                    task,
+                    count: new,
+                    wants: helpers,
+                });
+                count = Some(new);
+                let wanted = line.wanted();
+                self.fill(&mut line, wanted);
+                others = line.sleepers();
             }
-            self.shared.wake(0, helpers);
+            drop(over);
+            for thread in others {
+                thread.unpark();
+            }
         }
-        Begun { job, mine }
+        Begun { job, shared, count }
     }
+}
 
-    /// Gives the results of work that `begin` has begun to `take`, in order and each as soon as
-    /// it is there, until it says that it wants no more. If `helps` is set, this thread does
-    /// pieces too while the next one isn't there. Else it does only those that nobody has taken
-    /// when their turn comes, so that no thread has to be there. `end` has to come after this.
+impl<W: Work> Begun<W> {
+    /// Gives the results of some pieces to `take`, in order and each as soon as it is there,
+    /// until it says that it wants no more. If `helps` is set, this thread does pieces too while
+    /// the next one isn't there. Else it does only those that nobody has taken when their turn
+    /// comes, so that no thread has to be there. Each result can be taken once.
     pub fn each(
         &self,
-        begun: &Begun<W>,
+        pieces: Range<usize>,
         helps: bool,
         mut take: impl FnMut(usize, W::Done) -> bool,
     ) {
-        let job = &begun.job;
+        let job = &self.job;
         let mut own = None;
-        for index in 0..job.pieces {
+        for index in pieces {
             while !job.has(index) {
                 let is_free = job.next.load(Ordering::Relaxed) <= index;
                 if !(helps || is_free) || !job.do_next(&mut own) {
@@ -408,27 +542,26 @@ impl<W: Work> Team<W> {
         }
     }
 
-    /// Waits until the team's threads have nothing of the work anymore, but `work` itself. They
-    /// take no other piece of it.
-    pub fn end(&self, begun: Begun<W>) {
-        let Begun { job, mine } = begun;
-        job.end();
-        if let Ok(mut newest) = self.shared.newest.lock() {
-            if mine == Some(newest.count) {
-                newest.job = None;
-            }
+    /// Waits until the crew's threads have nothing of the work anymore. They take no other piece
+    /// of it.
+    pub fn end(self) {
+        self.job.end();
+        let mut mine = None;
+        if let (Some(count), Ok(mut line)) = (self.count, self.shared.line.lock()) {
+            let at = line.jobs.iter().position(|job| job.count == count);
+            mine = at.map(|at| line.jobs.remove(at));
         }
+        drop(mine);
     }
 
-    /// Does what is left of the work that `begin` has begun, and returns the results in order,
-    /// as `share_out` does.
-    pub fn finish(&self, begun: Begun<W>) -> Vec<W::Done> {
-        let mut out = Vec::with_capacity(begun.job.pieces);
-        self.each(&begun, true, |_, done| {
+    /// Does what is left of the work, and returns the results in order.
+    pub fn finish(self) -> Vec<W::Done> {
+        let mut out = Vec::with_capacity(self.job.pieces);
+        self.each(0..self.job.pieces, true, |_, done| {
             out.push(done);
             true
         });
-        self.end(begun);
+        self.end();
         out
     }
 }
@@ -470,7 +603,7 @@ mod tests {
     /// twice, and after the end no thread has anything of the work.
     #[test]
     fn gives_each_result_in_order() {
-        let team = Team::new();
+        let crew = Crew::new();
         for pieces in [0, 1, 2, 7, 100] {
             for threads in [0, 1, 2, 40] {
                 for helps in [false, true] {
@@ -480,14 +613,14 @@ mod tests {
                             starts: AtomicUsize::new(0),
                             kept: Arc::new(AtomicUsize::new(0)),
                         });
-                        let begun = team.begin(Arc::clone(&work), pieces, threads);
+                        let begun = crew.begin(Arc::clone(&work), pieces, threads);
                         let mut found = Vec::new();
-                        team.each(&begun, helps, |index, done| {
+                        begun.each(0..pieces, helps, |index, done| {
                             assert_eq!((index, 3 * index), (found.len(), done));
                             found.push(done);
                             found.len() <= most
                         });
-                        team.end(begun);
+                        begun.end();
                         assert_eq!(found.len(), pieces.min(most + 1));
                         let calls = work.calls.load(Ordering::Relaxed);
                         assert!((found.len()..=pieces).contains(&calls));
@@ -500,7 +633,7 @@ mod tests {
 
     #[test]
     fn does_each_piece_once_and_again() {
-        let team = Team::new();
+        let crew = Crew::new();
         for round in 0..3 {
             for pieces in [0, 1, 2, 7, 100] {
                 for threads in [0, 1, 2, 5, 40] {
@@ -509,7 +642,7 @@ mod tests {
                         starts: AtomicUsize::new(0),
                         kept: Arc::new(AtomicUsize::new(0)),
                     });
-                    let found = team.share_out(Arc::clone(&work), pieces, threads);
+                    let found = crew.share_out(Arc::clone(&work), pieces, threads);
                     let wanted: Vec<usize> = (0..pieces).map(|index| 3 * index).collect();
                     assert_eq!(found, wanted, "round {round}");
                     assert_eq!(work.calls.load(Ordering::Relaxed), pieces);
@@ -527,7 +660,7 @@ mod tests {
         type Done = usize;
         fn start(&self) {}
         fn piece(&self, _: &mut (), index: usize) -> usize {
-            // Only the team's threads fail.
+            // Only the crew's threads fail.
             if index % 3 == 1 && thread::current().name().is_none() {
                 panic!("a piece that fails");
             }
@@ -538,30 +671,30 @@ mod tests {
     /// Its threads end with it.
     #[test]
     fn ends_its_threads() {
-        let team = Team::new();
+        let crew = Crew::new();
         let kept = Arc::new(AtomicUsize::new(0));
         let work = Arc::new(Times {
             calls: AtomicUsize::new(0),
             starts: AtomicUsize::new(0),
             kept: Arc::clone(&kept),
         });
-        team.share_out(Arc::clone(&work), 100, 8);
-        let shared = Arc::downgrade(&team.shared);
-        drop(team);
+        crew.share_out(Arc::clone(&work), 100, 8);
+        let shared = Arc::downgrade(&crew.shared);
+        drop(crew);
         for _ in 0..1000 {
             if shared.upgrade().is_none() {
                 return;
             }
             thread::sleep(std::time::Duration::from_millis(1));
         }
-        panic!("the team's threads are still there");
+        panic!("the crew's threads are still there");
     }
 
-    /// Work that the team begins is done when it is finished, also if this thread has done
+    /// Work that the crew begins is done when it is finished, also if this thread has done
     /// something else meanwhile, or if nobody finishes the work before it.
     #[test]
     fn finishes_what_it_has_begun() {
-        let team = Team::new();
+        let crew = Crew::new();
         for pieces in [0, 1, 9, 100] {
             for threads in [0, 1, 4, 40] {
                 let left = Arc::new(Times {
@@ -569,15 +702,15 @@ mod tests {
                     starts: AtomicUsize::new(0),
                     kept: Arc::new(AtomicUsize::new(0)),
                 });
-                drop(team.begin(Arc::clone(&left), pieces, threads));
+                drop(crew.begin(Arc::clone(&left), pieces, threads));
                 let work = Arc::new(Times {
                     calls: AtomicUsize::new(0),
                     starts: AtomicUsize::new(0),
                     kept: Arc::new(AtomicUsize::new(0)),
                 });
-                let begun = team.begin(Arc::clone(&work), pieces, threads);
+                let begun = crew.begin(Arc::clone(&work), pieces, threads);
                 thread::sleep(std::time::Duration::from_millis(1));
-                let found = team.finish(begun);
+                let found = begun.finish();
                 let wanted: Vec<usize> = (0..pieces).map(|index| 3 * index).collect();
                 assert_eq!(found, wanted);
                 assert_eq!(work.calls.load(Ordering::Relaxed), pieces);
@@ -590,9 +723,9 @@ mod tests {
     /// take the place of those that have died.
     #[test]
     fn does_pieces_of_threads_that_die() {
-        let team = Team::new();
+        let crew = Crew::new();
         for _ in 0..3 {
-            let found = team.share_out(Arc::new(Fails), 50, 8);
+            let found = crew.share_out(Arc::new(Fails), 50, 8);
             assert_eq!(found, (0..50).collect::<Vec<usize>>());
         }
     }
