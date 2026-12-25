@@ -2,6 +2,8 @@
 
 use std::sync::Arc;
 
+mod wide;
+
 /// How deeply lists and objects may nest.
 const DEPTH_LIMIT: usize = 128;
 
@@ -67,33 +69,15 @@ impl Json {
     }
 }
 
-const DIGITS: [char; 16] = [
-    '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-];
-
-/// How many bytes become digits at once, and the other way round. The loops over so many have no
-/// branches, so that the compiler can use wide registers for them.
-const AT_ONCE: usize = 32;
-
-/// The digit for a value below 16.
-fn to_digit(value: u8) -> u8 {
-    value + b'0' + if value > 9 { b'a' - b'0' - 10 } else { 0 }
-}
+const DIGITS: [u8; 16] = *b"0123456789abcdef";
 
 /// `0x` and two digits for each byte.
 pub fn to_hex(bytes: &[u8]) -> String {
     let mut out = Vec::with_capacity(2 + 2 * bytes.len());
     out.extend_from_slice(b"0x");
-    let (chunks, rest) = bytes.as_chunks::<AT_ONCE>();
-    for chunk in chunks {
-        let mut digits = [[0; 2]; AT_ONCE];
-        for (two, byte) in digits.iter_mut().zip(chunk) {
-            *two = [to_digit(byte >> 4), to_digit(byte & 15)];
-        }
-        out.extend_from_slice(digits.as_flattened());
-    }
-    for byte in rest {
-        out.extend_from_slice(&[to_digit(byte >> 4), to_digit(byte & 15)]);
+    for byte in wide::write(bytes, &mut out) {
+        out.push(DIGITS[(byte >> 4) as usize]);
+        out.push(DIGITS[(byte & 15) as usize]);
     }
     // All of these are digits.
     String::from_utf8(out).unwrap_or_default()
@@ -184,8 +168,8 @@ fn put_text(out: &mut String, text: &str) {
             let code = letter as u32;
             if code < 0x20 {
                 out.push_str("\\u00");
-                out.push(DIGITS[(code >> 4) as usize]);
-                out.push(DIGITS[(code & 15) as usize]);
+                out.push(DIGITS[(code >> 4) as usize] as char);
+                out.push(DIGITS[(code & 15) as usize] as char);
             } else {
                 if letter == '"' || letter == '\\' {
                     out.push('\\');
@@ -211,19 +195,7 @@ pub fn hex(text: &str) -> Option<Vec<u8>> {
         out.push(all);
         digits = &digits[1..];
     }
-    let (twos, _) = digits.as_chunks::<2>();
-    let (chunks, rest) = twos.as_chunks::<AT_ONCE>();
-    for chunk in chunks {
-        let mut bytes = [0; AT_ONCE];
-        let mut wrong = 0;
-        for (byte, [high, low]) in bytes.iter_mut().zip(chunk) {
-            let (high, low) = (value_of(*high), value_of(*low));
-            wrong |= high | low;
-            *byte = high << 4 | low;
-        }
-        all |= wrong;
-        out.extend_from_slice(&bytes);
-    }
+    let (rest, _) = wide::read(digits, &mut out)?.as_chunks::<2>();
     for [high, low] in rest {
         let (high, low) = (VALUES[*high as usize], VALUES[*low as usize]);
         all |= high | low;
@@ -233,15 +205,6 @@ pub fn hex(text: &str) -> Option<Vec<u8>> {
         return None;
     }
     Some(out)
-}
-
-/// The same as `VALUES` has, without a look at the memory.
-fn value_of(byte: u8) -> u8 {
-    let number = byte.wrapping_sub(b'0');
-    // Capital letters differ from the others in one bit.
-    let letter = (byte | 0x20).wrapping_sub(b'a');
-    let of_number = if number < 10 { number } else { 255 };
-    if letter < 6 { letter + 10 } else { of_number }
 }
 
 /// What each byte is worth as a hexadecimal digit, or 255.
@@ -286,7 +249,7 @@ const fn eight(byte: u8) -> u64 {
 /// How many bytes at the start of some text belong to a string as they are: up to the first
 /// quotation mark, backslash or control character.
 fn plain(text: &[u8]) -> usize {
-    let mut at = 0;
+    let mut at = wide::plain(text);
     // Payloads are strings of up to megabytes, so this looks at eight bytes at once. Taking
     // away the same from each borrows from the high bit of those that are less, if it wasn't
     // set before. A borrow can reach the next byte too, but only after one that is less.
@@ -551,9 +514,6 @@ mod tests {
 
     #[test]
     fn all_lengths_of_digits() {
-        for byte in 0..=255u8 {
-            assert_eq!(value_of(byte), VALUES[byte as usize]);
-        }
         let mut bytes = Vec::new();
         for i in 0..200 {
             let mut wanted = String::from("0x");
@@ -569,7 +529,32 @@ mod tests {
                 other.replace_range(at..=at, "g");
                 assert_eq!(hex(&other), None);
             }
+            // So is each kind of wrong byte, and the digits around them are right.
+            if i == 100 {
+                for byte in 0..128u8 {
+                    let mut other = wanted.clone();
+                    other.replace_range(9..=9, &(byte as char).to_string());
+                    let value = VALUES[byte as usize];
+                    let right = hex(&other).map(|bytes| bytes[3] & 15);
+                    assert_eq!(right, (value < 16).then_some(value), "{byte}");
+                }
+                assert_eq!(hex(&wanted.replacen(&wanted[8..10], "é", 1)), None);
+            }
             bytes.push((i * 167 + 13) as u8);
+        }
+    }
+
+    #[test]
+    fn finds_the_end_of_strings_of_all_lengths() {
+        for length in 0..150 {
+            let text = "x".repeat(length);
+            for end in ['"', '\\', '\u{1f}', '\0', '\n'] {
+                let whole = format!("{text}{end}{}", "é\"".repeat(40));
+                assert_eq!(plain(whole.as_bytes()), length);
+            }
+            assert_eq!(plain(text.as_bytes()), length);
+            let long = "é \u{7f}".repeat(length);
+            assert_eq!(plain(long.as_bytes()), long.len());
         }
     }
 
