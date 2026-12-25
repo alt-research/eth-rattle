@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use evm::{Accesses, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
-use evm::{Caller, Calls, SlotName, Slots, Unknown};
+use evm::{Caller, Calls, SlotName, Slots, Unknown, Ways};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
 use u256::U256;
@@ -40,6 +40,8 @@ const MOST_AHEAD: u64 = 12;
 /// How many scouts there are, and how many threads read what one has found.
 const SCOUTS: usize = 4;
 const MOST_READERS: usize = 32;
+/// How many threads read what the next root needs, if there is a flat state.
+const WALKERS: usize = 16;
 /// How often a scout runs a transaction again with what it has found, and for how many
 /// milliseconds each time.
 const ROUNDS: usize = 8;
@@ -523,6 +525,10 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     state.known = Some(Arc::clone(&known));
     if state.has_disk() {
         state.slots = Some(Arc::new(Slots::new()));
+        // Otherwise reading an account or a slot brings the nodes too.
+        if state.flat().is_some() {
+            state.ways = Some(Arc::new(Ways::new()));
+        }
     }
     let most = if state.has_disk() {
         std::cmp::min(2 * processors(), MOST_ON_DISK)
@@ -535,6 +541,7 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
             Ok(mut own) => {
                 own.known = Some(Arc::clone(&known));
                 own.slots = state.slots.clone();
+                own.ways = state.ways.clone();
                 states.push(own);
             }
             Err(_) => break,
@@ -560,6 +567,15 @@ pub(crate) fn warm_up(
         Some(Box::new(Brake::ahead(is_over, time)))
     };
     std::thread::scope(|scope| {
+        if let Some((own, ways)) = states
+            .first()
+            .and_then(|own| Some((own, own.ways.as_ref()?)))
+        {
+            for _ in 0..WALKERS {
+                let (walker, ways) = (own.walker(), Arc::clone(ways));
+                scope.spawn(move || walker.work(&ways));
+            }
+        }
         // Those that come from the disk are worth a scout.
         if let Some(first) = states.first().filter(|first| first.slots.is_some()) {
             for _ in 0..SCOUTS {

@@ -63,6 +63,19 @@ impl PartialEq for Near {
 
 impl Eq for Near {}
 
+/// Where the roots of some tries are on disk.
+#[derive(Clone, Debug, Default)]
+pub struct Roots(HashMap<Hash, Near>);
+
+impl Roots {
+    pub fn add(&mut self, others: Roots) {
+        if self.0.len() + others.0.len() > MOST_ROOTS {
+            self.0.clear();
+        }
+        self.0.extend(others.0);
+    }
+}
+
 /// What a node has in the place of one below it.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Link {
@@ -420,7 +433,7 @@ pub struct Nodes {
     /// Those that have come since `start_forgetting`, also if they were here already.
     touched: Option<HashSet<Hash>>,
     /// Where the roots of some tries are, which values of others have said.
-    roots: HashMap<Hash, Near>,
+    roots: Roots,
     /// What has the values of the tries too, for whoever doesn't need the nodes.
     flat: Option<Asker>,
 }
@@ -598,7 +611,7 @@ impl Nodes {
             added: None,
             used: None,
             touched: None,
-            roots: HashMap::new(),
+            roots: Roots::default(),
             flat: None,
         }
     }
@@ -973,7 +986,7 @@ impl Nodes {
 
     /// Forgets where nodes on disk were, since they are somewhere else now.
     pub fn forget_places(&mut self, moved: &mut Moved) {
-        self.roots.clear();
+        self.roots.0.clear();
         self.moves = self.moves.wrapping_add(1);
         // While somebody else has them too, new nodes go to `late`, and any other change
         // makes a copy of all.
@@ -1183,20 +1196,30 @@ impl Nodes {
             return Ok(None);
         };
         if near.0 != 0 {
-            if self.roots.len() >= MOST_ROOTS {
-                self.roots.clear();
+            if self.roots.0.len() >= MOST_ROOTS {
+                self.roots.0.clear();
             }
-            self.roots.insert(root_of(&value)?, near);
+            self.roots.0.insert(root_of(&value)?, near);
         }
         Ok(Some(value))
     }
 
+    /// Takes what this knows of where roots are.
+    pub fn take_roots(&mut self) -> Roots {
+        std::mem::take(&mut self.roots)
+    }
+
+    /// Learns where roots are from another thread, which has the same disk.
+    pub fn add_roots(&mut self, roots: Roots) {
+        self.roots.add(roots);
+    }
+
     /// The link to a root, with its place if some value has said that.
     fn top(&self, root: &Hash) -> Link {
-        if self.roots.is_empty() {
+        if self.roots.0.is_empty() {
             return link_to(root);
         }
-        match self.roots.get(root) {
+        match self.roots.0.get(root) {
             Some(near) => Link::Hash(*root, *near),
             None => link_to(root),
         }

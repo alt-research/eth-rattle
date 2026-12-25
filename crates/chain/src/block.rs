@@ -860,8 +860,16 @@ fn run_block(
         if warm.is_empty() {
             return work();
         }
+        let ways = warm.first().and_then(|own| own.ways.clone());
         let block = block_values(config, &header, &rules, hashes);
         let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
+        let work = || {
+            let result = work();
+            if let Some(ways) = ways {
+                ways.end(result.is_ok());
+            }
+            result
+        };
         beside(ahead, work).1
     };
     // The root of the transactions depends on nothing else. If they are few, it comes later.
@@ -876,6 +884,7 @@ fn run_block(
     state.known = None;
     state.slots = None;
     state.caller = None;
+    state.end_ways();
     if let Some(started) = started {
         started.end();
     }

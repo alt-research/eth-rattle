@@ -34,6 +34,7 @@ use crate::scout::{Caller, Scout, SlotName, Slots};
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
 use crate::trace::{Trace, TracedAccount};
+use crate::ways::{Walker, Ways};
 use crate::{Address, Fork, Halt, Hash};
 
 #[derive(Clone, Debug)]
@@ -112,7 +113,7 @@ pub(crate) fn read_account(
     Ok(account)
 }
 
-fn read_account_in_tries(
+pub(crate) fn read_account_in_tries(
     nodes: &mut Nodes,
     root: &Hash,
     address: &Hash,
@@ -549,6 +550,8 @@ pub struct State {
     pub slots: Option<Arc<Slots>>,
     /// Calls a scout if this waits for too many slots.
     pub caller: Option<Caller>,
+    /// Where to say what the root after this block will need, if threads read that ahead.
+    pub ways: Option<Arc<Ways>>,
     /// Set while this only looks for the slots that a transaction reads.
     scout: Option<Scout>,
 }
@@ -721,6 +724,7 @@ impl State {
             known: None,
             slots: None,
             caller: None,
+            ways: None,
             scout: None,
         }
     }
@@ -871,6 +875,25 @@ impl State {
         state.slots = self.slots.clone();
         state.brake = self.brake.clone();
         state
+    }
+
+    /// The same for a thread that only reads what the next root needs.
+    pub fn walker(&self) -> Walker {
+        Walker::new(self.nodes.share_on(), self.root)
+    }
+
+    /// Says that something will change. With made-up values, that means nothing.
+    fn note_way(&self, address: &Address, key: Option<U256>) {
+        if let (Some(ways), None) = (&self.ways, &self.scout) {
+            ways.add((*address, key));
+        }
+    }
+
+    /// Takes what the threads have found that read ahead for the root. They must have ended.
+    pub fn end_ways(&mut self) {
+        if let Some(ways) = self.ways.take() {
+            self.nodes.add_roots(ways.take_roots());
+        }
     }
 
     /// Reads a slot for others. If that fails, whoever needs it finds out.
@@ -1807,6 +1830,10 @@ impl State {
         if !self.exists(address) {
             self.journal.push(Change::Account(*address));
             self.accounts.insert(*address, Some(Account::new()));
+            self.note_way(address, None);
+        }
+        if self.ways.is_some() && !self.existing(address).is_changed {
+            self.note_way(address, None);
         }
         let account = self.existing(address);
         account.is_changed = true;
@@ -1905,7 +1932,9 @@ impl State {
         }
         let account = self.account_mut(address);
         account.storage.insert(key, value);
-        account.written.insert(key);
+        if account.written.insert(key) && account.storage_root != EMPTY_ROOT {
+            self.note_way(address, Some(key));
+        }
         self.journal.push(Change::Slot(*address, key, old));
     }
 

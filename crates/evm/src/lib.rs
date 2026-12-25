@@ -23,6 +23,7 @@ mod starts;
 mod state;
 mod steps;
 mod trace;
+mod ways;
 
 pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
@@ -54,6 +55,7 @@ pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,
 };
+pub use ways::{Walker, Way, Ways};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];
