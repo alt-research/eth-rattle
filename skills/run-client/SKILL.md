@@ -133,6 +133,7 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | `has the state after block N` | That state is complete. |
 | `saved the state` | A restart goes on from here. It runs all later blocks again. |
 | `makes a flat state`, `the flat state has N values` | With `--flat`. It is in use from the second line on. |
+| `doesn't use the flat state any more: REASON` | All goes on with the tries, a bit slower. The next start makes a new one. |
 | `copies what is still needed of the state` | Most of the files in `data/tries` is for old states. It makes new files without them while it goes on, which needs room for one more state and can take hours. |
 | `uses the new files` | The old ones are gone. |
 

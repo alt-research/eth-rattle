@@ -30,10 +30,16 @@ soon. `--flat on` makes the file for a state of any size.
 - **Room.** Hoodi's state of 65 GB, with 341 million values, needs 14 GB more, and 24 GB while the file is
   made. For mainnet it is @FLATSIZE@ GB, and @FLATMOST@ GB meanwhile. If there isn't enough, the client says so,
   removes what it has made of it, and goes on without it.
+- **More room now and then.** What blocks change goes to the same file. Once that is too full, after the
+  state has grown by about a third, all of it goes to a larger file, and the old one is removed after that. So
+  as much room as for the file itself has to be free then too.
 - **Starts without the option** remove the file. A flat state that has missed blocks is of no use.
 - **It is never needed.** The tries stay complete, and roots, proofs and what other nodes get come
   only from them. If a block isn't valid with the flat state, it is run again without it before anybody
   hears that. If it is valid then, the client says so and doesn't use the flat state any more.
+- **When it is given up.** `doesn't use the flat state any more: REASON` says why, for example that the disk is
+  full, or that the chain has left the block whose state was saved last. Its files are gone then, and all goes on
+  with the tries. The next start makes a new one.
 
 `eth_rattle_flat_state` is 2 while it is in use, and 1 while it is being made.
 
