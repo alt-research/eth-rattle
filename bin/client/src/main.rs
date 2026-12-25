@@ -39,6 +39,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chain::Config;
 use discovery::Discovery;
 use engine::{Ahead, Readers};
 use http::Connection;
@@ -117,6 +118,7 @@ struct Shared {
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
+    config: Config,
     /// What users may call this machine.
     names: Vec<String>,
 }
@@ -298,7 +300,7 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             Ok(request) => {
                 let request = Arc::new(request);
                 let ahead = match is_engine {
-                    true => shared.readers.read(&request),
+                    true => shared.readers.read(&shared.config, &request),
                     false => None,
                 };
                 respond(shared, &request, is_engine, ahead, None, &mut news)
@@ -971,6 +973,7 @@ fn run(options: &Options) -> Result<(), String> {
     let shared = Arc::new(Shared {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
+        config: node.config.clone(),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,

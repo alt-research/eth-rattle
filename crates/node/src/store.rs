@@ -20,7 +20,7 @@ use engine::Payload;
 use evm::Fork;
 use hashes::{Keccak, keccak256};
 use json::to_hex;
-use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
+use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, size_of_bytes};
 use threads::{Begun, Team, Work};
 
 /// How many blocks `Store::open` checks. The node calls `sync` more often than that.
@@ -123,18 +123,7 @@ struct Entry {
 
 /// How long some receipts are in the files.
 fn size_of(receipts: &[Vec<u8>]) -> usize {
-    let mut size = 0;
-    for receipt in receipts {
-        let length = receipt.len();
-        size += length;
-        if length >= 56 {
-            // The length of the length comes first, and then the length.
-            size += 1 + (length.ilog2() as usize / 8 + 1);
-        } else if length != 1 || receipt[0] >= 0x80 {
-            size += 1;
-        }
-    }
-    size
+    receipts.iter().map(|receipt| size_of_bytes(receipt)).sum()
 }
 
 /// What comes with a block that a thread takes care of while the block runs.

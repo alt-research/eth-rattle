@@ -168,7 +168,7 @@ fn check_requests(requests: &[Vec<u8>]) -> Result<(), PayloadError> {
 
 /// Checks the hashes of all blobs. A transaction that can't be read is left to
 /// the block's execution, which says what is wrong with it.
-fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<(), PayloadError> {
+fn check_blobs(fork: Fork, transactions: &[&[u8]], wanted: &[Hash]) -> Result<(), PayloadError> {
     // Their hashes can be read without the rest of each transaction, which takes long. If
     // those are the ones that are wanted, all of it can't give other ones.
     if blobs_alone(transactions).as_deref() == Some(wanted) {
@@ -190,7 +190,7 @@ fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<
     Ok(())
 }
 
-fn blobs_alone(transactions: &[Vec<u8>]) -> Option<Vec<Hash>> {
+fn blobs_alone(transactions: &[&[u8]]) -> Option<Vec<Hash>> {
     let mut found = Vec::new();
     for bytes in transactions {
         found.extend_from_slice(&blob_hashes(bytes).ok()?);
@@ -247,18 +247,30 @@ pub fn read_payload(
         return Err(PayloadError::Parameters("slotNumber or blockAccessList"));
     }
 
-    let (transactions, transactions_root, read_list) = match ahead {
-        Some(ahead) => (ahead.raw, ahead.root, ahead.list),
+    let mut made = Made::default();
+    let mut read_list = None;
+    let mut read = Vec::new();
+    let incoming;
+    let mut transactions = None;
+    if let Some(ahead) = ahead {
+        incoming = ahead.transactions;
+        transactions = incoming.all_bytes();
+        made.transactions_root = Some(ahead.root);
+        made.transactions = Some(Arc::clone(&incoming));
+        read_list = ahead.list;
+    }
+    let transactions = match transactions {
+        Some(transactions) => transactions,
         None => {
-            let read = list_of_bytes(member(payload, "transactions"), "transactions")?;
-            let root = ordered_root(&read);
-            (read, root, None)
+            read = list_of_bytes(member(payload, "transactions"), "transactions")?;
+            read.iter().map(Vec::as_slice).collect()
         }
     };
-    let mut made = Made {
-        transactions_root: Some(transactions_root),
-        ..Made::default()
+    let transactions_root = match made.transactions_root {
+        Some(root) => root,
+        None => ordered_root(&read),
     };
+    made.transactions_root = Some(transactions_root);
     let mut header = Header {
         hash: hash(payload, "blockHash")?,
         parent_hash: hash(payload, "parentHash")?,

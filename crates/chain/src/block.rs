@@ -10,14 +10,14 @@ use evm::{
 };
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
-use rlp::{Reader, put_bytes, put_list};
+use rlp::{Reader, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
 use threads::{beside, processors};
 use trie::{Nodes, TrieError, ordered_root};
 use u256::U256;
 
 use hashes::keccak256;
 
-use crate::ahead::{Incoming, decode_all};
+use crate::ahead::Incoming;
 use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
@@ -406,6 +406,8 @@ pub struct Made {
     pub access_list_hash: Option<Hash>,
     /// The access list, decoded.
     pub list: Option<Arc<Accesses>>,
+    /// The transactions, of which some may have been read.
+    pub transactions: Option<Arc<Incoming>>,
 }
 
 /// Runs an encoded block on top of `parent`, and checks everything that its
@@ -620,17 +622,20 @@ fn run_block(
             .unwrap_or_else(|| keccak256(extras.access_list))
             == header.access_list_hash;
     let goes_by_plan = is_known && (threads > 1 || state.has_disk()) && state.takes_plan();
-    let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
+    let (fork, most_gas) = (rules.fork, header.gas_limit);
+    let transactions = made
+        .transactions
+        .filter(|made| made.are_for(raw, fork, most_gas))
+        .unwrap_or_else(|| Arc::new(Incoming::new(raw, fork, most_gas)));
     let mut warm = Vec::new();
     // Without a list, other threads run transactions ahead. What they do counts only if it
     // turns out that nothing before them matters to them.
     if !goes_by_plan {
         warm = warmers(state, rules.fork, raw.len());
         if warm.is_empty() {
-            transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
+            transactions.prepare_all();
         }
     }
-    let transactions = Arc::new(transactions);
     let mut planned = None;
     // Until these two have ended, nothing may return.
     let mut started = None;
@@ -1271,27 +1276,40 @@ pub(crate) fn finish_header(
 /// of withdrawals.
 pub fn encode_block(
     header: &[u8],
-    transactions: &[Vec<u8>],
+    transactions: &[impl AsRef<[u8]>],
     withdrawals: Option<&[Vec<u8>]>,
 ) -> Vec<u8> {
+    let mut rest = Vec::new();
+    put_list(&mut rest, &[]);
+    if let Some(withdrawals) = withdrawals {
+        put_list(&mut rest, &withdrawals.concat());
+    }
     // A list goes in as it is, even if it isn't one whole transaction. Then the
     // block has others than the header's root stands for, and gets refused.
-    let mut items = Vec::new();
+    let is_list = |transaction: &[u8]| !transaction.is_empty() && transaction[0] >= 0xc0;
+    let mut size = 0;
     for transaction in transactions {
-        if !transaction.is_empty() && transaction[0] >= 0xc0 {
-            items.extend_from_slice(transaction);
+        let transaction = transaction.as_ref();
+        size += match is_list(transaction) {
+            true => transaction.len(),
+            false => size_of_bytes(transaction),
+        };
+    }
+    // They are most of the block, so they are copied only once.
+    let whole = header.len() + size_of_list(size) + rest.len();
+    let mut block = Vec::with_capacity(size_of_list(whole));
+    start_list(&mut block, whole);
+    block.extend_from_slice(header);
+    start_list(&mut block, size);
+    for transaction in transactions {
+        let transaction = transaction.as_ref();
+        if is_list(transaction) {
+            block.extend_from_slice(transaction);
         } else {
-            put_bytes(&mut items, transaction);
+            put_bytes(&mut block, transaction);
         }
     }
-    let mut fields = header.to_vec();
-    put_list(&mut fields, &items);
-    put_list(&mut fields, &[]);
-    if let Some(withdrawals) = withdrawals {
-        put_list(&mut fields, &withdrawals.concat());
-    }
-    let mut block = Vec::new();
-    put_list(&mut block, &fields);
+    block.extend_from_slice(&rest);
     block
 }
 

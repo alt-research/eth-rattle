@@ -268,7 +268,8 @@ pub fn header(block: View) -> Vec<(&'static str, Json)> {
 pub fn ommer(block: View) -> Json {
     let mut out = header(block);
     // Its size is that of a block with nothing in it.
-    let encoded = chain::encode_block(&block.header.encode(block.fork), &[], None);
+    let none: [&[u8]; 0] = [];
+    let encoded = chain::encode_block(&block.header.encode(block.fork), &none, None);
     out.push(("size", quantity(encoded.len() as u64)));
     out.push(("uncles", Json::List(Vec::new())));
     object(out)

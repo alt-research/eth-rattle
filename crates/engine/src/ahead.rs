@@ -1,26 +1,32 @@
 // Reading the transactions and the access list of a payload before anybody looks at the rest of
 // it. They are most of its text, and their root and its hash need all of their bytes too, so
-// several threads share that.
+// several threads share that. Then they find out who has signed the transactions, while others
+// go on with the block.
 
 use std::fmt;
 use std::sync::Arc;
 
+use chain::{Config, Incoming};
 use evm::Accesses;
 use hashes::keccak256;
 use json::Json;
 use threads::{Team, Work, processors};
 use trie::{Leaf, ordered_leaves, root_of_leaves};
 
+use crate::small;
+
 /// With less text, waking the threads would cost more than they save.
 const LEAST_TEXT: usize = 32 * 1024;
 /// About how much text one thread takes at a time.
 const PIECE: usize = 24 * 1024;
-const MOST_THREADS: usize = 8;
+const MOST_THREADS: usize = 16;
+/// With so many transactions, it is worth it because of their signatures.
+const ENOUGH: usize = 8;
 
 /// What has been read of a payload.
 pub struct Ahead {
-    /// The transactions, and their root.
-    pub(crate) raw: Vec<Vec<u8>>,
+    /// The transactions, and their root. All of their bytes are there.
+    pub(crate) transactions: Arc<Incoming>,
     pub(crate) root: [u8; 32],
     pub(crate) list: Option<List>,
 }
@@ -46,17 +52,21 @@ impl fmt::Debug for Readers {
     }
 }
 
-/// A call with a payload, and which of its transactions are read together.
+/// A call with a payload.
 struct Reading {
     call: Arc<Json>,
+    transactions: Arc<Incoming>,
+    /// Which of them are read together.
     pieces: Vec<Vec<usize>>,
+    /// In which order to look at their signatures.
+    order: Vec<usize>,
 }
 
 enum Read {
-    /// The bytes of transactions, and their leaves in the trie of them all.
-    Transactions(Vec<(usize, Vec<u8>, Leaf)>),
+    /// The leaves of transactions in the trie of them all.
+    Transactions(Vec<(usize, Leaf)>),
     List(List),
-    /// Something isn't hexadecimal text, or there is no list.
+    /// Something isn't hexadecimal text, or there is no list. Or nobody waits for this.
     Nothing,
 }
 
@@ -66,13 +76,20 @@ impl Work for Reading {
 
     fn start(&self) {}
 
-    /// The first piece is the access list, since that takes longest.
+    /// The first piece is the access list, since that takes longest. The signatures come last,
+    /// one by one.
     fn piece(&self, _: &mut (), index: usize) -> Read {
-        let read = match index.checked_sub(1) {
-            Some(index) => self.transactions(index).map(Read::Transactions),
-            None => self.list().map(Read::List),
+        let Some(index) = index.checked_sub(1) else {
+            return self.list().map_or(Read::Nothing, Read::List);
         };
-        read.unwrap_or(Read::Nothing)
+        let Some(index) = index.checked_sub(self.pieces.len()) else {
+            return self.leaves(index).map_or(Read::Nothing, Read::Transactions);
+        };
+        let index = self.order[index];
+        if self.bytes(index).is_some() {
+            self.transactions.prepare(index);
+        }
+        Read::Nothing
     }
 }
 
@@ -86,20 +103,21 @@ impl Reading {
         })
     }
 
-    fn transactions(&self, piece: usize) -> Option<Vec<(usize, Vec<u8>, Leaf)>> {
-        let texts = texts_of(&self.call);
-        let mut raw = Vec::new();
+    /// The bytes of a transaction, which one of the threads gets out of the text.
+    fn bytes(&self, index: usize) -> Option<&[u8]> {
+        self.transactions
+            .bytes(index, || texts_of(&self.call).get(index)?.bytes())
+    }
+
+    fn leaves(&self, piece: usize) -> Option<Vec<(usize, Leaf)>> {
+        let mut values = Vec::new();
         for &index in &self.pieces[piece] {
-            raw.push((index, texts[index].bytes()?));
+            values.push((index, self.bytes(index)?));
         }
-        let mut values = Vec::with_capacity(raw.len());
-        for (index, bytes) in &raw {
-            values.push((*index, bytes.as_slice()));
-        }
-        let leaves = ordered_leaves(texts.len(), &values);
-        let mut out = Vec::with_capacity(raw.len());
-        for ((index, bytes), leaf) in raw.into_iter().zip(leaves) {
-            out.push((index, bytes, leaf));
+        let leaves = ordered_leaves(self.order.len(), &values);
+        let mut out = Vec::with_capacity(values.len());
+        for ((index, _), leaf) in values.into_iter().zip(leaves) {
+            out.push((index, leaf));
         }
         Some(out)
     }
@@ -119,18 +137,27 @@ fn texts_of(call: &Json) -> &[Json] {
     texts.map(Json::items).unwrap_or(&[])
 }
 
-/// Which transactions to read together. The longest come first, since others can wait for the
-/// end of one, and those of about the same length are together, since they are hashed so.
-fn pieces_of(texts: &[Json]) -> Vec<Vec<usize>> {
-    let length = |index: usize| texts[index].text().map_or(0, str::len);
+fn length(text: &Json) -> usize {
+    text.text().map_or(0, str::len)
+}
+
+/// The longest transactions come first, since others can wait for the end of one. They also have
+/// the signatures that take longest.
+fn order_of(texts: &[Json]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..texts.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(length(index)));
+    order.sort_by_key(|&index| std::cmp::Reverse(length(&texts[index])));
+    order
+}
+
+/// Which transactions to read together. Those of about the same length are, since they are
+/// hashed so.
+fn pieces_of(texts: &[Json], order: &[usize]) -> Vec<Vec<usize>> {
     let mut pieces = Vec::new();
     let mut piece = Vec::new();
     let mut size = 0;
-    for index in order {
+    for &index in order {
         piece.push(index);
-        size += length(index);
+        size += length(&texts[index]);
         if piece.len() % 4 == 0 && size >= PIECE {
             pieces.push(std::mem::take(&mut piece));
             size = 0;
@@ -144,45 +171,53 @@ fn pieces_of(texts: &[Json]) -> Vec<Vec<usize>> {
 
 impl Readers {
     /// Reads what it can if this is a call with a payload that is worth it. Whatever is wrong
-    /// with that is left for `read_payload` to say.
-    pub fn read(&self, call: &Arc<Json>) -> Option<Ahead> {
+    /// with that is left for `read_payload` to say. Some threads go on after this returns.
+    pub fn read(&self, config: &Config, call: &Arc<Json>) -> Option<Ahead> {
         let texts = texts_of(call);
         let mut size = 0;
         for text in texts {
             size += text.text()?.len();
         }
-        if size < LEAST_TEXT {
+        if size < LEAST_TEXT && texts.len() < ENOUGH {
             return None;
         }
-        let count = texts.len();
-        let pieces = pieces_of(texts);
-        let (most, threads) = (pieces.len() + 1, processors().min(MOST_THREADS));
+        let payload = payload_of(call)?;
+        let fork = config.rules_at(small(payload, "timestamp").ok()?)?.fork;
+        let most_gas = small(payload, "gasLimit").ok()?;
+        let transactions = Arc::new(Incoming::expect(texts.len(), fork, most_gas));
+        let order = order_of(texts);
+        let pieces = pieces_of(texts, &order);
+        let last = pieces.len();
+        let count = 1 + last + order.len();
         let work = Arc::new(Reading {
             call: Arc::clone(call),
+            transactions: Arc::clone(&transactions),
             pieces,
+            order,
         });
-        let mut found = Vec::with_capacity(count);
+        let threads = processors().min(MOST_THREADS + 1) - 1;
+        let begun = self.team.begin(work, count, threads);
+        let mut found = Vec::with_capacity(texts.len());
         let mut list = None;
-        for read in self.team.share_out(work, most, threads) {
+        self.team.each(&begun, false, |index, read| {
             match read {
                 Read::Transactions(some) => found.extend(some),
                 Read::List(whole) => list = Some(whole),
                 Read::Nothing => (),
             }
-        }
-        if found.len() != count {
+            index < last
+        });
+        if found.len() != texts.len() {
             return None;
         }
-        found.sort_by_key(|(index, _, _)| *index);
-        let mut raw = Vec::with_capacity(count);
-        let mut leaves = Vec::with_capacity(count);
-        for (_, bytes, leaf) in found {
-            raw.push(bytes);
+        found.sort_by_key(|(index, _)| *index);
+        let mut leaves = Vec::with_capacity(found.len());
+        for (_, leaf) in found {
             leaves.push(leaf);
         }
         Some(Ahead {
             root: root_of_leaves(&leaves),
-            raw,
+            transactions,
             list,
         })
     }
@@ -198,6 +233,14 @@ mod tests {
     fn call(method: &str, transactions: Vec<Json>) -> Arc<Json> {
         let list = Json::Text(json::to_hex(&LIST));
         let payload = vec![
+            (
+                String::from("timestamp"),
+                Json::Text(String::from("0x68000000")),
+            ),
+            (
+                String::from("gasLimit"),
+                Json::Text(String::from("0x3938700")),
+            ),
             (String::from("transactions"), Json::List(transactions)),
             (String::from("blockAccessList"), list),
         ];
@@ -212,7 +255,7 @@ mod tests {
 
     #[test]
     fn reads_them_all_in_their_order() {
-        let readers = Readers::default();
+        let (readers, config) = (Readers::default(), Config::mainnet());
         for count in [1, 2, 7, 43, 130, 700] {
             let mut raw = Vec::new();
             let mut texts = Vec::new();
@@ -222,23 +265,24 @@ mod tests {
                 texts.push(Json::Text(json::to_hex(&raw[i])));
             }
             let size: usize = raw.iter().map(|raw| 2 * raw.len() + 2).sum();
-            let found = readers.read(&call("engine_newPayloadV5", texts.clone()));
-            assert_eq!(found.is_some(), size >= LEAST_TEXT);
+            let found = readers.read(&config, &call("engine_newPayloadV5", texts.clone()));
+            assert_eq!(found.is_some(), size >= LEAST_TEXT || count >= ENOUGH);
             if let Some(found) = found {
                 assert_eq!(found.root, ordered_root(&raw));
-                assert_eq!(found.raw, raw);
+                assert_eq!(found.transactions.all_bytes().unwrap(), raw);
                 let list = found.list.unwrap();
                 assert_eq!((list.bytes, list.hash), (LIST.to_vec(), keccak256(&LIST)));
                 // It isn't an access list, but that is for others to say.
                 assert!(list.decoded.is_none());
             }
-            assert!(readers.read(&call("eth_call", texts.clone())).is_none());
+            let other = call("eth_call", texts.clone());
+            assert!(readers.read(&config, &other).is_none());
             // Nothing comes of those with something wrong.
             for wrong in [Json::Null, Json::Text(String::from("0x0g"))] {
                 texts[count / 2] = wrong;
                 assert!(
                     readers
-                        .read(&call("engine_newPayloadV5", texts.clone()))
+                        .read(&config, &call("engine_newPayloadV5", texts.clone()))
                         .is_none()
                 );
             }

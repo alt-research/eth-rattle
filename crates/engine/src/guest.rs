@@ -367,8 +367,12 @@ impl<'a> Input<'a> {
             return None;
         }
         let encoded = check_hash(&header, fork).ok()?;
-        check_blobs(fork, &transactions, &self.blobs).ok()?;
-        Some(encode_block(&encoded, &transactions, Some(&withdrawals)))
+        check_blobs(fork, &self.transactions, &self.blobs).ok()?;
+        Some(encode_block(
+            &encoded,
+            &self.transactions,
+            Some(&withdrawals),
+        ))
     }
 
     fn is_valid(&self, config: &Config) -> bool {

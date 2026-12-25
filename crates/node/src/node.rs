@@ -1258,7 +1258,10 @@ impl Node {
         }
     }
 
-    fn wait(&mut self, payload: Payload) {
+    fn wait(&mut self, mut payload: Payload) {
+        // These would take more room than the block itself.
+        payload.made.transactions = None;
+        payload.made.list = None;
         let size = payload.block.len() + payload.access_list.len();
         if self.waiting_size + size > MOST_WAITING {
             return;
