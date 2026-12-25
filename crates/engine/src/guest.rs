@@ -342,7 +342,7 @@ impl<'a> Input<'a> {
             ommers_hash: NO_OMMERS,
             coinbase,
             state_root: hash(payload[2]),
-            transactions_root: ordered_root(transactions.clone()),
+            transactions_root: ordered_root(&transactions),
             receipts_root: hash(payload[3]),
             logs_bloom: payload[4].to_vec(),
             difficulty: u256::ZERO,
@@ -354,7 +354,7 @@ impl<'a> Input<'a> {
             prev_randao: hash(payload[5]),
             nonce: vec![0; 8],
             base_fee: U256::from_be_slice(&base_fee),
-            withdrawals_root: ordered_root(withdrawals.clone()),
+            withdrawals_root: ordered_root(&withdrawals),
             blob_gas_used: small(payload[15]),
             excess_blob_gas: small(payload[16]),
             parent_beacon_root: self.parent_beacon_root,
@@ -367,8 +367,12 @@ impl<'a> Input<'a> {
             return None;
         }
         let encoded = check_hash(&header, fork).ok()?;
-        check_blobs(fork, &transactions, &self.blobs).ok()?;
-        Some(encode_block(&encoded, &transactions, Some(&withdrawals)))
+        check_blobs(fork, &self.transactions, &self.blobs).ok()?;
+        Some(encode_block(
+            &encoded,
+            &self.transactions,
+            Some(&withdrawals),
+        ))
     }
 
     fn is_valid(&self, config: &Config) -> bool {

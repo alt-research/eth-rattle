@@ -10,24 +10,23 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
-use evm::{Accesses, Block, Brake, Fork, Guesses, Known, Left, Plan, State, Unknown};
-use threads::{processors, share_out};
-use trie::TrieError;
+use evm::Unknown;
+use evm::{Accesses, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
+use threads::{Begun, Crew, Work, processors};
+use trie::{TrieError, ordered_root};
 
 use crate::ahead::{Incoming, threads_to_decode};
 use crate::block::Run;
 use crate::config::Rules;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Usage, check_block_room, execute_transaction};
+use crate::expected::{Expected, follow, let_go};
 use crate::receipt::{Prepared, Receipt};
 use crate::transaction::Transaction;
 
 const MOST_THREADS: usize = 32;
-/// Threads that read from a disk mostly wait for it, so there can be more of them.
-const MOST_READERS: usize = 32;
 /// How much there has to be for each thread, so that starting it is worth it.
 const GAS_PER_THREAD: u64 = 1 << 20;
-const READS_PER_THREAD: usize = 4;
 /// How many threads run transactions ahead. Those that wait for the disk leave room for others.
 const MOST_WARMERS: usize = 16;
 const MOST_ON_DISK: usize = 32;
@@ -35,13 +34,12 @@ const MOST_ON_DISK: usize = 32;
 const TIMES_AHEAD: usize = 8;
 /// How many seconds a transaction may run ahead. That is a whole slot.
 const MOST_AHEAD: u64 = 12;
-/// How many changes one thread can make to the state while others run the block. For more
-/// than that, it is better to wait and to use them all.
-const MOST_EARLY: usize = 512;
 
-/// What has come of a transaction, or of a piece of what is read ahead.
+/// From how many threads on whoever runs a block leaves its transactions to them.
+const FEWEST_APART: usize = 8;
+
+/// What has come of a transaction.
 enum Outcome {
-    Read(Result<(), TrieError>),
     Done(Box<Done>),
     Invalid(TransactionError),
     /// It has read something that the list doesn't have.
@@ -66,134 +64,249 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
     std::cmp::min(transactions, std::cmp::min(most as u64, worth) as usize)
 }
 
-/// Runs the transactions by a plan. `run` and `state` are as they would be if they ran one
-/// after another. Returns whether that has worked. If not, the block can't go by a plan, and
-/// nothing has changed.
-///
-/// The same threads first read what the block needs. Those that find nothing left to read go
-/// on to the transactions, and read what they lack themselves.
+/// A block's transactions, as the threads that share them see them.
+struct Together {
+    plan: Arc<Plan>,
+    transactions: Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    /// Once something is wrong with one, those after it don't matter. The same goes for all
+    /// once they have taken more gas than a block has.
+    last: AtomicUsize,
+    is_over: AtomicBool,
+    gas: AtomicU64,
+    state_gas: AtomicU64,
+    /// What each thread makes its state from, until all are done.
+    lead: Mutex<Option<Arc<Lead>>>,
+}
+
+/// A block's transactions that the crew has begun to run, for `run_together`. After that,
+/// or if there is no need for it, `end` has to come before anything else changes the state.
+pub(crate) struct Started {
+    begun: Begun<Together>,
+    together: Arc<Together>,
+    /// Whether this thread should run some of them too.
+    helps: bool,
+}
+
+impl Started {
+    /// Waits until no helper has anything of the state.
+    pub fn end(self) {
+        self.together.is_over.store(true, Ordering::Relaxed);
+        self.begun.end();
+        let_go(&self.together.lead);
+    }
+}
+
+/// The receipts of a block, for their root.
+struct Listing {
+    receipts: Arc<Vec<Vec<u8>>>,
+}
+
+impl Work for Listing {
+    type Own = ();
+    type Done = Hash;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), _: usize) -> Hash {
+        ordered_root(&self.receipts)
+    }
+}
+
+/// The root of a block's receipts that a helper has begun to make.
+pub(crate) struct Listed {
+    begun: Begun<Listing>,
+}
+
+pub(crate) fn start_listing(crew: &Crew, receipts: &Arc<Vec<Vec<u8>>>) -> Listed {
+    let listing = Listing {
+        receipts: Arc::clone(receipts),
+    };
+    Listed {
+        begun: crew.begin(Arc::new(listing), 1, 1),
+    }
+}
+
+impl Listed {
+    pub fn end(self) -> Option<Hash> {
+        self.begun.finish().pop()
+    }
+}
+
+impl Work for Together {
+    type Own = Result<State, String>;
+    type Done = Outcome;
+
+    fn start(&self) -> Result<State, String> {
+        follow(&self.lead)
+    }
+
+    fn piece(&self, own: &mut Result<State, String>, index: usize) -> Outcome {
+        if self.plan.is_unusual() {
+            return Outcome::Nothing;
+        }
+        if self.is_over.load(Ordering::Relaxed) || index > self.last.load(Ordering::Relaxed) {
+            return Outcome::Nothing;
+        }
+        let stop = |outcome: Outcome| {
+            self.last.fetch_min(index, Ordering::Relaxed);
+            outcome
+        };
+        let transaction = match self.transactions.get(index) {
+            Ok(transaction) => transaction,
+            Err(error) => return stop(Outcome::Invalid(*error)),
+        };
+        let own = match own {
+            Ok(own) => own,
+            Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
+        };
+        own.start_part(index as u64 + 1);
+        let mut used = Usage::default();
+        let result = execute_transaction(own, &self.block, &self.rules, transaction, &mut used);
+        own.end_part();
+        if own.is_off_plan() {
+            return stop(Outcome::OffPlan);
+        }
+        let receipt = match (result, own.problem()) {
+            (_, Some(problem)) => return stop(Outcome::Unknown(problem)),
+            (Err(error), None) => return stop(Outcome::Invalid(error)),
+            (Ok(receipt), None) => receipt,
+        };
+        let before = self.gas.fetch_add(used.gas, Ordering::Relaxed);
+        let state_before = self.state_gas.fetch_add(used.state_gas, Ordering::Relaxed);
+        if before.saturating_add(used.gas) > self.block.gas_limit
+            || state_before.saturating_add(used.state_gas) > self.block.gas_limit
+        {
+            self.is_over.store(true, Ordering::Relaxed);
+        }
+        Outcome::Done(Box::new(Done {
+            prepared: receipt.prepare(),
+            receipt,
+            used,
+            accesses: own.take_accesses(),
+        }))
+    }
+}
+
+/// Lets the crew begin to run the transactions by a plan. The plan also has what the block
+/// changes before them, so this thread can do that meanwhile. Others may still read what the block
+/// needs, and what a transaction lacks it reads itself.
+pub(crate) fn start_together(
+    crew: &Crew,
+    expected: &Expected,
+    transactions: &Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    threads: usize,
+) -> Started {
+    let together = Arc::new(Together {
+        plan: Arc::clone(&expected.plan),
+        transactions: Arc::clone(transactions),
+        block,
+        rules,
+        last: AtomicUsize::new(usize::MAX),
+        is_over: AtomicBool::new(false),
+        gas: AtomicU64::new(0),
+        state_gas: AtomicU64::new(0),
+        lead: Mutex::new(Some(Arc::clone(&expected.lead))),
+    });
+    // If they are few, this thread is one of them, but it comes later. Else it takes what each
+    // transaction has done as soon as it can.
+    let helps = threads < FEWEST_APART;
+    let others = threads.saturating_sub(helps as usize);
+    Started {
+        begun: crew.begin(Arc::clone(&together), transactions.len(), others),
+        together,
+        helps,
+    }
+}
+
+/// Does the rest of what `start_together` has begun. `run` and `state` are as they would be if
+/// the transactions ran one after another. Returns whether that has worked. If not, the block
+/// can't go by a plan, and nothing has changed.
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
-    transactions: &Incoming,
-    list: &Accesses,
-    plan: &Arc<Plan>,
-    threads: usize,
+    transactions: &Arc<Incoming>,
+    started: &Started,
+    expected: &mut Expected,
 ) -> Result<bool, Error> {
-    let pieces = plan.pieces();
-    // Once something is wrong with one, those after it don't matter. The same goes for all
-    // once they have taken more gas than a block has.
-    let last = AtomicUsize::new(usize::MAX);
-    let is_over = AtomicBool::new(false);
-    let (gas, state_gas) = (AtomicU64::new(0), AtomicU64::new(0));
-    let (block, rules) = (&run.block, &run.rules);
-    let results = share_out(
-        pieces.len() + transactions.len(),
-        threads,
-        || state.follow(plan),
-        |own, index| {
-            if let Some(piece) = pieces.get(index) {
-                return Outcome::Read(match own {
-                    Ok(own) => own.read_ahead(piece),
-                    Err(_) => Err(TrieError::Disk),
-                });
-            }
-            let index = index - pieces.len();
-            if plan.is_unusual() {
-                return Outcome::Nothing;
-            }
-            if is_over.load(Ordering::Relaxed) || index > last.load(Ordering::Relaxed) {
-                return Outcome::Nothing;
-            }
-            let stop = |outcome: Outcome| {
-                last.fetch_min(index, Ordering::Relaxed);
-                outcome
-            };
-            let transaction = match transactions.get(index) {
-                Ok(transaction) => transaction,
-                Err(error) => return stop(Outcome::Invalid(*error)),
-            };
-            let own = match own {
-                Ok(own) => own,
-                Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
-            };
-            own.start_part(index as u64 + 1);
-            let mut used = Usage::default();
-            let result = execute_transaction(own, block, rules, transaction, &mut used);
-            own.end_part();
-            if own.is_off_plan() {
-                return stop(Outcome::OffPlan);
-            }
-            let receipt = match (result, own.problem()) {
-                (_, Some(problem)) => return stop(Outcome::Unknown(problem)),
-                (Err(error), None) => return stop(Outcome::Invalid(error)),
-                (Ok(receipt), None) => receipt,
-            };
-            let before = gas.fetch_add(used.gas, Ordering::Relaxed);
-            let state_before = state_gas.fetch_add(used.state_gas, Ordering::Relaxed);
-            if before.saturating_add(used.gas) > block.gas_limit
-                || state_before.saturating_add(used.state_gas) > block.gas_limit
-            {
-                is_over.store(true, Ordering::Relaxed);
-            }
-            Outcome::Done(Box::new(Done {
-                prepared: receipt.prepare(),
-                receipt,
-                used,
-                accesses: own.take_accesses(),
-            }))
-        },
-    );
-    for code in plan.take_loaded() {
-        state.keep_loaded(code);
+    if let Err(problem) = expected.finish_reading() {
+        return Err(Error::Unknown(Unknown::Trie(problem)));
     }
-    let mut results = results.into_iter();
-    for outcome in results.by_ref().take(pieces.len()) {
-        if let Outcome::Read(Err(problem)) = outcome {
-            return Err(Error::Unknown(Unknown::Trie(problem)));
-        }
-    }
+    let (list, plan) = (&expected.list, &expected.plan);
+    // Now somebody has read every account in the list.
     if plan.is_unusual() {
         return Ok(false);
     }
-    for (index, outcome) in results.enumerate() {
-        // If the list is right so far, then this one has begun with the right state.
-        let done = match (outcome, transactions.get(index)) {
-            (Outcome::Nothing, _) => return Err(Error::GasUsed),
-            (_, Err(error)) => Err(Error::Transaction(index, *error)),
-            (outcome, Ok(transaction)) => {
-                let room = check_block_room(&run.block, &run.rules, transaction, &run.used);
-                match (room, outcome) {
-                    (Err(error), _) | (Ok(()), Outcome::Invalid(error)) => {
-                        Err(Error::Transaction(index, error))
-                    }
-                    (Ok(()), Outcome::Done(done)) => Ok(done),
-                    (Ok(()), Outcome::Unknown(problem)) => Err(Error::Unknown(problem)),
-                    (Ok(()), Outcome::OffPlan) if state.agrees_with(list) => {
-                        // The list is wrong, but maybe the transaction is too.
-                        state.change_accounts(plan);
-                        match run.add(state, transaction) {
-                            Ok(()) => Err(Error::AccessListHash),
-                            Err(error) => return Err(Error::Transaction(index, error)),
-                        }
-                    }
-                    (Ok(()), _) => Err(Error::AccessListHash),
-                }
-            }
-        };
-        let done = match done {
-            Ok(done) => done,
-            Err(_) if !state.agrees_with(list) => return Err(Error::AccessListHash),
-            Err(error) => return Err(error),
-        };
-        run.keep_part(done.receipt, &done.prepared, &done.used);
-        state.add_part(done.accesses);
-    }
+    let mut result = Ok(());
+    let count = transactions.len();
+    started
+        .begun
+        .each(0..count, started.helps, |index, outcome| {
+            let transaction = transactions.get(index).as_ref().map_err(|error| *error);
+            result = keep(run, state, index, transaction, outcome, list, plan);
+            result.is_ok()
+        });
+    result?;
+    keep_codes(state, plan);
     if !state.agrees_with(list) {
         return Err(Error::AccessListHash);
     }
-    state.change_accounts(plan);
+    state.follow(plan);
     Ok(true)
+}
+
+fn keep_codes(state: &mut State, plan: &Plan) {
+    for code in plan.take_loaded() {
+        state.keep_loaded(code);
+    }
+}
+
+/// Adds what a transaction has done to the block. If the list is right so far, then it has begun
+/// with the right state.
+fn keep(
+    run: &mut Run,
+    state: &mut State,
+    index: usize,
+    transaction: Result<&Transaction, TransactionError>,
+    outcome: Outcome,
+    list: &Accesses,
+    plan: &Arc<Plan>,
+) -> Result<(), Error> {
+    let done = match (outcome, transaction) {
+        (Outcome::Nothing, _) => return Err(Error::GasUsed),
+        (_, Err(error)) => Err(Error::Transaction(index, error)),
+        (outcome, Ok(transaction)) => {
+            let room = check_block_room(&run.block, &run.rules, transaction, &run.used);
+            match (room, outcome) {
+                (Err(error), _) | (Ok(()), Outcome::Invalid(error)) => {
+                    Err(Error::Transaction(index, error))
+                }
+                (Ok(()), Outcome::Done(done)) => Ok(done),
+                (Ok(()), Outcome::Unknown(problem)) => Err(Error::Unknown(problem)),
+                (Ok(()), Outcome::OffPlan) if state.agrees_with(list) => {
+                    // The list is wrong, but maybe the transaction is too.
+                    keep_codes(state, plan);
+                    state.change_accounts(plan);
+                    match run.add(state, transaction) {
+                        Ok(()) => Err(Error::AccessListHash),
+                        Err(error) => return Err(Error::Transaction(index, error)),
+                    }
+                }
+                (Ok(()), _) => Err(Error::AccessListHash),
+            }
+        }
+    };
+    let done = match done {
+        Ok(done) => done,
+        Err(_) if !state.agrees_with(list) => return Err(Error::AccessListHash),
+        Err(error) => return Err(error),
+    };
+    run.keep_part(done.receipt, &done.prepared, &done.used);
+    state.add_part(done.accesses);
+    Ok(())
 }
 
 /// What has come of a transaction that runs ahead.
@@ -454,28 +567,10 @@ fn run_ahead(
     })
 }
 
-/// Whether the changes are few enough to make them while the block runs.
-pub(crate) fn is_early(list: &Accesses) -> bool {
-    let mut changes = list.accounts.len();
-    for touched in list.accounts.values() {
-        for slot in touched.slots.values() {
-            if !slot.is_empty() {
-                changes += 1;
-            }
-        }
-    }
-    changes <= MOST_EARLY
-}
-
 /// How many threads are good for a block that goes by its list, if its transactions need
-/// `threads`. Each one also has a signature, which takes as long as some reads.
-pub(crate) fn threads_to_read(threads: usize, transactions: usize, list: &Accesses) -> usize {
-    let most = std::cmp::min(4 * processors(), MOST_READERS);
-    let readers = std::cmp::min(list.count() as usize / READS_PER_THREAD + 1, most);
-    std::cmp::max(
-        threads,
-        std::cmp::max(readers, threads_to_decode(transactions)),
-    )
+/// `threads`. Each one also has a signature.
+pub(crate) fn threads_with_signatures(threads: usize, transactions: usize) -> usize {
+    std::cmp::max(threads, threads_to_decode(transactions))
 }
 
 #[cfg(test)]

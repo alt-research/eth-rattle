@@ -1,8 +1,9 @@
 // A transaction that somebody offers, read without the node. That takes most of the time,
 // since it finds out who has signed it, and the node can do something else meanwhile.
 
-use chain::{Transaction, payload_hash, transaction_hash};
+use chain::{Transaction, is_of_all_bytes, payload_hash, transaction_hash};
 use evm::{Fork, Hash};
+use hashes::keccak256;
 
 use crate::blobs::{Sidecar, split};
 use crate::pool::{MOST_BYTES, has_right_signatures};
@@ -17,6 +18,8 @@ pub struct Offer {
     pub(crate) hash: Hash,
     /// What other nodes call it.
     pub(crate) payload_hash: Hash,
+    /// The hash of all its bytes.
+    pub(crate) whole: Hash,
     pub(crate) has_right_signatures: bool,
 }
 
@@ -44,10 +47,17 @@ impl Offer {
         }
         let mut transaction = Transaction::decode(&raw, fork)
             .map_err(|error| format!("not a transaction: {error:?}"))?;
+        let payload_hash = payload_hash(&raw, fork);
+        let whole = if is_of_all_bytes(&raw, fork) {
+            payload_hash
+        } else {
+            keccak256(&raw)
+        };
         Ok(Offer {
             fork,
             hash: transaction_hash(&raw, fork),
-            payload_hash: payload_hash(&raw, fork),
+            payload_hash,
+            whole,
             has_right_signatures: has_right_signatures(&mut transaction, fork),
             raw,
             transaction,

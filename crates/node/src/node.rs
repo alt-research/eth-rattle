@@ -9,13 +9,21 @@ use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
 use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction, Trial};
-use chain::{BLOB_GAS, Changes, Choosing, Extras, Limits, Simulated, Simulation, SimulationError};
-use chain::{MAX_AGE, NO_OMMERS, TimeLimits, Traces, counts, decode_block, has_enough_headers};
+use chain::{
+    BLOB_GAS, Changes, Choosing, Extras, Limits, Seen, Simulated, Simulation, SimulationError,
+};
+use chain::{
+    MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
+};
 use disk::{Disk, Saving};
-use engine::{Forkchoice, Payload};
-use evm::{Address, Brake, Fork, Hash, State, Stop, Trace, TraceOptions, Uses, Witness};
+use engine::{Forkchoice, Payload, Underway};
+use evm::{
+    Address, Brake, CodeCheck, Fork, FoundCodes, Hash, Keeping, State, Stop, Trace, TraceOptions,
+    Uses, Witness,
+};
 use hashes::{keccak256, sha256};
 use rlp::Reader;
+use threads::Crew;
 use u256::U256;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
@@ -283,11 +291,20 @@ pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> 
     }
 }
 
+/// The number and the fork of an encoded block, unless something is wrong with its header.
+fn about_block(config: &Config, block: &[u8]) -> Option<(u64, Fork)> {
+    let raw = Reader::of_list(block).ok()?.raw().ok()?;
+    let (header, _) = Header::decode(raw, config).ok()?;
+    let fork = fork_of(config, &header).ok()?;
+    Some((header.number, fork))
+}
+
 /// What has come with a block.
 fn extras_of(payload: &Payload) -> Extras<'_> {
     Extras {
         listed: &payload.listed,
         access_list: &payload.access_list,
+        made: Some(&payload.made),
         ..Extras::default()
     }
 }
@@ -300,6 +317,50 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
         all.extend_from_slice(raw);
     }
     sha256(&all)
+}
+
+/// What somebody has to do between `Node::plan_save` and `Node::write_save`: look for codes
+/// on disk.
+pub struct Planned {
+    codes: CodeCheck,
+    number: u64,
+    hash: Hash,
+    root: Hash,
+}
+
+impl Planned {
+    /// Looks for the codes, without the node.
+    pub fn run(self) -> Ready {
+        Ready {
+            found: self.codes.run(),
+            number: self.number,
+            hash: self.hash,
+            root: self.root,
+        }
+    }
+}
+
+/// What `Planned` has found.
+pub struct Ready {
+    found: FoundCodes,
+    number: u64,
+    hash: Hash,
+    root: Hash,
+}
+
+/// What somebody has to do between `Node::end_save_apart` and `Node::end_forget`: find the
+/// nodes in memory that no state needs any more.
+pub struct Forget {
+    keeping: Keeping,
+}
+
+impl Forget {
+    /// Finds them, without the node.
+    pub fn run(self) -> Result<Vec<Hash>, String> {
+        self.keeping
+            .run()
+            .map_err(|problem| format!("the state is damaged: {problem:?}"))
+    }
 }
 
 /// What somebody has to do between `Node::start_save` and `Node::end_save`.
@@ -338,6 +399,7 @@ impl Node {
 
         let hash = first.header.hash;
         let first_number = first.header.number;
+        let seen = Arc::clone(&first.seen);
         let mut node = Node {
             config,
             is_for_tests: false,
@@ -373,7 +435,7 @@ impl Node {
             has_stopped: false,
             highest: 0,
             counts: Counts::new(),
-            pool: Pool::new(),
+            pool: Pool::new(seen),
             jobs: Vec::new(),
             has_builder: false,
             slow: BTreeSet::new(),
@@ -455,6 +517,9 @@ impl Node {
             past: self.past(&header)?,
             header,
             state,
+            crew: Arc::clone(&self.runner.crew),
+            seen: Arc::clone(&self.runner.seen),
+            next: Next::default(),
         };
         self.find_older_states()
     }
@@ -664,8 +729,17 @@ impl Node {
         }
     }
 
+    /// Notes where the transactions are of the blocks that have come to the store since the
+    /// last time.
+    fn note_written(&mut self) {
+        for (number, hashes) in self.store.take_written() {
+            self.places.add(number, &hashes);
+        }
+    }
+
     /// The block of the chain that has a transaction, and its place in there.
     pub fn find_transaction(&mut self, hash: &Hash) -> Option<(Hash, usize)> {
+        self.note_written();
         for (number, index) in self.places.find(hash) {
             let block = match self.at_number(number) {
                 Some(block) => block,
@@ -1043,10 +1117,10 @@ impl Node {
         withdrawals: Option<&[Vec<u8>]>,
     ) -> bool {
         let withdrawals = match withdrawals {
-            Some(items) => trie::ordered_root(items.to_vec()),
+            Some(items) => trie::ordered_root(items),
             None => [0; 32],
         };
-        trie::ordered_root(transactions.to_vec()) == header.transactions_root
+        trie::ordered_root(transactions) == header.transactions_root
             && withdrawals == header.withdrawals_root
     }
 
@@ -1087,6 +1161,40 @@ impl Node {
                 Status::Waiting
             }
         }
+    }
+
+    /// The threads that run blocks, which can do other work for them too.
+    pub fn crew(&self) -> &Arc<Crew> {
+        &self.runner.crew
+    }
+
+    /// What the checks of the transactions in the pool have found.
+    pub fn seen(&self) -> &Arc<Seen> {
+        &self.runner.seen
+    }
+
+    /// Lets the crew begin with a payload that somebody still reads, if its block comes right
+    /// after the one that has run last. `expect_nothing` has to come before anything but
+    /// `insert`.
+    pub fn expect(&mut self, payload: &Underway) {
+        let (Some(list), Some(hash)) = (payload.list(), payload.hash()) else {
+            return;
+        };
+        let parent = self.runner.header.hash;
+        if payload.parent_hash() != Some(parent) || self.blocks.contains_key(&hash) {
+            return;
+        }
+        if self
+            .blocks
+            .get(&parent)
+            .is_some_and(|known| known.has_state)
+        {
+            self.runner.expect(list);
+        }
+    }
+
+    pub fn expect_nothing(&mut self) {
+        self.runner.expect_nothing();
     }
 
     /// Whether a valid block has all transactions that the consensus layer has listed for
@@ -1192,7 +1300,10 @@ impl Node {
         }
     }
 
-    fn wait(&mut self, payload: Payload) {
+    fn wait(&mut self, mut payload: Payload) {
+        // These would take more room than the block itself.
+        payload.made.transactions = None;
+        payload.made.list = None;
         let size = payload.block.len() + payload.access_list.len();
         if self.waiting_size + size > MOST_WAITING {
             return;
@@ -1232,9 +1343,19 @@ impl Node {
             return Status::Waiting;
         }
         let start = Instant::now();
+        if let Some((number, fork)) = about_block(&self.config, &payload.block) {
+            // The last block has to be on the disk before this one can count.
+            if let Err(problem) = self.store.begin_block(number, &payload.block, fork) {
+                return Status::Failed(problem);
+            }
+            self.note_written();
+        }
         let result = self
             .runner
             .advance(&self.config, &payload.block, extras_of(payload));
+        if result.is_err() {
+            self.store.give_up();
+        }
         let traces = match result {
             Ok(traces) => {
                 self.note_listed(payload, traces.has_listed);
@@ -1251,7 +1372,7 @@ impl Node {
                 if self.bad_blocks.len() >= MOST_BAD_BLOCKS {
                     self.bad_blocks.pop_front();
                 }
-                self.bad_blocks.push_back(payload.block.clone());
+                self.bad_blocks.push_back(payload.block.to_vec());
                 let reason = format!("{error:?}");
                 // The node can go on without it.
                 if let Err(problem) = self.store.add_bad(payload, &reason) {
@@ -1263,7 +1384,7 @@ impl Node {
                 };
             }
         };
-        match self.keep_block(&payload.block, &traces) {
+        match self.keep_block(&payload.block, &traces, true) {
             Ok(()) => Status::Valid,
             Err(problem) => Status::Failed(problem),
         }
@@ -1287,7 +1408,7 @@ impl Node {
             .runner
             .advance(&self.config, block, Extras::default())
             .map_err(|error| format!("{error:?}"))?;
-        self.keep_block(block, &traces)?;
+        self.keep_block(block, &traces, false)?;
         Ok(hash)
     }
 
@@ -1313,19 +1434,28 @@ impl Node {
         Ok(count)
     }
 
-    /// Keeps the block that has just been run.
-    fn keep_block(&mut self, block: &[u8], traces: &Traces) -> Result<(), String> {
+    /// Keeps the block that has just been run. `prepared` is what `prepare_block` has made of
+    /// it, if anybody has.
+    fn keep_block(&mut self, block: &[u8], traces: &Traces, has_begun: bool) -> Result<(), String> {
         let header = self.runner.header.clone();
         let hash = header.hash;
         let fork = fork_of(&self.config, &header)?;
-        let (place, hashes) = self.store.add(
-            &header.encode(fork),
-            fork,
-            block,
-            &traces.access_list,
-            Some(&traces.receipts),
-        )?;
-        self.places.add(header.number, &hashes);
+        let (encoded, list) = (header.encode(fork), &traces.access_list);
+        let place = match has_begun {
+            true => self
+                .store
+                .end_block(encoded.clone(), list, &traces.receipts),
+            false => None,
+        };
+        let place = match place {
+            Some(place) => place,
+            None => {
+                let receipts = Some(traces.receipts.as_slice());
+                let (place, hashes) = self.store.add(&encoded, fork, block, list, receipts)?;
+                self.places.add(header.number, &hashes);
+                place
+            }
+        };
         self.add_known(header, fork, Some(place), true);
         if self.waiting.contains_key(&hash) {
             self.ready.push(hash);
@@ -1386,6 +1516,22 @@ impl Node {
     }
 
     fn forget_old(&mut self) -> Result<(), String> {
+        match self.start_forget() {
+            Some(forget) => {
+                let unneeded = forget.run();
+                self.end_forget(unneeded)
+            }
+            // Somebody else does it.
+            None => Ok(()),
+        }
+    }
+
+    /// The same in two parts. Between them, somebody has to run what this returns, and others
+    /// can use the node.
+    fn start_forget(&mut self) -> Option<Forget> {
+        if self.runner.state.is_keeping() {
+            return None;
+        }
         let least = self.runner.header.number.saturating_sub(KEPT_STATES);
         // The states after one that was saved need that one.
         while self.saves.len() > 1 && self.saves[1].0 <= least {
@@ -1401,12 +1547,25 @@ impl Node {
                 }
             }
         }
-        self.runner
-            .state
-            .keep(&roots)
-            .map_err(|problem| format!("the state is damaged: {problem:?}"))?;
+        let keeping = self.runner.state.start_keep(roots)?;
+        Some(Forget { keeping })
+    }
+
+    /// Ends what `end_save_apart` has begun.
+    pub fn end_forget(&mut self, unneeded: Result<Vec<Hash>, String>) -> Result<(), String> {
+        let ended = match unneeded {
+            Ok(unneeded) => self
+                .runner
+                .state
+                .end_keep(Ok(unneeded))
+                .map_err(|problem| format!("the state is damaged: {problem:?}")),
+            Err(problem) => {
+                let _ = self.runner.state.end_keep(Ok(Vec::new()));
+                Err(problem)
+            }
+        };
         self.kept_nodes = self.runner.state.size();
-        Ok(())
+        ended
     }
 
     /// A block that most likely stays in the chain: the finalized one, or one far enough
@@ -1491,7 +1650,16 @@ impl Node {
     /// The same in two parts, since the disk can take long. Between them, somebody has to run
     /// what this returns, and others can use the node.
     pub fn start_save(&mut self) -> Result<Option<Save>, String> {
-        if self.is_saving {
+        match self.plan_save()? {
+            Some(planned) => self.write_save(planned.run()),
+            None => Ok(None),
+        }
+    }
+
+    /// The first part of `start_save`, which finds what to save. Then somebody has to run what
+    /// this returns, without the node, and give that to `write_save`.
+    pub fn plan_save(&mut self) -> Result<Option<Planned>, String> {
+        if self.is_saving() {
             return Ok(None);
         }
         let hash = match self.sure() {
@@ -1512,33 +1680,83 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let state = self
-            .runner
-            .state
-            .start_save(&header.state_root, &header.hash)?;
+        let codes = self.runner.state.check_codes();
+        // Until the end, nothing else may write to the disk.
         self.is_saving = true;
-        Ok(Some(Save {
-            blocks: self.store.paths(),
-            state,
+        Ok(Some(Planned {
+            codes,
             number: header.number,
             hash: header.hash,
+            root: header.state_root,
+        }))
+    }
+
+    /// The rest of `start_save`.
+    pub fn write_save(&mut self, ready: Ready) -> Result<Option<Save>, String> {
+        if !self
+            .blocks
+            .get(&ready.hash)
+            .is_some_and(|known| known.has_state)
+        {
+            self.is_saving = false;
+            return Ok(None);
+        }
+        let blocks = match self.store.paths() {
+            Ok(blocks) => blocks,
+            Err(problem) => {
+                self.is_saving = false;
+                return Err(problem);
+            }
+        };
+        let state = match self
+            .runner
+            .state
+            .start_save(&ready.root, &ready.hash, &ready.found)
+        {
+            Ok(state) => state,
+            Err(problem) => {
+                self.is_saving = false;
+                return Err(problem);
+            }
+        };
+        Ok(Some(Save {
+            blocks,
+            state,
+            number: ready.number,
+            hash: ready.hash,
         }))
     }
 
     /// Ends what `start_save` has begun.
     pub fn end_save(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
+        self.end_write(save, result)?;
+        self.forget_old()
+    }
+
+    /// The same, but somebody has to run what this returns without the node, and give that
+    /// to `end_forget`.
+    pub fn end_save_apart(
+        &mut self,
+        save: Save,
+        result: Result<(), String>,
+    ) -> Result<Option<Forget>, String> {
+        self.end_write(save, result)?;
+        Ok(self.start_forget())
+    }
+
+    fn end_write(&mut self, save: Save, result: Result<(), String>) -> Result<(), String> {
         self.is_saving = false;
         self.runner.state.end_save(save.state, result)?;
         self.saved = save.number;
         self.saves.push((save.number, save.hash));
         self.failed = None;
-        self.forget_old()
+        Ok(())
     }
 
-    /// Whether somebody is between `start_save` and `end_save`. New tables and copies have to
-    /// wait for that.
+    /// Whether somebody is between `plan_save` and `end_save`, or `end_forget`. New tables
+    /// and copies have to wait for that.
     pub fn is_saving(&self) -> bool {
-        self.is_saving
+        self.is_saving || self.runner.state.is_keeping()
     }
 
     // The head.
@@ -1784,6 +2002,9 @@ impl Node {
             hashes: self.runner.hashes.clone(),
             past: self.runner.past.clone(),
             state,
+            crew: Arc::clone(&self.runner.crew),
+            seen: Arc::clone(&self.runner.seen),
+            next: Next::default(),
         };
         Some(Builder {
             id,

@@ -125,11 +125,16 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
 /// can change the proofs of one with frames, and since hegota-devnet-1 the hash that
 /// names it stays the same then. This one is of all its bytes.
 pub fn payload_hash(raw: &[u8], fork: Fork) -> Hash {
-    if fork >= Fork::Bogota1 {
+    if is_of_all_bytes(raw, fork) {
         keccak256(raw)
     } else {
         transaction_hash(raw, fork)
     }
+}
+
+/// Whether the payload hash of this transaction is just the hash of its bytes.
+pub fn is_of_all_bytes(raw: &[u8], fork: Fork) -> bool {
+    fork >= Fork::Bogota1 || raw.first() != Some(&6)
 }
 
 /// Whether a fork has a type of transactions.
@@ -148,19 +153,61 @@ pub fn has_type(fork: Fork, kind: u8) -> bool {
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
     pub fn decode(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
+        Transaction::decode_any(bytes, fork, None)
+    }
+
+    /// The same for one that is known to come from this sender.
+    pub(crate) fn decode_from(
+        bytes: &[u8],
+        fork: Fork,
+        sender: Address,
+    ) -> Result<Transaction, TransactionError> {
+        Transaction::decode_any(bytes, fork, Some(sender))
+    }
+
+    fn decode_any(
+        bytes: &[u8],
+        fork: Fork,
+        known: Option<Address>,
+    ) -> Result<Transaction, TransactionError> {
         if bytes.is_empty() {
             return Err(TransactionError::Type);
         }
         match bytes[0] {
-            0xc0..=0xff => decode_legacy(bytes, fork),
+            0xc0..=0xff => decode_legacy(bytes, fork, known),
             kind if !has_type(fork, kind) => Err(TransactionError::Type),
             6 => decode_frames(&bytes[1..], fork),
-            kind => decode_typed(kind, &bytes[1..]),
+            kind => decode_typed(kind, &bytes[1..], known),
         }
     }
 }
 
-fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
+/// The blob hashes of an encoded transaction of type 3 or 6, read without its other fields.
+/// Nothing for other types. A transaction that is wrong elsewhere may still give some.
+pub fn blob_hashes(bytes: &[u8]) -> Result<Vec<Hash>, TransactionError> {
+    let before = match bytes.first() {
+        Some(3) => 10,
+        Some(6) => 6,
+        _ => return Ok(Vec::new()),
+    };
+    let mut reader = Reader::of_list(&bytes[1..])?;
+    for _ in 0..before {
+        reader.raw()?;
+    }
+    let mut items = reader.list()?;
+    let mut hashes = Vec::new();
+    while !items.is_empty() {
+        hashes.push(items.hash()?);
+    }
+    Ok(hashes)
+}
+
+/// `known` is the sender, if somebody has found it before.
+fn decode_legacy(
+    bytes: &[u8],
+    fork: Fork,
+    known: Option<Address>,
+) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();
     let nonce = reader.u64()?;
@@ -188,15 +235,17 @@ fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
     } else {
         return Err(TransactionError::Signature);
     };
-    let mut message = Vec::new();
-    put_list(&mut message, &signed);
-    let hash = keccak256(&message);
-    let sender = if fork < Fork::Homestead {
-        any_signer(&hash, is_odd, &r, &s)
-    } else {
-        signer(&hash, is_odd, &r, &s)
+    let find = || {
+        let mut message = Vec::new();
+        put_list(&mut message, &signed);
+        let hash = keccak256(&message);
+        if fork < Fork::Homestead {
+            any_signer(&hash, is_odd, &r, &s)
+        } else {
+            signer(&hash, is_odd, &r, &s)
+        }
     };
-    let sender = sender.ok_or(TransactionError::Signature)?;
+    let sender = known.or_else(find).ok_or(TransactionError::Signature)?;
     Ok(Transaction {
         kind: 0,
         chain_id,
@@ -216,7 +265,11 @@ fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
     })
 }
 
-fn decode_typed(kind: u8, bytes: &[u8]) -> Result<Transaction, TransactionError> {
+fn decode_typed(
+    kind: u8,
+    bytes: &[u8],
+    known: Option<Address>,
+) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();
     let chain_id = reader.u64()?;
@@ -257,10 +310,12 @@ fn decode_typed(kind: u8, bytes: &[u8]) -> Result<Transaction, TransactionError>
     if y_parity > u256::ONE {
         return Err(TransactionError::Signature);
     }
-    let mut message = vec![kind];
-    put_list(&mut message, signed);
-    let sender = signer(&keccak256(&message), !y_parity.is_zero(), &r, &s)
-        .ok_or(TransactionError::Signature)?;
+    let find = || {
+        let mut message = vec![kind];
+        put_list(&mut message, signed);
+        signer(&keccak256(&message), !y_parity.is_zero(), &r, &s)
+    };
+    let sender = known.or_else(find).ok_or(TransactionError::Signature)?;
     Ok(Transaction {
         kind,
         chain_id: Some(chain_id),

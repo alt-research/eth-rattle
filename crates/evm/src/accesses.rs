@@ -164,20 +164,34 @@ impl Accesses {
     pub fn decode(bytes: &[u8]) -> Result<Accesses, RlpError> {
         let mut all = Reader::of_list(bytes)?;
         let mut out = Accesses::default();
+        let mut last_address = None;
         while !all.is_empty() {
             let mut fields = all.list()?;
             let address = fields.address()?;
             let mut touched = Touched::default();
+            // The order in which they come is the only one, so that `encode` gives the same.
+            let mut last = None;
             let mut written = fields.list()?;
             while !written.is_empty() {
                 let mut slot = written.list()?;
                 let key = slot.u256()?;
-                touched.slots.insert(key, read_numbers(&mut slot)?);
+                let changes = read_numbers(&mut slot)?;
                 slot.finish()?;
+                if last.is_some_and(|last| last >= key) || changes.is_empty() {
+                    return Err(RlpError::NotCanonical);
+                }
+                last = Some(key);
+                touched.slots.insert(key, changes);
             }
+            last = None;
             let mut read = fields.list()?;
             while !read.is_empty() {
-                touched.slots.insert(read.u256()?, Vec::new());
+                let key = read.u256()?;
+                let is_new = touched.slots.insert(key, Vec::new()).is_none();
+                if last.is_some_and(|last| last >= key) || !is_new {
+                    return Err(RlpError::NotCanonical);
+                }
+                last = Some(key);
             }
             touched.balances = read_numbers(&mut fields)?;
             let mut items = fields.list()?;
@@ -193,10 +207,13 @@ impl Accesses {
                 item.finish()?;
             }
             fields.finish()?;
+            if last_address.is_some_and(|last| last >= address) {
+                return Err(RlpError::NotCanonical);
+            }
+            last_address = Some(address);
             out.accounts.insert(address, touched);
         }
-        // This finds whatever isn't sorted or is there twice.
-        if out.is_sorted() && out.encode() == bytes {
+        if out.is_sorted() {
             Ok(out)
         } else {
             Err(RlpError::NotCanonical)

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chain::{Config, Header, decode_block, encode_block};
+use chain::{Config, Header, Made, decode_block, encode_block};
 use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
@@ -1753,9 +1753,13 @@ impl Network {
                 hash: one.header.hash,
                 parent_hash: one.header.parent_hash,
                 number: one.header.number,
-                block: encode_block(header, &body.transactions, withdrawals),
+                block: Arc::new(encode_block(header, &body.transactions, withdrawals)),
                 access_list: Vec::new(),
                 listed: Vec::new(),
+                made: Made {
+                    transactions_root: Some(one.header.transactions_root),
+                    ..Made::default()
+                },
             });
         }
         let got = (payloads.len() - before) as u64;

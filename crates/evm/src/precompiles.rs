@@ -40,14 +40,19 @@ fn number_of(address: &Address) -> Option<u16> {
     Some((address[18] as u16) << 8 | address[19] as u16)
 }
 
-pub fn is_precompile(fork: Fork, address: &Address) -> bool {
-    let last = match fork {
+/// The highest of the precompiled contracts from 1 on, which follow each other.
+fn last_precompile(fork: Fork) -> u16 {
+    match fork {
         Fork::Frontier | Fork::Homestead | Fork::Tangerine | Fork::Spurious => 0x04,
         Fork::Byzantium | Fork::Constantinople | Fork::Petersburg => 0x08,
         Fork::Istanbul | Fork::Berlin | Fork::London | Fork::Paris | Fork::Shanghai => 0x09,
         Fork::Cancun => 0x0a,
         _ => 0x11,
-    };
+    }
+}
+
+pub fn is_precompile(fork: Fork, address: &Address) -> bool {
+    let last = last_precompile(fork);
     match number_of(address) {
         Some(number) => (number >= 1 && number <= last) || (number == 0x100 && fork >= Fork::Osaka),
         None => false,
@@ -56,15 +61,20 @@ pub fn is_precompile(fork: Fork, address: &Address) -> bool {
 
 /// Marks the precompiled contracts as accessed.
 pub fn warm_precompiles(state: &mut State, fork: Fork) {
-    let mut number = 0u16;
-    while number <= 0x100 {
+    // Frame transactions do this for each frame, so only the addresses that
+    // is_precompile accepts are made.
+    let last = last_precompile(fork);
+    let mut number = 1u16;
+    while number <= last {
         let mut address = [0u8; 20];
-        address[18] = (number >> 8) as u8;
         address[19] = number as u8;
-        if is_precompile(fork, &address) {
-            state.warm_address(&address);
-        }
+        state.warm_address(&address);
         number += 1;
+    }
+    if fork >= Fork::Osaka {
+        let mut address = [0u8; 20];
+        address[18] = 1;
+        state.warm_address(&address);
     }
 }
 

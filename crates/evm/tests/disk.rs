@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use disk::Disk;
-use evm::{Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Plan, State, has_code};
+use evm::{Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Making, Plan, State, has_code};
+use threads::Crew;
 use trie::{EMPTY_ROOT, Nodes};
 use u256::U256;
 
@@ -73,7 +74,7 @@ fn compare(one: &mut State, other: &mut State) {
 /// Copies a state to new files, with some threads.
 fn copy(state: &mut State, copier: &Copier, root: &Hash) {
     copier.add(root);
-    let views = state.views(3).unwrap();
+    let views = state.views(3);
     std::thread::scope(|scope| {
         for view in &views {
             scope.spawn(move || copier.work(view));
@@ -257,7 +258,7 @@ fn copies_that_fail() {
     let copier = state.start_copy().unwrap();
     // This one isn't on disk.
     copier.add(&second);
-    copier.work(&state.views(1).unwrap()[0]);
+    copier.work(&state.views(1)[0]);
     assert!(copier.end_round().is_err());
     copier.remove();
     assert!(state.use_copy(&copier, b"two").is_err());
@@ -352,8 +353,8 @@ fn reads_ahead() {
     other.insert_account([7; 20], 1, U256::from_u64(2000), vec![7], slots);
     other.commit().unwrap();
     let plan = Arc::new(Plan::new(&list, &mut state));
-    let mut reader = other.follow(&plan).unwrap();
-    reader.read_ahead(&plan.pieces()[0]).unwrap();
+    let mut reader = other.lead(&plan).unwrap().follow();
+    reader.read_ahead(0).unwrap();
     state.use_ahead(&plan);
     assert_eq!(state.balance(&[7; 20]), U256::from_u64(2000));
     assert_eq!(state.slot(&[7; 20], &key), U256::from_u64(78));
@@ -407,9 +408,16 @@ fn makes_the_state_early() {
     touched.slots.insert(number(1), vec![(2, number(3))]);
     list.accounts.entry([3; 20]).or_default();
     // Nobody has read anything for it yet.
-    let plan = Plan::new(&list, &mut state);
-    let early = state.start_early().unwrap().make_early(&list, &plan);
-    let early = early.unwrap();
+    let plan = Arc::new(Plan::new(&list, &mut state));
+    let list = Arc::new(list);
+    let make = |state: &State| {
+        let lead = Arc::new(state.lead(&plan).unwrap());
+        let making = Arc::new(Making::new(&list, &plan, &lead));
+        let made = Crew::new().share_out(Arc::clone(&making), making.pieces(), 4);
+        making.end();
+        (making, made)
+    };
+    let (making, made) = make(&state);
     assert_eq!(state.root(), before);
 
     let change = |state: &mut State| {
@@ -423,15 +431,21 @@ fn makes_the_state_early() {
     };
     change(&mut state);
     let after = state.commit().unwrap();
-    assert_eq!(early.root(), after);
+    assert_eq!(state.join(&making, made).unwrap(), after);
+    // Without that, the list alone is enough.
+    state.go_to(before);
+    assert_eq!(state.commit_list(&list, &plan, None).unwrap(), after);
 
     // Another state takes it, and then has all of it, also on the disk.
-    state.go_to(before);
-    change(&mut state);
-    assert_eq!(state.commit_early(early).unwrap(), after);
+    drop(state);
+    let disk = Disk::open(place.to_str().unwrap()).unwrap().0;
+    let mut state = State::at_root(before, Nodes::on(disk), Vec::new());
+    let (making, made) = make(&state);
+    let root = state.join(&making, made);
+    assert_eq!(state.commit_list(&list, &plan, root).unwrap(), after);
     let commit = state.last_commit().unwrap();
     assert_eq!((commit.before, commit.after), (before, after));
-    assert_eq!(commit.accounts, vec![[1; 20], [2; 20], [200; 20]]);
+    assert_eq!(commit.accounts, vec![[1; 20], [2; 20], [3; 20], [200; 20]]);
     state.save(&after, b"2").unwrap();
     drop(state);
     let disk = Disk::open(place.to_str().unwrap()).unwrap().0;
@@ -445,6 +459,77 @@ fn makes_the_state_early() {
     assert_eq!(state.code(code).bytes, vec![1, 2, 3]);
     assert_eq!(state.balance(&[3; 20]), number(1000));
     let _ = std::fs::remove_dir_all(&place);
+}
+
+/// Many threads make the same state from a list as one thread does, whatever changes: a little
+/// or most of large storage, all of small storage, and accounts that come and go.
+#[test]
+fn makes_states_early() {
+    let number = U256::from_u64;
+    let mut seed = 0x1357_9bdf_0246_8aceu64;
+    let mut next = |most: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % most
+    };
+    let crew = Crew::new();
+    let mut early = 0;
+    for run in 0..40 {
+        let mut state = State::new();
+        let accounts = [1, 3, 30, 120][run % 4];
+        for name in 0..accounts {
+            let mut slots = BTreeMap::new();
+            for key in 0..[0, 2, 20, 700][next(4) as usize] {
+                slots.insert(number(key), number(key + 100));
+            }
+            state.insert_account([name; 20], 1, number(1000), vec![name], slots);
+        }
+        let before = state.commit().unwrap();
+        let mut list = Accesses::default();
+        for name in 0..=accounts {
+            let touched = list.accounts.entry([name; 20]).or_default();
+            if next(3) > 0 {
+                touched.balances = vec![(1, number(next(3))), (4, number(next(3)))];
+            }
+            if name == accounts || next(9) == 0 {
+                touched.nonces = vec![(2, 2 + next(3))];
+                touched.codes = vec![(2, vec![1, 2, name])];
+            }
+            for _ in 0..[0, 1, 5, 40, 300][next(5) as usize] {
+                let changes = match next(3) {
+                    0 => Vec::new(),
+                    1 => vec![(1, number(0))],
+                    _ => vec![(1, number(next(9))), (3, number(next(9)))],
+                };
+                touched.slots.insert(number(next(1000)), changes);
+            }
+        }
+        let list = Arc::new(list);
+        let plan = Arc::new(Plan::new(&list, &mut state));
+        let after = state.commit_list(&list, &plan, None).unwrap();
+        state.go_to(before);
+        for threads in [1, 2, 9] {
+            let lead = Arc::new(state.lead(&plan).unwrap());
+            let making = Arc::new(Making::new(&list, &plan, &lead));
+            let made = crew.share_out(Arc::clone(&making), making.pieces(), threads);
+            making.end();
+            drop(lead);
+            // It may give up if only one part of a trie is left.
+            if let Some(root) = state.join(&making, made) {
+                assert_eq!(root, after);
+                early += 1;
+            }
+        }
+        // Nobody needs the rest of this one.
+        let lead = Arc::new(state.lead(&plan).unwrap());
+        let making = Arc::new(Making::new(&list, &plan, &lead));
+        let begun = crew.begin(Arc::clone(&making), making.pieces(), 5);
+        making.stop();
+        begun.end();
+        assert!(making.pieces() > 16 || accounts == 0);
+    }
+    assert!(early > 100, "{early}");
 }
 
 /// Threads that go by a plan find what is on the disk, whether somebody has read it for them
@@ -486,16 +571,16 @@ fn reads_for_all_threads() {
         let mut state = State::at_root(root, Nodes::on(disk), Vec::new());
         let plan = Arc::new(Plan::new(&list, &mut state));
         let pieces = plan.pieces();
-        assert_eq!(pieces.len(), 5);
+        assert_eq!(pieces, 5);
         if reads_first {
             // The last piece first, which lacks its account then.
-            let mut reader = state.follow(&plan).unwrap();
-            for piece in pieces.iter().rev() {
+            let mut reader = state.lead(&plan).unwrap().follow();
+            for piece in (0..pieces).rev() {
                 reader.read_ahead(piece).unwrap();
             }
         }
         for part in [1, 3] {
-            let mut own = state.follow(&plan).unwrap();
+            let mut own = state.lead(&plan).unwrap().follow();
             own.start_part(part);
             let is_later = part == 3;
             assert_eq!(
@@ -536,7 +621,7 @@ fn reads_for_all_threads() {
 
         list.accounts.entry([100; 20]).or_default();
         let plan = Arc::new(Plan::new(&list, &mut state));
-        let mut own = state.follow(&plan).unwrap();
+        let mut own = state.lead(&plan).unwrap().follow();
         own.start_part(1);
         assert!(!plan.is_unusual());
         own.balance(&[100; 20]);

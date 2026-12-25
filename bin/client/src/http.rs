@@ -219,20 +219,18 @@ impl Connection {
         if self.buffer.len() >= size {
             return Ok(self.take(size));
         }
-        // The memory grows only as the bytes come.
         let mut out = std::mem::take(&mut self.buffer);
-        let mut chunk = vec![0; CHUNK];
-        while out.len() < size {
-            let most = if size - out.len() < CHUNK {
-                size - out.len()
-            } else {
-                CHUNK
-            };
-            let count = self.stream.read(&mut chunk[..most])?;
+        let mut filled = out.len();
+        while filled < size {
+            if filled == out.len() {
+                // The memory grows only as the bytes come.
+                out.resize(std::cmp::min(size, 2 * filled + CHUNK), 0);
+            }
+            let count = self.stream.read(&mut out[filled..])?;
             if count == 0 {
                 return Err(bad("the body is cut short"));
             }
-            out.extend_from_slice(&chunk[..count]);
+            filled += count;
         }
         Ok(out)
     }

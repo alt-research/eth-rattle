@@ -116,10 +116,10 @@ pub fn read_block(node: &mut Node, hash: &Hash) -> Result<Option<(Body, Vec<u8>)
         Some(stored) => stored.block,
         // The first block has nothing but its header.
         None => {
-            let withdrawals: &[Vec<u8>] = &[];
+            let none: &[Vec<u8>] = &[];
             let header = known.header.encode(known.fork);
             let has_withdrawals = known.fork >= Fork::Shanghai;
-            chain::encode_block(&header, &[], has_withdrawals.then_some(withdrawals))
+            chain::encode_block(&header, none, has_withdrawals.then_some(none))
         }
     };
     match decode_block(&block) {

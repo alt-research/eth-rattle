@@ -5,19 +5,18 @@ use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
 use evm::{
-    Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, Plan, State,
-    Uses,
+    Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses,
 };
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
-use rlp::{Reader, put_bytes, put_list};
-use threads::{beside, processors};
-use trie::{Nodes, ordered_root};
+use rlp::{Reader, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
+use threads::{Crew, beside, processors};
+use trie::{Nodes, TrieError, ordered_root};
 use u256::U256;
 
 use hashes::keccak256;
 
-use crate::ahead::{Incoming, decode_all};
+use crate::ahead::Incoming;
 use crate::changes::{Changes, change_accounts, change_block};
 use crate::config::{Config, Rules};
 use crate::dao::take_from_dao;
@@ -25,13 +24,16 @@ use crate::error::{Error, TransactionError};
 use crate::execute::{
     Limits, Trial, Usage, check_block_room, execute_transaction, try_transaction,
 };
+use crate::expected::{Expected, Next};
 use crate::header::Header;
 use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
+use crate::seen::Seen;
 use crate::together::{
-    Finished, Turns, is_early, run_together, threads_for, threads_to_read, warm_up, warmers,
+    Finished, Turns, run_together, start_listing, start_together, threads_for,
+    threads_with_signatures, warm_up, warmers,
 };
 use crate::transaction::Transaction;
 
@@ -163,6 +165,11 @@ pub struct Head {
     pub state: State,
     /// What blocks before the merge have to know about the chain.
     pub past: Past,
+    /// Threads that run blocks by their lists. Copies share them.
+    pub crew: Arc<Crew>,
+    /// The transactions that wait. Copies share them too.
+    pub seen: Arc<Seen>,
+    pub next: Next,
 }
 
 impl Head {
@@ -175,6 +182,9 @@ impl Head {
             hashes,
             state,
             past,
+            crew: Arc::default(),
+            seen: Arc::default(),
+            next: Next::default(),
         }
     }
 
@@ -209,6 +219,9 @@ impl Head {
             hashes,
             state,
             past,
+            crew: Arc::default(),
+            seen: Arc::default(),
+            next: Next::default(),
         })
     }
 }
@@ -371,9 +384,9 @@ fn collect_requests(
 #[derive(Clone, Debug)]
 pub struct Traces {
     /// Encoded.
-    pub receipts: Vec<Vec<u8>>,
+    pub receipts: Arc<Vec<Vec<u8>>>,
     /// Empty before Amsterdam.
-    pub access_list: Vec<u8>,
+    pub access_list: Arc<Vec<u8>>,
     /// Whether the block has all transactions that the consensus layer has listed, except
     /// for those that couldn't come after its last one (EIP-7805).
     pub has_listed: bool,
@@ -389,6 +402,21 @@ pub struct Extras<'a> {
     pub access_list: &'a [u8],
     /// How many threads to use then at least, even if the block isn't worth so many.
     pub threads: usize,
+    /// What somebody has made of the block already.
+    pub made: Option<&'a Made>,
+}
+
+/// What whoever has a block has made of it and of its access list, so that nobody has to do
+/// that again.
+#[derive(Clone, Debug, Default)]
+pub struct Made {
+    /// The root of its transactions.
+    pub transactions_root: Option<Hash>,
+    pub access_list_hash: Option<Hash>,
+    /// The access list, decoded.
+    pub list: Option<Arc<Accesses>>,
+    /// The transactions, of which some may have been read.
+    pub transactions: Option<Arc<Incoming>>,
 }
 
 /// Runs an encoded block on top of `parent`, and checks everything that its
@@ -417,6 +445,7 @@ impl Head {
         extras: Extras<'_>,
     ) -> Result<Traces, Error> {
         let result = run_block(config, self, bytes, extras);
+        self.expect_nothing();
         // If the state isn't known well enough, the block is neither valid nor
         // not.
         let problem = self.state.problem();
@@ -436,6 +465,23 @@ impl Head {
         self.past.add(&header, &ommers);
         self.header = header;
         Ok(traces)
+    }
+
+    /// Lets the crew begin with what it can do for the next block, if this is its access
+    /// list. Until that block has come, or `expect_nothing`, nobody may change the state.
+    pub fn expect(&mut self, list: &Arc<Accesses>) {
+        self.expect_nothing();
+        self.state.go_to(self.header.state_root);
+        if self.state.takes_plan() {
+            self.next.0 = Expected::start(&self.crew, &mut self.state, list).ok();
+        }
+    }
+
+    /// Ends what `expect` has begun, if no block has come that needs it.
+    pub fn expect_nothing(&mut self) {
+        if let Some(expected) = self.next.0.take() {
+            expected.end();
+        }
     }
 
     /// Runs the block after this one, and returns what somebody needs to do the same who
@@ -568,6 +614,9 @@ fn run_block(
         hashes,
         state,
         past,
+        crew,
+        seen,
+        next,
     } = head;
     let parts = split(bytes)?;
     let (header, rules) = Header::decode(parts.header, config)?;
@@ -594,38 +643,64 @@ fn run_block(
     if threads < extras.threads {
         threads = extras.threads;
     }
+    let made = extras.made.cloned().unwrap_or_default();
     let is_known = rules.fork >= Fork::Amsterdam
         && !extras.access_list.is_empty()
-        && keccak256(extras.access_list) == header.access_list_hash;
-    let mut transactions = Incoming::new(raw, rules.fork, header.gas_limit);
-    let mut planned = None;
+        && made
+            .access_list_hash
+            .unwrap_or_else(|| keccak256(extras.access_list))
+            == header.access_list_hash;
+    let goes_by_plan = is_known && (threads > 1 || state.has_disk()) && state.takes_plan();
+    let (fork, most_gas) = (rules.fork, header.gas_limit);
+    let transactions = made
+        .transactions
+        .filter(|made| made.are_for(raw, fork, most_gas))
+        .unwrap_or_else(|| Arc::new(Incoming::new(raw, fork, most_gas, seen)));
     let mut warm = Vec::new();
-    if is_known && (threads > 1 || state.has_disk()) && state.takes_plan() {
+    // Without a list, other threads run transactions ahead. What they do counts only if it
+    // turns out that nothing before them matters to them.
+    if !goes_by_plan {
+        warm = warmers(state, rules.fork, raw.len());
+        if warm.is_empty() {
+            transactions.prepare_all();
+        }
+    }
+    // `advance` ends this if nobody here does.
+    let mut expected = &mut next.0;
+    // Until this has ended, nothing may return.
+    let mut started = None;
+    if goes_by_plan {
         // There is only one way to write the right list.
-        let list = Accesses::decode(extras.access_list).map_err(|_| Error::AccessListHash)?;
+        let list = match made.list {
+            Some(list) => list,
+            None => match Accesses::decode(extras.access_list) {
+                Ok(list) => Arc::new(list),
+                Err(_) => return Err(Error::AccessListHash),
+            },
+        };
         if list.count() > most_items {
             return Err(Error::AccessListSize);
         }
-        threads = threads_to_read(threads, raw.len(), &list);
-        let plan = Arc::new(Plan::new(&list, state));
-        // What comes before and after the transactions reads some of it too.
-        state.use_ahead(&plan);
-        planned = Some((list, plan));
-    }
-    // Without a list, other threads run transactions ahead. What they do counts only if it
-    // turns out that nothing before them matters to them.
-    if planned.is_none() {
-        warm = warmers(state, rules.fork, raw.len());
-        if warm.is_empty() {
-            transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
+        if !matches!(expected, Some(next) if next.is_for(&list, state.root())) {
+            if let Some(other) = expected.take() {
+                other.end();
+            }
+            match Expected::start(crew, state, &list) {
+                Ok(next) => *expected = Some(next),
+                Err(_) => return Err(Error::Unknown(Unknown::Trie(TrieError::Disk))),
+            }
         }
-    }
-    // The state after the block can be made from its list while the block runs. Nobody looks
-    // at it before it is clear that the list is right.
-    let mut early = None;
-    if let Some((list, plan)) = &planned {
-        if is_early(list) {
-            early = state.start_early().ok().map(|start| (start, list, plan));
+        if let Some(expected) = expected {
+            // What comes before and after the transactions reads some of it too.
+            state.use_ahead(&expected.plan);
+            started = Some(start_together(
+                crew,
+                expected,
+                &transactions,
+                block_values(config, &header, &rules, hashes),
+                rules,
+                threads_with_signatures(threads, raw.len()),
+            ));
         }
     }
     let turns = Turns::new(if warm.is_empty() {
@@ -636,11 +711,11 @@ fn run_block(
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
     let work = || {
         let mut run = Run::start(config, &header, rules, hashes, state);
-        let is_done = match &planned {
-            Some((list, plan)) => {
-                run_together(&mut run, state, &transactions, list, plan, threads)?
+        let is_done = match (&mut expected, &started) {
+            (Some(expected), Some(started)) => {
+                run_together(&mut run, state, &transactions, started, expected)?
             }
-            None => false,
+            _ => false,
         };
         if !is_done {
             let (mut wasted, mut taken, mut refused) = (0, 0, 0);
@@ -678,11 +753,16 @@ fn run_block(
         if rules.fork < Fork::Paris {
             pay_miners(state, rules.fork, &header, &ommers);
         }
+        // The root of the receipts and what is left of the block don't depend on each other.
+        let receipts = Arc::new(std::mem::take(&mut run.receipts));
+        let listed = has_beside(receipts.len()).then(|| start_listing(crew, &receipts));
         let withdrawals = parts.withdrawals.unwrap_or_default();
-        let found = run.finish(config, state, &withdrawals)?;
+        let known = expected.as_ref().filter(|_| goes_by_plan);
+        let known = known.map(|expected| (expected.list.as_ref(), extras.access_list));
+        let found = run.finish(config, state, &withdrawals, known)?;
 
         if rules.fork >= Fork::Shanghai
-            && ordered_root(to_vectors(&withdrawals)) != header.withdrawals_root
+            && ordered_root(&to_vectors(&withdrawals)) != header.withdrawals_root
         {
             return Err(Error::WithdrawalsRoot);
         }
@@ -692,9 +772,13 @@ fn run_block(
         if found.access_list_count > most_items {
             return Err(Error::AccessListSize);
         }
-        if rules.fork >= Fork::Amsterdam && keccak256(&found.access_list) != header.access_list_hash
-        {
-            return Err(Error::AccessListHash);
+        if rules.fork >= Fork::Amsterdam {
+            // The one that has come with the block has the right hash if it is known.
+            let is_right = found.has_known
+                || (!goes_by_plan && keccak256(&found.access_list) == header.access_list_hash);
+            if !is_right {
+                return Err(Error::AccessListHash);
+            }
         }
         if found.used.in_header() != header.gas_used {
             return Err(Error::GasUsed);
@@ -707,49 +791,60 @@ fn run_block(
             None => true,
         };
         let traces = Traces {
-            receipts: found.receipts,
-            access_list: if rules.fork >= Fork::Amsterdam {
+            receipts,
+            access_list: Arc::new(if rules.fork >= Fork::Amsterdam {
                 found.access_list
             } else {
                 Vec::new()
-            },
+            }),
             has_listed,
         };
-        Ok((traces, found.bloom))
+        Ok((traces, found.bloom, listed, is_done))
     };
-    let run_all = || match early {
-        Some((start, list, plan)) => beside(|| start.make_early(list, plan), work),
-        None if !warm.is_empty() => {
-            let block = block_values(config, &header, &rules, hashes);
-            let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
-            (None, beside(ahead, work).1)
+    let run_all = || {
+        if warm.is_empty() {
+            return work();
         }
-        None => (None, work()),
+        let block = block_values(config, &header, &rules, hashes);
+        let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
+        beside(ahead, work).1
     };
     // The root of the transactions depends on nothing else. If they are few, it comes later.
-    let find_transactions = || ordered_root(to_vectors(raw));
-    let (transactions_root, (early, traces)) = if has_beside(raw.len()) {
+    let find_transactions = || ordered_root(&to_vectors(raw));
+    let (transactions_root, result) = if made.transactions_root.is_some() {
+        (made.transactions_root, run_all())
+    } else if has_beside(raw.len()) {
         beside(find_transactions, run_all)
     } else {
         (None, run_all())
     };
     state.known = None;
-    let (traces, bloom) = traces?;
+    if let Some(started) = started {
+        started.end();
+    }
+    let (traces, bloom, listed, went_by_plan) = result?;
     if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
         return Err(Error::TransactionsRoot);
     }
-    let commit = || match early.flatten() {
-        Some(early) if early.root() == header.state_root => state.commit_early(early),
-        _ => state.commit(),
+    let root = match expected.take() {
+        Some(expected) if went_by_plan => {
+            let (list, plan) = (Arc::clone(&expected.list), Arc::clone(&expected.plan));
+            let early = expected.finish(state);
+            state.commit_list(
+                &list,
+                &plan,
+                early.filter(|root| *root == header.state_root),
+            )
+        }
+        other => {
+            if let Some(expected) = other {
+                expected.end();
+            }
+            state.commit()
+        }
     };
-    // The root of the receipts and that of the state don't depend on each other.
-    let find_receipts = || ordered_root(traces.receipts.clone());
-    let (receipts_root, root) = if has_beside(traces.receipts.len()) {
-        beside(find_receipts, commit)
-    } else {
-        (None, commit())
-    };
-    if receipts_root.unwrap_or_else(find_receipts) != header.receipts_root {
+    let receipts_root = listed.and_then(|listed| listed.end());
+    if receipts_root.unwrap_or_else(|| ordered_root(&traces.receipts)) != header.receipts_root {
         return Err(Error::ReceiptsRoot);
     }
     if bloom != header.logs_bloom {
@@ -771,6 +866,8 @@ pub(crate) struct Results {
     pub requests: Vec<Vec<u8>>,
     pub access_list: Vec<u8>,
     access_list_count: u64,
+    /// Whether that is the list that was known before.
+    has_known: bool,
 }
 
 /// A block that is being run.
@@ -875,12 +972,14 @@ impl Run {
         self.logs.extend(receipt.logs);
     }
 
-    /// Does what comes after the transactions.
+    /// Does what comes after the transactions. `known` is the access list that the block should
+    /// have, if somebody knows that, and its encoding.
     pub fn finish(
         self,
         config: &Config,
         state: &mut State,
         withdrawals: &[&[u8]],
+        known: Option<(&Accesses, &[u8])>,
     ) -> Result<Results, Error> {
         for raw in withdrawals {
             withdraw(state, raw)?;
@@ -894,13 +993,19 @@ impl Run {
         }
         state.end_part();
         let accesses = state.take_accesses();
+        // There is only one way to encode a list.
+        let same = known.filter(|(list, _)| list.accounts == accesses.accounts);
         Ok(Results {
             used: self.used,
             receipts: self.receipts,
             bloom: self.bloom,
             requests,
-            access_list: accesses.encode(),
+            access_list: match same {
+                Some((_, encoded)) => encoded.to_vec(),
+                None => accesses.encode(),
+            },
             access_list_count: accesses.count(),
+            has_known: same.is_some(),
         })
     }
 }
@@ -1030,6 +1135,7 @@ impl Head {
             wanted,
             transactions,
             choosing,
+            &self.seen,
         );
         let problem = self.state.problem();
         self.state.end_trial(self.header.state_root);
@@ -1048,6 +1154,7 @@ fn build_block(
     wanted: &Attributes,
     candidates: &[Vec<u8>],
     choosing: &Choosing,
+    seen: &Seen,
 ) -> Result<Built, Error> {
     let rules = config
         .rules_at(wanted.timestamp)
@@ -1064,7 +1171,7 @@ fn build_block(
         if choosing.has_all {
             let index = transactions.len();
             let fail = |error: TransactionError| Error::Transaction(index, error);
-            let transaction = Transaction::decode(raw, rules.fork).map_err(fail)?;
+            let transaction = seen.read_or_check(raw, rules.fork).map_err(fail)?;
             run.add(state, &transaction).map_err(fail)?;
             transactions.push(raw.clone());
             continue;
@@ -1081,7 +1188,7 @@ fn build_block(
         if size + raw.len() > MAX_BLOCK_SIZE - SPARE_SIZE {
             continue;
         }
-        let transaction = match Transaction::decode(raw, rules.fork) {
+        let transaction = match seen.read_or_check(raw, rules.fork) {
             Ok(transaction) => transaction,
             Err(_) => continue,
         };
@@ -1104,7 +1211,7 @@ fn build_block(
     for raw in &wanted.withdrawals {
         withdrawals.push(raw);
     }
-    let found = run.finish(config, state, &withdrawals)?;
+    let found = run.finish(config, state, &withdrawals, None)?;
     finish_header(
         &mut header,
         &rules,
@@ -1183,13 +1290,13 @@ pub(crate) fn finish_header(
     withdrawals: &[Vec<u8>],
     found: &Results,
 ) -> Result<(), Error> {
-    header.transactions_root = ordered_root(transactions.to_vec());
-    header.receipts_root = ordered_root(found.receipts.clone());
+    header.transactions_root = ordered_root(transactions);
+    header.receipts_root = ordered_root(&found.receipts);
     header.logs_bloom = found.bloom.clone();
     header.gas_used = found.used.in_header();
     header.blob_gas_used = found.used.blob_gas;
     if rules.fork >= Fork::Shanghai {
-        header.withdrawals_root = ordered_root(withdrawals.to_vec());
+        header.withdrawals_root = ordered_root(withdrawals);
     }
     if rules.fork >= Fork::Prague {
         header.requests_hash = requests_hash(&found.requests);
@@ -1206,27 +1313,40 @@ pub(crate) fn finish_header(
 /// of withdrawals.
 pub fn encode_block(
     header: &[u8],
-    transactions: &[Vec<u8>],
+    transactions: &[impl AsRef<[u8]>],
     withdrawals: Option<&[Vec<u8>]>,
 ) -> Vec<u8> {
+    let mut rest = Vec::new();
+    put_list(&mut rest, &[]);
+    if let Some(withdrawals) = withdrawals {
+        put_list(&mut rest, &withdrawals.concat());
+    }
     // A list goes in as it is, even if it isn't one whole transaction. Then the
     // block has others than the header's root stands for, and gets refused.
-    let mut items = Vec::new();
+    let is_list = |transaction: &[u8]| !transaction.is_empty() && transaction[0] >= 0xc0;
+    let mut size = 0;
     for transaction in transactions {
-        if !transaction.is_empty() && transaction[0] >= 0xc0 {
-            items.extend_from_slice(transaction);
+        let transaction = transaction.as_ref();
+        size += match is_list(transaction) {
+            true => transaction.len(),
+            false => size_of_bytes(transaction),
+        };
+    }
+    // They are most of the block, so they are copied only once.
+    let whole = header.len() + size_of_list(size) + rest.len();
+    let mut block = Vec::with_capacity(size_of_list(whole));
+    start_list(&mut block, whole);
+    block.extend_from_slice(header);
+    start_list(&mut block, size);
+    for transaction in transactions {
+        let transaction = transaction.as_ref();
+        if is_list(transaction) {
+            block.extend_from_slice(transaction);
         } else {
-            put_bytes(&mut items, transaction);
+            put_bytes(&mut block, transaction);
         }
     }
-    let mut fields = header.to_vec();
-    put_list(&mut fields, &items);
-    put_list(&mut fields, &[]);
-    if let Some(withdrawals) = withdrawals {
-        put_list(&mut fields, &withdrawals.concat());
-    }
-    let mut block = Vec::new();
-    put_list(&mut block, &fields);
+    block.extend_from_slice(&rest);
     block
 }
 

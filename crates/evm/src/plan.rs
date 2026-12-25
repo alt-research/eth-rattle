@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hashes::keccak256;
-use trie::{EMPTY_ROOT, NodeMap, Nodes, TrieError};
+use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
 use crate::accesses::{Accesses, last_before};
@@ -58,27 +58,14 @@ pub struct Plan {
     loaded: Mutex<Shelf>,
     loaded_size: AtomicUsize,
     is_unusual: AtomicBool,
+    pieces: Vec<Piece>,
 }
 
-/// Some of what a plan reads ahead: an account with some of its slots.
-pub struct Piece<'a> {
-    address: &'a Address,
-    planned: &'a Planned,
-    slots: Vec<(&'a U256, &'a PlannedSlot)>,
-}
-
-/// The state after a block, made from its access list.
-///
-/// This is only right if the list is, so nobody may take it before the block has run.
-pub struct Early {
-    pub(crate) root: Hash,
-    pub(crate) nodes: NodeMap,
-}
-
-impl Early {
-    pub fn root(&self) -> Hash {
-        self.root
-    }
+/// Some of what a plan reads ahead: an account with some of its slots, from this one on.
+#[derive(Clone, Copy, Debug)]
+struct Piece {
+    address: Address,
+    first: Option<U256>,
 }
 
 impl Planned {
@@ -114,7 +101,7 @@ fn is_usual(before: &Option<Encoded>) -> bool {
     }
 }
 
-fn storage_root(account: &Option<Encoded>) -> Hash {
+pub(crate) fn storage_root(account: &Option<Encoded>) -> Hash {
     match account {
         Some(account) => account.storage_root,
         None => EMPTY_ROOT,
@@ -134,7 +121,20 @@ impl Plan {
                 nonces: touched.nonces.clone(),
                 ..Planned::default()
             };
-            for (key, changes) in &touched.slots {
+            let address = *address;
+            if touched.slots.is_empty() {
+                plan.pieces.push(Piece {
+                    address,
+                    first: None,
+                });
+            }
+            for (index, (key, changes)) in touched.slots.iter().enumerate() {
+                if index % SLOTS_AT_ONCE == 0 {
+                    plan.pieces.push(Piece {
+                        address,
+                        first: Some(*key),
+                    });
+                }
                 let slot = PlannedSlot {
                     before: OnceLock::new(),
                     changes: changes.clone(),
@@ -147,50 +147,37 @@ impl Plan {
                 plan.codes.insert(hash, code);
                 planned.codes.push((*part, hash));
             }
-            plan.accounts.insert(*address, planned);
+            plan.accounts.insert(address, planned);
         }
         plan
     }
 
-    /// All that the block reads of the state before it.
-    pub fn pieces(&self) -> Vec<Piece<'_>> {
-        let mut pieces = Vec::with_capacity(self.accounts.len());
-        for (address, planned) in &self.accounts {
-            let mut piece = Piece {
-                address,
-                planned,
-                slots: Vec::new(),
-            };
-            for slot in &planned.slots {
-                if piece.slots.len() == SLOTS_AT_ONCE {
-                    pieces.push(piece);
-                    piece = Piece {
-                        address,
-                        planned,
-                        slots: Vec::new(),
-                    };
-                }
-                piece.slots.push(slot);
-            }
-            pieces.push(piece);
-        }
-        pieces
+    /// In how many pieces to read what the block needs of the state before it.
+    pub fn pieces(&self) -> usize {
+        self.pieces.len()
     }
 
     /// Reads a piece of the state with this root, and the account's code.
     pub(crate) fn read(
         &self,
-        piece: &Piece,
+        piece: usize,
         nodes: &mut Nodes,
         root: &Hash,
     ) -> Result<(), TrieError> {
-        let planned = piece.planned;
-        let before = planned.first(piece.address, nodes, root, &self.is_unusual)?;
+        let Some(piece) = self.pieces.get(piece) else {
+            return Ok(());
+        };
+        let Some(planned) = self.accounts.get(&piece.address) else {
+            return Ok(());
+        };
+        let before = planned.first(&piece.address, nodes, root, &self.is_unusual)?;
         let storage = storage_root(before);
-        for (key, slot) in &piece.slots {
-            if slot.before.get().is_none() {
-                let value = read_slot(nodes, &storage, key)?;
-                slot.before.get_or_init(|| value);
+        if let Some(first) = piece.first {
+            for (key, slot) in planned.slots.range(first..).take(SLOTS_AT_ONCE) {
+                if slot.before.get().is_none() {
+                    let value = read_slot(nodes, &storage, key)?;
+                    slot.before.get_or_init(|| value);
+                }
             }
         }
         if let Some(account) = before {

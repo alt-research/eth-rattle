@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 034aefa90ff53deb82c76d549fb00ae5db9148ae3fd76378cf8ef3a6e71e664f
+# bb29cce8ca941bc7c41adeba983c2c231189e8a96013ae97ccd060f7f6a03dd2
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 8c52a680db244ccb9f9ffb73560118724667acad7a961ed277634f093abc90a8
-# cb295ac47114e6a800a573ffde8f80ee6541de50ebb31701afa8d27a82701f73
-# d63b4a9f465848c35c1f5f5c3d2a4aa4f2a99d21d19a00952d30b28d810de09b
+# 011b5acd379c122ee9c355b957d8ec49ffcda3dcf1630ea56e492a0142a3e29f
+# 57fc3dd18f186043ba8c28847c6127b14f9a369778cfd636cb4cb221c39c72c7
+# c19f14f663700d9bee5308c617546cb47f269a580e4113f58b08da78ebd198a5
 sha256sum bazel-bin/bin/client/client
-# 4a3d38a490a00c15027addfb44b021d599621b1517a74491617be91c7eabc7fe
+# ea88c10d4c1a04642bd41ea6b4179f9c7b66c52546775117b29b42f04d138d0c
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -726,6 +726,44 @@ rules and a list of what they change:
 | 140 blocks without lists | 30.9 ms | 28.9 ms | 27.1 ms | 26.3 ms |
 | The slowest of them | 142.0 ms | 92.9 ms | | |
 | 14 blocks with lists | 36.8 ms | 26.1 ms | 23.4 ms | 18.0 ms |
+
+### Waiting less for each other
+
+A block of hegota-devnet-0 is small, and its transactions prove who has sent them with signatures that
+quantum computers aren't known to break. Such a block takes a few milliseconds, so it matters
+who waits for what. On 24 and 25 December 2026, these things changed:
+
+- The threads that work on a block wait for the next one, instead of starting for each. Starting took
+  about 75 µs for each thread, so the last of 30 came when the first were nearly done.
+- A block's list says what it reads and changes. So reading the state and making its new root begin
+  before the first transaction, and go on while transactions run. Reading the payload, checking
+  signatures and the roots of transactions and receipts also happen beside each other.
+- A block takes what the checks of signatures have found from the pool, if its transactions were there.
+- Up to four inputs of Keccak are hashed at once with AVX2: those of leanSPHINCS signatures, of the
+  nodes of tries and of a block's transactions. The last step of that took one
+  short hash from 592 to 446 ns, and one check of a leanSPHINCS signature from 253 to 187 µs.
+- A save of the state, every 64 blocks, held up the consensus client for about 110 ms. Now it only does
+  so for short steps. A call waited 789 µs on average for its turn, and now 45.
+- Blocks go to the disk in a thread of their own.
+
+Two programs, both built with proofs, took turns on the 2,001 blocks 70,000 to 72,000 of hegota-devnet-0,
+with 7.7 million gas and 43 transactions on average. Each time they started from a new copy of the
+state, and got one block after another through the Engine API. In the first two rows, no files were
+in memory at the start. In the last two they were, and each block's transactions came to the pool
+before the block, except for the 4% with blobs. The machine has 32 processors (Intel Xeon at 2.20
+GHz). These are the times for `engine_newPayload` in milliseconds, for each round:
+
+| Program | Average | In the middle | 95 of 100 blocks |
+|---|---|---|---|
+| Before | 9.97, 10.21, 10.07 | 8.96, 9.01, 9.07 | 13.7, 14.0, 13.7 |
+| Now | 2.57, 2.54, 2.53 | 2.06, 2.07, 2.03 | 4.4, 4.2, 4.2 |
+| Before, with a filled pool | 9.79, 9.89 | 9.10, 9.05 | 13.3, 13.4 |
+| Now, with a filled pool | 2.39, 2.20 | 1.94, 1.93 | 2.8, 2.7 |
+
+Without a filled pool, the slowest block took 90 to 102 ms before, and 50 to 54 now.
+
+What this doesn't say: these blocks are small. Blocks of mainnet have no lists before Amsterdam, and
+most of their time goes to [reads from the disk](#a-smaller-table), which this doesn't change.
 
 ### Beside other clients
 

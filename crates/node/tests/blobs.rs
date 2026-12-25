@@ -3,11 +3,13 @@
 // the pool does with frames, whose signatures others can change.
 
 use chain::{BLOB_GAS, Transaction};
+use engine::read_payload;
 use evm::Fork;
 use hashes::{keccak256, sha256};
 use json::{Json, hex, parse, to_hex, write};
 use node::{Neighbor, Node, has_right_proofs, respond};
-use rlp::{put_bytes, put_list, put_u64, put_u256};
+use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
+use trie::ordered_root;
 use u256::U256;
 
 const GENESIS: &str = include_str!("../../../bin/client/tests/genesis-1.json");
@@ -291,6 +293,12 @@ impl Tester {
 
     /// Hands a block to the node, which checks the hashes of the blobs.
     fn insert(&mut self, made: &Json, blobs: &[&Blob]) {
+        let status = self.offer(made, blobs);
+        assert_eq!(text(at(&status, &["status"])), "VALID");
+    }
+
+    /// The same, but returns what the node says.
+    fn offer(&mut self, made: &Json, blobs: &[&Blob]) -> Json {
         let payload = write(at(made, &["executionPayload"]));
         let mut hashes = Vec::new();
         for hash in hex_of(blobs) {
@@ -301,11 +309,31 @@ impl Tester {
             Some(requests) => format!(",{}", write(requests)),
             None => String::new(),
         };
-        let status = self.call(
+        self.call(
             &format!("engine_newPayloadV{}", self.versions[2]),
             &format!("[{payload},{hashes},\"{NO_BLOCK}\"{requests}]"),
-        );
-        assert_eq!(text(at(&status, &["status"])), "VALID");
+        )
+    }
+
+    /// A block with another transaction in the place of its only one, and the hash that fits.
+    fn swap(&mut self, made: &Json, old: &[u8], new: &[u8]) -> Json {
+        let config = self.node.config.clone();
+        let mut parameters = vec![at(made, &["executionPayload"]).clone(), Json::List(vec![])];
+        parameters.push(Json::Text(String::from(NO_BLOCK)));
+        parameters.push(at(made, &["executionRequests"]).clone());
+        let version = self.versions[2];
+        let payload = read_payload(&config, version, &parameters, None).unwrap();
+        let header = Reader::of_list(&payload.block)
+            .unwrap()
+            .raw()
+            .unwrap()
+            .to_vec();
+        let (from, to) = (ordered_root(&[old.to_vec()]), ordered_root(&[new.to_vec()]));
+        let place = header.windows(32).position(|part| part == from).unwrap();
+        let changed = [&header[..place], &to, &header[place + 32..]].concat();
+        let text = write(made).replace(&to_hex(old), &to_hex(new));
+        let text = text.replace(&to_hex(&keccak256(&header)), &to_hex(&keccak256(&changed)));
+        parse(text.as_bytes()).unwrap()
     }
 
     /// Asks for blobs by their hashes.
@@ -693,6 +721,18 @@ fn takes_only_right_signatures_of_frames() {
     let block = tester.make(&parent, 4);
     let transactions = at(&block, &["executionPayload", "transactions"]);
     assert_eq!(write(transactions), format!("[\"{}\"]", to_hex(&right)));
+
+    // That it has seen the right signature doesn't help a block with the wrong one.
+    assert_eq!(tester.node.seen().len(), 1);
+    let changed = tester.swap(&block, &right, &wrong);
+    let status = tester.offer(&changed, &[]);
+    assert_eq!(text(at(&status, &["status"])), "INVALID");
+    let problem = text(at(&status, &["validationError"]));
+    assert!(problem.contains("Proof"), "{problem}");
+    tester.insert(&block, &[]);
+    tester.choose(&hash_of(&block), None);
+    assert_eq!(tester.node.pooled(), 0);
+    assert!(tester.node.seen().is_empty());
 }
 
 /// As `bin/client` does it for other nodes.

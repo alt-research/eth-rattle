@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use chain::decode_block;
 use curves::CELLS;
-use engine::{PayloadError, gives, read_attributes, read_forkchoice, read_payload};
+use engine::{
+    Ahead, PayloadError, Underway, gives, read_attributes, read_forkchoice, read_payload,
+};
 use evm::{Address, Hash, Stop};
 use json::{Json, to_hex};
 use u256::U256;
@@ -111,18 +113,37 @@ pub fn broken(message: String) -> Failure {
 /// Answers a parsed request. Only who is trusted can use the methods for the
 /// consensus layer. What is worth a line in the log goes to `news`.
 pub fn respond(node: &mut Node, request: &Json, is_trusted: bool, news: &mut Vec<String>) -> Json {
-    answer(node, request, is_trusted, None, news)
+    answer(node, request, is_trusted, None, None, news)
+}
+
+/// The same for the consensus layer. `payload` is what others have begun to read, so that the
+/// node isn't needed for that.
+pub fn respond_to_consensus(
+    node: &mut Node,
+    request: &Json,
+    payload: Option<Underway>,
+    news: &mut Vec<String>,
+) -> Json {
+    let ahead = payload.and_then(|payload| {
+        node.expect(&payload);
+        payload.finish()
+    });
+    let answer = answer(node, request, true, ahead, None, news);
+    node.expect_nothing();
+    answer
 }
 
 /// Answers a request of a user who can also subscribe to news.
 pub fn respond_to(node: &mut Node, request: &Json, subscriptions: &mut Subscriptions) -> Json {
-    answer(node, request, false, Some(subscriptions), &mut Vec::new())
+    let mut news = Vec::new();
+    answer(node, request, false, None, Some(subscriptions), &mut news)
 }
 
 fn answer(
     node: &mut Node,
     request: &Json,
     is_trusted: bool,
+    ahead: Option<Ahead>,
     subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
@@ -143,7 +164,7 @@ fn answer(
         Err(fail(-32600, "not a request"))
     } else if method.starts_with("engine_") {
         if is_trusted {
-            for_consensus(node, method, parameters, news)
+            for_consensus(node, method, parameters, ahead, news)
         } else {
             Err(fail(-32601, "this method is only on the other port"))
         }
@@ -280,6 +301,7 @@ fn for_consensus(
     node: &mut Node,
     method: &str,
     parameters: &[Json],
+    ahead: Option<Ahead>,
     news: &mut Vec<String>,
 ) -> Answer {
     if !ENGINE_METHODS.contains(&method) {
@@ -287,8 +309,8 @@ fn for_consensus(
     }
     let (name, version) = version_of(method);
     match name {
-        "engine_newPayload" => new_payload(node, version, parameters, false, news),
-        "engine_newPayloadWithWitness" => new_payload(node, version, parameters, true, news),
+        "engine_newPayload" => new_payload(node, version, parameters, ahead, false, news),
+        "engine_newPayloadWithWitness" => new_payload(node, version, parameters, ahead, true, news),
         "engine_forkchoiceUpdated" => forkchoice(node, version, parameters, news),
         "engine_getPayload" => get_payload(node, version, parameters, news),
         "engine_getPayloadBodiesByHash" => {
@@ -396,10 +418,11 @@ fn new_payload(
     node: &mut Node,
     version: u64,
     parameters: &[Json],
+    ahead: Option<Ahead>,
     needs_witness: bool,
     news: &mut Vec<String>,
 ) -> Answer {
-    let (status, valid) = take_payload(node, version, parameters, news)?;
+    let (status, valid) = take_payload(node, version, parameters, ahead, news)?;
     let mut answer = with_lists(node, version >= 6, status, valid);
     if let (Json::Object(members), Some(hash), true) = (&mut answer, valid, needs_witness) {
         let witness = encoded_witness(node, &hash)?;
@@ -413,10 +436,11 @@ fn take_payload(
     node: &mut Node,
     version: u64,
     parameters: &[Json],
+    ahead: Option<Ahead>,
     news: &mut Vec<String>,
 ) -> Result<(Json, Option<Hash>), Failure> {
     let start = Instant::now();
-    let payload = match read_payload(&node.config, version, parameters) {
+    let payload = match read_payload(&node.config, version, parameters, ahead) {
         Ok(payload) => payload,
         Err(error) if error.code().is_none() => {
             news.push(format!("a payload is invalid: {error:?}"));

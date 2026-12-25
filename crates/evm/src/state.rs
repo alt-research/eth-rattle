@@ -13,15 +13,16 @@ use std::sync::{Arc, OnceLock};
 use disk::{Disk, Saving, View};
 use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Nodes, TrieError};
+use trie::{EMPTY_ROOT, Nodes, Reach, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
+use crate::early::{Made, Making};
 use crate::guesses::{Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
-use crate::plan::{Early, PLANNED_ROOT, Piece, Plan};
+use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
@@ -222,15 +223,78 @@ pub(crate) fn read_code(nodes: &Nodes, hash: &Hash) -> Result<Vec<u8>, TrieError
 
 /// Puts some code on a disk, if it isn't there yet.
 pub fn write_code(disk: &mut Disk, hash: &Hash, bytes: &[u8]) -> Result<(), String> {
-    let name = if trie::is_node(bytes) {
-        other_name(hash)
-    } else {
-        *hash
-    };
+    let name = code_name(hash, bytes);
     if disk.has(&name)? {
         Ok(())
     } else {
         disk.add(&name, bytes)
+    }
+}
+
+/// What a code is called on disk. A node with the same hash has the same bytes, so a code
+/// that is also a node gets another name.
+fn code_name(hash: &Hash, bytes: &[u8]) -> Hash {
+    if trie::is_node(bytes) {
+        other_name(hash)
+    } else {
+        *hash
+    }
+}
+
+/// The codes that the next save has to look for on disk, and a view of that, to look
+/// without the state.
+pub struct CodeCheck {
+    names: Vec<(Hash, Hash)>,
+    view: Option<View>,
+}
+
+impl CodeCheck {
+    /// Finds which of the codes are on disk. Those that it can't find out about are
+    /// looked for again during the save.
+    pub fn run(self) -> FoundCodes {
+        let mut found = FoundCodes::default();
+        if let Some(view) = &self.view {
+            for (hash, name) in &self.names {
+                match view.find(name) {
+                    Ok(Some(_)) => {
+                        found.on_disk.insert(*hash);
+                    }
+                    Ok(None) => {
+                        found.absent.insert(*hash);
+                    }
+                    Err(_) => (),
+                }
+            }
+        }
+        found
+    }
+}
+
+/// What `CodeCheck` has found.
+#[derive(Debug, Default)]
+pub struct FoundCodes {
+    on_disk: BTreeSet<Hash>,
+    absent: BTreeSet<Hash>,
+}
+
+/// What `State::start_keep` has begun, to go on with without the state.
+#[derive(Debug)]
+pub struct Keeping {
+    reach: Reach,
+    roots: Vec<Hash>,
+}
+
+impl Keeping {
+    /// Finds the nodes in memory that no state with these roots needs.
+    pub fn run(mut self) -> Result<Vec<Hash>, Unknown> {
+        for root in &self.roots {
+            let accounts = self.reach.reach(root).map_err(Unknown::Trie)?;
+            for account in accounts {
+                let (storage_root, _) = parts_of(&account).map_err(Unknown::Trie)?;
+                self.reach.reach(&storage_root).map_err(Unknown::Trie)?;
+            }
+        }
+        Ok(self.reach.unneeded())
     }
 }
 
@@ -509,6 +573,30 @@ impl Default for State {
     }
 }
 
+/// What each thread that runs some parts of a block makes its own state from. That takes a
+/// while, since it opens files, so each thread does it for itself.
+pub struct Lead {
+    nodes: Nodes,
+    root: Hash,
+    plan: Arc<Plan>,
+}
+
+impl Lead {
+    /// A state for one thread, while the block is under way.
+    pub fn follow(&self) -> State {
+        let mut state = State::new();
+        state.nodes = self.nodes.share_on();
+        state.root = self.root;
+        state.plan = Some(Arc::clone(&self.plan));
+        state
+    }
+
+    /// The nodes for one thread, and the root of the state.
+    pub(crate) fn nodes(&self) -> (Nodes, Hash) {
+        (self.nodes.share_on(), self.root)
+    }
+}
+
 impl State {
     pub fn new() -> State {
         let mut places = BTreeMap::new();
@@ -780,21 +868,42 @@ impl State {
         Ok(self.root)
     }
 
-    /// The same as `commit`, if another thread has made the state already.
-    pub fn commit_early(&mut self, early: Early) -> Result<Hash, Unknown> {
+    /// The same after a block that has gone by a plan, from the whole list of what it has
+    /// changed. If `root` is there, then `join` has made the state already.
+    pub fn commit_list(
+        &mut self,
+        list: &Accesses,
+        plan: &Plan,
+        root: Option<Hash>,
+    ) -> Result<Hash, Unknown> {
         if let Some(problem) = self.problem {
             return Err(problem);
         }
-        self.nodes.add_own(early.nodes);
+        self.accounts.clear();
+        self.plan = None;
+        let Some(root) = root else {
+            self.change_by(list, plan);
+            return self.commit();
+        };
+        for touched in list.accounts.values() {
+            if let Some((_, code)) = touched.codes.last() {
+                self.add_code(code.clone());
+            }
+        }
         self.last_commit = Some(Commit {
             before: self.root,
-            after: early.root,
-            accounts: self.accounts.keys().copied().collect(),
+            after: root,
+            accounts: list.accounts.keys().copied().collect(),
         });
-        self.root = early.root;
-        self.accounts.clear();
+        self.root = root;
         self.kept_codes = self.codes.len();
         Ok(self.root)
+    }
+
+    /// Puts together the state after a block that a team has made. Nobody goes to it before
+    /// `commit_list` does. Returns nothing if something was wrong.
+    pub fn join(&mut self, making: &Making, made: Vec<Option<Made>>) -> Option<Hash> {
+        making.join(&mut self.nodes, made)
     }
 
     pub fn root(&self) -> Hash {
@@ -810,6 +919,7 @@ impl State {
     pub fn go_to(&mut self, root: Hash) {
         self.drop_transaction();
         self.accesses = None;
+        self.plan = None;
         self.problem = None;
         self.accounts.clear();
         self.moved.clear();
@@ -944,20 +1054,62 @@ impl State {
         self.nodes.len()
     }
 
-    /// Forgets all states but those with these roots, and those on disk.
+    /// Forgets all states but those with these roots, and those on disk. If somebody is
+    /// between `start_keep` and `end_keep`, that one does it.
     pub fn keep(&mut self, roots: &[Hash]) -> Result<(), Unknown> {
-        let mut kept = Nodes::new();
-        for root in roots {
-            let accounts = self.nodes.move_to(&mut kept, root).map_err(Unknown::Trie)?;
-            for account in accounts {
-                let (storage_root, _) = parts_of(&account).map_err(Unknown::Trie)?;
-                self.nodes
-                    .move_to(&mut kept, &storage_root)
-                    .map_err(Unknown::Trie)?;
+        match self.start_keep(roots.to_vec()) {
+            Some(keeping) => {
+                let unneeded = keeping.run();
+                self.end_keep(unneeded)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The same in two parts. Between them, somebody has to run what this returns, and others
+    /// can use the state.
+    pub fn start_keep(&mut self, roots: Vec<Hash>) -> Option<Keeping> {
+        if self.nodes.is_forgetting() {
+            return None;
+        }
+        Some(Keeping {
+            reach: self.nodes.start_forgetting(),
+            roots,
+        })
+    }
+
+    /// Ends what `start_keep` has begun.
+    pub fn end_keep(&mut self, unneeded: Result<Vec<Hash>, Unknown>) -> Result<(), Unknown> {
+        match unneeded {
+            Ok(unneeded) => {
+                self.nodes.end_forgetting(Some(unneeded));
+                Ok(())
+            }
+            Err(problem) => {
+                self.nodes.end_forgetting(None);
+                Err(problem)
             }
         }
-        self.nodes.keep_only(kept);
-        Ok(())
+    }
+
+    /// Whether somebody is between `start_keep` and `end_keep`.
+    pub fn is_keeping(&self) -> bool {
+        self.nodes.is_forgetting()
+    }
+
+    /// The codes that the next save has to look for on disk.
+    pub fn check_codes(&self) -> CodeCheck {
+        let mut names = Vec::new();
+        for held in &self.codes {
+            if !held.is_saved && !held.code.is_missing {
+                let hash = held.code.hash;
+                names.push((hash, code_name(&hash, &held.code.bytes)));
+            }
+        }
+        CodeCheck {
+            names,
+            view: self.nodes.disk_view(),
+        }
     }
 
     // The disk.
@@ -970,14 +1122,20 @@ impl State {
     /// Moves the state with this root to the disk, with a text that says what it is, and
     /// forgets what isn't committed.
     pub fn save(&mut self, root: &Hash, label: &[u8]) -> Result<(), String> {
-        let commit = self.start_save(root, label)?;
+        let commit = self.start_save(root, label, &FoundCodes::default())?;
         let result = commit.run();
         self.end_save(commit, result)
     }
 
     /// The same in two parts. Between them, somebody has to run what this returns, and others
     /// can use the state.
-    pub fn start_save(&mut self, root: &Hash, label: &[u8]) -> Result<Saving, String> {
+    /// `found` says which codes are on disk already, as far as that is known.
+    pub fn start_save(
+        &mut self,
+        root: &Hash,
+        label: &[u8],
+        found: &FoundCodes,
+    ) -> Result<Saving, String> {
         self.go_to(self.root);
         let mut disk = match self.nodes.take_disk() {
             Some(disk) => disk,
@@ -992,8 +1150,14 @@ impl State {
         let mut codes = Vec::new();
         for held in &self.codes {
             if result.is_ok() && !held.is_saved && !held.code.is_missing {
-                result = write_code(&mut disk, &held.code.hash, &held.code.bytes);
-                codes.push(held.code.hash);
+                let hash = held.code.hash;
+                if found.absent.contains(&hash) {
+                    // Nothing has written since somebody looked.
+                    result = disk.add(&code_name(&hash, &held.code.bytes), &held.code.bytes);
+                } else if !found.on_disk.contains(&hash) {
+                    result = write_code(&mut disk, &hash, &held.code.bytes);
+                }
+                codes.push(hash);
             }
         }
         let commit = match result {
@@ -2078,39 +2242,22 @@ impl State {
         Ok(state)
     }
 
-    /// A state for a thread that runs some parts of a block by a plan.
-    pub fn follow(&self, plan: &Arc<Plan>) -> Result<State, String> {
-        let mut state = State::new();
-        state.nodes = self.nodes.share()?;
-        state.root = self.root;
-        state.plan = Some(Arc::clone(plan));
-        Ok(state)
+    /// What threads that run some parts of a block by a plan make their states from. It is the
+    /// state as of the last commit, whatever has changed since.
+    pub fn lead(&self, plan: &Arc<Plan>) -> Result<Lead, String> {
+        Ok(Lead {
+            nodes: self.nodes.share()?,
+            root: self.root,
+            plan: Arc::clone(plan),
+        })
     }
 
     /// Reads what a piece of the plan needs, for all that follow it.
-    pub fn read_ahead(&mut self, piece: &Piece) -> Result<(), TrieError> {
+    pub fn read_ahead(&mut self, piece: usize) -> Result<(), TrieError> {
         match &self.plan {
             Some(plan) => plan.read(piece, &mut self.nodes, &self.root),
             None => Ok(()),
         }
-    }
-
-    /// A state as of the last commit, for a thread that makes the next one from a list.
-    pub fn start_early(&self) -> Result<State, String> {
-        let mut state = State::new();
-        state.nodes = self.nodes.share()?;
-        state.root = self.root;
-        Ok(state)
-    }
-
-    /// Makes the state after a block from its whole access list.
-    pub fn make_early(mut self, list: &Accesses, plan: &Plan) -> Option<Early> {
-        self.change_by(list, plan);
-        let root = self.commit().ok()?;
-        Some(Early {
-            root,
-            nodes: self.nodes.into_own(),
-        })
     }
 
     // Running transactions ahead of their block.
@@ -2298,6 +2445,14 @@ impl State {
             Some(accesses) => accesses.is_start_of(whole),
             None => false,
         }
+    }
+
+    /// Goes on with the part under way by a plan, whose list has to agree with all parts before
+    /// that. `commit_list` ends this.
+    pub fn follow(&mut self, plan: &Arc<Plan>) {
+        self.accounts.clear();
+        self.part = self.accesses.as_ref().map_or(0, |accesses| accesses.part);
+        self.plan = Some(Arc::clone(plan));
     }
 
     /// Gives the accounts what they have last got in the list so far.

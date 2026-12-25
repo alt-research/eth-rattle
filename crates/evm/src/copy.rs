@@ -283,14 +283,14 @@ impl State {
     }
 
     /// Views of the disk for some threads that copy.
-    pub fn views(&mut self, count: usize) -> Result<Vec<View>, String> {
+    pub fn views(&mut self, count: usize) -> Vec<View> {
         let mut views = Vec::with_capacity(count);
         if let Some(disk) = self.nodes().disk() {
             while views.len() < count {
-                views.push(disk.view()?);
+                views.push(disk.view());
             }
         }
-        Ok(views)
+        views
     }
 
     /// Goes over to a copy, which has to have the newest state on disk, and those before it
@@ -298,7 +298,7 @@ impl State {
     /// this fails, the old ones stay in use.
     pub fn use_copy(&mut self, copier: &Copier, label: &[u8]) -> Result<Disk, String> {
         // The code of newer states may be on disk already.
-        let view = self.views(1)?;
+        let view = self.views(1);
         let mut codes = Vec::new();
         for value in self.nodes().values().map_err(damaged)? {
             match parts_of(&value) {

@@ -10,6 +10,7 @@ dependencies = [
  "evm",
  "hashes",
  "rlp",
+ "threads",
  "trie",
  "u256",
 ]
@@ -64,6 +65,7 @@ dependencies = [
  "hashes",
  "json",
  "rlp",
+ "threads",
  "trie",
  "u256",
 ]
@@ -77,6 +79,7 @@ dependencies = [
  "hashes",
  "rlp",
  "sphincs",
+ "threads",
  "trie",
  "u256",
 ]
@@ -126,6 +129,7 @@ dependencies = [
  "json",
  "p2p",
  "rlp",
+ "threads",
  "trie",
  "u256",
 ]
@@ -158,6 +162,7 @@ name = "stateless"
 version = "0.1.0"
 dependencies = [
  "chain",
+ "engine",
  "evm",
  "genesis",
  "hashes",
@@ -167,12 +172,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "threads"
+version = "0.1.0"
+
+[[package]]
 name = "trie"
 version = "0.1.0"
 dependencies = [
  "disk",
  "hashes",
  "rlp",
+ "threads",
 ]
 
 [[package]]

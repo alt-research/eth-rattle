@@ -60,6 +60,29 @@ pub fn put_u256(out: &mut Vec<u8>, value: &U256) {
     put_number(out, &value.to_be_bytes());
 }
 
+/// How long what `put_bytes` adds is.
+pub fn size_of_bytes(bytes: &[u8]) -> usize {
+    if bytes.len() == 1 && bytes[0] < 0x80 {
+        return 1;
+    }
+    size_of_list(bytes.len())
+}
+
+/// How long a list is whose elements have so many bytes.
+pub fn size_of_list(size: usize) -> usize {
+    let mut whole = size.saturating_add(1);
+    if size >= 56 {
+        // The length of the length comes first, and then the length.
+        whole = whole.saturating_add(size.ilog2() as usize / 8 + 1);
+    }
+    whole
+}
+
+/// The start of a list, before the encodings of its elements, which have so many bytes.
+pub fn start_list(out: &mut Vec<u8>, size: usize) {
+    put_header(out, 0xc0, size);
+}
+
 /// A list, given the encodings of its elements one after another.
 pub fn put_list(out: &mut Vec<u8>, payload: &[u8]) {
     put_header(out, 0xc0, payload.len());

@@ -2,8 +2,9 @@
 // other nodes. Their blobs are kept apart.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
-use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Transaction};
+use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Seen, Transaction};
 use chain::{check_alone, next_base_fee, transaction_hash};
 use evm::{Address, Fork, Hash, State};
 use u256::U256;
@@ -49,6 +50,8 @@ struct Waiting {
     hash: Hash,
     /// What other nodes call it.
     payload_hash: Hash,
+    /// The hash of all its bytes.
+    whole: Hash,
     tip: U256,
     max_fee: U256,
     /// The highest price of blob gas, or for frames the highest fee for everything.
@@ -227,10 +230,12 @@ pub struct Pool {
     /// The nonces and balances of senders in the state with this root.
     senders: BTreeMap<Address, (u64, U256)>,
     senders_at: Option<Hash>,
+    /// What the checks of those that wait have found, for blocks that have them.
+    seen: Arc<Seen>,
 }
 
 impl Pool {
-    pub fn new() -> Pool {
+    pub fn new(seen: Arc<Seen>) -> Pool {
         Pool {
             waiting: BTreeMap::new(),
             size: 0,
@@ -242,6 +247,7 @@ impl Pool {
             names: BTreeMap::new(),
             senders: BTreeMap::new(),
             senders_at: None,
+            seen,
         }
     }
 
@@ -400,6 +406,7 @@ impl Pool {
             order: self.taken,
             hash,
             payload_hash: offer.payload_hash,
+            whole: offer.whole,
             raw: offer.raw.clone(),
             tip,
             max_fee,
@@ -457,6 +464,7 @@ impl Pool {
         self.with_frames += new.has_frames as usize;
         self.places.insert(hash, key);
         self.names.insert(new.payload_hash, key);
+        self.seen.add(new.whole, offer.fork, transaction);
         self.waiting.insert(key, new);
         Ok(Some(hash))
     }
@@ -467,6 +475,7 @@ impl Pool {
         self.with_frames -= old.has_frames as usize;
         self.places.remove(&old.hash);
         self.names.remove(&old.payload_hash);
+        self.seen.remove(&old.whole);
         Some(old)
     }
 

@@ -39,12 +39,14 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use chain::Config;
 use discovery::Discovery;
+use engine::{Readers, Underway};
 use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Round, Status, Subscriptions};
+use node::{Copier, Node, Planned, Round, Status, Subscriptions};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
@@ -114,6 +116,9 @@ struct Shared {
     /// never waits for more than one of their requests.
     users: Mutex<()>,
     secret: Vec<u8>,
+    /// They read what the consensus layer sends, while others have the node.
+    readers: Readers,
+    config: Config,
     /// What users may call this machine.
     names: Vec<String>,
 }
@@ -292,7 +297,14 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
         let body = connection.body(&head, most)?;
         let mut news = Vec::new();
         let answer = match json::parse(&body) {
-            Ok(request) => respond(shared, &request, is_engine, None, &mut news),
+            Ok(request) => {
+                let request = Arc::new(request);
+                let payload = match is_engine {
+                    true => shared.readers.read(&shared.config, &request),
+                    false => None,
+                };
+                respond(shared, &request, is_engine, payload, None, &mut news)
+            }
             Err(_) => problem("-32700", "not valid JSON"),
         };
         tell(&news);
@@ -317,7 +329,8 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
                 let answer = match json::parse(&message) {
                     Ok(request) => {
                         let mut news = Vec::new();
-                        respond(shared, &request, false, Some(&mut subscriptions), &mut news)
+                        let subscriptions = Some(&mut subscriptions);
+                        respond(shared, &request, false, None, subscriptions, &mut news)
                     }
                     Err(_) => problem("-32700", "not valid JSON"),
                 };
@@ -343,18 +356,20 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
 }
 
 /// Answers a request or a list of them. Between two of a list others get their
-/// turn.
+/// turn. `ahead` is what has been read of a payload.
 fn respond(
     shared: &Shared,
     request: &Json,
     is_engine: bool,
+    mut payload: Option<Underway>,
     mut subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
     let mut one = |request: &Json| {
         if is_engine {
             wait_for_build(shared, request);
-            return node::respond(&mut shared.urgent_node(), request, true, news);
+            let payload = payload.take();
+            return node::respond_to_consensus(&mut shared.urgent_node(), request, payload, news);
         }
         if request.get("method").and_then(Json::text) == Some("eth_sendRawTransactionSync") {
             return send_and_wait(shared, request);
@@ -421,7 +436,7 @@ fn send_and_wait(shared: &Shared, request: &Json) -> Json {
             (String::from("method"), Json::Text(String::from(method))),
             (String::from("params"), Json::List(parameters)),
         ]);
-        respond(shared, &request, false, None, &mut Vec::new())
+        respond(shared, &request, false, None, None, &mut Vec::new())
     };
     let given = request.get("params").map_or(&[][..], Json::items);
     let wanted = match given.get(1) {
@@ -613,25 +628,40 @@ fn save(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(100));
         let start = Instant::now();
-        let (started, problems) = {
+        let (planned, problems) = {
             let mut node = shared.node_after_others();
-            (node.start_save(), node.take_problems())
+            (node.plan_save(), node.take_problems())
         };
         tell(&problems);
-        let ended = match started {
+        let ended = match planned {
             Ok(None) => continue,
-            Ok(Some(save)) => {
-                let result = save.run();
-                shared.node_after_others().end_save(save, result)
-            }
+            Ok(Some(planned)) => save_apart(shared, planned),
             Err(problem) => Err(problem),
         };
         let milliseconds = start.elapsed().as_millis();
         tell(&[match ended {
-            Ok(()) => format!("saved the state in {milliseconds} ms"),
+            Ok(true) => format!("saved the state in {milliseconds} ms"),
+            Ok(false) => continue,
             Err(problem) => problem,
         }]);
     }
+}
+
+/// The parts of a save that need the node are short, and the rest runs without it: looking for
+/// codes on disk, writing, and finding which nodes in memory no state needs any more.
+fn save_apart(shared: &Shared, planned: Planned) -> Result<bool, String> {
+    let ready = planned.run();
+    let save = match shared.node_after_others().write_save(ready)? {
+        Some(save) => save,
+        None => return Ok(false),
+    };
+    let result = save.run();
+    let forget = shared.node_after_others().end_save_apart(save, result)?;
+    if let Some(forget) = forget {
+        let unneeded = forget.run();
+        shared.node_after_others().end_forget(unneeded)?;
+    }
+    Ok(true)
 }
 
 fn options(arguments: &[String]) -> Option<Options> {
@@ -943,6 +973,8 @@ fn run(options: &Options) -> Result<(), String> {
     let shared = Arc::new(Shared {
         waiting: AtomicUsize::new(0),
         urgent: Arc::clone(&node.urgent),
+        config: node.config.clone(),
+        readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),
         secret,

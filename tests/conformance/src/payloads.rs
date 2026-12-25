@@ -1,9 +1,10 @@
 // Tests of the Engine API: blocks as the consensus layer hands them over.
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 use chain::{Config, Error, Extras, Head, Rules};
-use engine::read_payload;
+use engine::{Ahead, Readers, Underway, read_payload};
 use evm::Hash;
 use json::Json;
 
@@ -24,14 +25,46 @@ fn decimal<T: std::str::FromStr>(value: &Json) -> Option<T> {
 fn take(
     config: &Config,
     heads: &BTreeMap<Hash, Head>,
+    readers: &Readers,
     entry: &Json,
 ) -> Result<Option<Head>, String> {
+    let head = take_with(config, heads, entry, None)?;
+    // The client reads larger payloads with several threads, which has to make no difference.
+    let version = entry.get("newPayloadVersion").and_then(Json::text);
+    let method = format!("engine_newPayloadV{}", version.unwrap_or("1"));
+    let parameters = entry.get("params").ok_or("no params")?.clone();
+    let call = Json::Object(vec![
+        (String::from("method"), Json::Text(method)),
+        (String::from("params"), parameters),
+    ]);
+    let payload = readers.read_any(config, &Arc::new(call));
+    let ahead = payload.and_then(Underway::finish);
+    if head.is_some() && ahead.is_none() {
+        return Err(String::from("valid, but nobody could read it ahead"));
+    }
+    let other = take_with(config, heads, entry, ahead);
+    let other = other.map_err(|why| format!("{why} when it is read ahead"))?;
+    let hash = |head: &Option<Head>| head.as_ref().map(|head| head.header.hash);
+    if hash(&head) != hash(&other) {
+        return Err(String::from("another block when it is read ahead"));
+    }
+    Ok(other)
+}
+
+/// The same with what somebody has read of the payload already.
+fn take_with(
+    config: &Config,
+    heads: &BTreeMap<Hash, Head>,
+    entry: &Json,
+    ahead: Option<Ahead>,
+) -> Result<Option<Head>, String> {
+    let is_ahead = ahead.is_some();
     let version = entry.get("newPayloadVersion").and_then(decimal);
     let parameters = entry.get("params").ok_or("no params")?.items();
     let reason = entry.get("validationError").and_then(Json::text);
     let code: Option<i64> = entry.get("errorCode").and_then(decimal);
 
-    let payload = match read_payload(config, version.ok_or("no version")?, parameters) {
+    let payload = match read_payload(config, version.ok_or("no version")?, parameters, ahead) {
         Ok(payload) => payload,
         Err(error) => {
             if error.code() != code {
@@ -51,9 +84,13 @@ fn take(
         Some(parent) => {
             // As a client does, if the block is worth it.
             let mut next = parent.clone();
+            if let (true, Some(list)) = (is_ahead, &payload.made.list) {
+                next.expect(list);
+            }
             let extras = Extras {
                 access_list: &payload.access_list,
                 threads: 2,
+                made: is_ahead.then_some(&payload.made),
                 ..Extras::default()
             };
             next.advance(config, &payload.block, extras).map(|_| next)
@@ -86,10 +123,11 @@ fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
     let mut last = first.header.hash;
     let mut heads = BTreeMap::new();
     heads.insert(last, first);
+    let readers = Readers::default();
     let payloads = test.get("engineNewPayloads").ok_or("no payloads")?.items();
     for (i, entry) in payloads.iter().enumerate() {
         if let Some(head) =
-            take(&config, &heads, entry).map_err(|why| format!("payload {i} is {why}"))?
+            take(&config, &heads, &readers, entry).map_err(|why| format!("payload {i} is {why}"))?
         {
             last = head.header.hash;
             heads.insert(last, head);
@@ -101,7 +139,8 @@ fn run_one(test: &Json, mut config: Config) -> Result<(), String> {
     // The tests of syncing have one more block, which makes a client fetch the
     // others. Here they are all known by then.
     if let Some(entry) = test.get("syncPayload") {
-        take(&config, &heads, entry).map_err(|why| format!("the last payload is {why}"))?;
+        take(&config, &heads, &readers, entry)
+            .map_err(|why| format!("the last payload is {why}"))?;
     }
     Ok(())
 }

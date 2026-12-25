@@ -1,6 +1,7 @@
 // States that go to other nodes or come from them, in parts.
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use chain::{Head, Header};
 use disk::{Disk, Merge, View};
@@ -147,7 +148,7 @@ impl Node {
 
     /// What is on the disk now, for a thread that looks for many pieces at once.
     pub fn view(&mut self) -> Result<View, String> {
-        self.disk()?.view()
+        Ok(self.disk()?.view())
     }
 
     /// Of those that a view doesn't have, finds the nodes that have come since. This never
@@ -307,6 +308,9 @@ impl Node {
             past: self.past(&header)?,
             header,
             state,
+            crew: Arc::clone(&self.runner.crew),
+            seen: Arc::clone(&self.runner.seen),
+            next: chain::Next::default(),
         };
         self.set_head(*hash);
         Ok(())
@@ -367,7 +371,7 @@ impl Node {
         }
         if copied.len() > before {
             self.copied = Some(copied);
-            return Ok(Round::Copy(self.runner.state.views(threads)?));
+            return Ok(Round::Copy(self.runner.state.views(threads)));
         }
         let (oldest, newest) = match (self.saves.first(), self.saves.last()) {
             (Some((_, first)), Some((_, last))) => (*first, *last),

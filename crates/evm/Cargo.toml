@@ -14,5 +14,6 @@ disk = { path = "../disk" }
 hashes = { path = "../hashes" }
 rlp = { path = "../rlp" }
 sphincs = { path = "../sphincs" }
+threads = { path = "../threads" }
 trie = { path = "../trie" }
 u256 = { path = "../u256" }

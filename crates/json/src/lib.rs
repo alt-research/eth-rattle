@@ -215,6 +215,36 @@ pub fn parse(text: &[u8]) -> Result<Json, JsonError> {
     Ok(value)
 }
 
+/// The same byte eight times.
+const fn eight(byte: u8) -> u64 {
+    0x0101_0101_0101_0101 * byte as u64
+}
+
+/// How many bytes at the start of some text belong to a string as they are: up to the first
+/// quotation mark, backslash or control character.
+fn plain(text: &[u8]) -> usize {
+    let mut at = 0;
+    // Payloads are strings of up to megabytes, so this looks at eight bytes at once. Taking
+    // away the same from each borrows from the high bit of those that are less, if it wasn't
+    // set before. A borrow can reach the next byte too, but only after one that is less.
+    while text.len() - at >= 8 {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(&text[at..at + 8]);
+        let word = u64::from_le_bytes(word);
+        let less = |word: u64, than: u8| word.wrapping_sub(eight(than)) & !word;
+        let quotes = less(word ^ eight(b'"'), 1);
+        let backslashes = less(word ^ eight(b'\\'), 1);
+        if (less(word, 0x20) | quotes | backslashes) & eight(0x80) != 0 {
+            break;
+        }
+        at += 8;
+    }
+    while at < text.len() && text[at] >= 0x20 && text[at] != b'"' && text[at] != b'\\' {
+        at += 1;
+    }
+    at
+}
+
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
@@ -377,8 +407,7 @@ impl<'a> Parser<'a> {
             let Some(rest) = self.text.get(start..) else {
                 return self.fail();
             };
-            let ends = |byte: &u8| *byte < 0x20 || *byte == b'"' || *byte == b'\\';
-            self.at = start + rest.iter().position(ends).unwrap_or(rest.len());
+            self.at = start + plain(rest);
             let part = self.copy(start)?;
             // Most strings are one part, which isn't copied again.
             if out.is_empty() {
@@ -481,6 +510,28 @@ mod tests {
         }
         assert_eq!(hex("0x1é"), None);
         assert_eq!(hex("0x0x"), None);
+    }
+
+    /// Every byte at every place among eight, after bytes that could borrow from it.
+    #[test]
+    fn finds_the_end_of_plain_text() {
+        for before in [
+            b'a', 0x20, 0x21, 0x23, 0x5b, 0x5d, 0x7f, 0x80, 0xa2, 0xdc, 0xff,
+        ] {
+            for byte in 0..=255u8 {
+                for at in 0..20 {
+                    let mut text = [before; 20];
+                    text[at] = byte;
+                    let is_plain = byte >= 0x20 && byte != b'"' && byte != b'\\';
+                    assert_eq!(
+                        plain(&text),
+                        if is_plain { 20 } else { at },
+                        "{byte} at {at}"
+                    );
+                }
+            }
+        }
+        assert_eq!(plain(b""), 0);
     }
 
     #[test]

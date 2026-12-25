@@ -1,7 +1,11 @@
 // Sharing out work to several threads.
 
+mod crew;
+
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
+
+pub use crew::{Begun, Crew, Work};
 
 /// How many threads can really run at the same time.
 pub fn processors() -> usize {
