@@ -38,9 +38,8 @@ const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
 /// How many lines of the index somebody gets at once.
 const AT_ONCE: usize = 8192;
-/// How many bytes of the index one thread reads at once, and how many threads read.
-const READ_SIZE: usize = 1 << 20;
-const READERS: usize = 32;
+/// How many bytes of the index come at once.
+const READ_SIZE: u64 = 32 << 20;
 /// Most lines are shorter than this.
 const LINE_SIZE: usize = 1 << 12;
 /// What comes before the parts of a packed block: how many bytes each of the four takes.
@@ -295,24 +294,12 @@ impl Drop for Store {
 }
 
 /// Reads the next part of a file, from this place on, and adds it to what is here already.
-/// Several threads do that at once, since a disk behind a network does much more in the same
-/// time then. Returns how many bytes have come.
+/// Returns how many bytes have come.
 fn more(file: &File, from: u64, bytes: &mut Vec<u8>) -> std::io::Result<usize> {
     let left = file.metadata()?.len().saturating_sub(from);
-    let pieces = std::cmp::min(left.div_ceil(READ_SIZE as u64), READERS as u64) as usize;
-    let read = |_: &mut (), index: usize| -> std::io::Result<Vec<u8>> {
-        let start = (index * READ_SIZE) as u64;
-        let mut piece = vec![0; std::cmp::min(left - start, READ_SIZE as u64) as usize];
-        file.read_exact_at(&mut piece, from + start)?;
-        Ok(piece)
-    };
-    let mut count = 0;
-    for piece in threads::share_out(pieces, READERS, || (), read) {
-        let piece = piece?;
-        count += piece.len();
-        bytes.extend_from_slice(&piece);
-    }
-    Ok(count)
+    let part = threads::read_part(file, from, std::cmp::min(left, READ_SIZE) as usize)?;
+    bytes.extend_from_slice(&part);
+    Ok(part.len())
 }
 
 /// Reads single lines of the index while others use the store.

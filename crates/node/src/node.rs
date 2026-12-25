@@ -410,7 +410,8 @@ impl Node {
     /// has to run the blocks that came after the saved state.
     pub fn open(config: Config, first: Head, folder: &str) -> Result<(Node, Vec<Hash>), String> {
         // If a newer version has written the state, this says so before anything changes.
-        let (disk, label) = Disk::open(&format!("{folder}/tries"))?;
+        let tries = format!("{folder}/tries");
+        let label = Disk::label(&tries)?;
         let fork = fork_of(&config, &first.header)?;
         let first_bytes = first.header.encode(fork);
         let hash = first.header.hash;
@@ -427,7 +428,7 @@ impl Node {
         let mut is_empty = true;
         // This starts with the hash of the block that the state on disk is after.
         let synced = label.as_ref().and_then(|label| label.first_chunk::<32>());
-        let mut store = Store::open(folder, synced, |mut records| {
+        let each = |mut records: Vec<Record>| {
             if is_empty && !records.is_empty() {
                 is_empty = false;
                 if records.remove(0).header != first_bytes {
@@ -461,7 +462,12 @@ impl Node {
                 }
             }
             Ok(())
-        })?;
+        };
+        // Both have much to read.
+        let open = || Store::open(folder, synced, each);
+        let (disk, store) = threads::beside(|| Disk::open(&tries), open);
+        let (disk, label) = disk.ok_or("the thread that opens the state has died")??;
+        let mut store = store?;
         if is_empty {
             store.add(&first_bytes, fork, &[], Some(&Ran::default()))?;
         }

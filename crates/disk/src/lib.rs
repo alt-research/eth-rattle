@@ -41,6 +41,8 @@ const PREFIX: usize = 36;
 const MAX_SIZE: usize = (1 << 24) - 1;
 /// How much to collect before writing it.
 const BUFFER_SIZE: usize = 1 << 20;
+/// How many bytes of the pieces come at once when the files are opened.
+const READ_SIZE: u64 = 32 << 20;
 /// How many entries of a table to move at once.
 const MOVED_AT_ONCE: usize = 1 << 20;
 /// How many buckets are read and written at once if entries go into most of them.
@@ -636,9 +638,7 @@ fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
     while at < end {
         let mut i = (at - first) as usize;
         if i + PREFIX > bytes.len() {
-            let size = std::cmp::min(end - at, BUFFER_SIZE as u64) as usize;
-            bytes.resize(size, 0);
-            read_at(pieces, at, &mut bytes)?;
+            bytes = threads::read_part(pieces, at, std::cmp::min(end - at, READ_SIZE) as usize)?;
             first = at;
             i = 0;
         }
@@ -662,20 +662,34 @@ fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
     Ok(slots)
 }
 
+/// What the head in a folder says, if there is one.
+fn head_in(folder: &str) -> Result<Option<(Summary, Vec<u8>)>, String> {
+    let head = format!("{folder}/head");
+    let fail = |error: Error| format!("{folder}: {error}");
+    if !std::fs::exists(&head).map_err(fail)? {
+        return Ok(None);
+    }
+    match read_head(&std::fs::read(&head).map_err(fail)?) {
+        Some(found) => Ok(Some(found)),
+        None => Err(format!("{head}: this file is damaged")),
+    }
+}
+
 impl Disk {
+    /// The text that came with the last `commit` to the files in a folder, if there was one.
+    /// Nothing changes, and this also fails if a newer version has written them.
+    pub fn label(folder: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(head_in(folder)?.map(|(_, label)| label))
+    }
+
     /// Opens the files in a folder, which it makes if there is none. Also returns the
     /// text that came with the last `commit`, if there was one.
     pub fn open(folder: &str) -> Result<(Disk, Option<Vec<u8>>), String> {
         let fail = |error: Error| format!("{folder}: {error}");
         std::fs::create_dir_all(folder).map_err(fail)?;
-        let head = format!("{folder}/head");
-        if !std::fs::exists(&head).map_err(fail)? {
-            return Ok((Disk::new(folder, 0, 0, false).map_err(fail)?, None));
-        }
-        let bytes = std::fs::read(&head).map_err(fail)?;
-        let (summary, label) = match read_head(&bytes) {
+        let (summary, label) = match head_in(folder)? {
             Some(found) => found,
-            None => return Err(format!("{head}: this file is damaged")),
+            None => return Ok((Disk::new(folder, 0, 0, false).map_err(fail)?, None)),
         };
         let pieces = open(&format!("{folder}/pieces-{}", summary.pieces)).map_err(fail)?;
         let table =

@@ -56,6 +56,9 @@ dependencies = [
 [[package]]
 name = "disk"
 version = "0.1.0"
+dependencies = [
+ "threads",
+]
 
 [[package]]
 name = "engine"
