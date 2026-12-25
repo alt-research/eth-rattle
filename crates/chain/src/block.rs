@@ -31,7 +31,8 @@ use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::together::{
-    Finished, Turns, is_early, run_together, threads_for, threads_to_read, warm_up, warmers,
+    Finished, Helpers, Turns, is_early, run_together, threads_for, threads_to_read, warm_up,
+    warmers,
 };
 use crate::transaction::Transaction;
 
@@ -163,6 +164,7 @@ pub struct Head {
     pub state: State,
     /// What blocks before the merge have to know about the chain.
     pub past: Past,
+    pub helpers: Helpers,
 }
 
 impl Head {
@@ -175,6 +177,7 @@ impl Head {
             hashes,
             state,
             past,
+            helpers: Helpers::default(),
         }
     }
 
@@ -209,6 +212,7 @@ impl Head {
             hashes,
             state,
             past,
+            helpers: Helpers::default(),
         })
     }
 }
@@ -568,6 +572,7 @@ fn run_block(
         hashes,
         state,
         past,
+        helpers,
     } = head;
     let parts = split(bytes)?;
     let (header, rules) = Header::decode(parts.header, config)?;
@@ -620,6 +625,7 @@ fn run_block(
             transactions = transactions.with(decode_all(raw, rules.fork, header.gas_limit));
         }
     }
+    let transactions = Arc::new(transactions);
     // The state after the block can be made from its list while the block runs. Nobody looks
     // at it before it is clear that the list is right.
     let mut early = None;
@@ -638,7 +644,7 @@ fn run_block(
         let mut run = Run::start(config, &header, rules, hashes, state);
         let is_done = match &planned {
             Some((list, plan)) => {
-                run_together(&mut run, state, &transactions, list, plan, threads)?
+                run_together(&mut run, state, helpers, &transactions, list, plan, threads)?
             }
             None => false,
         };

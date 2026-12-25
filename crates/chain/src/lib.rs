@@ -35,6 +35,7 @@ pub use requests::requests_hash;
 pub use simulate::{
     Simulated, SimulatedBlock, SimulatedCall, Simulation, SimulationError, encode_unsigned,
 };
+pub use together::Helpers;
 pub use transaction::{
     Access, Authorization, Transaction, blob_hashes, payload_hash, transaction_hash,
 };

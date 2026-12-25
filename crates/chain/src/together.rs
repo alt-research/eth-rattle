@@ -6,12 +6,13 @@
 // the list is made again from what the transactions really did. If it is the same, then
 // each has run as it would have after the others.
 
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use evm::{Accesses, Block, Brake, Fork, Guesses, Known, Left, Plan, State, Unknown};
-use threads::{processors, share_out};
+use threads::{Team, Work, processors};
 use trie::TrieError;
 
 use crate::ahead::{Incoming, threads_to_decode};
@@ -66,6 +67,103 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
     std::cmp::min(transactions, std::cmp::min(most as u64, worth) as usize)
 }
 
+/// Threads that run blocks by their plans, and wait for the next block between them. Copies
+/// share them, and they end with the last copy.
+#[derive(Clone, Default)]
+pub struct Helpers {
+    team: Arc<Team<Together>>,
+}
+
+impl fmt::Debug for Helpers {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Helpers")
+    }
+}
+
+/// A block's transactions and what its plan says to read, as the threads that share them see
+/// them.
+struct Together {
+    plan: Arc<Plan>,
+    transactions: Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    /// Once something is wrong with one, those after it don't matter. The same goes for all
+    /// once they have taken more gas than a block has.
+    last: AtomicUsize,
+    is_over: AtomicBool,
+    gas: AtomicU64,
+    state_gas: AtomicU64,
+    /// A state for each thread, made from the block's before they start.
+    states: Mutex<Vec<Result<State, String>>>,
+}
+
+impl Work for Together {
+    type Own = Result<State, String>;
+    type Done = Outcome;
+
+    fn start(&self) -> Result<State, String> {
+        match self.states.lock() {
+            Ok(mut states) => states.pop(),
+            Err(_) => None,
+        }
+        .unwrap_or_else(|| Err(String::from("no state is left for this thread")))
+    }
+
+    fn piece(&self, own: &mut Result<State, String>, index: usize) -> Outcome {
+        let pieces = self.plan.pieces();
+        if let Some(piece) = pieces.get(index) {
+            return Outcome::Read(match own {
+                Ok(own) => own.read_ahead(piece),
+                Err(_) => Err(TrieError::Disk),
+            });
+        }
+        let index = index - pieces.len();
+        if self.plan.is_unusual() {
+            return Outcome::Nothing;
+        }
+        if self.is_over.load(Ordering::Relaxed) || index > self.last.load(Ordering::Relaxed) {
+            return Outcome::Nothing;
+        }
+        let stop = |outcome: Outcome| {
+            self.last.fetch_min(index, Ordering::Relaxed);
+            outcome
+        };
+        let transaction = match self.transactions.get(index) {
+            Ok(transaction) => transaction,
+            Err(error) => return stop(Outcome::Invalid(*error)),
+        };
+        let own = match own {
+            Ok(own) => own,
+            Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
+        };
+        own.start_part(index as u64 + 1);
+        let mut used = Usage::default();
+        let result = execute_transaction(own, &self.block, &self.rules, transaction, &mut used);
+        own.end_part();
+        if own.is_off_plan() {
+            return stop(Outcome::OffPlan);
+        }
+        let receipt = match (result, own.problem()) {
+            (_, Some(problem)) => return stop(Outcome::Unknown(problem)),
+            (Err(error), None) => return stop(Outcome::Invalid(error)),
+            (Ok(receipt), None) => receipt,
+        };
+        let before = self.gas.fetch_add(used.gas, Ordering::Relaxed);
+        let state_before = self.state_gas.fetch_add(used.state_gas, Ordering::Relaxed);
+        if before.saturating_add(used.gas) > self.block.gas_limit
+            || state_before.saturating_add(used.state_gas) > self.block.gas_limit
+        {
+            self.is_over.store(true, Ordering::Relaxed);
+        }
+        Outcome::Done(Box::new(Done {
+            prepared: receipt.prepare(),
+            receipt,
+            used,
+            accesses: own.take_accesses(),
+        }))
+    }
+}
+
 /// Runs the transactions by a plan. `run` and `state` are as they would be if they ran one
 /// after another. Returns whether that has worked. If not, the block can't go by a plan, and
 /// nothing has changed.
@@ -75,75 +173,38 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
-    transactions: &Incoming,
+    helpers: &Helpers,
+    transactions: &Arc<Incoming>,
     list: &Accesses,
     plan: &Arc<Plan>,
     threads: usize,
 ) -> Result<bool, Error> {
     let pieces = plan.pieces();
-    // Once something is wrong with one, those after it don't matter. The same goes for all
-    // once they have taken more gas than a block has.
-    let last = AtomicUsize::new(usize::MAX);
-    let is_over = AtomicBool::new(false);
-    let (gas, state_gas) = (AtomicU64::new(0), AtomicU64::new(0));
-    let (block, rules) = (&run.block, &run.rules);
-    let results = share_out(
-        pieces.len() + transactions.len(),
-        threads,
-        || state.follow(plan),
-        |own, index| {
-            if let Some(piece) = pieces.get(index) {
-                return Outcome::Read(match own {
-                    Ok(own) => own.read_ahead(piece),
-                    Err(_) => Err(TrieError::Disk),
-                });
-            }
-            let index = index - pieces.len();
-            if plan.is_unusual() {
-                return Outcome::Nothing;
-            }
-            if is_over.load(Ordering::Relaxed) || index > last.load(Ordering::Relaxed) {
-                return Outcome::Nothing;
-            }
-            let stop = |outcome: Outcome| {
-                last.fetch_min(index, Ordering::Relaxed);
-                outcome
-            };
-            let transaction = match transactions.get(index) {
-                Ok(transaction) => transaction,
-                Err(error) => return stop(Outcome::Invalid(*error)),
-            };
-            let own = match own {
-                Ok(own) => own,
-                Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
-            };
-            own.start_part(index as u64 + 1);
-            let mut used = Usage::default();
-            let result = execute_transaction(own, block, rules, transaction, &mut used);
-            own.end_part();
-            if own.is_off_plan() {
-                return stop(Outcome::OffPlan);
-            }
-            let receipt = match (result, own.problem()) {
-                (_, Some(problem)) => return stop(Outcome::Unknown(problem)),
-                (Err(error), None) => return stop(Outcome::Invalid(error)),
-                (Ok(receipt), None) => receipt,
-            };
-            let before = gas.fetch_add(used.gas, Ordering::Relaxed);
-            let state_before = state_gas.fetch_add(used.state_gas, Ordering::Relaxed);
-            if before.saturating_add(used.gas) > block.gas_limit
-                || state_before.saturating_add(used.state_gas) > block.gas_limit
-            {
-                is_over.store(true, Ordering::Relaxed);
-            }
-            Outcome::Done(Box::new(Done {
-                prepared: receipt.prepare(),
-                receipt,
-                used,
-                accesses: own.take_accesses(),
-            }))
-        },
-    );
+    let count = pieces.len() + transactions.len();
+    let threads = std::cmp::max(std::cmp::min(threads, count), 1);
+    // And one for the pieces of a thread that dies, which this one does again.
+    let mut states = Vec::with_capacity(threads + 1);
+    for _ in 0..=threads {
+        states.push(state.follow(plan));
+    }
+    let together = Arc::new(Together {
+        plan: Arc::clone(plan),
+        transactions: Arc::clone(transactions),
+        block: run.block.clone(),
+        rules: run.rules,
+        last: AtomicUsize::new(usize::MAX),
+        is_over: AtomicBool::new(false),
+        gas: AtomicU64::new(0),
+        state_gas: AtomicU64::new(0),
+        states: Mutex::new(states),
+    });
+    let results = helpers
+        .team
+        .share_out(Arc::clone(&together), count, threads);
+    // The team keeps the work until the next, but none of the states.
+    if let Ok(mut states) = together.states.lock() {
+        states.clear();
+    }
     for code in plan.take_loaded() {
         state.keep_loaded(code);
     }

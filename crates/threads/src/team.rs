@@ -1,0 +1,425 @@
+// Threads that wait for the next work, so that it doesn't have to start them. Starting one takes
+// long while others run, since they all change the same table of memory, and a new one also
+// has none of the memory that the old one had set up.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+
+/// Work in pieces that can be done in any order, each once.
+pub trait Work: Send + Sync + 'static {
+    /// What a thread keeps for all of its pieces.
+    type Own;
+    type Done: Send + 'static;
+    fn start(&self) -> Self::Own;
+    fn piece(&self, own: &mut Self::Own, index: usize) -> Self::Done;
+}
+
+/// One work, as the threads that help share it.
+struct Job<W: Work> {
+    work: Arc<W>,
+    pieces: usize,
+    /// How many of the team's threads help.
+    helpers: usize,
+    next: AtomicUsize,
+    found: Mutex<Found<W::Done>>,
+    has_changed: Condvar,
+}
+
+struct Found<T> {
+    done: Vec<(usize, T)>,
+    /// Pieces whose thread has died while it did them.
+    lost: Vec<usize>,
+    /// How many threads have something of the work.
+    inside: usize,
+    /// Whether it is over, so that no other thread may start on it.
+    is_over: bool,
+}
+
+impl<T> Found<T> {
+    fn new(pieces: usize) -> Found<T> {
+        Found {
+            done: Vec::with_capacity(pieces),
+            lost: Vec::new(),
+            inside: 0,
+            is_over: false,
+        }
+    }
+}
+
+impl<W: Work> Job<W> {
+    fn add(&self, index: usize, done: Option<W::Done>) {
+        if let Ok(mut found) = self.found.lock() {
+            match done {
+                Some(done) => found.done.push((index, done)),
+                None => found.lost.push(index),
+            }
+            if found.done.len() + found.lost.len() == self.pieces {
+                self.has_changed.notify_all();
+            }
+        }
+    }
+
+    /// Whether a thread may still start on it.
+    fn enter(&self) -> bool {
+        match self.found.lock() {
+            Ok(mut found) => {
+                if found.is_over || self.next.load(Ordering::Relaxed) >= self.pieces {
+                    return false;
+                }
+                found.inside += 1;
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn leave(&self) {
+        if let Ok(mut found) = self.found.lock() {
+            found.inside -= 1;
+            if found.inside == 0 {
+                self.has_changed.notify_all();
+            }
+        }
+    }
+
+    /// Waits until all pieces are done and no thread has anything of the work anymore, and
+    /// then lets no other thread start on it.
+    fn end(&self) -> Found<W::Done> {
+        let mut found = match self.found.lock() {
+            Ok(found) => found,
+            Err(_) => return Found::new(0),
+        };
+        while found.done.len() + found.lost.len() < self.pieces || found.inside > 0 {
+            found = match self.has_changed.wait(found) {
+                Ok(found) => found,
+                Err(_) => return Found::new(0),
+            };
+        }
+        let mut over = Found::new(0);
+        over.is_over = true;
+        std::mem::replace(&mut *found, over)
+    }
+}
+
+/// Says that a piece is lost if the thread dies before it is done.
+struct Taken<'a, W: Work> {
+    job: &'a Job<W>,
+    index: Option<usize>,
+}
+
+impl<W: Work> Drop for Taken<'_, W> {
+    fn drop(&mut self) {
+        if let Some(index) = self.index {
+            self.job.add(index, None);
+        }
+    }
+}
+
+/// Says that a thread has left the work, also if it dies.
+struct Inside<'a, W: Work> {
+    job: &'a Job<W>,
+}
+
+impl<W: Work> Drop for Inside<'_, W> {
+    fn drop(&mut self) {
+        self.job.leave();
+    }
+}
+
+/// Does pieces until there are none left.
+fn help<W: Work>(job: &Job<W>) {
+    if !job.enter() {
+        return;
+    }
+    let inside = Inside { job };
+    do_pieces(job);
+    // What this thread has kept of the work is gone by now.
+    drop(inside);
+}
+
+fn do_pieces<W: Work>(job: &Job<W>) {
+    let mut own = job.work.start();
+    loop {
+        let index = job.next.fetch_add(1, Ordering::Relaxed);
+        if index >= job.pieces {
+            return;
+        }
+        let mut taken = Taken {
+            job,
+            index: Some(index),
+        };
+        let done = job.work.piece(&mut own, index);
+        taken.index = None;
+        job.add(index, Some(done));
+    }
+}
+
+struct Newest<W: Work> {
+    job: Option<Arc<Job<W>>>,
+    /// How many jobs there have been.
+    count: u64,
+    /// Whether the team's threads should end.
+    is_closing: bool,
+}
+
+struct Shared<W: Work> {
+    newest: Mutex<Newest<W>>,
+    has_new: Condvar,
+    /// Which places have a thread that waits for jobs.
+    threads: Mutex<Vec<bool>>,
+}
+
+/// Gives back a thread's place when it ends.
+struct Place<W: Work> {
+    shared: Arc<Shared<W>>,
+    at: usize,
+}
+
+impl<W: Work> Drop for Place<W> {
+    fn drop(&mut self) {
+        if let Ok(mut threads) = self.shared.threads.lock() {
+            threads[self.at] = false;
+        }
+    }
+}
+
+fn serve<W: Work>(place: Place<W>) {
+    let mut seen = 0;
+    loop {
+        let job = match place.shared.newest.lock() {
+            Ok(mut newest) => {
+                while newest.count == seen && !newest.is_closing {
+                    newest = match place.shared.has_new.wait(newest) {
+                        Ok(newest) => newest,
+                        Err(_) => return,
+                    };
+                }
+                if newest.is_closing {
+                    return;
+                }
+                seen = newest.count;
+                newest.job.clone()
+            }
+            Err(_) => return,
+        };
+        if let Some(job) = job {
+            if place.at < job.helpers {
+                help(&job);
+            }
+        }
+    }
+}
+
+/// Threads that wait for work between pieces of work. They end with the team.
+pub struct Team<W: Work> {
+    shared: Arc<Shared<W>>,
+}
+
+impl<W: Work> Drop for Team<W> {
+    fn drop(&mut self) {
+        if let Ok(mut newest) = self.shared.newest.lock() {
+            newest.is_closing = true;
+            self.shared.has_new.notify_all();
+        }
+    }
+}
+
+impl<W: Work> Default for Team<W> {
+    fn default() -> Team<W> {
+        Team::new()
+    }
+}
+
+impl<W: Work> Team<W> {
+    pub fn new() -> Team<W> {
+        Team {
+            shared: Arc::new(Shared {
+                newest: Mutex::new(Newest {
+                    job: None,
+                    count: 0,
+                    is_closing: false,
+                }),
+                has_new: Condvar::new(),
+                threads: Mutex::new(Vec::new()),
+            }),
+        }
+    }
+
+    /// Starts threads for the first `count` places that have none.
+    fn fill(&self, count: usize) {
+        let mut threads = match self.shared.threads.lock() {
+            Ok(threads) => threads,
+            Err(_) => return,
+        };
+        while threads.len() < count {
+            threads.push(false);
+        }
+        for at in 0..count {
+            if threads[at] {
+                continue;
+            }
+            let place = Place {
+                shared: Arc::clone(&self.shared),
+                at,
+            };
+            threads[at] = thread::Builder::new().spawn(move || serve(place)).is_ok();
+        }
+    }
+
+    /// Does all pieces of `work`, each once, and returns the results in order. This thread does
+    /// them too, with up to `threads - 1` of the team. When it returns, the team's threads have
+    /// nothing of the work but `work` itself, and they let go of that when the next comes.
+    /// Others may share out work at the same time, but then they help each other less.
+    pub fn share_out(&self, work: Arc<W>, pieces: usize, threads: usize) -> Vec<W::Done> {
+        let helpers = std::cmp::min(threads, pieces).saturating_sub(1);
+        self.fill(helpers);
+        let job = Arc::new(Job {
+            work,
+            pieces,
+            helpers,
+            next: AtomicUsize::new(0),
+            found: Mutex::new(Found::new(pieces)),
+            has_changed: Condvar::new(),
+        });
+        let mut mine = None;
+        if helpers > 0 {
+            if let Ok(mut newest) = self.shared.newest.lock() {
+                newest.job = Some(Arc::clone(&job));
+                newest.count += 1;
+                mine = Some(newest.count);
+                self.shared.has_new.notify_all();
+            }
+        }
+        help(&job);
+        let found = job.end();
+        if let Ok(mut newest) = self.shared.newest.lock() {
+            if mine == Some(newest.count) {
+                newest.job = None;
+            }
+        }
+        let mut places: Vec<Option<W::Done>> = Vec::with_capacity(pieces);
+        for _ in 0..pieces {
+            places.push(None);
+        }
+        for (index, done) in found.done {
+            places[index] = Some(done);
+        }
+        // What a thread that has died had taken is done here.
+        let mut own = None;
+        let mut out = Vec::with_capacity(pieces);
+        for (index, place) in places.into_iter().enumerate() {
+            out.push(match place {
+                Some(done) => done,
+                None => job
+                    .work
+                    .piece(own.get_or_insert_with(|| job.work.start()), index),
+            });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Times {
+        calls: AtomicUsize,
+        starts: AtomicUsize,
+        /// How many threads have what `start` gave.
+        kept: Arc<AtomicUsize>,
+    }
+
+    struct Kept(Arc<AtomicUsize>);
+
+    impl Drop for Kept {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl Work for Times {
+        type Own = Kept;
+        type Done = usize;
+        fn start(&self) -> Kept {
+            self.starts.fetch_add(1, Ordering::Relaxed);
+            self.kept.fetch_add(1, Ordering::Relaxed);
+            Kept(Arc::clone(&self.kept))
+        }
+        fn piece(&self, _: &mut Kept, index: usize) -> usize {
+            self.calls.fetch_add(1, Ordering::Relaxed);
+            3 * index
+        }
+    }
+
+    #[test]
+    fn does_each_piece_once_and_again() {
+        let team = Team::new();
+        for round in 0..3 {
+            for pieces in [0, 1, 2, 7, 100] {
+                for threads in [0, 1, 2, 5, 40] {
+                    let work = Arc::new(Times {
+                        calls: AtomicUsize::new(0),
+                        starts: AtomicUsize::new(0),
+                        kept: Arc::new(AtomicUsize::new(0)),
+                    });
+                    let found = team.share_out(Arc::clone(&work), pieces, threads);
+                    let wanted: Vec<usize> = (0..pieces).map(|index| 3 * index).collect();
+                    assert_eq!(found, wanted, "round {round}");
+                    assert_eq!(work.calls.load(Ordering::Relaxed), pieces);
+                    assert!(work.starts.load(Ordering::Relaxed) <= std::cmp::max(threads, 1));
+                    assert_eq!(work.kept.load(Ordering::Relaxed), 0, "kept after the work");
+                }
+            }
+        }
+    }
+
+    struct Fails;
+
+    impl Work for Fails {
+        type Own = ();
+        type Done = usize;
+        fn start(&self) {}
+        fn piece(&self, _: &mut (), index: usize) -> usize {
+            // Only the team's threads fail.
+            if index % 3 == 1 && thread::current().name().is_none() {
+                panic!("a piece that fails");
+            }
+            index
+        }
+    }
+
+    /// Its threads end with it.
+    #[test]
+    fn ends_its_threads() {
+        let team = Team::new();
+        let kept = Arc::new(AtomicUsize::new(0));
+        let work = Arc::new(Times {
+            calls: AtomicUsize::new(0),
+            starts: AtomicUsize::new(0),
+            kept: Arc::clone(&kept),
+        });
+        team.share_out(Arc::clone(&work), 100, 8);
+        let shared = Arc::downgrade(&team.shared);
+        drop(team);
+        for _ in 0..1000 {
+            if shared.upgrade().is_none() {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("the team's threads are still there");
+    }
+
+    /// The pieces of a thread that dies are done by the one that gave the work, and new threads
+    /// take the place of those that have died.
+    #[test]
+    fn does_pieces_of_threads_that_die() {
+        let team = Team::new();
+        for _ in 0..3 {
+            let found = team.share_out(Arc::new(Fails), 50, 8);
+            assert_eq!(found, (0..50).collect::<Vec<usize>>());
+        }
+    }
+}

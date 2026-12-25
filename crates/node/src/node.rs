@@ -463,6 +463,7 @@ impl Node {
             past: self.past(&header)?,
             header,
             state,
+            helpers: self.runner.helpers.clone(),
         };
         self.find_older_states()
     }
@@ -1805,6 +1806,7 @@ impl Node {
             hashes: self.runner.hashes.clone(),
             past: self.runner.past.clone(),
             state,
+            helpers: self.runner.helpers.clone(),
         };
         Some(Builder {
             id,

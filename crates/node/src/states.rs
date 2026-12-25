@@ -307,6 +307,7 @@ impl Node {
             past: self.past(&header)?,
             header,
             state,
+            helpers: self.runner.helpers.clone(),
         };
         self.set_head(*hash);
         Ok(())
