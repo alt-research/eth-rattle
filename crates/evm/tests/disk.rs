@@ -1,12 +1,12 @@
 // States on disk, next to the same ones in memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use disk::Disk;
 use evm::{
-    Accesses, Address, Copier, EMPTY_CODE, Filler, Flat, Fork, Hash, Making, Plan, State, has_code,
-    storage_of,
+    Accesses, Address, Copier, EMPTY_CODE, Filler, Flat, Fork, Hash, Making, Plan, State, Ways,
+    has_code, storage_of,
 };
 use hashes::keccak256;
 use threads::Crew;
@@ -574,6 +574,82 @@ fn reads_ahead() {
     assert_eq!(state.balance(&[7; 20]), U256::from_u64(1000));
     assert_eq!(state.slot(&[7; 20], &key), value);
     let _ = std::fs::remove_dir_all(&place);
+}
+
+/// Whatever a block changes, the ways to it are known before the block ends.
+#[test]
+fn knows_the_ways_to_all_changes() {
+    let place = std::env::temp_dir().join(format!("state-ways-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let (mut before, mut state) = (State::new(), State::new());
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    let mut random = Random(0x1357_9bdf_0246_8ace);
+    let (mut accounts, mut slots) = (0, 0);
+    for round in 0..200 {
+        let ways = Arc::new(Ways::new());
+        state.ways = Some(Arc::clone(&ways));
+        let mut own = state.share().unwrap();
+        // Some of what a block does, other threads have done before.
+        own.ways = state.ways.clone();
+        let walkers = [own.walker(), own.walker()];
+        let seed = random.below(u64::MAX) | 1;
+        let root = std::thread::scope(|scope| {
+            for walker in walkers {
+                let ways = &ways;
+                scope.spawn(move || walker.work(ways));
+            }
+            let root = change(&mut own, &mut Random(seed));
+            ways.end(true);
+            root
+        });
+        assert_eq!(ways.next(), None);
+        state.end_ways();
+
+        // All again, with nobody who takes them.
+        let ways = Arc::new(Ways::new());
+        state.ways = Some(Arc::clone(&ways));
+        assert_eq!(change(&mut state, &mut Random(seed)), root);
+        ways.end(true);
+        let mut all = BTreeSet::new();
+        while let Some(way) = ways.next() {
+            assert!(all.insert(way));
+        }
+        state.end_ways();
+        for number in 0..300 {
+            let address = address(number);
+            let [old, new] = [&mut before, &mut state].map(|state| {
+                let root = state.prove_account(&address).unwrap().0;
+                let code = state.code_of(&address);
+                let code = state.code(code).hash;
+                (root, state.nonce(&address), state.balance(&address), code)
+            });
+            if old != new {
+                assert!(all.contains(&(address, None)));
+                accounts += 1;
+            }
+            for slot in 0..40 {
+                let slot = U256::from_u64(slot);
+                let values = [&mut before, &mut state].map(|state| state.slot(&address, &slot));
+                if values[0] != values[1] && old.0 != EMPTY_ROOT && new.0 != EMPTY_ROOT {
+                    assert!(all.contains(&(address, Some(slot))));
+                    slots += 1;
+                }
+            }
+        }
+        assert_eq!(change(&mut before, &mut Random(seed)), root);
+        if round % 10 == 0 {
+            state.save(&root, b"1").unwrap();
+        }
+    }
+    assert!(accounts > 1000 && slots > 200, "{accounts} {slots}");
+
+    // Nobody goes them if the block was invalid.
+    let ways = Arc::new(Ways::new());
+    state.ways = Some(Arc::clone(&ways));
+    change(&mut state, &mut random);
+    ways.end(false);
+    assert_eq!(ways.next(), None);
+    std::fs::remove_dir_all(&place).unwrap();
 }
 
 /// The state made from a block's list is the one that the block leaves.
