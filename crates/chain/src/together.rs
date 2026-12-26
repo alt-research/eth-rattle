@@ -6,12 +6,13 @@
 // the list is made again from what the transactions really did. If it is the same, then
 // each has run as it would have after the others.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use evm::{Accesses, Address, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
-use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Ways};
+use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Ways, named_in};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
 use u256::U256;
@@ -590,7 +591,7 @@ pub(crate) fn warm_up(
                             continue;
                         };
                         let is_wanted = || turns.is_under_way[index].load(Ordering::Relaxed);
-                        scout(&base, &is_wanted, &|own, guess| {
+                        scout(&base, &transaction.data, &is_wanted, &|own, guess| {
                             own.brake = ahead(Duration::from_millis(MOST_LOOKING));
                             let guesses = Some((Arc::clone(&turns.guesses), index));
                             look(own, block, rules, transaction, guesses, guess)
@@ -641,11 +642,19 @@ fn guesses() -> [Guess; 6] {
 /// has come to its end.
 fn scout(
     base: &State,
+    input: &[u8],
     is_wanted: &(dyn Fn() -> bool + Sync),
     look: &(dyn Fn(&mut State, Guess) -> (Missing, bool) + Sync),
 ) {
     let is_known = &AtomicBool::new(false);
+    let named = Missing {
+        accounts: named_in(input),
+        slots: BTreeSet::new(),
+    };
     std::thread::scope(|scope| {
+        if !named.accounts.is_empty() && is_wanted() {
+            scope.spawn(|| fetch(base, named));
+        }
         for (nth, guess) in guesses().into_iter().enumerate() {
             let mut own = base.share_on();
             scope.spawn(move || {
@@ -790,9 +799,9 @@ mod tests {
         let base = own.share_on();
         let look = |own: &mut State, guess| look(own, &block, &rules, &transaction, None, guess);
         // Nobody reads anything if the transaction has ended already.
-        scout(&base, &|| false, &|_, _| panic!("it isn't wanted"));
+        scout(&base, &[], &|| false, &|_, _| panic!("it isn't wanted"));
         let runs = AtomicUsize::new(0);
-        scout(&base, &|| true, &|own, guess| {
+        scout(&base, &[], &|| true, &|own, guess| {
             runs.fetch_add(1, Ordering::Relaxed);
             look(own, guess)
         });
@@ -1038,7 +1047,7 @@ mod tests {
                 let base = own.share_on();
                 for (index, transaction) in transactions.iter().enumerate() {
                     if dice.below(3) == 0 {
-                        scout(&base, &|| true, &|own, guess| {
+                        scout(&base, &[], &|| true, &|own, guess| {
                             let guesses = Some((Arc::clone(&turns.guesses), index));
                             look(own, &block, &rules, transaction, guesses, guess)
                         });

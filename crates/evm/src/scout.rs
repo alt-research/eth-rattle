@@ -132,6 +132,38 @@ pub struct Missing {
     pub accounts: BTreeSet<Address>,
 }
 
+/// How many zeros come before an address in the input of a call, and how many nobody finds in one.
+const ZEROS_BEFORE: usize = 12;
+const ZEROS_WITHIN: usize = 4;
+/// How many addresses a scout takes from the input of a transaction.
+const MOST_NAMED: usize = 1 << 10;
+
+/// The accounts that the input of a transaction seems to name. A batch goes from one contract to
+/// the next, each with a code of its own, and no scout can look behind one that it doesn't have.
+/// In the input of a call, zeros make an address 32 bytes long. The input of an inner call can
+/// begin at any place, so this doesn't ask where they are.
+pub fn named_in(input: &[u8]) -> BTreeSet<Address> {
+    let mut out = BTreeSet::new();
+    let (mut at, mut zeros) = (0, 0);
+    while at + 20 <= input.len() && out.len() < MOST_NAMED {
+        if input[at] == 0 {
+            zeros += 1;
+            at += 1;
+            continue;
+        }
+        let mut address = [0; 20];
+        address.copy_from_slice(&input[at..at + 20]);
+        if zeros >= ZEROS_BEFORE && !address.windows(ZEROS_WITHIN).any(|some| some == [0; 4]) {
+            out.insert(address);
+            at += 20;
+        } else {
+            at += 1;
+        }
+        zeros = 0;
+    }
+    out
+}
+
 /// How often the value at one place is the answer. Otherwise a list whose end isn't known would
 /// have none.
 const MOST_REPEATS: usize = 64;
@@ -303,6 +335,30 @@ mod tests {
         assert_eq!(calls.next(), Some(7));
         calls.end();
         assert_eq!(calls.next(), None);
+    }
+
+    #[test]
+    fn finds_the_accounts_that_an_input_names() {
+        let word = |value: &[u8]| [&vec![0; 32 - value.len()][..], value].concat();
+        let (one, two) = ([0x11; 20], [0xfe; 20]);
+        let inner = [&[1, 2, 3, 4][..], &word(&two), &word(&[7])].concat();
+        let input = [
+            &[0xa9, 0x05, 0x9c, 0xbb][..],
+            &word(&one),
+            &word(&[0x40]),
+            &word(&[1, 0, 0, 0, 0, 0]),
+            &word(&[inner.len() as u8]),
+            &inner,
+            &word(&one),
+            // Full words, and too short.
+            &[5; 32],
+            &word(&[9; 16]),
+            &word(&[1]),
+        ]
+        .concat();
+        assert_eq!(named_in(&input), BTreeSet::from([one, two]));
+        assert_eq!(named_in(&input[..35]), BTreeSet::new());
+        assert_eq!(named_in(&[]), BTreeSet::new());
     }
 
     #[test]
