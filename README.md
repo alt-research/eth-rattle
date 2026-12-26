@@ -361,15 +361,14 @@ loop and change few slots, and their access lists let the client read the state 
 transactions at the same time. Mainnet has no such lists before Amsterdam.
 
 **On hegota-devnet-0**, a public test network with the rules of Bogota, all eight clients that
-have an image for it ran the same blocks. eth-rattle checks a block in 3.3 ms on average, and
-the next one, ethrex, in 7.0 ms. [The table](docs/TESTS.md#on-hegota-devnet-0) also has the
-times of answers to users, where some others are ahead. These blocks and this state are small.
+have an image for it ran the same blocks. eth-rattle checks a block in 3.4 ms on average, and
+the next one, ethrex, in 7.0 ms. [The table](docs/TESTS.md#on-hegota-devnet-0) also has processor
+time, memory, files and answers to users. eth-rattle is first on 15 of 17 counts, but Nimbus needs
+4% less processor time, and Erigon 4% less memory. These blocks and this state are small.
 
-**On mainnet, ethrex takes a quarter of the time.** The same 300 new blocks took ethrex 52 ms on
-average and eth-rattle [207 ms](docs/TESTS.md#beside-ethrex-on-mainnet), with the state on a network
-disk. The slowest one took eth-rattle 1.7 seconds. Most of that is reading from the disk: with the
-state in memory, a block took [29 ms](docs/TESTS.md#the-longest-transactions). On the other hand,
-eth-rattle needs a tenth of ethrex's memory and half of its processor time there. No other client was
+**On mainnet, ethrex is still faster.** The same 300 new blocks took ethrex 52 ms on average and
+eth-rattle [64 ms](docs/TESTS.md#beside-ethrex-on-mainnet), with the state on a network disk. eth-rattle
+needs two thirds of ethrex's processor time there, and a sixth of its memory. No other client was
 measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
