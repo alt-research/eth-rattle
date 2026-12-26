@@ -19,7 +19,8 @@ use chain::{
 use disk::Disk;
 use engine::{Forkchoice, Payload, Underway};
 use evm::{
-    Address, Brake, Filler, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
+    Address, Brake, Filler, Flat, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown,
+    Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
@@ -297,6 +298,8 @@ pub struct Node {
     pub saves_apart: bool,
     /// What has gone wrong without harm to a block.
     pub(crate) problems: Vec<String>,
+    /// The last flat state that was opened or begun, until `problems` says why it is off.
+    pub(crate) last_flat: Option<Arc<Flat>>,
     /// The blocks whose states go to new files just now, if any do.
     pub(crate) copied: Option<Vec<Hash>>,
     /// Whether a user wants that.
@@ -523,6 +526,7 @@ impl Node {
             is_going_over: false,
             saves_apart: false,
             problems: Vec::new(),
+            last_flat: None,
             copied: None,
             wants_copy: false,
             receipts_from,
@@ -1596,6 +1600,7 @@ impl Node {
 
     /// What has gone wrong since the last time, without harm to a block.
     pub fn take_problems(&mut self) -> Vec<String> {
+        self.look_at_flat();
         std::mem::take(&mut self.problems)
     }
 
