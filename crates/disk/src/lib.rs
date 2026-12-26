@@ -1186,6 +1186,21 @@ impl Disk {
     /// Adds a piece that isn't here yet. It only lasts after the next `commit`. Returns where
     /// it is, for `get_near`.
     pub fn add(&mut self, hash: &Hash, piece: &[u8]) -> Result<u64, String> {
+        let place = self.append(hash, piece)?;
+        self.fresh.insert(*hash, place);
+        self.make_room()?;
+        Ok(place)
+    }
+
+    /// The same for a piece that is here already, so that it is near what comes now too. Only
+    /// `get_near` ever finds this one.
+    pub fn add_again(&mut self, hash: &Hash, piece: &[u8]) -> Result<u64, String> {
+        let place = self.append(hash, piece)?;
+        self.make_room()?;
+        Ok(place)
+    }
+
+    fn append(&mut self, hash: &Hash, piece: &[u8]) -> Result<u64, String> {
         if piece.len() > MAX_SIZE {
             return Err(format!("{}: a piece is too large", self.folder));
         }
@@ -1193,7 +1208,6 @@ impl Disk {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
         let place = (self.end / STEP) << 24 | piece.len() as u64;
-        self.fresh.insert(*hash, place);
         self.buffer
             .extend_from_slice(&(piece.len() as u32).to_le_bytes());
         self.buffer.extend_from_slice(hash);
@@ -1203,6 +1217,10 @@ impl Disk {
             self.buffer.push(0);
             self.end += 1;
         }
+        Ok(place)
+    }
+
+    fn make_room(&mut self) -> Result<(), String> {
         if self.buffer.len() >= BUFFER_SIZE {
             self.flush()?;
         }
@@ -1215,7 +1233,7 @@ impl Disk {
                 self.end_run()?;
             }
         }
-        Ok(place)
+        Ok(())
     }
 
     /// Writes the places in memory to a file of their own.

@@ -25,6 +25,9 @@ use crate::{Hash, State};
 const AT_ONCE: usize = 1 << 13;
 /// How many levels of the accounts one thread copies before the others start.
 const TOP_LEVELS: usize = 3;
+/// How many nodes may be right below the first one of an account's storage that is copied again,
+/// since another account has the same. With more of them, there is probably a lot below these.
+const MOST_AGAIN: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
@@ -42,6 +45,7 @@ struct Above {
     /// Where those below it are in the new files, or zero if nobody can say.
     places: Mutex<Vec<u64>>,
     spot: Option<Spot>,
+    is_again: bool,
 }
 
 /// Which one a node is of those below another.
@@ -52,6 +56,8 @@ struct Spot {
 
 struct Task {
     part: Part,
+    /// How many nodes of the same trie are above it, if it is one of some account's storage.
+    depth: usize,
     hash: Hash,
     /// Where it was once in the old files, or zero.
     near: u64,
@@ -63,6 +69,8 @@ struct Found {
     hash: Hash,
     bytes: Vec<u8>,
     spot: Option<Spot>,
+    /// Whether the new files have it already, or will have it from another thread.
+    is_again: bool,
 }
 
 #[derive(Default)]
@@ -128,6 +136,7 @@ fn finish(spot: Spot, place: u64, found: &mut Vec<Found>) {
             hash: above.hash,
             bytes: with_places(&above.raw, &places),
             spot: above.spot,
+            is_again: above.is_again,
         });
     }
 }
@@ -146,6 +155,7 @@ impl Copier {
         if *root != EMPTY_ROOT {
             lock(&self.tasks).left.push(Task {
                 part: Part::Accounts,
+                depth: 0,
                 hash: *root,
                 near: 0,
                 spot: None,
@@ -287,6 +297,7 @@ impl Copier {
     ) -> Result<(), String> {
         let Task {
             part,
+            depth,
             hash,
             near,
             spot,
@@ -295,27 +306,34 @@ impl Copier {
             Some(place) => place,
             None => return Err(damaged(TrieError::Missing(hash))),
         };
-        if !self.is_new(place.number(), view.numbers()) {
-            if let Some(spot) = spot {
-                finish(spot, self.recall(&hash, copied)?, found);
-            }
-            return Ok(());
-        }
+        // Millions of accounts have the same few slots as another one. If each has its own nodes,
+        // whoever goes through all accounts finds these next to it.
+        let is_again = !self.is_new(place.number(), view.numbers());
+        let most_below = match (part, depth) {
+            _ if !is_again => usize::MAX,
+            (Part::Storage, 0) => MOST_AGAIN,
+            (Part::Storage, 1) => 0,
+            _ => return self.finish_copied(spot, &hash, copied, found),
+        };
         let raw = view.read(&place)?;
         let (hashes, values) = parts_below(&raw).map_err(damaged)?;
+        if hashes.len() > most_below {
+            return self.finish_copied(spot, &hash, copied, found);
+        }
         let mut below = Vec::with_capacity(hashes.len());
         for (hash, near) in hashes {
-            below.push((part, hash, near));
+            below.push((part, depth + 1, hash, near));
         }
         if part == Part::Accounts {
             for (account, near) in &values {
                 let (root, code) = parts_of(account).map_err(damaged)?;
                 if root != EMPTY_ROOT {
-                    below.push((Part::Storage, root, *near));
+                    below.push((Part::Storage, 0, root, *near));
                 }
                 if code != EMPTY_CODE_HASH {
                     own.push(Task {
                         part: Part::Code,
+                        depth: 0,
                         hash: code,
                         near: 0,
                         spot: None,
@@ -328,6 +346,7 @@ impl Copier {
                 hash,
                 bytes: raw,
                 spot,
+                is_again,
             });
             return Ok(());
         }
@@ -336,10 +355,12 @@ impl Copier {
             raw,
             places: Mutex::new(vec![0; below.len()]),
             spot,
+            is_again,
         });
-        for (index, (part, hash, near)) in below.into_iter().enumerate().rev() {
+        for (index, (part, depth, hash, near)) in below.into_iter().enumerate().rev() {
             own.push(Task {
                 part,
+                depth,
                 hash,
                 near,
                 spot: Some(Spot {
@@ -347,6 +368,21 @@ impl Copier {
                     index,
                 }),
             });
+        }
+        Ok(())
+    }
+
+    /// Tells the node above where one is that the new files have already, or will have from
+    /// another thread.
+    fn finish_copied(
+        &self,
+        spot: Option<Spot>,
+        hash: &Hash,
+        copied: &View,
+        found: &mut Vec<Found>,
+    ) -> Result<(), String> {
+        if let Some(spot) = spot {
+            finish(spot, self.recall(hash, copied)?, found);
         }
         Ok(())
     }
@@ -367,6 +403,7 @@ impl Copier {
                     hash: name,
                     bytes,
                     spot: None,
+                    is_again: false,
                 });
                 return Ok(());
             }
@@ -402,7 +439,11 @@ impl Copier {
         for one in std::mem::take(found) {
             next.push(one);
             while let Some(one) = next.pop() {
-                let place = disk.add(&one.hash, &one.bytes)?;
+                let place = if one.is_again {
+                    disk.add_again(&one.hash, &one.bytes)?
+                } else {
+                    disk.add(&one.hash, &one.bytes)?
+                };
                 if let Some(spot) = one.spot {
                     finish(spot, place, &mut next);
                 }

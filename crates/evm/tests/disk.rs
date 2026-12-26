@@ -459,7 +459,6 @@ fn copies(has_flat: bool) {
     std::fs::remove_dir_all(&place).unwrap();
 }
 
-/// A copy that fails leaves everything as it was.
 /// One read from the disk gets most nodes together with some of those below them.
 #[test]
 fn copies_nodes_next_to_those_below() {
@@ -487,6 +486,78 @@ fn copies_nodes_next_to_those_below() {
     std::fs::remove_dir_all(&place).unwrap();
 }
 
+/// How many accounts with storage there are, and how many of those come right after it.
+fn count_beside_storage(state: &mut State, root: &Hash) -> (usize, usize) {
+    let view = state.views(1).pop().unwrap();
+    let (mut all, mut beside) = (0, 0);
+    let mut left = vec![*root];
+    while let Some(hash) = left.pop() {
+        let place = view.find(&hash).unwrap().unwrap();
+        let (hashes, values) = parts_below(&view.read(&place).unwrap()).unwrap();
+        left.extend(hashes.iter().map(|(hash, _)| *hash));
+        for (value, near) in values {
+            let storage = storage_of(&value).unwrap();
+            if storage != EMPTY_ROOT {
+                all += 1;
+                let end = (near >> 24) + (36 + (near & 0xff_ffff)).div_ceil(16);
+                beside += usize::from(near != 0 && end == place.near() >> 24);
+                // Whatever is there, it's the right one.
+                let found = view.find_near(&storage, near).unwrap().unwrap();
+                assert!(near == 0 || found.near() == near);
+            }
+        }
+    }
+    (all, beside)
+}
+
+/// Many accounts have the same few slots. A copy has these for each of them, and once what is
+/// larger. The next copy keeps it that way.
+#[test]
+fn copies_small_storage_for_each_account() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-same-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    for number in 0..400u16 {
+        let mut address = [7; 20];
+        address[..2].copy_from_slice(&number.to_be_bytes());
+        state.set_nonce(&address, 1);
+        // 100 accounts have one slot, 100 two, 100 three, and 100 have 64.
+        let slots = [1, 2, 3, 64][number as usize % 4];
+        for slot in 0..slots {
+            state.set_slot(&address, U256::from_u64(slot), U256::from_u64(slots));
+        }
+    }
+    state.finish_transaction(Fork::Osaka);
+    let root = state.commit().unwrap();
+    state.save(&root, b"one").unwrap();
+    assert_eq!(count_beside_storage(&mut state, &root).0, 400);
+    let mut sizes = Vec::new();
+    for label in [b"two", b"six"] {
+        let copier = state.start_copy().unwrap();
+        copy(&mut state, &copier, &root);
+        copier.finish(label).unwrap();
+        state.use_copy(&copier).unwrap().remove();
+        let (all, beside) = count_beside_storage(&mut state, &root);
+        assert_eq!(all, 400);
+        assert!((300..310).contains(&beside), "{beside}");
+        let pieces = std::fs::read_dir(&place).unwrap().map(|file| file.unwrap());
+        let pieces = pieces.filter(|file| file.file_name().to_str().unwrap().contains("pieces"));
+        sizes.push(
+            pieces
+                .map(|file| file.metadata().unwrap().len())
+                .sum::<u64>(),
+        );
+    }
+    // The storage with 64 slots takes about 6 kB, so 100 of them would be 600 kB.
+    assert!(sizes.iter().all(|size| *size < 250_000), "{sizes:?}");
+    state.go_to(root);
+    assert_eq!(change(&mut state, &mut Random(1)).len(), 32);
+    assert_eq!(state.problem(), None);
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// A copy that fails leaves everything as it was.
 #[test]
 fn copies_that_fail() {
     let place = std::env::temp_dir().join(format!("eth-rattle-failed-{}", std::process::id()));
