@@ -7,8 +7,8 @@ use chain::{Head, Header};
 use disk::{Disk, Merge, View};
 use engine::Payload;
 use evm::{
-    Copier, EMPTY_CODE_HASH, Hash, Prepared, State, has_code, parts_of, storage_of, view_has_code,
-    write_code,
+    Copier, EMPTY_CODE_HASH, Filler, Flat, Hash, Prepared, State, has_code, parts_of, storage_of,
+    view_has_code, write_code,
 };
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Moving, Nodes, with_known_places};
@@ -312,6 +312,9 @@ impl Node {
         self.saves = vec![(header.number, *hash)];
         self.kept_nodes = 0;
         self.receipts_from = header.number + 1;
+        if let Some(old) = self.runner.state.flat() {
+            old.turn_off("another state has taken its place");
+        }
         self.runner = Head {
             hashes: self.hashes(&header),
             past: self.past(&header)?,
@@ -322,8 +325,85 @@ impl Node {
             next: chain::Next::default(),
         };
         self.set_head(*hash);
+        self.open_flat();
         Ok(())
     }
+
+    // The flat state.
+
+    /// Uses the flat state in a folder from now on, or begins to make one there. Then
+    /// `take_filler` has something to do for somebody. No block may have been run yet since
+    /// `open`.
+    pub fn use_flat(&mut self, place: FlatPlace) {
+        self.flat_place = Some(place);
+        self.open_flat();
+    }
+
+    /// If this fails, the node goes on without it.
+    fn open_flat(&mut self) {
+        let Some(FlatPlace {
+            folder,
+            secret,
+            least,
+        }) = &self.flat_place
+        else {
+            return;
+        };
+        if self.runner.state.disk_bytes() < *least {
+            self.filler = None;
+            return;
+        }
+        // This is the state on disk, and all others come after it.
+        let root = self.runner.header.state_root;
+        self.filler = None;
+        let flat = match Flat::open(folder, &root) {
+            Ok(Some(flat)) => Arc::new(flat),
+            found => {
+                self.problems.extend(found.err());
+                match Filler::new(folder, &root, *secret) {
+                    Ok(filler) => {
+                        let flat = Arc::clone(filler.flat());
+                        self.filler = Some(filler);
+                        flat
+                    }
+                    Err(problem) => {
+                        self.problems.push(problem);
+                        return;
+                    }
+                }
+            }
+        };
+        self.runner.state.set_flat(Some(flat));
+    }
+
+    /// Writes to the flat state what has changed, if that is much. Without other threads,
+    /// nobody else does it.
+    pub(crate) fn write_flat(&mut self) {
+        if let Some(flat) = self.flat().filter(|flat| flat.has_much()) {
+            self.problems.extend(flat.apply().err());
+        }
+    }
+
+    /// The flat state, if there is one.
+    pub fn flat(&self) -> Option<Arc<Flat>> {
+        self.runner.state.flat()
+    }
+
+    /// If a flat state has to be made, what each of several threads gives to `Filler::work`.
+    /// After that comes `Filler::finish`.
+    pub fn take_filler(&mut self, threads: usize) -> Option<(Filler, Vec<View>)> {
+        let filler = self.filler.take()?;
+        Some((filler, self.runner.state.views(threads)))
+    }
+}
+
+/// Where a flat state is, and when there is one.
+pub struct FlatPlace {
+    pub folder: String,
+    /// It has to be random, and is only for a new one.
+    pub secret: [u8; 16],
+    /// There is one only if the tries take at least so many bytes on the disk.
+    pub least: u64,
 }
 
 /// What comes next when somebody copies states.
@@ -395,6 +475,7 @@ impl Node {
 
     /// The nodes of states in memory, for `Copier::prepare`.
     pub fn start_moving(&mut self) -> Moving {
+        self.settle();
         self.runner.state.nodes().start_moving()
     }
 
@@ -411,6 +492,7 @@ impl Node {
         copier: &Copier,
         prepared: &mut Prepared,
     ) -> Result<Disk, String> {
+        self.settle();
         let oldest = match self.saves.first() {
             Some((_, first)) => *first,
             None => return Err(String::from("no state is on disk")),

@@ -1,11 +1,12 @@
 // States on disk, next to the same ones in memory.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use disk::Disk;
 use evm::{
-    Accesses, Address, Copier, EMPTY_CODE, Fork, Hash, Making, Plan, State, has_code, storage_of,
+    Accesses, Address, Copier, EMPTY_CODE, Filler, Flat, Fork, Hash, Making, Plan, State, Ways,
+    has_code, storage_of,
 };
 use hashes::keccak256;
 use threads::Crew;
@@ -101,6 +102,37 @@ fn check_places(state: &mut State, root: &Hash) -> usize {
     unknown
 }
 
+/// How many nodes of a state there are with others below them, and how many of those come right
+/// after the last of these.
+fn count_near(state: &mut State, root: &Hash) -> (usize, usize) {
+    let view = state.views(1).pop().unwrap();
+    // Where a piece starts and ends, in steps of 16 bytes. Its size and its hash come first.
+    let start = |near: u64| near >> 24;
+    let end = |near: u64| start(near) + (36 + (near & 0xff_ffff)).div_ceil(16);
+    let (mut all, mut near_ones) = (0, 0);
+    let mut left = vec![(*root, true)];
+    while let Some((hash, is_account)) = left.pop() {
+        let place = view.find(&hash).unwrap().unwrap();
+        let (hashes, values) = parts_below(&view.read(&place).unwrap()).unwrap();
+        let mut last = 0;
+        for (hash, near) in hashes {
+            last = last.max(end(near));
+            left.push((hash, is_account));
+        }
+        for (value, near) in values {
+            if is_account && storage_of(&value).unwrap() != EMPTY_ROOT {
+                last = last.max(end(near));
+                left.push((storage_of(&value).unwrap(), false));
+            }
+        }
+        if last > 0 {
+            all += 1;
+            near_ones += usize::from(start(place.near()) == last);
+        }
+    }
+    (all, near_ones)
+}
+
 /// Copies a state to new files, with some threads.
 fn copy(state: &mut State, copier: &Copier, root: &Hash) {
     copier.add(root);
@@ -170,6 +202,82 @@ fn disk_and_memory_agree() {
     std::fs::remove_dir_all(&place).unwrap();
 }
 
+/// A flat state beside the tries, which has to say the same.
+struct Flats {
+    folder: String,
+    filler: Option<Filler>,
+    /// How many answers were right.
+    right: usize,
+    /// How often it went on after a start.
+    opened: usize,
+}
+
+impl Flats {
+    fn new(folder: &str) -> Flats {
+        Flats {
+            folder: format!("{folder}-flat"),
+            filler: None,
+            right: 0,
+            opened: 0,
+        }
+    }
+
+    /// Goes on with the one in the folder after a start, or begins to make another.
+    fn open(&mut self, state: &mut State, random: &mut Random) {
+        self.count(state);
+        self.filler = None;
+        state.set_flat(None);
+        let root = state.root();
+        if random.below(3) > 0 {
+            if let Some(flat) = Flat::open(&self.folder, &root).unwrap() {
+                flat.check();
+                state.set_flat(Some(Arc::new(flat)));
+                self.opened += 1;
+                return;
+            }
+        }
+        let filler = Filler::new(&self.folder, &root, [random.below(200) as u8; 16]).unwrap();
+        filler.flat().check();
+        state.set_flat(Some(Arc::clone(filler.flat())));
+        let views = state.views(3);
+        std::thread::scope(|scope| {
+            for view in views {
+                let filler = &filler;
+                scope.spawn(move || filler.work(view));
+            }
+        });
+        // It ends later, after some blocks.
+        self.filler = Some(filler);
+    }
+
+    /// Does what a client does from time to time.
+    fn step(&mut self, state: &State, random: &mut Random) {
+        if random.below(20) == 0 {
+            if let Some(filler) = self.filler.take() {
+                filler.finish().unwrap();
+            }
+        }
+        if random.below(12) == 0 {
+            state.flat().unwrap().apply().unwrap();
+        }
+    }
+
+    fn count(&mut self, state: &State) {
+        if let Some(flat) = state.flat() {
+            let [right, wrong, _] = flat.counts();
+            assert_eq!(wrong, 0);
+            self.right += right;
+        }
+    }
+
+    fn end(mut self, state: &State) {
+        self.count(state);
+        assert!(state.flat().is_some());
+        assert!(self.right > 1_000_000 && self.opened > 2);
+        std::fs::remove_dir_all(&self.folder).unwrap();
+    }
+}
+
 /// States, each with the place of the one before it.
 type States = Vec<(Hash, usize)>;
 
@@ -205,7 +313,10 @@ fn add_block(states: &mut States, last_saved: usize, both: [&mut State; 2], rand
     let seed = random.below(u64::MAX) | 1;
     let roots = both.map(|state| {
         state.go_to(states[parent].0);
-        change(state, &mut Random(seed))
+        state.lead_flat();
+        let root = change(state, &mut Random(seed));
+        state.publish();
+        root
     });
     assert_eq!(roots[0], roots[1]);
     states.push((roots[0], parent));
@@ -215,7 +326,18 @@ fn add_block(states: &mut States, last_saved: usize, both: [&mut State; 2], rand
 /// come after the first of these are still here.
 #[test]
 fn copies_while_there_are_new_states() {
-    let place = std::env::temp_dir().join(format!("eth-rattle-copies-{}", std::process::id()));
+    copies(false);
+}
+
+/// The same with a flat state.
+#[test]
+fn copies_with_a_flat_state() {
+    copies(true);
+}
+
+fn copies(has_flat: bool) {
+    let name = format!("eth-rattle-copies-{has_flat}-{}", std::process::id());
+    let place = std::env::temp_dir().join(name);
     let _ = std::fs::remove_dir_all(&place);
     let folder = place.to_str().unwrap();
     let (mut memory, mut on_disk) = (State::new(), State::new());
@@ -225,9 +347,18 @@ fn copies_while_there_are_new_states() {
     let mut last_saved = 0;
     let mut copier = None;
     let mut sizes = Vec::new();
+    let mut flats = has_flat.then(|| Flats::new(folder));
+    let mut dice = Random(0x7777_1234_5678_9abd);
+    if let Some(flats) = &mut flats {
+        on_disk.save(&EMPTY_ROOT, &EMPTY_ROOT).unwrap();
+        flats.open(&mut on_disk, &mut dice);
+    }
     for round in 1..=1280u64 {
         let both = [&mut memory, &mut on_disk];
         add_block(&mut states, last_saved, both, &mut random);
+        if let Some(flats) = &mut flats {
+            flats.step(&on_disk, &mut dice);
+        }
         if round % 16 != 0 {
             continue;
         }
@@ -286,7 +417,14 @@ fn copies_while_there_are_new_states() {
         for at in [0, last_saved, states.len() / 2, states.len() - 1] {
             memory.go_to(states[at].0);
             on_disk.go_to(states[at].0);
+            on_disk.lead_flat();
+            let flat = on_disk.flat().filter(|flat| flat.is_ready());
+            let before = flat.as_ref().map(|flat| flat.counts()[2]);
             compare(&mut memory, &mut on_disk);
+            // It knows those since the last save.
+            if at == last_saved || at == states.len() - 1 {
+                assert_eq!(flat.map(|flat| flat.counts()[2]), before);
+            }
         }
         // All code goes to the disk with the first state after it.
         for number in 0..300 {
@@ -298,17 +436,124 @@ fn copies_while_there_are_new_states() {
             assert!(is_there || (round % 64 == 0 && on_disk.held_code(&hash).is_some()));
         }
         if round % 128 == 0 {
+            if let Some(flats) = &mut flats {
+                flats.count(&on_disk);
+            }
             drop(std::mem::take(&mut on_disk));
             let (disk, label) = Disk::open(folder).unwrap();
             assert_eq!(label.unwrap(), root);
             on_disk = State::at_root(root, Nodes::on(disk), Vec::new());
+            if let Some(flats) = &mut flats {
+                flats.open(&mut on_disk, &mut dice);
+            }
             memory.go_to(root);
             compare(&mut memory, &mut on_disk);
             (states, last_saved) = (vec![(root, 0)], 0);
         }
     }
+    if let Some(flats) = flats {
+        flats.end(&on_disk);
+    }
     // It doesn't grow for ever.
     assert!(sizes[19] < 2 * sizes[3], "{sizes:?}");
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// One read from the disk gets most nodes together with some of those below them.
+#[test]
+fn copies_nodes_next_to_those_below() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-near-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    let mut random = Random(0x1717_2222_3333_4445);
+    let mut root = EMPTY_ROOT;
+    for _ in 0..200 {
+        root = change(&mut state, &mut random);
+        state.save(&root, b"one").unwrap();
+    }
+    let copier = state.start_copy().unwrap();
+    copy(&mut state, &copier, &root);
+    copier.finish(b"two").unwrap();
+    state.use_copy(&copier).unwrap().remove();
+    assert_eq!(check_places(&mut state, &root), 0);
+    let (all, near_ones) = count_near(&mut state, &root);
+    // Equal nodes of two tries are only there once.
+    assert!(
+        all > 200 && near_ones > all * 9 / 10,
+        "{near_ones} of {all}"
+    );
+    std::fs::remove_dir_all(&place).unwrap();
+}
+
+/// How many accounts with storage there are, and how many of those come right after it.
+fn count_beside_storage(state: &mut State, root: &Hash) -> (usize, usize) {
+    let view = state.views(1).pop().unwrap();
+    let (mut all, mut beside) = (0, 0);
+    let mut left = vec![*root];
+    while let Some(hash) = left.pop() {
+        let place = view.find(&hash).unwrap().unwrap();
+        let (hashes, values) = parts_below(&view.read(&place).unwrap()).unwrap();
+        left.extend(hashes.iter().map(|(hash, _)| *hash));
+        for (value, near) in values {
+            let storage = storage_of(&value).unwrap();
+            if storage != EMPTY_ROOT {
+                all += 1;
+                let end = (near >> 24) + (36 + (near & 0xff_ffff)).div_ceil(16);
+                beside += usize::from(near != 0 && end == place.near() >> 24);
+                // Whatever is there, it's the right one.
+                let found = view.find_near(&storage, near).unwrap().unwrap();
+                assert!(near == 0 || found.near() == near);
+            }
+        }
+    }
+    (all, beside)
+}
+
+/// Many accounts have the same few slots. A copy has these for each of them, and once what is
+/// larger. The next copy keeps it that way.
+#[test]
+fn copies_small_storage_for_each_account() {
+    let place = std::env::temp_dir().join(format!("eth-rattle-same-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let mut state = State::new();
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    for number in 0..400u16 {
+        let mut address = [7; 20];
+        address[..2].copy_from_slice(&number.to_be_bytes());
+        state.set_nonce(&address, 1);
+        // 100 accounts have one slot, 100 two, 100 three, and 100 have 64.
+        let slots = [1, 2, 3, 64][number as usize % 4];
+        for slot in 0..slots {
+            state.set_slot(&address, U256::from_u64(slot), U256::from_u64(slots));
+        }
+    }
+    state.finish_transaction(Fork::Osaka);
+    let root = state.commit().unwrap();
+    state.save(&root, b"one").unwrap();
+    assert_eq!(count_beside_storage(&mut state, &root).0, 400);
+    let mut sizes = Vec::new();
+    for label in [b"two", b"six"] {
+        let copier = state.start_copy().unwrap();
+        copy(&mut state, &copier, &root);
+        copier.finish(label).unwrap();
+        state.use_copy(&copier).unwrap().remove();
+        let (all, beside) = count_beside_storage(&mut state, &root);
+        assert_eq!(all, 400);
+        assert!((300..310).contains(&beside), "{beside}");
+        let pieces = std::fs::read_dir(&place).unwrap().map(|file| file.unwrap());
+        let pieces = pieces.filter(|file| file.file_name().to_str().unwrap().contains("pieces"));
+        sizes.push(
+            pieces
+                .map(|file| file.metadata().unwrap().len())
+                .sum::<u64>(),
+        );
+    }
+    // The storage with 64 slots takes about 6 kB, so 100 of them would be 600 kB.
+    assert!(sizes.iter().all(|size| *size < 250_000), "{sizes:?}");
+    state.go_to(root);
+    assert_eq!(change(&mut state, &mut Random(1)).len(), 32);
+    assert_eq!(state.problem(), None);
     std::fs::remove_dir_all(&place).unwrap();
 }
 
@@ -458,6 +703,94 @@ fn reads_ahead() {
     assert_eq!(state.balance(&[7; 20]), U256::from_u64(1000));
     assert_eq!(state.slot(&[7; 20], &key), value);
     let _ = std::fs::remove_dir_all(&place);
+}
+
+/// Whatever a block changes, the ways to it are known before the block ends.
+#[test]
+fn knows_the_ways_to_all_changes() {
+    let place = std::env::temp_dir().join(format!("state-ways-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let (mut before, mut state) = (State::new(), State::new());
+    state.set_disk(Disk::open(place.to_str().unwrap()).unwrap().0);
+    let mut random = Random(0x1357_9bdf_0246_8ace);
+    let (mut accounts, mut slots) = (0, 0);
+    for round in 0..200 {
+        let ways = Arc::new(Ways::new());
+        state.ways = Some(Arc::clone(&ways));
+        let mut own = state.share().unwrap();
+        // Some of what a block does, other threads have done before.
+        own.ways = state.ways.clone();
+        let walkers = [own.walker(), own.walker()];
+        let seed = random.below(u64::MAX) | 1;
+        let root = std::thread::scope(|scope| {
+            for walker in walkers {
+                let ways = &ways;
+                scope.spawn(move || walker.work(ways));
+            }
+            let root = change(&mut own, &mut Random(seed));
+            if round % 2 == 0 {
+                state.end_walks();
+                assert!(ways.is_quiet());
+            }
+            ways.end(true);
+            root
+        });
+        assert_eq!(ways.next(), None);
+        state.end_ways();
+
+        // All again, with nobody who takes them.
+        let ways = Arc::new(Ways::new());
+        state.ways = Some(Arc::clone(&ways));
+        assert_eq!(change(&mut state, &mut Random(seed)), root);
+        ways.end(true);
+        let mut all = BTreeSet::new();
+        while let Some(way) = ways.next() {
+            assert!(all.insert(way));
+        }
+        state.end_ways();
+        for number in 0..300 {
+            let address = address(number);
+            let [old, new] = [&mut before, &mut state].map(|state| {
+                let root = state.prove_account(&address).unwrap().0;
+                let code = state.code_of(&address);
+                let code = state.code(code).hash;
+                (root, state.nonce(&address), state.balance(&address), code)
+            });
+            if old != new {
+                assert!(all.contains(&(address, None)));
+                accounts += 1;
+            }
+            for slot in 0..40 {
+                let slot = U256::from_u64(slot);
+                let values = [&mut before, &mut state].map(|state| state.slot(&address, &slot));
+                if values[0] != values[1] && old.0 != EMPTY_ROOT && new.0 != EMPTY_ROOT {
+                    assert!(all.contains(&(address, Some(slot))));
+                    slots += 1;
+                }
+            }
+        }
+        assert_eq!(change(&mut before, &mut Random(seed)), root);
+        if round % 10 == 0 {
+            state.save(&root, b"1").unwrap();
+        }
+    }
+    assert!(accounts > 1000 && slots > 200, "{accounts} {slots}");
+
+    // Whoever needs the root goes them alone if no other thread has begun.
+    let ways = Arc::new(Ways::new());
+    state.ways = Some(Arc::clone(&ways));
+    change(&mut state, &mut random);
+    assert!(!ways.is_quiet());
+    state.end_walks();
+    assert!(ways.is_quiet() && ways.next().is_none());
+
+    // Nobody goes them if the block was invalid.
+    let ways = Arc::new(Ways::new());
+    state.ways = Some(Arc::clone(&ways));
+    change(&mut state, &mut random);
+    ways.end(false);
+    assert_eq!(ways.next(), None);
+    std::fs::remove_dir_all(&place).unwrap();
 }
 
 /// The state made from a block's list is the one that the block leaves.

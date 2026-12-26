@@ -17,13 +17,16 @@
 // All keys of a trie must have the same length, so no value sits in a branch.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use disk::{Disk, View};
+use flat::{Asker, Flat};
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
 use threads::{processors, share_out};
 
+use crate::map::{AllNodes, Layers, NodeMap};
 use crate::{Entry, compact, listed, nibbles};
 
 type Hash = [u8; 32];
@@ -52,7 +55,7 @@ impl From<RlpError> for TrieError {
 
 /// Where on disk the node with some hash was once, or zero. It is no part of what a link is.
 #[derive(Clone, Copy, Default, Debug)]
-pub(crate) struct Near(u64);
+pub(crate) struct Near(pub(crate) u64);
 
 impl PartialEq for Near {
     fn eq(&self, _: &Near) -> bool {
@@ -61,6 +64,26 @@ impl PartialEq for Near {
 }
 
 impl Eq for Near {}
+
+/// Where the roots of some tries are on disk.
+#[derive(Clone, Debug, Default)]
+pub struct Roots(HashMap<Hash, Near>);
+
+impl Roots {
+    fn insert(&mut self, root: Hash, near: Near) {
+        if self.0.len() >= MOST_ROOTS {
+            self.0.clear();
+        }
+        self.0.insert(root, near);
+    }
+
+    pub fn add(&mut self, others: Roots) {
+        if self.0.len() + others.0.len() > MOST_ROOTS {
+            self.0.clear();
+        }
+        self.0.extend(others.0);
+    }
+}
 
 /// What a node has in the place of one below it.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -381,11 +404,13 @@ fn sorted(changes: Changes) -> Vec<Entry> {
 }
 
 const MOST_THREADS: usize = 16;
+/// How many nodes may be apart from the others in memory. Then somebody has to wait until they are
+/// together.
+const MOST_LATE: usize = 1 << 16;
+/// So few of them take no time worth a word.
+const FEW_LATE: usize = 1 << 11;
 /// How many changes are worth another thread.
-const CHANGES_PER_THREAD: usize = 64;
-
-/// Nodes in their encoded form, in no order. They can have places after them.
-pub type NodeMap = HashMap<Hash, Vec<u8>>;
+const CHANGES_PER_THREAD: usize = 24;
 
 /// A witness needs a node read before it was rebuilt, even if the same
 /// encoding was later added to memory for the first time.
@@ -399,10 +424,10 @@ enum FirstUse {
 #[derive(Debug, Default)]
 pub struct Nodes {
     /// Those that aren't on disk, or not for sure. Other threads may have them too.
-    encoded: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
     /// Those that have come while another thread had the others, since a copy of all takes long.
     /// None is in both.
-    late: Arc<NodeMap>,
+    late: Layers,
     /// Those that this thread has added, if `encoded` is another one's.
     own: Option<NodeMap>,
     disk: Option<Disk>,
@@ -419,7 +444,9 @@ pub struct Nodes {
     /// Those that have come since `start_forgetting`, also if they were here already.
     touched: Option<HashSet<Hash>>,
     /// Where the roots of some tries are, which values of others have said.
-    roots: HashMap<Hash, Near>,
+    roots: Roots,
+    /// What has the values of the tries too, for whoever doesn't need the nodes.
+    flat: Option<Asker>,
 }
 
 /// A node from the disk.
@@ -434,7 +461,7 @@ struct Cached {
 /// The nodes in memory at one time, before the disk makes way for a copy.
 #[derive(Debug)]
 pub struct Moving {
-    encoded: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
 }
 
 impl Moving {
@@ -442,9 +469,9 @@ impl Moving {
     /// need the nodes themselves, and others can use them meanwhile.
     pub fn run(self) -> Result<Moved, TrieError> {
         let values = values_in(self.encoded.values())?;
-        let mut now = NodeMap::with_capacity(self.encoded.len());
+        let mut now = AllNodes::with_capacity(self.encoded.len());
         for (hash, raw) in self.encoded.iter() {
-            now.insert(*hash, plain(raw).to_vec());
+            now.add(*hash, plain(raw).to_vec());
         }
         Ok(Moved {
             before: self.encoded,
@@ -458,8 +485,8 @@ impl Moving {
 /// takes long to let go of them too.
 #[derive(Debug)]
 pub struct Moved {
-    before: Arc<NodeMap>,
-    now: Arc<NodeMap>,
+    before: Arc<AllNodes>,
+    now: Arc<AllNodes>,
     values: Vec<Vec<u8>>,
 }
 
@@ -492,7 +519,7 @@ where
 }
 
 /// Takes the places off all of these.
-fn strip(all: &mut NodeMap) {
+fn strip(all: &mut AllNodes) {
     for raw in all.values_mut() {
         let size = plain(raw).len();
         raw.truncate(size);
@@ -502,12 +529,12 @@ fn strip(all: &mut NodeMap) {
 /// The nodes in memory at one time, to find those that tries still need.
 #[derive(Debug)]
 pub struct Reach {
-    encoded: Arc<NodeMap>,
-    late: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
+    late: Layers,
     has_disk: bool,
     /// Those that are on the disk by now.
     written: HashSet<Hash>,
-    reached: NodeMap,
+    reached: AllNodes,
 }
 
 impl Reach {
@@ -531,7 +558,7 @@ impl Reach {
                     }
                     match self.encoded.get(hash).or_else(|| self.late.get(hash)) {
                         Some(raw) => {
-                            self.reached.insert(*hash, raw.clone());
+                            self.reached.add(*hash, raw.clone());
                             decode_held(raw)?
                         }
                         None if self.has_disk => continue,
@@ -563,10 +590,10 @@ impl Reach {
 /// takes long to let go of them too.
 #[derive(Debug)]
 pub struct Reached {
-    encoded: Arc<NodeMap>,
-    late: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
+    late: Layers,
     written: HashSet<Hash>,
-    now: Arc<NodeMap>,
+    now: Arc<AllNodes>,
 }
 
 /// A copy has only what is in memory.
@@ -574,18 +601,116 @@ impl Clone for Nodes {
     fn clone(&self) -> Nodes {
         Nodes {
             encoded: Arc::clone(&self.encoded),
-            late: Arc::clone(&self.late),
+            late: self.late.clone(),
             added: self.added.clone(),
+            flat: self.flat.clone(),
             ..Nodes::new()
         }
     }
 }
 
+/// Makes tries of the nodes that another thread has, while that one does something else.
+#[derive(Debug)]
+pub struct Drafter {
+    nodes: Nodes,
+    before: Layers,
+}
+
+/// The nodes that a `Drafter` has made.
+#[derive(Debug)]
+pub struct Drafted {
+    late: Layers,
+    /// What `late` was in the nodes that it began with.
+    before: Layers,
+    touched: HashSet<Hash>,
+}
+
+impl Drafter {
+    /// Begins with the nodes that `share` has given. That thread must not have added any.
+    pub fn new(shared: &Nodes) -> Drafter {
+        let mut nodes = shared.share_on();
+        nodes.own = None;
+        Drafter {
+            before: nodes.late.clone(),
+            nodes,
+        }
+    }
+
+    pub fn nodes(&mut self) -> &mut Nodes {
+        &mut self.nodes
+    }
+
+    /// What it has made so far. It can go on. Gives nothing if nobody can say any more which
+    /// nodes those are.
+    pub fn made(&self) -> Option<Drafted> {
+        Some(Drafted {
+            late: self.nodes.late.since(&self.before)?,
+            before: self.before.clone(),
+            touched: self.nodes.touched.clone().unwrap_or_default(),
+        })
+    }
+
+    /// Does all changes, with some threads. A trie that has failed, or that this hasn't come to
+    /// before `is_over`, has no new root.
+    pub fn change(
+        &mut self,
+        tries: Vec<(Hash, Changes)>,
+        threads: usize,
+        is_over: &IsOver<'_>,
+    ) -> Vec<Option<Hash>> {
+        let nodes = &mut self.nodes;
+        let count = tries.len();
+        let Ok(plan) = nodes.plan(tries) else {
+            return vec![None; count];
+        };
+        let results = Nodes::change_parts(nodes, &plan, threads, is_over);
+        let mut results = plan.parts.iter().zip(results).peekable();
+        let mut roots = Vec::with_capacity(count);
+        for index in 0..count {
+            let mut found = Vec::new();
+            while let Some((part, result)) = results.next_if(|(part, _)| part.trie == index) {
+                found.push(result.map(|result| (part, result)));
+            }
+            let found: Option<Vec<_>> = found.into_iter().collect();
+            roots.push(found.and_then(|found| nodes.close_parts(&plan.tries[index], found).ok()));
+        }
+        roots
+    }
+}
+
+/// Says whether some work isn't needed any more.
+pub type IsOver<'a> = dyn Fn() -> bool + Sync + 'a;
+
+/// A trie that several threads change.
+struct Changing {
+    link: Link,
+    /// The links of its first node, if each thread gets what is below one of them.
+    links: Option<Vec<Link>>,
+    entries: Vec<Entry>,
+}
+
+/// What one thread changes at a time.
+struct ToChange {
+    trie: usize,
+    /// Which of the links it is below, if the trie has any.
+    nibble: usize,
+    /// Which of the entries these are.
+    range: Range<usize>,
+}
+
+#[derive(Default)]
+struct ChangePlan {
+    tries: Vec<Changing>,
+    parts: Vec<ToChange>,
+}
+
+type Changed = Result<(Link, NodeMap), TrieError>;
+
 impl Nodes {
     pub fn new() -> Nodes {
         Nodes {
-            encoded: Arc::new(NodeMap::new()),
-            late: Arc::new(NodeMap::new()),
+            encoded: Arc::new(AllNodes::new()),
+            late: Layers::default(),
             own: None,
             disk: None,
             view: None,
@@ -594,14 +719,58 @@ impl Nodes {
             added: None,
             used: None,
             touched: None,
-            roots: HashMap::new(),
+            roots: Roots::default(),
+            flat: None,
         }
+    }
+
+    /// Takes a flat state with the values of these tries, or stops to use one.
+    pub fn set_flat(&mut self, flat: Option<Asker>) {
+        self.flat = flat;
+    }
+
+    pub fn flat(&self) -> Option<&Arc<Flat>> {
+        self.flat.as_ref().map(Asker::flat)
+    }
+
+    /// The way to ask the flat state, unless somebody wants to know which nodes are read.
+    pub fn asker(&mut self) -> Option<&mut Asker> {
+        match self.used {
+            Some(_) => None,
+            None => self.flat.as_mut(),
+        }
+    }
+
+    /// Whether somebody wants the values from the tries too, to compare them.
+    pub fn is_checked(&self) -> bool {
+        self.flat
+            .as_ref()
+            .is_some_and(|asker| asker.flat().is_checked())
+    }
+
+    /// Counts whether the flat state has had the right value, or none.
+    pub fn compare(&self, found: Option<bool>) {
+        if let Some(asker) = &self.flat {
+            asker.flat().count(found);
+        }
+    }
+
+    /// Whether all that comes now goes away again.
+    pub fn is_trial(&self) -> bool {
+        self.added.is_some()
     }
 
     /// The nodes on a disk.
     pub fn on(disk: Disk) -> Nodes {
         let mut nodes = Nodes::new();
         nodes.set_disk(disk);
+        nodes
+    }
+
+    /// Only what somebody else has on disk.
+    pub fn seen(view: View) -> Nodes {
+        let mut nodes = Nodes::new();
+        nodes.view = Some(view);
         nodes
     }
 
@@ -613,7 +782,8 @@ impl Nodes {
         }
         let mut nodes = self.clone();
         nodes.added = None;
-        nodes.own = Some(NodeMap::new());
+        nodes.own = Some(NodeMap::default());
+        nodes.touched = self.touched.as_ref().map(|_| HashSet::new());
         // Its cache comes with the first node that it reads from the disk. A block has many such
         // threads, and a larger cache for each of them took longer to make than it saved.
         if let Some(disk) = &self.disk {
@@ -626,7 +796,8 @@ impl Nodes {
     pub fn share_on(&self) -> Nodes {
         let mut nodes = self.clone();
         nodes.added = None;
-        nodes.own = Some(NodeMap::new());
+        nodes.own = Some(NodeMap::default());
+        nodes.touched = self.touched.as_ref().map(|_| HashSet::new());
         if let Some(view) = &self.view {
             nodes.view = Some(view.view());
         }
@@ -640,11 +811,45 @@ impl Nodes {
 
     /// Adds what another thread has made of these nodes.
     pub fn add_own(&mut self, own: NodeMap) {
-        if !self.late.is_empty() && Arc::get_mut(&mut self.encoded).is_some() {
+        // More than a few wait for `settle`, until there are too many.
+        let count = self.late.len();
+        let is_time = (1..FEW_LATE).contains(&count) || count >= MOST_LATE;
+        if is_time && Arc::get_mut(&mut self.encoded).is_some() {
             self.join();
         }
         for (hash, raw) in own {
             self.insert(hash, raw);
+        }
+    }
+
+    /// Puts all nodes in memory together, unless another thread still has them. That takes a
+    /// while after a block, so it is better if nobody waits then.
+    pub fn settle(&mut self) {
+        if self.late.is_empty() {
+            return;
+        }
+        match Arc::get_mut(&mut self.encoded) {
+            Some(_) => {
+                self.join();
+            }
+            None => self.late.merge(),
+        }
+    }
+
+    /// Takes the nodes that a drafter has made of these.
+    pub fn adopt(&mut self, made: Drafted) {
+        let is_plain = self.own.is_none() && self.added.is_none() && self.used.is_none();
+        let since = self.late.since(&made.before);
+        // Among these are nodes that were there already, and that no other trie may need.
+        if let Some(touched) = &mut self.touched {
+            touched.extend(made.touched);
+        }
+        if is_plain && since.is_some_and(|since| since.is_empty()) {
+            self.late.append(made.late);
+            return;
+        }
+        for (hash, raw) in made.late.into_all() {
+            self.keep(hash, raw);
         }
     }
 
@@ -681,12 +886,13 @@ impl Nodes {
         if let Some(touched) = &mut self.touched {
             touched.insert(hash);
         }
-        let is_new = if self.encoded.contains_key(&hash) {
-            false
-        } else if let (true, Some(all)) = (self.late.is_empty(), Arc::get_mut(&mut self.encoded)) {
-            all.insert(hash, raw).is_none()
-        } else {
-            Arc::make_mut(&mut self.late).insert(hash, raw).is_none()
+        let all = match self.late.is_empty() {
+            true => Arc::get_mut(&mut self.encoded),
+            false => None,
+        };
+        let is_new = match all {
+            Some(all) => all.add(hash, raw),
+            None => !self.encoded.contains_key(&hash) && self.late.add(hash, raw),
         };
         if is_new {
             if let Some(added) = &mut self.added {
@@ -699,11 +905,10 @@ impl Nodes {
     }
 
     /// All nodes in memory, to change them. If another thread has them too, they are copied.
-    fn join(&mut self) -> &mut NodeMap {
+    fn join(&mut self) -> &mut AllNodes {
         let encoded = Arc::make_mut(&mut self.encoded);
         if !self.late.is_empty() {
-            let late = std::mem::take(&mut self.late);
-            encoded.extend(Arc::try_unwrap(late).unwrap_or_else(|late| (*late).clone()));
+            encoded.extend(std::mem::take(&mut self.late).into_all());
         }
         encoded
     }
@@ -725,7 +930,7 @@ impl Nodes {
     pub fn end_trial(&mut self) {
         if let Some(added) = self.added.take() {
             for hash in added {
-                if Arc::make_mut(&mut self.late).remove(&hash).is_none() {
+                if self.late.remove(&hash).is_none() {
                     Arc::make_mut(&mut self.encoded).remove(&hash);
                 }
             }
@@ -824,9 +1029,22 @@ impl Nodes {
     }
 
     /// All nodes in memory.
-    pub(crate) fn into_encoded(mut self) -> NodeMap {
+    pub(crate) fn into_encoded(mut self) -> AllNodes {
         self.join();
         Arc::try_unwrap(self.encoded).unwrap_or_else(|encoded| (*encoded).clone())
+    }
+
+    /// All nodes that have come since `start_trial`, each after those below it.
+    pub(crate) fn into_added(mut self) -> Vec<(Hash, Vec<u8>)> {
+        let added = self.added.take().unwrap_or_default();
+        let mut all = self.into_encoded();
+        let mut out = Vec::with_capacity(added.len());
+        for hash in added {
+            if let Some(raw) = all.remove(&hash) {
+                out.push((hash, raw));
+            }
+        }
+        out
     }
 
     pub fn has_disk(&self) -> bool {
@@ -847,6 +1065,11 @@ impl Nodes {
     /// for.
     pub fn is_large(&self, spare: u64) -> bool {
         self.disk.as_ref().is_some_and(|disk| disk.is_large(spare))
+    }
+
+    /// How many bytes the nodes on disk take.
+    pub fn disk_bytes(&self) -> u64 {
+        self.disk.as_ref().map_or(0, Disk::bytes)
     }
 
     /// Takes the disk away, to write to it. What is on it can't be found meanwhile.
@@ -925,7 +1148,7 @@ impl Nodes {
 
     /// Forgets where nodes on disk were, since they are somewhere else now.
     pub fn forget_places(&mut self, moved: &mut Moved) {
-        self.roots.clear();
+        self.roots.0.clear();
         self.moves = self.moves.wrapping_add(1);
         // While somebody else has them too, new nodes go to `late`, and any other change
         // makes a copy of all.
@@ -934,7 +1157,7 @@ impl Nodes {
         } else {
             strip(Arc::make_mut(&mut self.encoded));
         }
-        strip(Arc::make_mut(&mut self.late));
+        self.late.all_mut().for_each(strip);
     }
 
     /// Moves the nodes of a trie to others, as far as they are in memory here and not
@@ -949,7 +1172,7 @@ impl Nodes {
                 Link::Hash(hash, _) => match self.join().remove(hash) {
                     Some(raw) => {
                         let node = decode_held(&raw)?;
-                        other.join().insert(*hash, raw);
+                        other.join().add(*hash, raw);
                         node
                     }
                     None if self.disk.is_some() || other.held(hash).is_some() => continue,
@@ -988,10 +1211,10 @@ impl Nodes {
         self.touched = Some(HashSet::new());
         Reach {
             encoded: Arc::clone(&self.encoded),
-            late: Arc::clone(&self.late),
+            late: self.late.clone(),
             has_disk: self.disk.is_some() || self.view.is_some(),
             written: HashSet::new(),
-            reached: NodeMap::new(),
+            reached: AllNodes::new(),
         }
     }
 
@@ -1024,20 +1247,18 @@ impl Nodes {
         Arc::make_mut(&mut reached.now).extend(again);
         if Arc::ptr_eq(&reached.encoded, &self.encoded) {
             // What has come meanwhile is in `late`, with those that were there before.
-            if Arc::ptr_eq(&reached.late, &self.late) {
-                self.late = Arc::new(NodeMap::new());
-            } else {
-                let late = Arc::make_mut(&mut self.late);
-                for hash in reached.late.keys() {
-                    late.remove(hash);
-                }
-            }
+            self.late.leave_out(&reached.late);
             std::mem::swap(&mut self.encoded, &mut reached.now);
             return;
         }
         // Somebody has made a copy of them all to change it.
         let encoded = self.join();
-        for hash in reached.encoded.keys().chain(reached.late.keys()) {
+        for hash in reached
+            .encoded
+            .iter()
+            .chain(reached.late.iter())
+            .map(|(hash, _)| hash)
+        {
             if !reached.now.contains_key(hash) {
                 encoded.remove(hash);
             }
@@ -1135,20 +1356,28 @@ impl Nodes {
             return Ok(None);
         };
         if near.0 != 0 {
-            if self.roots.len() >= MOST_ROOTS {
-                self.roots.clear();
-            }
             self.roots.insert(root_of(&value)?, near);
         }
         Ok(Some(value))
     }
 
+    /// What this knows of where a root is, for other threads.
+    pub fn place_of_root(&self, root: &Hash) -> Roots {
+        let mut found = Roots::default();
+        if let Some(near) = self.roots.0.get(root) {
+            found.insert(*root, *near);
+        }
+        found
+    }
+
+    /// Learns where roots are from another thread, which has the same disk.
+    pub fn add_roots(&mut self, roots: Roots) {
+        self.roots.add(roots);
+    }
+
     /// The link to a root, with its place if some value has said that.
     fn top(&self, root: &Hash) -> Link {
-        if self.roots.is_empty() {
-            return link_to(root);
-        }
-        match self.roots.get(root) {
+        match self.roots.0.get(root) {
             Some(near) => Link::Hash(*root, *near),
             None => link_to(root),
         }
@@ -1270,7 +1499,7 @@ impl Nodes {
 
     /// Takes what this thread has added to the nodes of another one so far.
     pub fn take_own(&mut self) -> NodeMap {
-        self.own.replace(NodeMap::new()).unwrap_or_default()
+        self.own.replace(NodeMap::default()).unwrap_or_default()
     }
 
     /// Does the same as `update` for many tries, with several threads if there is enough to do.
@@ -1292,10 +1521,25 @@ impl Nodes {
             return Ok(roots);
         }
 
-        // A large trie goes to the threads in up to 16 parts.
-        let mut all = Vec::with_capacity(tries.len());
-        let mut parts = Vec::new();
-        for (root, changes) in tries {
+        let plan = self.plan(tries)?;
+        let shared = self.share().map_err(|_| TrieError::Disk)?;
+        let results = Nodes::change_parts(&shared, &plan, threads, &|| false);
+        let mut results = plan.parts.iter().zip(results).peekable();
+        let mut roots = Vec::with_capacity(plan.tries.len());
+        for (index, trie) in plan.tries.iter().enumerate() {
+            let mut found = Vec::new();
+            while let Some((part, result)) = results.next_if(|(part, _)| part.trie == index) {
+                found.push((part, result.unwrap_or(Err(TrieError::Disk))));
+            }
+            roots.push(self.close_parts(trie, found)?);
+        }
+        Ok(roots)
+    }
+
+    /// Cuts the work for many tries into parts. A large one has up to 16.
+    fn plan(&mut self, tries: Vec<(Hash, Changes)>) -> Result<ChangePlan, TrieError> {
+        let mut plan = ChangePlan::default();
+        for (trie, (root, changes)) in tries.into_iter().enumerate() {
             let link = self.top(&root);
             let entries = sorted(changes);
             let mut links = None;
@@ -1304,66 +1548,85 @@ impl Nodes {
                     links = Some(found);
                 }
             }
-            let index = all.len();
-            match &links {
-                Some(links) => {
-                    let mut at = 0;
-                    for (nibble, link) in links.iter().enumerate() {
-                        let start = at;
-                        while at < entries.len() && entries[at].path[0] as usize == nibble {
-                            at += 1;
-                        }
-                        if start < at {
-                            parts.push((index, nibble, link.clone(), start, at));
-                        }
-                    }
+            let mut at = 0;
+            while links.is_some() && at < entries.len() {
+                let (start, nibble) = (at, entries[at].path[0]);
+                while at < entries.len() && entries[at].path[0] == nibble {
+                    at += 1;
                 }
-                None => parts.push((index, 0, link.clone(), 0, entries.len())),
+                plan.parts.push(ToChange {
+                    trie,
+                    nibble: nibble as usize,
+                    range: start..at,
+                });
             }
-            all.push((link, links, entries));
+            if links.is_none() {
+                plan.parts.push(ToChange {
+                    trie,
+                    nibble: 0,
+                    range: 0..entries.len(),
+                });
+            }
+            plan.tries.push(Changing {
+                link,
+                links,
+                entries,
+            });
         }
-        let results = share_out(
-            parts.len(),
-            threads,
-            || self.share(),
-            |own: &mut Result<Nodes, String>, index| {
-                let own = match own {
-                    Ok(own) => own,
-                    Err(_) => return Err(TrieError::Disk),
-                };
-                let (trie, _, link, start, end) = &parts[index];
-                let (_, links, entries) = &all[*trie];
-                let depth = if links.is_some() { 1 } else { 0 };
-                let link = own.change(link, &entries[*start..*end], depth)?;
-                Ok((link, own.own.replace(NodeMap::new())))
-            },
-        );
+        Ok(plan)
+    }
 
-        let mut roots = Vec::with_capacity(all.len());
-        let mut done = parts.iter().zip(results).peekable();
-        for (index, (link, links, entries)) in all.iter().enumerate() {
-            let mut whole = link.clone();
-            let mut links = links.clone();
-            let mut changed = 0;
-            while let Some((part, result)) = done.next_if(|(part, _)| part.0 == index) {
-                let (new, added) = result?;
-                self.add_own(added.unwrap_or_default());
-                match &mut links {
-                    Some(links) => {
-                        if links[part.1] != new {
-                            links[part.1] = new;
-                            changed |= 1 << part.1;
-                        }
+    /// Does all parts with some threads, each with nodes like `shared`. Those that this hasn't
+    /// come to before `is_over` have no result.
+    fn change_parts(
+        shared: &Nodes,
+        plan: &ChangePlan,
+        threads: usize,
+        is_over: &IsOver<'_>,
+    ) -> Vec<Option<Changed>> {
+        let change = |own: &mut Nodes, index: usize| {
+            if is_over() {
+                return None;
+            }
+            let part = &plan.parts[index];
+            let trie = &plan.tries[part.trie];
+            let entries = &trie.entries[part.range.clone()];
+            let link = match &trie.links {
+                Some(links) => own.change(&links[part.nibble], entries, 1),
+                None => own.change(&trie.link, entries, 0),
+            };
+            Some(link.map(|link| (link, own.take_own())))
+        };
+        share_out(plan.parts.len(), threads, || shared.share_on(), change)
+    }
+
+    /// Puts the parts of a trie together, and returns its root.
+    fn close_parts(
+        &mut self,
+        trie: &Changing,
+        parts: Vec<(&ToChange, Changed)>,
+    ) -> Result<Hash, TrieError> {
+        let mut whole = trie.link.clone();
+        let mut links = trie.links.clone();
+        let mut changed = 0;
+        for (part, result) in parts {
+            let (new, added) = result?;
+            self.add_own(added);
+            match &mut links {
+                Some(links) => {
+                    if links[part.nibble] != new {
+                        links[part.nibble] = new;
+                        changed |= 1 << part.nibble;
                     }
-                    None => whole = new,
                 }
+                None => whole = new,
             }
-            if let Some(links) = links {
-                whole = self.finish_branch(Some(link), links, changed, 0, entries[0].path.len())?;
-            }
-            roots.push(self.root_of(whole));
         }
-        Ok(roots)
+        if let Some(links) = links {
+            let length = trie.entries[0].path.len();
+            whole = self.finish_branch(Some(&trie.link), links, changed, 0, length)?;
+        }
+        Ok(self.root_of(whole))
     }
 
     /// Applies changes, which are sorted and agree on their first `depth`
@@ -1894,7 +2157,7 @@ mod tests {
         let root = nodes.update(&EMPTY_ROOT, changes).unwrap();
         let mut part = Nodes::new();
         assert_eq!(part.get(&root, &[1, 1]), Err(TrieError::Missing(root)));
-        part.add(nodes.encoded[&root].clone());
+        part.add(nodes.encoded.get(&root).unwrap().clone());
         assert_eq!(part.get(&root, &[0x21, 1]), Ok(None));
         assert!(part.get(&root, &[1, 1]).is_err());
         assert!(part.update(&root, vec![(vec![1, 1], vec![9])]).is_err());
@@ -2059,6 +2322,7 @@ mod tests {
         let mut seed = 7;
         let mut one = Nodes::new();
         let mut many = Nodes::new();
+        let mut drafts = Nodes::new();
         let mut roots = vec![EMPTY_ROOT; 5];
         for round in 0..60 {
             let mut tries = Vec::new();
@@ -2084,13 +2348,73 @@ mod tests {
             for (root, changes) in tries.clone() {
                 wanted.push(one.update(&root, changes).unwrap());
             }
+            // The same with somebody who does that ahead, in two steps.
+            let mut drafter = Drafter::new(&drafts.share().unwrap());
+            let (always, never) = (|| true, || false);
+            let stopped = drafter.change(tries.clone(), 4, &always);
+            assert!(stopped.iter().all(Option::is_none));
+            let halves = tries.iter().map(|(root, changes)| {
+                let half = changes[..changes.len() / 2].to_vec();
+                (*root, half)
+            });
+            let halves = drafter.change(halves.collect(), 4, &never);
+            let _ = drafter.made();
+            let mut rest = Vec::new();
+            for (root, (_, changes)) in halves.into_iter().zip(&tries) {
+                rest.push((root.unwrap(), changes.clone()));
+            }
+            let drafted = drafter.change(rest, 4, &never);
+            let drafted: Vec<Hash> = drafted.into_iter().flatten().collect();
+            assert_eq!(drafted, wanted);
+            // They come as a whole, or one by one if others have come meanwhile.
+            if round % 3 == 2 {
+                drafts.add(vec![round as u8; 50]);
+            }
+            drafts.adopt(drafter.made().unwrap());
+            if round % 2 == 0 {
+                drop(drafter);
+                drafts.settle();
+                assert!(drafts.late.is_empty());
+            }
             assert_eq!(many.update_all(tries).unwrap(), wanted);
             roots = wanted;
         }
         // All nodes of the last tries are there.
-        let mut kept = Nodes::new();
+        let (mut kept, mut kept_drafts) = (Nodes::new(), Nodes::new());
         for root in &roots {
             many.move_to(&mut kept, root).unwrap();
+            drafts.move_to(&mut kept_drafts, root).unwrap();
+        }
+    }
+
+    /// A draft can need nodes that were there already, and that no trie needed any more. They
+    /// stay, whether or not others have come since it began.
+    #[test]
+    fn keeps_what_a_draft_has_found() {
+        let key = |number: u64| keccak256(&number.to_be_bytes()).to_vec();
+        let changes = |value: u8| {
+            (0..200)
+                .map(|n| (key(n), vec![value; 40]))
+                .collect::<Vec<_>>()
+        };
+        for has_more in [false, true] {
+            let mut nodes = Nodes::new();
+            let old = nodes.update(&EMPTY_ROOT, changes(1)).unwrap();
+            let new = nodes.update(&old, changes(2)).unwrap();
+            let mut reach = nodes.start_forgetting();
+            reach.reach(&new).unwrap();
+            let mut drafter = Drafter::new(&nodes.share().unwrap());
+            let roots = drafter.change(vec![(new, changes(1))], 1, &|| false);
+            assert_eq!(roots, vec![Some(old)]);
+            if has_more {
+                nodes.add(vec![7; 50]);
+            }
+            nodes.adopt(drafter.made().unwrap());
+            drop(drafter);
+            nodes.end_forgetting(Some(&mut reach.end()));
+            for number in 0..200 {
+                assert_eq!(nodes.get(&old, &key(number)), Ok(Some(vec![1; 40])));
+            }
         }
     }
 

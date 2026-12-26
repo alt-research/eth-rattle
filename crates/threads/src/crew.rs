@@ -24,7 +24,7 @@ const PATIENCE: Duration = Duration::from_micros(200);
 const LOOKS: usize = 16;
 /// Threads that wait for a disk leave their processors to others, so there may be so many more
 /// than processors.
-const MORE_THREADS: usize = 32;
+const MORE_THREADS: usize = 64;
 
 /// Work in pieces that can be done in any order, each once.
 pub trait Work: Send + Sync + 'static {

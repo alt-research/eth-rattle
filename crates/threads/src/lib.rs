@@ -1,5 +1,6 @@
 // Sharing out work to several threads.
 
+mod bell;
 mod crew;
 
 use std::fs::File;
@@ -8,6 +9,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
+pub use bell::Bell;
 pub use crew::{Begun, Crew, Work};
 
 /// How many bytes one thread reads at once, and how many threads read a file.
@@ -20,6 +22,14 @@ pub fn processors() -> usize {
         Ok(count) => count.get(),
         Err(_) => 1,
     }
+}
+
+/// Gives memory back to the system that nobody uses. Rattle's allocator keeps large blocks and some of
+/// what ended threads had, in case that somebody wants as much again. After a start or a save, nobody
+/// does soon.
+pub fn release_memory() {
+    #[cfg(feature = "release_kept")]
+    std::alloc::release_kept();
 }
 
 /// Does all pieces of some work, each once, and returns the results in order. The threads
@@ -70,6 +80,16 @@ pub fn share_out<S, T: Send>(
         });
     }
     out
+}
+
+/// Does something at the end of a scope, even if the thread dies before that. Others may wait
+/// for it.
+pub struct AtEnd<F: FnMut()>(pub F);
+
+impl<F: FnMut()> Drop for AtEnd<F> {
+    fn drop(&mut self) {
+        (self.0)();
+    }
 }
 
 /// Does some work while another thread does `other`. Nothing comes from that one if it dies.

@@ -19,11 +19,11 @@ use chain::{
 use disk::Disk;
 use engine::{Forkchoice, Payload, Underway};
 use evm::{
-    Address, Brake, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
+    Address, Brake, Filler, Fork, Hash, Keeping, State, Stop, Trace, TraceOptions, Unknown, Witness,
 };
 use hashes::{keccak256, sha256};
 use rlp::Reader;
-use threads::Crew;
+use threads::{Bell, Crew};
 use trie::Reached;
 
 use crate::blobs::{Sidecar, has_right_proofs, wants_cells};
@@ -34,9 +34,11 @@ use crate::offer::Offer;
 use crate::pages::Desk;
 use crate::places::{Places, Unsorted};
 use crate::pool::Pool;
+use crate::quick::Quick;
 use crate::simulate::BLOCK_TIME;
+use crate::states::FlatPlace;
 use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
-use crate::visit::{Found, Visit};
+use crate::visit::{Found, Lent, Visit};
 
 /// How many blocks before the newest always keep their states.
 pub(crate) const KEPT_STATES: u64 = 256;
@@ -214,6 +216,7 @@ pub struct Node {
     pub(crate) places: Places,
     /// What users have asked for lately, and who helps to answer.
     desk: Arc<Desk>,
+    quick: Arc<Quick>,
     pub first: Hash,
     pub head: Hash,
     pub safe: Hash,
@@ -293,7 +296,7 @@ pub struct Node {
     /// Whether another thread saves the states, so that no block has to wait for the disk.
     pub saves_apart: bool,
     /// What has gone wrong without harm to a block.
-    problems: Vec<String>,
+    pub(crate) problems: Vec<String>,
     /// The blocks whose states go to new files just now, if any do.
     pub(crate) copied: Option<Vec<Hash>>,
     /// Whether a user wants that.
@@ -303,6 +306,9 @@ pub struct Node {
     /// How far a state from other nodes had come when it was last made safe, as whoever
     /// gets it has put it.
     pub(crate) progress: Vec<u8>,
+    pub(crate) flat_place: Option<FlatPlace>,
+    /// Makes it, once somebody has time for that.
+    pub(crate) filler: Option<Filler>,
 }
 
 pub(crate) fn fork_of(config: &Config, header: &Header) -> Result<Fork, String> {
@@ -464,6 +470,7 @@ impl Node {
         }
 
         let seen = Arc::clone(&first.seen);
+        let quick = Quick::new(config.chain_id, first.header.number);
         let mut node = Node {
             config,
             is_for_tests: false,
@@ -471,6 +478,7 @@ impl Node {
             blocks,
             places: places.sort(),
             desk: Arc::default(),
+            quick: Arc::new(quick),
             first: hash,
             head: hash,
             safe: NO_BLOCK,
@@ -519,6 +527,8 @@ impl Node {
             wants_copy: false,
             receipts_from,
             progress: Vec::new(),
+            flat_place: None,
+            filler: None,
         };
         node.saved = node.runner.header.number;
         node.saves.push((node.saved, hash));
@@ -531,6 +541,7 @@ impl Node {
         });
         node.kept_nodes = node.runner.state.size();
         node.head = node.runner.header.hash;
+        node.quick.set_number(node.runner.header.number);
         Ok((node, order))
     }
 
@@ -904,10 +915,18 @@ impl Node {
         if !self.go_to(block) {
             return None;
         }
-        Some(self.runner.share().map(|mut head| {
-            let brake = Brake::new(Arc::clone(&self.busy), self.patience);
-            head.state.brake = Some(Box::new(brake));
-            Visit::new(head, self.config.clone(), Arc::clone(&self.codes))
+        Some(self.runner.share().map(|head| {
+            let lent = Arc::new(Lent {
+                head,
+                config: Arc::new(self.config.clone()),
+                codes: Arc::clone(&self.codes),
+                busy: Arc::clone(&self.busy),
+                patience: self.patience,
+            });
+            if *block == self.head {
+                self.quick.lend(&lent);
+            }
+            lent.visit()
         }))
     }
 
@@ -1251,6 +1270,11 @@ impl Node {
         self.runner.expect_nothing();
     }
 
+    /// Tidies up after the last block, which is best while nobody waits for the node.
+    pub fn settle(&mut self) {
+        self.runner.settle();
+    }
+
     /// Whether a valid block has all transactions that the consensus layer has listed for
     /// it last, except for those that couldn't be in there.
     pub fn has_listed(&self, block: &Hash) -> bool {
@@ -1560,7 +1584,9 @@ impl Node {
                 false
             }
         };
-        if !is_saved && is_full {
+        if is_saved {
+            self.write_flat();
+        } else if is_full {
             self.forget_old(Vec::new())?;
         }
         let newest = std::cmp::min(self.saved, self.head_header().number);
@@ -1604,6 +1630,7 @@ impl Node {
                 }
             }
         }
+        self.settle();
         let keeping = self.runner.state.start_keep(roots, written)?;
         Some(Forget { keeping })
     }
@@ -1611,6 +1638,7 @@ impl Node {
     /// Ends what `end_save_apart` has begun. It takes long to drop what this returns, but that
     /// doesn't need the node.
     pub fn end_forget(&mut self, reached: Result<Reached, String>) -> Result<Reached, String> {
+        self.settle();
         let state = &mut self.runner.state;
         let ended = match reached {
             Ok(reached) => state.end_keep(Ok(reached)).map_err(is_damaged),
@@ -1726,6 +1754,7 @@ impl Node {
         }
         self.failed = Some(Instant::now());
         let blocks = self.store.paths()?;
+        self.settle();
         let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
@@ -1752,6 +1781,7 @@ impl Node {
 
     fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
+        self.settle();
         let written = self.runner.state.end_save(saved.state)?;
         self.saved = saved.number;
         self.saves.push((saved.number, saved.hash));
@@ -1896,6 +1926,11 @@ impl Node {
         out
     }
 
+    /// Answers some questions without the node.
+    pub fn quick(&self) -> &Arc<Quick> {
+        &self.quick
+    }
+
     pub(crate) fn set_head(&mut self, head: Hash) {
         let (mut added, removed) = match self.blocks.set_head(&head, &self.config) {
             Ok(changes) => changes,
@@ -1905,6 +1940,10 @@ impl Node {
             }
         };
         self.head = head;
+        // In this order, since who has heard of a block must not see the state before it.
+        self.quick.take_back();
+        self.quick.set_number(self.head_header().number);
+        self.pool.bell.ring();
         if !removed.is_empty() {
             self.counts.reorgs += 1;
         }
@@ -1952,7 +1991,40 @@ impl Node {
             since: Instant::now(),
             begun: None,
         });
+        self.pool.bell.ring();
         id
+    }
+
+    /// Rings when `start_build` or `start_rehearsal` may have something to do that they didn't
+    /// have before.
+    pub fn bell(&self) -> &Arc<Bell> {
+        &self.pool.bell
+    }
+
+    /// After how long there will be something for `start_build`, if nobody rings before that.
+    pub fn next_build(&self) -> Option<Duration> {
+        let job = self.jobs.last()?;
+        if job.is_fetched || job.parent != self.head {
+            return None;
+        }
+        self.after(job.begun, BUILD_EVERY)
+    }
+
+    /// The same for `start_rehearsal`.
+    pub fn next_rehearsal(&self) -> Option<Duration> {
+        if self.pool.is_empty() || self.is_behind || self.tried.head != self.head {
+            return None;
+        }
+        self.after(self.tried.begun, TRY_EVERY)
+    }
+
+    /// When to use new transactions, if there are any since the last time.
+    fn after(&self, begun: Option<(Instant, u64)>, every: u128) -> Option<Duration> {
+        let (start, before) = begun?;
+        if before == self.pool.taken {
+            return None;
+        }
+        Some(Duration::from_millis(every as u64).saturating_sub(start.elapsed()))
     }
 
     /// If the newest block that is wanted could be better, gives somebody what it takes to

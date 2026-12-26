@@ -4,7 +4,7 @@
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
-//            [--testing on|off]
+//            [--testing on|off] [--flat auto|on|off]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -17,6 +17,11 @@
 // With `--sync snap`, a new node gets the state after a recent block from them, and runs
 // only the blocks after it. It also gets all blocks before that one, or with `--history`
 // only so many of them.
+//
+// With `--flat on`, the client also keeps the accounts and slots of recent states in a flat
+// file, where it finds each with one read. It makes that file when it starts for the first
+// time with this, which can take hours for a large state, and does its work meanwhile. With
+// `--flat auto` it does so only if the state is large, since a small one is in memory anyway.
 //
 // With `--testing on`, users can make any block the head, which only a network for tests
 // should allow.
@@ -46,11 +51,15 @@ use http::Connection;
 use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
-use node::{Copier, Node, Reply, Round, Save, Status, Subscriptions};
+use node::{
+    Copier, DiskView, Filler, Flat, FlatPlace, Node, Quick, Reply, Round, Save, Status,
+    Subscriptions,
+};
 use p2p::discovery::{Found, Place};
 use p2p::lists::ListName;
 use p2p::{Key, Random};
 use socket::{Look, Socket};
+use threads::Bell;
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
@@ -75,11 +84,27 @@ const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
 const MOST_ANSWERED: usize = 256_000_000;
 /// How long blocks wait for requests, in milliseconds.
 const MOST_WAIT: u64 = 50;
+/// How long the thread that rehearses may sleep although it knows when there is more to do.
+const MOST_REST: u64 = 50;
 /// How many nodes from before the last start are asked for others.
 const MOST_FIRST: usize = 32;
 /// How many threads copy the state, and how many seconds after a failure they try again.
 const COPY_THREADS: usize = 8;
+/// From how many bytes of tries on, `--flat auto` means a flat state. Smaller ones are in
+/// memory after a while, where they are as fast.
+const LARGE_STATE: u64 = 16 << 30;
+/// How many threads read the tries to make a flat state.
+const FILL_THREADS: usize = 16;
 const COPY_AGAIN: u64 = 3600;
+
+/// Whether there should be a flat state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wish {
+    Off,
+    /// If the state is large.
+    Auto,
+    On,
+}
 
 struct Options {
     genesis: String,
@@ -100,6 +125,7 @@ struct Options {
     is_snap: bool,
     /// Whether users may make blocks as they like.
     is_for_tests: bool,
+    flat: Wish,
     /// How many blocks before that state it gets.
     history: usize,
 }
@@ -125,6 +151,9 @@ struct Shared {
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
+    quick: Arc<Quick>,
+    /// Rings when there may be a block to make, or something to rehearse.
+    bell: Arc<Bell>,
     config: Config,
     /// What users may call this machine.
     names: Vec<String>,
@@ -162,6 +191,9 @@ impl Shared {
 
     /// Answers a user's request that is no list.
     fn answer(&self, request: &Json, mut subscriptions: Option<&mut Subscriptions>) -> Json {
+        if let Some(answer) = self.quick.answer(request) {
+            return answer;
+        }
         // A call has the state from its start on, so it waits for a place before that. Some are
         // left for answers that never take long.
         let place = match node::is_call(request) {
@@ -170,13 +202,22 @@ impl Shared {
         };
         let mut tries = 1;
         loop {
-            let turn = self.turn();
-            self.wait_for_urgent();
-            let mut node = self.node();
-            let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
-            let has_stopped = node.has_stopped;
-            drop(node);
-            drop(turn);
+            // While the consensus layer waits for something, a call would stop at once, and it has no
+            // reason to try that again and again.
+            let quick = match self.busy.load(Ordering::SeqCst) {
+                0 => self.quick.begin(request),
+                _ => None,
+            };
+            let (reply, has_stopped) = match quick {
+                Some(reply) => (reply, false),
+                None => {
+                    let _turn = self.turn();
+                    self.wait_for_urgent();
+                    let mut node = self.node();
+                    let reply = node::begin(&mut node, request, subscriptions.as_deref_mut());
+                    (reply, node.has_stopped)
+                }
+            };
             let answer = match (has_stopped, &place) {
                 (true, _) => reply.finish().and_then(Err),
                 (false, Some(_)) => reply.finish(),
@@ -223,7 +264,9 @@ impl Shared {
             }
             thread::sleep(Duration::from_micros(50));
         }
-        self.take()
+        let node = self.take();
+        self.quick.take_back();
+        node
     }
 
     /// The node for a thread that needs the state's files for itself.
@@ -567,7 +610,11 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
 fn make_blocks(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(5));
-        let builder = shared.node_after_others().start_build();
+        let heard = shared.bell.count();
+        let (builder, next) = {
+            let mut node = shared.node_after_others();
+            (node.start_build(), node.next_build())
+        };
         if let Some(mut builder) = builder {
             match builder.run() {
                 Ok(built) => shared.node().end_build(&builder, built),
@@ -576,6 +623,8 @@ fn make_blocks(shared: &Shared) {
                     tell(&[problem]);
                 }
             }
+        } else if next.is_none() {
+            shared.bell.wait(heard);
         }
     }
 }
@@ -585,20 +634,32 @@ fn make_blocks(shared: &Shared) {
 fn rehearse(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_millis(10));
-        let rehearsal = shared.node_after_others().start_rehearsal();
+        let heard = shared.bell.count();
+        let (rehearsal, next) = {
+            let mut node = shared.node_after_others();
+            (node.start_rehearsal(), node.next_rehearsal())
+        };
         if let Some(rehearsal) = rehearsal {
             let rehearsed = rehearsal.run();
             shared.node_after_others().end_rehearsal(rehearsed);
+        } else if let Some(next) = next {
+            // There may be a new head before that.
+            thread::sleep(next.min(Duration::from_millis(MOST_REST)));
+        } else {
+            shared.bell.wait(heard);
         }
     }
 }
 
-/// Makes new tables of what is on the disk when it is time. That takes long if there is
-/// much, so it doesn't hold the node.
+/// Tidies up after a block, and makes new tables of what is on the disk when it is time. That
+/// takes long if there is much, so it doesn't hold the node.
 fn tidy(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_secs(1));
-        let merge = shared.node_after_others().start_merge();
+        let mut node = shared.node_after_others();
+        node.settle();
+        let merge = node.start_merge();
+        drop(node);
         if let Some(merge) = merge {
             let result = merge.run();
             let ended = shared.node_when_saved().end_merge(merge, result);
@@ -663,6 +724,63 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
                 old.remove();
                 tell(&[format!("uses the new files after {milliseconds} ms")]);
                 return Ok(());
+            }
+        }
+    }
+}
+
+/// Makes a flat state.
+fn make_flat(filler: Filler, views: Vec<DiskView>) {
+    tell(&[String::from("makes a flat state")]);
+    let flat = Arc::clone(filler.flat());
+    let start = Instant::now();
+    thread::scope(|scope| {
+        for view in views {
+            let filler = &filler;
+            scope.spawn(move || filler.work(view));
+        }
+    });
+    let (count, read) = (filler.count(), start.elapsed().as_secs());
+    match filler.finish() {
+        Ok(()) => {
+            let seconds = start.elapsed().as_secs();
+            tell(&[format!(
+                "the flat state has {count} values after {read} + {} s",
+                seconds - read
+            )]);
+        }
+        Err(problem) => flat.turn_off(&problem),
+    }
+}
+
+/// Makes a flat state if there should be one and isn't, and writes to it now and then what has
+/// changed. Neither holds the node. Says too if a flat state is off.
+fn fill(shared: &Shared) {
+    let mut last: Option<Arc<Flat>> = None;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        let (flat, filler) = {
+            let mut node = shared.node_after_others();
+            (node.flat(), node.take_filler(FILL_THREADS))
+        };
+        if let Some(reason) = last.as_ref().and_then(|last| last.reason()) {
+            tell(&[format!("doesn't use the flat state any more: {reason}")]);
+        }
+        let is_other = match (&flat, &last) {
+            (Some(flat), Some(last)) => !Arc::ptr_eq(flat, last),
+            (flat, _) => flat.is_some(),
+        };
+        last = flat;
+        if let Some((filler, views)) = filler {
+            make_flat(filler, views);
+        } else if let Some(flat) = last.as_ref().filter(|_| is_other) {
+            flat.warm();
+        } else if let Some(flat) = last.as_ref().filter(|flat| flat.has_much()) {
+            let start = Instant::now();
+            // If this fails, then it is off.
+            if let Ok(true) = flat.apply() {
+                let milliseconds = start.elapsed().as_millis();
+                tell(&[format!("wrote the flat state in {milliseconds} ms")]);
             }
         }
     }
@@ -737,6 +855,7 @@ fn save_apart(shared: &Shared, save: Save) -> Result<(), String> {
         let old = shared.node_after_others().end_forget(reached)?;
         drop(old);
     }
+    threads::release_memory();
     Ok(())
 }
 
@@ -754,6 +873,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         hosts: String::new(),
         is_snap: false,
         is_for_tests: false,
+        flat: Wish::Off,
         history: usize::MAX,
     };
     let mut i = 1;
@@ -781,6 +901,14 @@ fn options(arguments: &[String]) -> Option<Options> {
                 options.is_for_tests = match value.as_str() {
                     "off" => false,
                     "on" => true,
+                    _ => return None,
+                }
+            }
+            "--flat" => {
+                options.flat = match value.as_str() {
+                    "off" => Wish::Off,
+                    "on" => Wish::On,
+                    "auto" => Wish::Auto,
                     _ => return None,
                 }
             }
@@ -846,6 +974,15 @@ fn public_address(text: &str, local: &SocketAddr) -> Result<SocketAddr, String> 
     }
     text.parse()
         .map_err(|_| format!("{text}: not an address, such as 203.0.113.5 or 203.0.113.5:30303"))
+}
+
+fn random<const SIZE: usize>() -> Result<[u8; SIZE], String> {
+    let mut bytes = [0; SIZE];
+    let path = "/dev/urandom";
+    std::fs::File::open(path)
+        .and_then(|mut file| file.read_exact(&mut bytes))
+        .map_err(|error| format!("{path}: {error}"))?;
+    Ok(bytes)
 }
 
 /// Starts the connections to other nodes.
@@ -1000,6 +1137,20 @@ fn run(options: &Options) -> Result<(), String> {
     let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
     node.is_for_tests = options.is_for_tests;
+    let folder = format!("{}/flat", options.data);
+    if options.flat == Wish::Off {
+        // After some blocks without it, it would be too old.
+        if let Err(problem) = Flat::remove(&folder) {
+            tell(&[problem]);
+        }
+    } else {
+        let is_any = options.flat == Wish::On;
+        node.use_flat(FlatPlace {
+            folder,
+            secret: random()?,
+            least: if is_any { 0 } else { LARGE_STATE },
+        });
+    }
     let secret = secret(&options.jwt)?;
     if options.is_snap && node.drop_unrun()? {
         tell(&[String::from(
@@ -1018,11 +1169,17 @@ fn run(options: &Options) -> Result<(), String> {
     if !options.import.is_empty() {
         let path = &options.import;
         let bytes = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
+        // Until there is one, all that the blocks change would stay in memory for it.
+        if let Some((filler, views)) = node.take_filler(FILL_THREADS) {
+            make_flat(filler, views);
+        }
         let count = node
             .import(&bytes)
             .map_err(|error| format!("{path}: {error}"))?;
         tell(&[format!("{path} has {count} valid blocks")]);
     }
+    drop(order);
+    threads::release_memory();
     let head = node.head_header();
     tell(&[format!(
         "starts at block {} {}",
@@ -1051,6 +1208,8 @@ fn run(options: &Options) -> Result<(), String> {
         urgent: Arc::clone(&node.urgent),
         busy: Arc::clone(&node.busy),
         config: node.config.clone(),
+        quick: Arc::clone(node.quick()),
+        bell: Arc::clone(node.bell()),
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
         users: Mutex::new(()),
@@ -1078,6 +1237,8 @@ fn run(options: &Options) -> Result<(), String> {
     thread::spawn(move || rehearse(&other));
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || copy(&other)));
+    let other = Arc::clone(&shared);
+    needed(thread::spawn(move || fill(&other)));
     work(&shared);
     Ok(())
 }
@@ -1094,7 +1255,7 @@ fn main() {
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
                  \x20             [--sync full|snap] [--history BLOCKS]\n\
-                 \x20             [--testing on|off]"
+                 \x20             [--testing on|off] [--flat auto|on|off]"
             );
             std::process::exit(2);
         }

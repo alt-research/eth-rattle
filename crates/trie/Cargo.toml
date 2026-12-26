@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 disk = { path = "../disk" }
+flat = { path = "../flat" }
 hashes = { path = "../hashes" }
 rlp = { path = "../rlp" }
 threads = { path = "../threads" }

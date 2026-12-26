@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use hashes::keccak256;
 
 use crate::nodes::plain;
-use crate::nodes::{Link, Node, Nodes, TrieError, decode_held, decode_node, joined, link_to};
+use crate::nodes::{Link, Near, Node, Nodes, TrieError, decode_held, decode_node, joined, link_to};
 use crate::{Entry, compact, nibbles};
 
 type Hash = [u8; 32];
@@ -44,6 +44,8 @@ pub fn write_path(path: &[u8]) -> Vec<u8> {
 
 /// A key and its value.
 type Pair = (Vec<u8>, Vec<u8>);
+/// The same with a place.
+type Placed = (Vec<u8>, Vec<u8>, u64);
 
 /// Goes over the entries of a trie in the order of their keys.
 pub struct Walk {
@@ -62,8 +64,36 @@ impl Walk {
         }
     }
 
+    /// All entries of a trie whose root was once at this place, or zero.
+    pub fn below(root: &Hash, near: u64) -> Walk {
+        let mut walk = Walk::new(root, &[0; 32]);
+        if let Some((_, Link::Hash(_, place))) = walk.left.last_mut() {
+            *place = Near(near);
+        }
+        walk
+    }
+
+    /// Takes away about half of what is still to come, for somebody else.
+    pub fn split(&mut self) -> Option<Walk> {
+        if self.left.len() < 2 {
+            return None;
+        }
+        // The first ones are nearest to the root, and so have the most below them.
+        let rest = self.left.split_off(self.left.len() / 2);
+        Some(Walk {
+            left: std::mem::replace(&mut self.left, rest),
+            start: self.start.clone(),
+        })
+    }
+
     /// The next entry: its key and its value.
     pub fn next(&mut self, nodes: &Nodes) -> Result<Option<Pair>, TrieError> {
+        let found = self.next_near(nodes)?;
+        Ok(found.map(|(key, value, _)| (key, value)))
+    }
+
+    /// The same, and where the trie is whose root the value has, or zero.
+    pub fn next_near(&mut self, nodes: &Nodes) -> Result<Option<Placed>, TrieError> {
         while let Some((path, link)) = self.left.pop() {
             let node = match &link {
                 Link::Empty => continue,
@@ -71,13 +101,13 @@ impl Walk {
                 Link::Hash(hash, near) => decode_held(&nodes.raw_once(hash, *near)?)?,
             };
             match node {
-                Node::Leaf(rest, value, _) => {
+                Node::Leaf(rest, value, near) => {
                     let path = joined(&path, &rest);
                     if path.len() != self.start.len() {
                         return Err(TrieError::Node);
                     }
                     if path >= self.start {
-                        return Ok(Some((packed(&path), value)));
+                        return Ok(Some((packed(&path), value, near.0)));
                     }
                 }
                 Node::Extension(part, next) => self.push(joined(&path, &part), next)?,
@@ -211,7 +241,8 @@ impl From<TrieError> for WrongRange {
 pub struct Checked {
     /// Whether the trie has entries after the last one.
     pub has_more: bool,
-    /// All nodes that have only entries from the range below them.
+    /// All nodes that have only entries from the range below them. Each comes after those, and so
+    /// does each of the others, so that whoever writes them knows where the ones below are.
     pub whole: Vec<(Hash, Vec<u8>)>,
     /// Those that also have others below them.
     pub partial: Vec<(Hash, Vec<u8>)>,
@@ -256,6 +287,7 @@ pub fn check_range(
         whole: Vec::new(),
         partial: Vec::new(),
     };
+    check.built.start_trial();
     let top = link_to(root);
     if proof.is_empty() {
         let built = match check.built.build(&sorted, 0) {
@@ -272,11 +304,8 @@ pub fn check_range(
         check.end = sorted.last().map(|last| last.path.clone());
         check.go(&top, &[], &sorted)?;
     }
-    let mut whole = check.whole;
-    let built: BTreeMap<Hash, Vec<u8>> = check.built.into_encoded().into_iter().collect();
-    for node in built {
-        whole.push(node);
-    }
+    let mut whole = check.built.into_added();
+    whole.extend(check.whole);
     Ok(Checked {
         has_more: check.has_more,
         whole,
@@ -415,6 +444,8 @@ impl<'a> Check<'a> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::EMPTY_ROOT;
 
@@ -515,10 +546,12 @@ mod tests {
                     assert_eq!(keccak256(raw), *hash);
                     whole.insert(*hash, raw.clone());
                 }
+                let mut before = BTreeSet::new();
                 for (hash, raw) in &checked.whole {
                     for link in links(raw) {
-                        assert!(whole.contains_key(&link), "below {hash:?}");
+                        assert!(before.contains(&link), "below {hash:?}");
                     }
+                    assert!(before.insert(*hash));
                 }
                 for (hash, raw) in &checked.partial {
                     assert_eq!(keccak256(raw), *hash);

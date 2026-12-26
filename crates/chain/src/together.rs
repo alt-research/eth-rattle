@@ -9,10 +9,13 @@
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use evm::{Accesses, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
-use evm::{Caller, Calls, SlotName, Slots, Unknown};
+use evm::{
+    Accesses, Address, Block, Brake, Draft, Drafting, Fork, Guesses, Hash, Known, Lead, Left, Plan,
+    State,
+};
+use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Walker, Ways, named_in};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
 use u256::U256;
@@ -40,12 +43,31 @@ const MOST_AHEAD: u64 = 12;
 /// How many scouts there are, and how many threads read what one has found.
 const SCOUTS: usize = 4;
 const MOST_READERS: usize = 32;
-/// How often a scout runs a transaction again with what it has found, and for how many
-/// milliseconds each time.
-const ROUNDS: usize = 8;
-const MOST_SCOUTING: u64 = 200;
-/// How many new slots are enough to read them before the next run.
-const ENOUGH: usize = 32;
+/// How many threads read what the next root needs, if there is a flat state.
+const WALKERS: usize = 16;
+/// How many milliseconds a run with a guess may take, and how many microseconds later each guess
+/// begins than the last one, since most transactions that call for a scout are done soon.
+const MOST_LOOKING: u64 = 50;
+const LATER: u64 = 1500;
+/// For how many microseconds a guess may run a transaction, and for how many more after each read
+/// from the disk that it has saved the transaction. Others need the processors too. A read that
+/// takes at least `FROM_DISK` microseconds has come from there.
+const FREE_LOOKS: u64 = 5000;
+const WORTH: u64 = 600;
+const FROM_DISK: u128 = 80;
+
+/// How many threads make the next tries while the last transactions run: one for so many
+/// processors, up to a number.
+const PROCESSORS_PER_DRAFTER: usize = 4;
+const MOST_DRAFTERS: usize = 8;
+/// How many microseconds they sleep if nothing has changed.
+const DRAFTER_SLEEPS: u64 = 200;
+/// How many transactions a block needs for that, and how many of them may be under way then.
+const FEWEST_TO_DRAFT: usize = 8;
+const MOST_UNDER_WAY: usize = 3;
+/// How often they do that for a block. Each time makes the search for a node longer, and blocks of
+/// mainnet need at most 12.
+const MOST_DRAFTS: usize = 24;
 
 /// From how many threads on whoever runs a block leaves its transactions to them.
 const FEWEST_APART: usize = 8;
@@ -354,6 +376,11 @@ pub(crate) struct Turns {
     has_changed: Condvar,
     /// Whether no transaction runs ahead again.
     is_once: AtomicBool,
+    /// How often one has run ahead.
+    runs: AtomicUsize,
+    /// Whether some thread makes the next tries, or has, and what that has given.
+    has_drafter: AtomicBool,
+    draft: Mutex<Option<Draft>>,
     /// Not 0 once the block needs no more of them.
     is_over: Arc<AtomicUsize>,
 }
@@ -375,6 +402,11 @@ impl Turns {
             changes: Mutex::new(0),
             has_changed: Condvar::new(),
             is_once: AtomicBool::new(false),
+            runs: AtomicUsize::new(0),
+            has_drafter: AtomicBool::new(
+                transactions < FEWEST_TO_DRAFT || processors() < PROCESSORS_PER_DRAFTER,
+            ),
+            draft: Mutex::new(None),
             is_over: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -411,6 +443,41 @@ impl Turns {
 
     fn has_ended(&self) -> bool {
         self.is_over.load(Ordering::Relaxed) > 0
+    }
+
+    /// Makes the tries as they will be if no transaction leaves anything else any more, and again
+    /// whenever one does, until the block has ended. This begins when nearly all have run.
+    /// `state` is one that only reads.
+    fn make_drafts(&self, state: State, ways: Option<&Ways>) {
+        let threads = (processors() / PROCESSORS_PER_DRAFTER).clamp(1, MOST_DRAFTERS);
+        let is_open = |way: &&AtomicBool| way.load(Ordering::Relaxed);
+        let mut drafting = Drafting::new(state);
+        let is_over = || self.has_ended();
+        let (mut before, mut count) = (0, 0);
+        while count < MOST_DRAFTS && !self.has_ended() {
+            let runs = self.runs.load(Ordering::Acquire);
+            let under_way = self.is_under_way.iter().filter(is_open).count();
+            let is_quiet = ways.is_none_or(Ways::is_quiet);
+            if runs == before || under_way > MOST_UNDER_WAY || !is_quiet {
+                std::thread::sleep(Duration::from_micros(DRAFTER_SLEEPS));
+                continue;
+            }
+            before = runs;
+            count += 1;
+            if let Some(ways) = ways {
+                drafting.learn(ways);
+            }
+            drafting.go_on(&self.guesses, threads, &is_over, &|made| {
+                if let Ok(mut draft) = self.draft.lock() {
+                    *draft = Some(made);
+                }
+            });
+        }
+    }
+
+    /// The last draft of the next tries.
+    pub fn take_draft(&self) -> Option<Draft> {
+        self.draft.lock().ok()?.take()
     }
 
     /// Shows to the others what a transaction has written now that the block itself had to
@@ -469,6 +536,7 @@ impl Turns {
             None => Turn::Taken,
         };
         self.is_under_way[index].store(false, Ordering::Relaxed);
+        self.runs.fetch_add(1, Ordering::Release);
         drop(turn);
         if has_changed {
             self.tell();
@@ -477,8 +545,9 @@ impl Turns {
     }
 
     /// Runs each transaction ahead once, and again whenever its guesses have changed, until
-    /// the block has ended.
-    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>) {
+    /// the block has ended. The first thread that has nothing to run does `draft`.
+    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>, draft: impl FnOnce()) {
+        let mut draft = Some(draft);
         loop {
             let before = match self.changes.lock() {
                 Ok(changes) => *changes,
@@ -492,6 +561,12 @@ impl Turns {
                 has_run |= self.run(index, || work(index));
             }
             if has_run {
+                continue;
+            }
+            if !self.has_drafter.swap(true, Ordering::Relaxed) {
+                if let Some(draft) = draft.take() {
+                    draft();
+                }
                 continue;
             }
             let Ok(mut changes) = self.changes.lock() else {
@@ -522,7 +597,11 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     let known = Arc::new(Known::new());
     state.known = Some(Arc::clone(&known));
     if state.has_disk() {
-        state.slots = Some(Arc::new(Slots::new()));
+        state.slots = Some(Arc::new(Slots::new(state.root())));
+        // Otherwise reading an account or a slot brings the nodes too.
+        if state.flat().is_some() {
+            state.ways = Some(Arc::new(Ways::new()));
+        }
     }
     let most = if state.has_disk() {
         std::cmp::min(2 * processors(), MOST_ON_DISK)
@@ -535,6 +614,7 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
             Ok(mut own) => {
                 own.known = Some(Arc::clone(&known));
                 own.slots = state.slots.clone();
+                own.ways = state.ways.clone();
                 states.push(own);
             }
             Err(_) => break,
@@ -543,107 +623,257 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     states
 }
 
+/// What one of the threads does that help a block without a list.
+enum Role {
+    /// Runs transactions ahead.
+    Runner(State),
+    /// Reads what they are going to need.
+    Scout(State),
+    /// Reads what the next root needs.
+    Walker(Walker),
+}
+
 /// Runs transactions on states of their own while the block runs them one after another, so
 /// that what they read comes from the disk at the same time. If nothing that one has seen is
 /// different when its turn comes, the block takes what it has done. Those that the block has
 /// come to already are left out. These threads also read the transactions, each just before
 /// it runs.
-pub(crate) fn warm_up(
-    states: Vec<State>,
-    transactions: &Incoming,
-    block: &Block,
-    rules: &Rules,
-    turns: &Turns,
-) {
-    let ahead = |time| {
-        let is_over = Arc::clone(&turns.is_over);
-        Some(Box::new(Brake::ahead(is_over, time)))
-    };
-    std::thread::scope(|scope| {
+///
+/// The block doesn't wait for them in the end. Each has a state of its own, so what they still
+/// do then changes nothing, and they notice soon.
+pub(crate) struct Helpers {
+    roles: Vec<Mutex<Option<Role>>>,
+    /// For whoever makes the next tries.
+    reader: Mutex<Option<State>>,
+    transactions: Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    turns: Arc<Turns>,
+    ways: Option<Arc<Ways>>,
+}
+
+impl Helpers {
+    pub fn new(
+        states: Vec<State>,
+        transactions: &Arc<Incoming>,
+        block: Block,
+        rules: &Rules,
+        turns: &Arc<Turns>,
+    ) -> Helpers {
+        let mut roles = Vec::with_capacity(states.len() + SCOUTS + WALKERS);
+        let first = states.first();
+        let ways = first.and_then(|first| first.ways.clone());
+        let reader = first.map(State::share_on);
         // Those that come from the disk are worth a scout.
-        if let Some(first) = states.first().filter(|first| first.slots.is_some()) {
+        if let Some(first) = first.filter(|first| first.slots.is_some()) {
             for _ in 0..SCOUTS {
-                let (mut own, mut base) = (first.share_on(), first.share_on());
-                base.brake = ahead(Duration::from_secs(MOST_AHEAD));
-                scope.spawn(move || {
-                    while let Some(index) = turns.calls.next() {
-                        let Ok(transaction) = transactions.get(index).as_ref() else {
-                            continue;
-                        };
-                        scout(&base, |answer| {
-                            own.brake = ahead(Duration::from_millis(MOST_SCOUTING));
-                            let guesses = Some((Arc::clone(&turns.guesses), index));
-                            look(&mut own, block, rules, transaction, guesses, answer)
-                        });
-                    }
-                });
+                roles.push(Role::Scout(first.share_on()));
             }
         }
-        for mut own in states {
+        if let (Some(first), Some(_)) = (first, &ways) {
+            for _ in 0..WALKERS {
+                roles.push(Role::Walker(first.walker()));
+            }
+        }
+        // The runners begin first.
+        let mut all: Vec<Role> = states.into_iter().map(Role::Runner).collect();
+        all.append(&mut roles);
+        Helpers {
+            roles: all.into_iter().map(|role| Mutex::new(Some(role))).collect(),
+            reader: Mutex::new(reader),
+            transactions: Arc::clone(transactions),
+            block,
+            rules: *rules,
+            turns: Arc::clone(turns),
+            ways,
+        }
+    }
+
+    /// Lets the crew begin, with a thread for each role.
+    pub fn start(self, crew: &Crew) -> Begun<Helpers> {
+        let count = self.roles.len();
+        crew.begin(Arc::new(self), count, count)
+    }
+
+    fn brake(&self, time: Duration) -> Option<Box<Brake>> {
+        Some(Box::new(Brake::ahead(
+            Arc::clone(&self.turns.is_over),
+            time,
+        )))
+    }
+
+    fn run(&self, mut own: State) {
+        let work = |index: usize| {
+            let transaction = self.transactions.get(index).as_ref().ok()?;
+            self.transactions.find_signers();
+            own.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+            own.caller = own.slots.is_some().then(|| self.turns.caller(index));
+            let guesses = Some((Arc::clone(&self.turns.guesses), index));
+            run_ahead(&mut own, &self.block, &self.rules, transaction, guesses)
+        };
+        let draft = || {
+            let reader = self.reader.lock().ok().and_then(|mut reader| reader.take());
+            if let Some(reader) = reader {
+                self.turns.make_drafts(reader, self.ways.as_deref());
+            }
+        };
+        self.turns.run_all(work, draft);
+    }
+
+    fn look_ahead(&self, mut base: State) {
+        base.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+        while let Some(index) = self.turns.calls.next() {
+            let Ok(transaction) = self.transactions.get(index).as_ref() else {
+                continue;
+            };
+            let is_wanted = || self.turns.is_under_way[index].load(Ordering::Relaxed);
+            scout(&base, &transaction.data, &is_wanted, &|own, guess| {
+                own.brake = self.brake(Duration::from_millis(MOST_LOOKING));
+                let guesses = Some((Arc::clone(&self.turns.guesses), index));
+                look(own, &self.block, &self.rules, transaction, guesses, guess)
+            });
+        }
+    }
+}
+
+impl Work for Helpers {
+    type Own = ();
+    type Done = ();
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) {
+        let Some(role) = self.roles[index]
+            .lock()
+            .ok()
+            .and_then(|mut role| role.take())
+        else {
+            return;
+        };
+        match (role, &self.ways) {
+            (Role::Runner(own), _) => self.run(own),
+            (Role::Scout(base), _) => self.look_ahead(base),
+            (Role::Walker(walker), Some(ways)) => walker.work(ways),
+            (Role::Walker(_), None) => {}
+        }
+    }
+}
+
+/// What the scouts of a transaction take unknown slots to hold. With 1, most checks pass. If the
+/// transaction fails, maybe it wants something that isn't there yet, a large number, or what is in
+/// another part of the slot. The same place in a loop mostly reads slots with about the same.
+fn guesses() -> [Guess; 6] {
+    let guess = |answer, goes_by_place, skips_accounts| Guess {
+        answer,
+        goes_by_place,
+        skips_accounts,
+    };
+    let mut large = [0; 32];
+    large[19] = 1;
+    [
+        guess(u256::ONE, true, false),
+        guess(u256::ONE, false, true),
+        guess(u256::ZERO, true, true),
+        guess(u256::ZERO, false, false),
+        guess(U256::from_be_bytes(&large), true, false),
+        guess(U256::from_be_bytes(&[1; 32]), false, true),
+    ]
+}
+
+/// Reads all that a transaction needs, much of it at the same time. Some threads each run it with
+/// a guess for what nobody has read yet, note that, read it, and begin again, as long as the
+/// transaction needs that and it is worth it. `look` gives what a run has missed, and whether it
+/// has come to its end.
+fn scout(
+    base: &State,
+    input: &[u8],
+    is_wanted: &(dyn Fn() -> bool + Sync),
+    look: &(dyn Fn(&mut State, Guess) -> (Missing, bool) + Sync),
+) {
+    let is_known = &AtomicBool::new(false);
+    let named = Missing {
+        accounts: named_in(input),
+        slots: BTreeSet::new(),
+    };
+    std::thread::scope(|scope| {
+        if !named.accounts.is_empty() && is_wanted() {
+            scope.spawn(|| fetch(base, named, is_wanted));
+        }
+        for (nth, guess) in guesses().into_iter().enumerate() {
+            let mut own = base.share_on();
             scope.spawn(move || {
-                turns.run_all(|index| {
-                    let transaction = transactions.get(index).as_ref().ok()?;
-                    transactions.find_signers();
-                    own.brake = ahead(Duration::from_secs(MOST_AHEAD));
-                    own.caller = own.slots.is_some().then(|| turns.caller(index));
-                    let guesses = Arc::clone(&turns.guesses);
-                    run_ahead(&mut own, block, rules, transaction, Some((guesses, index)))
-                });
+                let is_over = || is_known.load(Ordering::Relaxed) || !is_wanted();
+                let first = Instant::now() + Duration::from_micros(LATER * nth as u64);
+                while Instant::now() < first {
+                    if is_over() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+                let (mut spent, mut most) = (Duration::ZERO, FREE_LOOKS);
+                while spent < Duration::from_micros(most) && !is_over() {
+                    let start = Instant::now();
+                    let (missing, has_ended) = look(&mut own, guess);
+                    spent += start.elapsed();
+                    if missing.slots.is_empty() && missing.accounts.is_empty() {
+                        is_known.fetch_or(has_ended, Ordering::Relaxed);
+                        return;
+                    }
+                    most += WORTH * fetch(base, missing, is_wanted);
+                }
             });
         }
     });
 }
 
-/// What a scout takes unknown slots to hold. With 1, most checks pass. If the transaction fails,
-/// maybe it wants something that isn't there yet, or that is in another part of the slot.
-fn answers() -> [U256; 3] {
-    [u256::ONE, u256::ZERO, U256::from_be_bytes(&[1; 32])]
-}
-
-/// Reads all slots that a transaction needs, many at a time. `look` runs it with some answer for
-/// unknown slots, and gives those and whether it has worked.
-fn scout(base: &State, mut look: impl FnMut(U256) -> (BTreeSet<SlotName>, bool)) {
-    for _ in 0..ROUNDS {
-        let mut found = BTreeSet::new();
-        for answer in answers() {
-            let (mut new, has_worked) = look(answer);
-            found.append(&mut new);
-            if has_worked || found.len() >= ENOUGH {
-                break;
-            }
-        }
-        if found.is_empty() {
+/// Reads all this for all threads, as long as somebody wants it. Says how much of it has come
+/// from the disk.
+fn fetch(base: &State, missing: Missing, is_wanted: &(dyn Fn() -> bool + Sync)) -> u64 {
+    let slots: Vec<SlotName> = missing.slots.into_iter().collect();
+    let accounts: Vec<Address> = missing.accounts.into_iter().collect();
+    let count = slots.len() + accounts.len();
+    let (next, slow) = (AtomicUsize::new(0), AtomicU64::new(0));
+    let work = |mut own: State| loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if !is_wanted() {
             return;
         }
-        let names: Vec<SlotName> = found.into_iter().collect();
-        let (names, next) = (&names, &AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            for _ in 0..std::cmp::min(MOST_READERS, names.len()) {
-                let mut own = base.share_on();
-                scope.spawn(move || {
-                    while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        own.fetch(name);
-                    }
-                });
-            }
-        });
-    }
+        let start = Instant::now();
+        if let Some(name) = slots.get(index) {
+            own.fetch(name);
+        } else if let Some(address) = accounts.get(index - slots.len()) {
+            own.fetch_account(address);
+        } else {
+            return;
+        }
+        if start.elapsed().as_micros() >= FROM_DISK {
+            slow.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let work = &work;
+    std::thread::scope(|scope| {
+        for _ in 1..std::cmp::min(MOST_READERS, count) {
+            let own = base.share_on();
+            scope.spawn(move || work(own));
+        }
+        work(base.share_on());
+    });
+    slow.load(Ordering::Relaxed)
 }
 
-/// Runs a transaction as if all slots that nobody has read held `answer`. Gives those, and
-/// whether it has worked.
+/// Runs a transaction with a guess for what nobody has read. Gives that, and whether it has come
+/// to its end.
 fn look(
     own: &mut State,
     block: &Block,
     rules: &Rules,
     transaction: &Transaction,
     guesses: Option<(Arc<Guesses>, usize)>,
-    answer: U256,
-) -> (BTreeSet<SlotName>, bool) {
-    own.start_scouting(answer);
+    guess: Guess,
+) -> (Missing, bool) {
+    own.start_scouting(guess);
     let run = run_ahead(own, block, rules, transaction, guesses);
-    let has_worked = run.is_some_and(|run| run.receipt.success);
-    (own.end_scouting(), has_worked)
+    (own.end_scouting(), run.is_some())
 }
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
@@ -712,25 +942,34 @@ mod tests {
         rules.fork = Fork::Osaka;
 
         let mut own = state.share().unwrap();
-        let slots = Arc::new(Slots::new());
+        let slots = Arc::new(Slots::new(state.root()));
         own.slots = Some(Arc::clone(&slots));
         let base = own.share_on();
-        let mut runs = 0;
-        scout(&base, |answer| {
-            runs += 1;
-            look(&mut own, &block, &rules, &transaction, None, answer)
+        let look = |own: &mut State, guess| look(own, &block, &rules, &transaction, None, guess);
+        // Nobody reads anything if the transaction has ended already.
+        scout(&base, &[], &|| false, &|_, _| panic!("it isn't wanted"));
+        let runs = AtomicUsize::new(0);
+        scout(&base, &[], &|| true, &|own, guess| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            look(own, guess)
         });
-        assert!(runs <= 5, "{runs}");
-        // Now it finds all of them.
-        let (missing, has_worked) = look(&mut own, &block, &rules, &transaction, None, u256::ONE);
-        assert!(missing.is_empty() && has_worked);
+        let runs = runs.load(Ordering::Relaxed);
+        assert!(runs <= 40, "{runs}");
+        // Now each guess finds all of them.
+        for guess in guesses() {
+            let (missing, has_ended) = look(&mut own, guess);
+            assert!(missing.slots.is_empty() && missing.accounts.is_empty() && has_ended);
+        }
         let (_, root) = state
             .prove_account(&contract)
             .map(|(root, _)| ((), root))
             .unwrap();
-        assert_eq!(slots.get(&(root, u256::ZERO)), Some(number(600)));
-        assert_eq!(slots.get(&(root, number(361_000))), Some(number(600)));
-        assert_eq!(slots.get(&(root, number(601))), None);
+        assert_eq!(slots.get(&(contract, root, u256::ZERO)), Some(number(600)));
+        assert_eq!(
+            slots.get(&(contract, root, number(361_000))),
+            Some(number(600))
+        );
+        assert_eq!(slots.get(&(contract, root, number(601))), None);
     }
 
     /// All transactions of a sender run ahead at the same time, and not only the first.
@@ -951,14 +1190,14 @@ mod tests {
             let mut own = state.share().unwrap();
             // Sometimes with values that others have read, and scouts among them.
             if dice.below(2) == 0 {
-                state.slots = Some(Arc::new(Slots::new()));
+                state.slots = Some(Arc::new(Slots::new(state.root())));
                 own.slots = state.slots.clone();
-                let (mut scouting, base) = (own.share_on(), own.share_on());
+                let base = own.share_on();
                 for (index, transaction) in transactions.iter().enumerate() {
                     if dice.below(3) == 0 {
-                        scout(&base, |answer| {
+                        scout(&base, &[], &|| true, &|own, guess| {
                             let guesses = Some((Arc::clone(&turns.guesses), index));
-                            look(&mut scouting, &block, &rules, transaction, guesses, answer)
+                            look(own, &block, &rules, transaction, guesses, guess)
                         });
                     }
                 }
@@ -972,7 +1211,11 @@ mod tests {
             for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
                 ahead(&mut own, dice.below(transactions.len() as u64) as usize);
             }
+            let mut drafting = Drafting::new(own.share_on());
             for (index, transaction) in transactions.iter().enumerate() {
+                if dice.below(3) == 0 {
+                    drafting.go_on(&turns.guesses, 4, &|| false, &|_| {});
+                }
                 let finished = turns.take(index, true).0;
                 let (receipt, used) = match finished {
                     Some(finished) if state.could_take(&finished.left) => {
@@ -999,8 +1242,9 @@ mod tests {
                     again += 1;
                 }
             }
-            let roots = (state.commit().unwrap(), alone.commit().unwrap());
-            assert_eq!(roots.0, roots.1, "seed {seed}");
+            let root = alone.commit().unwrap();
+            let draft = Some((drafting.draft().unwrap(), root));
+            assert_eq!(state.commit_from(draft), Ok(root), "seed {seed}");
         }
         assert!(taken > 2000 && refused > 2000 && again > 2000);
     }

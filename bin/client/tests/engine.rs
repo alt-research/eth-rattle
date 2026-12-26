@@ -195,6 +195,18 @@ impl Client {
         self.process.wait().unwrap();
     }
 
+    /// Starts it again with the same files, after a crash.
+    fn restart(&mut self, options: &[&str]) {
+        // A block is written just after the answer. Whoever wants all of it waits for that.
+        self.user("debug_getRawReceipts", "[\"latest\"]");
+        self.user("debug_getRawBlock", "[\"latest\"]");
+        self.stop();
+        let mut old = Client::start_with(self.folder.clone(), GENESIS, options);
+        std::mem::swap(self, &mut old);
+        // They stay.
+        old.folder = PathBuf::new();
+    }
+
     /// The whole answer to a call by the consensus layer.
     fn engine(&self, method: &str, parameters: &str) -> Json {
         let token = token(&self.secret, now());
@@ -1300,7 +1312,7 @@ fn gives_numbers_to_programs_that_watch_it() {
         );
         assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
         for line in [
-            "build_info{version=\"0.1.0\"} 1",
+            "build_info{version=\"0.2.0\"} 1",
             "block_seconds_bucket{le=\"8.000\"} 1",
             "block_seconds_bucket{le=\"+Inf\"} 1",
             "block_seconds_count 1",
@@ -1313,6 +1325,71 @@ fn gives_numbers_to_programs_that_watch_it() {
     // A page could have given this name the address of this machine.
     assert!(ask(&client.rpc, "evil.example:8545").starts_with("HTTP/1.1 403 "));
     assert!(ask(&client.engine, &client.engine).starts_with("HTTP/1.1 401 "));
+}
+
+/// Whether the client's flat state is in use, 1 while it is being made, or 0 without one.
+fn flat_state(client: &Client) -> u64 {
+    let host = &client.rpc;
+    let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let answer = talk(host, &request);
+    let name = "\neth_rattle_flat_state ";
+    let (_, rest) = answer.split_once(name).unwrap();
+    rest.lines().next().unwrap().parse().unwrap()
+}
+
+/// With a flat state, all blocks give the same, also after crashes.
+#[test]
+fn keeps_a_flat_state() {
+    let on = ["--flat", "on"];
+    let mut client = Client::start_with(folder("flat"), GENESIS, &on);
+    let other = Client::start("not-flat");
+    assert_eq!(flat_state(&other), 0);
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
+    let mut slot = 0;
+    // Every 64 blocks, the state goes to the disk.
+    for blocks in [100, 90, 5, 70] {
+        wait_until("the flat state is made", &|| flat_state(&client) == 2);
+        for _ in 0..blocks {
+            slot += 1;
+            let made = client.make(&parent, slot);
+            for client in [&client, &other] {
+                assert_eq!(status(&client.insert(&made)), "VALID");
+            }
+            parent = hash_of(&made);
+        }
+        for client in [&client, &other] {
+            client.choose(&parent, "null");
+        }
+        assert_eq!(flat_state(&client), 2);
+        if blocks == 90 {
+            // Without it for some blocks, it is too old, and has to be made again.
+            client.restart(&[]);
+            assert_eq!(flat_state(&client), 0);
+            assert!(!client.folder.join("flat").exists());
+            // The state is far too small for one.
+            client.restart(&["--flat", "auto"]);
+            assert_eq!(flat_state(&client), 0);
+            assert!(!client.folder.join("flat").exists());
+            for _ in 0..130 {
+                slot += 1;
+                let made = client.make(&parent, slot);
+                assert_eq!(status(&client.insert(&made)), "VALID");
+                assert_eq!(status(&other.insert(&made)), "VALID");
+                parent = hash_of(&made);
+            }
+            client.choose(&parent, "null");
+        }
+        client.restart(&on);
+    }
+    for address in [RECEIVER, SENDER, &format!("0x{}", "c0".repeat(20))] {
+        let question = format!("[\"{address}\",\"latest\"]");
+        let balance = client.text("eth_getBalance", &question);
+        assert_eq!(balance, other.text("eth_getBalance", &question));
+        assert_ne!(balance, "0x0");
+    }
 }
 
 /// The user's side of a WebSocket.

@@ -12,6 +12,8 @@ use evm::{Accesses, Hash, Lead, Making, Plan, State};
 use threads::{Begun, Crew, Work, processors};
 use trie::TrieError;
 
+use crate::together::Helpers;
+
 /// Threads that read from a disk mostly wait for it, so there can be more of them than processors.
 const READERS_PER_PROCESSOR: usize = 4;
 const MOST_READERS: usize = 32;
@@ -168,18 +170,24 @@ fn is_early(list: &Accesses) -> bool {
     changes <= MOST_EARLY
 }
 
-/// What has begun for the block after a head. A copy of the head has nothing of that.
+/// What the crew does for a head. A copy of the head has nothing of that.
 #[derive(Default)]
-pub struct Next(pub(crate) Option<Expected>);
+pub struct Next {
+    /// What has begun for the block after it.
+    pub(crate) expected: Option<Expected>,
+    /// Threads that have helped with a block without a list, and may still have to end.
+    pub(crate) helpers: Option<Begun<Helpers>>,
+}
 
 impl Clone for Next {
     fn clone(&self) -> Next {
-        Next(None)
+        Next::default()
     }
 }
 
 impl fmt::Debug for Next {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}", if self.0.is_some() { "begun" } else { "nothing" })
+        let is_begun = self.expected.is_some();
+        write!(f, "{}", if is_begun { "begun" } else { "nothing" })
     }
 }

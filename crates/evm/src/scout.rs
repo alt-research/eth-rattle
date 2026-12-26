@@ -17,12 +17,15 @@ use std::time::Duration;
 
 use u256::U256;
 
-use crate::Hash;
+use crate::state::{Code, Encoded};
+use crate::{Address, Hash};
 
 /// How many parts there are, so that threads seldom wait for each other.
 const PARTS: usize = 64;
 /// How many slots stay for one block.
 const MOST_SLOTS: usize = 1 << 18;
+/// How many bytes of codes do.
+const MOST_CODE: usize = 1 << 26;
 /// How many slots a scout notes in one run.
 const MOST_MISSING: usize = 1 << 13;
 /// What takes more microseconds than this has come from the disk.
@@ -30,35 +33,73 @@ const FROM_DISK: u128 = 80;
 /// After how many slots from the disk a transaction gets a scout.
 const PATIENCE: usize = 8;
 
-/// A slot, by the root of the storage that it is in.
-pub type SlotName = (Hash, U256);
+/// A slot: its account, the root of the storage that it is in, and its number.
+pub type SlotName = (Address, Hash, U256);
 
 /// The slots that some thread has read for a block.
 #[derive(Debug)]
 pub struct Slots {
     parts: Vec<Mutex<BTreeMap<SlotName, U256>>>,
     count: AtomicUsize,
-}
-
-impl Default for Slots {
-    fn default() -> Slots {
-        Slots::new()
-    }
+    /// The accounts and the codes that some thread has read, in the state with this root.
+    root: Hash,
+    accounts: Vec<Mutex<BTreeMap<Address, Option<Encoded>>>>,
+    /// The codes, and how many bytes they have.
+    codes: Mutex<(BTreeMap<Hash, Arc<Code>>, usize)>,
 }
 
 impl Slots {
-    pub fn new() -> Slots {
+    pub fn new(root: Hash) -> Slots {
         let mut parts = Vec::with_capacity(PARTS);
         for _ in 0..PARTS {
             parts.push(Mutex::new(BTreeMap::new()));
         }
+        let mut accounts = Vec::with_capacity(PARTS);
+        for _ in 0..PARTS {
+            accounts.push(Mutex::new(BTreeMap::new()));
+        }
         Slots {
             parts,
             count: AtomicUsize::new(0),
+            root,
+            accounts,
+            codes: Mutex::new((BTreeMap::new(), 0)),
         }
     }
 
-    fn part(&self, (root, key): &SlotName) -> &Mutex<BTreeMap<SlotName, U256>> {
+    pub(crate) fn account(&self, root: &Hash, address: &Address) -> Option<Option<Encoded>> {
+        if *root != self.root {
+            return None;
+        }
+        let part = &self.accounts[address[19] as usize % PARTS];
+        part.lock().ok()?.get(address).cloned()
+    }
+
+    pub(crate) fn add_account(&self, root: &Hash, address: &Address, account: &Option<Encoded>) {
+        if *root != self.root || self.count.load(Ordering::Relaxed) >= MOST_SLOTS {
+            return;
+        }
+        if let Ok(mut part) = self.accounts[address[19] as usize % PARTS].lock() {
+            if part.insert(*address, account.clone()).is_none() {
+                self.count.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    pub(crate) fn code(&self, hash: &Hash) -> Option<Arc<Code>> {
+        self.codes.lock().ok()?.0.get(hash).cloned()
+    }
+
+    pub(crate) fn add_code(&self, code: &Arc<Code>) {
+        if let Ok(mut held) = self.codes.lock() {
+            let (codes, size) = &mut *held;
+            if *size < MOST_CODE && codes.insert(code.hash, Arc::clone(code)).is_none() {
+                *size += code.bytes.len();
+            }
+        }
+    }
+
+    fn part(&self, (_, root, key): &SlotName) -> &Mutex<BTreeMap<SlotName, U256>> {
         let last = key.to_be_bytes()[31];
         &self.parts[(root[0] ^ last) as usize % PARTS]
     }
@@ -79,29 +120,121 @@ impl Slots {
     }
 }
 
-/// What a scout says about slots that nobody has read, and which those were.
+/// What a scout takes for what nobody has read yet.
+#[derive(Clone, Copy, Debug)]
+pub struct Guess {
+    /// What such a slot holds.
+    pub answer: U256,
+    /// Whether it rather holds what the last known slot did that the same place in the code read.
+    pub goes_by_place: bool,
+    /// Whether such an account isn't there. Otherwise it is read at once.
+    pub skips_accounts: bool,
+}
+
+/// What nobody had read.
+#[derive(Clone, Debug, Default)]
+pub struct Missing {
+    pub slots: BTreeSet<SlotName>,
+    pub accounts: BTreeSet<Address>,
+}
+
+/// How many zeros come before an address in the input of a call, and how many nobody finds in one.
+const ZEROS_BEFORE: usize = 12;
+const ZEROS_WITHIN: usize = 4;
+/// How many addresses a scout takes from the input of a transaction.
+const MOST_NAMED: usize = 1 << 10;
+
+/// The accounts that the input of a transaction seems to name. A batch goes from one contract to
+/// the next, each with a code of its own, and no scout can look behind one that it doesn't have.
+/// In the input of a call, zeros make an address 32 bytes long. The input of an inner call can
+/// begin at any place, so this doesn't ask where they are.
+pub fn named_in(input: &[u8]) -> BTreeSet<Address> {
+    let mut out = BTreeSet::new();
+    let (mut at, mut zeros) = (0, 0);
+    while at + 20 <= input.len() && out.len() < MOST_NAMED {
+        if input[at] == 0 {
+            zeros += 1;
+            at += 1;
+            continue;
+        }
+        let mut address = [0; 20];
+        address.copy_from_slice(&input[at..at + 20]);
+        if zeros >= ZEROS_BEFORE && !address.windows(ZEROS_WITHIN).any(|some| some == [0; 4]) {
+            out.insert(address);
+            at += 20;
+        } else {
+            at += 1;
+        }
+        zeros = 0;
+    }
+    out
+}
+
+/// How often the value at one place is the answer. Otherwise a list whose end isn't known would
+/// have none.
+const MOST_REPEATS: usize = 64;
+
+/// A code and a place in it.
+type Place = (usize, usize);
+
 #[derive(Clone, Debug)]
 pub(crate) struct Scout {
-    answer: U256,
-    missing: BTreeSet<SlotName>,
+    guess: Guess,
+    place: Place,
+    /// The last known value that each place has read, and how often it was the answer.
+    seen: BTreeMap<Place, (U256, usize)>,
+    is_missing: bool,
+    missing: Missing,
 }
 
 impl Scout {
-    pub fn new(answer: U256) -> Scout {
+    pub fn new(guess: Guess) -> Scout {
         Scout {
-            answer,
-            missing: BTreeSet::new(),
+            guess,
+            place: (0, 0),
+            seen: BTreeMap::new(),
+            is_missing: false,
+            missing: Missing::default(),
+        }
+    }
+
+    /// Says where the next slot is read.
+    pub fn start(&mut self, code: usize, at: usize) {
+        self.place = (code, at);
+        self.is_missing = false;
+    }
+
+    /// Says what has been read there.
+    pub fn end(&mut self, value: &U256) {
+        if self.guess.goes_by_place && !self.is_missing {
+            let seen = self.seen.entry(self.place).or_insert((*value, 0));
+            seen.0 = *value;
         }
     }
 
     pub fn ask(&mut self, name: SlotName) -> U256 {
-        if self.missing.len() < MOST_MISSING {
-            self.missing.insert(name);
+        self.is_missing = true;
+        if self.missing.slots.len() < MOST_MISSING {
+            self.missing.slots.insert(name);
         }
-        self.answer
+        match self.seen.get_mut(&self.place) {
+            Some((value, count)) if *count < MOST_REPEATS => {
+                *count += 1;
+                *value
+            }
+            _ => self.guess.answer,
+        }
     }
 
-    pub fn into_missing(self) -> BTreeSet<SlotName> {
+    /// Whether an account that nobody has read isn't there.
+    pub fn skips(&mut self, address: &Address) -> bool {
+        if self.guess.skips_accounts && self.missing.accounts.len() < MOST_MISSING {
+            self.missing.accounts.insert(*address);
+        }
+        self.guess.skips_accounts
+    }
+
+    pub fn into_missing(self) -> Missing {
         self.missing
     }
 }
@@ -211,11 +344,38 @@ mod tests {
     }
 
     #[test]
+    fn finds_the_accounts_that_an_input_names() {
+        let word = |value: &[u8]| [&vec![0; 32 - value.len()][..], value].concat();
+        let (one, two) = ([0x11; 20], [0xfe; 20]);
+        let inner = [&[1, 2, 3, 4][..], &word(&two), &word(&[7])].concat();
+        let input = [
+            &[0xa9, 0x05, 0x9c, 0xbb][..],
+            &word(&one),
+            &word(&[0x40]),
+            &word(&[1, 0, 0, 0, 0, 0]),
+            &word(&[inner.len() as u8]),
+            &inner,
+            &word(&one),
+            // Full words, and too short.
+            &[5; 32],
+            &word(&[9; 16]),
+            &word(&[1]),
+        ]
+        .concat();
+        assert_eq!(named_in(&input), BTreeSet::from([one, two]));
+        assert_eq!(named_in(&input[..35]), BTreeSet::new());
+        assert_eq!(named_in(&[]), BTreeSet::new());
+    }
+
+    #[test]
     fn tells_storages_apart() {
-        let slots = Slots::new();
+        let slots = Slots::new([0; 32]);
         let key = U256::from_u64(5);
-        slots.add(([1; 32], key), U256::from_u64(10));
-        assert_eq!(slots.get(&([1; 32], key)), Some(U256::from_u64(10)));
-        assert_eq!(slots.get(&([2; 32], key)), None);
+        slots.add(([3; 20], [1; 32], key), U256::from_u64(10));
+        assert_eq!(
+            slots.get(&([3; 20], [1; 32], key)),
+            Some(U256::from_u64(10))
+        );
+        assert_eq!(slots.get(&([3; 20], [2; 32], key)), None);
     }
 }

@@ -8,6 +8,7 @@ use hashes::keccak256;
 use json::Json;
 
 use crate::fixture::{address, bytes, hash, number, rules, small, state, to_address, to_number};
+use crate::flat::Watched;
 use crate::reasons;
 use crate::report::{Report, to_hex};
 
@@ -177,6 +178,7 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
     let mut state = state(test.get("pre").ok_or("no pre")?)?;
     // So that the transaction finds it in the tries, as in a block.
     state.commit().map_err(|error| format!("{error:?}"))?;
+    let flat = Watched::new(&mut state)?;
     let block = block(test.get("env").ok_or("no env")?, rules)?;
     let fields = test.get("transaction").ok_or("no transaction")?;
     let decoded = if entry.get("txbytes").is_some() {
@@ -215,7 +217,7 @@ fn run_one(test: &Json, rules: &Rules, entry: &Json) -> Result<(), String> {
     if logs != hash(entry, "logs")? {
         return Err(format!("the hash of the logs is {}", to_hex(&logs)));
     }
-    Ok(())
+    flat.end()
 }
 
 pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {

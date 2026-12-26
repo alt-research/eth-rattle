@@ -3,6 +3,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 rattle_library(
     name = "threads",
     const_eval = True,
+    crate_features = ["release_kept"],
     visibility = ["//visibility:public"],
     deps = ["@rattle//library/std"],
 )

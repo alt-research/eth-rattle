@@ -1,6 +1,6 @@
 {
   "name": "eth-rattle",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Check Ethereum blocks with a second, independent client, check its proofs, run the official tests, and add EIPs",
   "author": { "name": "the eth-rattle authors" },
   "homepage": "https://github.com/alt-research/eth-rattle",

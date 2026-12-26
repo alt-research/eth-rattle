@@ -1,5 +1,6 @@
 // This node's own blocks have to be ready in time, whatever waits in the pool.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hashes::keccak256;
@@ -323,4 +324,199 @@ fn makes_better_blocks_until_one_is_fetched() {
     tester.ask(&one, 3);
     assert_eq!(tester.choose(&two), two);
     assert_eq!(build(&mut tester.node), None);
+}
+
+/// Whether some answers without the node are the same as with it, and the head's number is right.
+fn check_quick(node: &mut Node, number: &str) {
+    let quick = Arc::clone(node.quick());
+    for method in [
+        "eth_blockNumber",
+        "eth_chainId",
+        "net_version",
+        "web3_clientVersion",
+    ] {
+        for id in ["", "\"id\":7,", "\"id\":\"a\","] {
+            let request = format!("{{{id}\"method\":\"{method}\",\"params\":[]}}");
+            let request = parse(request.as_bytes()).unwrap();
+            let answer = write(&quick.answer(&request).unwrap());
+            assert_eq!(
+                answer,
+                write(&respond(node, &request, false, &mut Vec::new()))
+            );
+            if method == "eth_blockNumber" {
+                assert!(answer.contains(&format!("\"{number}\"")), "{answer}");
+            }
+        }
+    }
+    for request in [
+        "{}",
+        "[]",
+        "{\"method\":1}",
+        "{\"method\":\"eth_getBalance\"}",
+    ] {
+        assert!(quick.answer(&parse(request.as_bytes()).unwrap()).is_none());
+    }
+}
+
+/// Whether questions about the newest state get the same answers from what the node has lent as
+/// from the node.
+fn check_lent(node: &mut Node) {
+    let quick = Arc::clone(node.quick());
+    let (sender, sum) = (SENDERS[1], to_hex(&SUM));
+    let zero = format!("0x{}", "00".repeat(32));
+    let call = format!("{{\"from\":\"{sender}\",\"to\":\"{sum}\",\"gas\":\"0x100000\"}}");
+    let fails = format!("{{\"to\":\"{sum}\",\"gas\":\"0x5210\"}}");
+    let mut requests = Vec::new();
+    for block in ["", ",\"latest\"", ",null"] {
+        for (method, first) in [
+            ("eth_getBalance", format!("\"{sender}\"")),
+            ("eth_getTransactionCount", format!("\"{sender}\"")),
+            ("eth_getCode", format!("\"{sum}\"")),
+            ("eth_getStorageAt", format!("\"{sum}\",\"0x0\"")),
+            (
+                "eth_getStorageValues",
+                format!("{{\"{sum}\":[\"{zero}\"]}}"),
+            ),
+            ("eth_getProof", format!("\"{sender}\",[\"0x0\"]")),
+            ("eth_call", call.clone()),
+            ("eth_call", fails.clone()),
+            ("eth_estimateGas", call.clone()),
+            ("eth_createAccessList", call.clone()),
+            // These are no questions at all.
+            ("eth_getBalance", String::from("\"0x12\"")),
+            ("eth_call", String::from("7")),
+        ] {
+            requests.push((method, format!("[{first}{block}]")));
+        }
+    }
+    let read = |(method, parameters): &(&str, String)| {
+        let request = format!("{{\"id\":5,\"method\":\"{method}\",\"params\":{parameters}}}");
+        parse(request.as_bytes()).unwrap()
+    };
+    // The node takes the codes that the first ones have read, so all of them go there twice.
+    for _ in 0..2 {
+        for request in &requests {
+            respond(node, &read(request), false, &mut Vec::new());
+        }
+    }
+    let mut count = 0;
+    for request in &requests {
+        let request = read(request);
+        let lent = quick.begin(&request).expect("the node has lent its state");
+        let answer = write(&lent.finish().unwrap_or_else(|_| panic!("it has stopped")));
+        let wanted = write(&respond(node, &request, false, &mut Vec::new()));
+        assert_eq!(answer, wanted, "{}", write(&request));
+        count += answer.contains("\"result\"") as usize;
+    }
+    assert_eq!(count, 3 * 9);
+    // Other blocks and other questions need the node.
+    for (method, parameters) in [
+        ("eth_getBalance", format!("[\"{sender}\",\"0x0\"]")),
+        ("eth_getBalance", format!("[\"{sender}\",\"pending\"]")),
+        (
+            "eth_getTransactionCount",
+            format!("[\"{sender}\",\"pending\"]"),
+        ),
+        (
+            "eth_getStorageAt",
+            format!("[\"{sum}\",\"0x0\",\"earliest\"]"),
+        ),
+        ("eth_call", format!("[{call},{{\"blockNumber\":\"0x0\"}}]")),
+        ("eth_getBlockByNumber", String::from("[\"latest\",false]")),
+    ] {
+        assert!(quick.begin(&read(&(method, parameters))).is_none());
+    }
+}
+
+/// After each change of the head, nobody gets the state before it.
+#[test]
+fn lends_the_newest_state() {
+    let mut tester = Tester::start("lent");
+    let quick = Arc::clone(tester.node.quick());
+    let sender = SENDERS[1];
+    let balance = format!("{{\"method\":\"eth_getBalance\",\"params\":[\"{sender}\",\"latest\"]}}");
+    let balance = parse(balance.as_bytes()).unwrap();
+    assert!(quick.begin(&balance).is_none());
+    check_lent(&mut tester.node);
+    let first = tester.head();
+    let mut seen = Vec::new();
+    let (mut parent, mut blocks) = (first.clone(), Vec::new());
+    for slot in 1..4 {
+        tester.send(2, slot - 1, 21_000, &[0xaa; 20]);
+        let id = tester.ask(&parent, slot);
+        assert!(quick.begin(&balance).is_none());
+        let (block, count) = tester.fetch(&id);
+        assert_eq!((count, tester.choose(&block)), (1, block.clone()));
+        assert!(quick.begin(&balance).is_none());
+        check_lent(&mut tester.node);
+        seen.push(write(
+            &quick.begin(&balance).unwrap().finish().ok().unwrap(),
+        ));
+        (parent, blocks) = (block.clone(), [blocks, vec![block]].concat());
+    }
+    assert!(seen[0] != seen[1] && seen[1] != seen[2]);
+    // Back to an older one, and to the newest again.
+    for (block, wanted) in [(&blocks[0], &seen[0]), (&blocks[2], &seen[2])] {
+        let other = tester.ask(&first, 9);
+        let other = tester.fetch(&other).0;
+        tester.choose(&other);
+        assert!(quick.begin(&balance).is_none());
+        tester.choose(block);
+        assert!(quick.begin(&balance).is_none());
+        check_lent(&mut tester.node);
+        let answer = write(&quick.begin(&balance).unwrap().finish().ok().unwrap());
+        assert_eq!(&answer, wanted);
+    }
+}
+
+/// Whoever looks for work rests only until there is some.
+#[test]
+fn rings_when_there_is_a_block_to_make() {
+    let mut tester = Tester::start("bell");
+    let bell = Arc::clone(tester.node.bell());
+    let first = tester.head();
+    assert!(tester.node.start_build().is_none() && tester.node.next_build().is_none());
+    let heard = bell.count();
+    let id = tester.ask(&first, 1);
+    assert_ne!(bell.count(), heard);
+    let mut builder = tester.node.start_build().unwrap();
+    let built = builder.run().unwrap();
+    tester.node.end_build(&builder, built);
+    // There is nothing to make better until somebody sends a transaction.
+    assert!(tester.node.start_build().is_none() && tester.node.next_build().is_none());
+    let heard = bell.count();
+    tester.send(1, 0, 21_000, &[0xaa; 20]);
+    assert_ne!(bell.count(), heard);
+    assert!(tester.node.start_build().is_none());
+    let next = tester.node.next_build().unwrap();
+    assert!(next <= Duration::from_millis(500));
+    std::thread::sleep(next);
+    assert!(tester.node.start_build().is_some());
+    let heard = bell.count();
+    let block = tester.fetch(&id).0;
+    assert!(tester.node.start_build().is_none() && tester.node.next_build().is_none());
+    tester.choose(&block);
+    assert_ne!(bell.count(), heard);
+}
+
+#[test]
+fn answers_without_the_node() {
+    let mut tester = Tester::start("quick");
+    let first = tester.head();
+    check_quick(&mut tester.node, "0x0");
+    let id = tester.ask(&first, 1);
+    let one = tester.fetch(&id).0;
+    let id = tester.ask(&first, 3);
+    let other = tester.fetch(&id).0;
+    // They are here, but none is the head yet.
+    check_quick(&mut tester.node, "0x0");
+    assert_eq!(tester.choose(&one), one);
+    check_quick(&mut tester.node, "0x1");
+    let id = tester.ask(&one, 2);
+    let two = tester.fetch(&id).0;
+    assert_eq!(tester.choose(&two), two);
+    check_quick(&mut tester.node, "0x2");
+    // The chain goes over to a branch.
+    assert_eq!(tester.choose(&other), other);
+    check_quick(&mut tester.node, "0x1");
 }

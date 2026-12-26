@@ -61,7 +61,7 @@ const ENGINE_METHODS: [&str; 35] = [
 ];
 
 pub const NAME: &str = "eth-rattle";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 /// What this client calls itself.
 pub fn client_name() -> String {
@@ -165,6 +165,7 @@ pub fn respond_to_consensus(
     news: &mut Vec<String>,
 ) -> Reply {
     node.stop_rehearsal();
+    node.quick().take_back();
     let ahead = payload.and_then(|payload| {
         node.expect(&payload);
         payload.finish()
@@ -249,7 +250,7 @@ fn answer(
 }
 
 /// The answer to a request with this number.
-fn wrap(id: Json, answer: Answer) -> Json {
+pub(crate) fn wrap(id: Json, answer: Answer) -> Json {
     let last = match answer {
         Ok(result) => ("result", result),
         Err(failure) => {

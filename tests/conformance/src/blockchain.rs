@@ -12,6 +12,7 @@ use json::Json;
 use rlp::Reader;
 
 use crate::fixture::{bytes, chain_id, config, hash, header, state};
+use crate::flat::Watched;
 use crate::reasons;
 use crate::report::{Report, to_hex};
 use crate::together;
@@ -267,6 +268,7 @@ fn run_one(
     if root != header.state_root {
         return Err(format!("the first state root is {}", to_hex(&root)));
     }
+    let flat = Watched::new(&mut state)?;
 
     let mut built = 0;
     let mut last = header.hash;
@@ -325,6 +327,7 @@ fn run_one(
     if last != wanted && !heads.contains_key(&wanted) {
         return Err(format!("the last block is {}", to_hex(&last)));
     }
+    flat.end()?;
     Ok(built)
 }
 

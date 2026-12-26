@@ -1,10 +1,11 @@
 // What a node keeps in its folder:
 //
-// - `blocks/all` has each block, its access list, its receipts and then the senders of
-//   its transactions, one block after another. The first three are packed with Snappy's
-//   format if that makes them smaller. How long all four are then comes before them. To
-//   find a sender again would take longer than all the rest of an answer to a user, so
-//   Reth and Erigon keep them too.
+// - `blocks/all` has each block, its access list, its receipts, and then the senders of
+//   its transactions with their hashes, one block after another. The first three are packed
+//   with Snappy's format if that makes them smaller. How long all four parts are then comes
+//   before them. To find a sender again would take longer than all the rest of an answer to a
+//   user, so Reth and Erigon keep them too. Who looks for logs needs the hashes, but nothing
+//   else of the transactions. Older versions didn't keep them.
 // - `blocks/index` has, for each of them in the same order, the header, where the block
 //   is, how the hashes of its transactions start, and a sum of what is there for it.
 //   Older versions had a file `blocks` and a file `index`. They would cut both at the first
@@ -105,22 +106,64 @@ pub struct Stored {
     pub access_list: Vec<u8>,
 }
 
-/// The first bytes of the hashes of a block's transactions, one after another. That is all
-/// that `Places` needs.
-pub fn starts_of(block: &[u8], fork: Fork) -> Vec<u8> {
+/// The hashes of a block's transactions, one after another.
+fn names_of(block: &[u8], fork: Fork) -> Vec<u8> {
     let mut out = Vec::new();
     if let Ok(body) = decode_block(block) {
         for raw in &body.transactions {
-            out.extend_from_slice(&transaction_hash(raw, fork)[..START_SIZE]);
+            out.extend_from_slice(&transaction_hash(raw, fork));
         }
     }
     out
 }
 
+/// The first bytes of such hashes. That is all that `Places` needs.
+fn starts_in(names: &[u8]) -> Vec<u8> {
+    let names = names.as_chunks::<32>().0;
+    let mut starts = Vec::with_capacity(START_SIZE * names.len());
+    for name in names {
+        starts.extend_from_slice(&name[..START_SIZE]);
+    }
+    starts
+}
+
+pub fn starts_of(block: &[u8], fork: Fork) -> Vec<u8> {
+    starts_in(&names_of(block, fork))
+}
+
+/// What the file has for the transactions of a block besides the block: an address for each,
+/// a hash for each, both, or nothing. Whoever knows how many there are can tell which.
+#[derive(Default)]
+pub struct Extras {
+    bytes: Vec<u8>,
+}
+
+impl Extras {
+    /// Who has sent the transactions, or nothing if that wasn't kept.
+    pub fn senders(&self, count: usize) -> &[[u8; 20]] {
+        match self.bytes.len() {
+            size if size == 20 * count || size == (20 + 32) * count => {
+                self.bytes[..20 * count].as_chunks::<20>().0
+            }
+            _ => &[],
+        }
+    }
+
+    /// Their hashes, or nothing if those weren't kept.
+    pub fn names(&self, count: usize) -> &[[u8; 32]] {
+        match self.bytes.len() {
+            size if size == 32 * count || size == (20 + 32) * count => {
+                self.bytes[size - 32 * count..].as_chunks::<32>().0
+            }
+            _ => &[],
+        }
+    }
+}
+
 /// What the store needs of a block that doesn't depend on running it: the hashes of its
 /// transactions, the block as the file has it, and the start of its sum.
 struct Prepared {
-    starts: Vec<u8>,
+    names: Vec<u8>,
     packed: Option<Vec<u8>>,
     sum: Keccak,
 }
@@ -130,7 +173,7 @@ fn prepare(block: &[u8], fork: Fork) -> Prepared {
     let mut sum = Keccak::new();
     sum.update(packed.as_deref().unwrap_or(block));
     Prepared {
-        starts: starts_of(block, fork),
+        names: names_of(block, fork),
         packed,
         sum,
     }
@@ -426,14 +469,7 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         starts = Some(match place.is_packed {
             true => bytes.to_vec(),
             // An older version wrote the whole hashes.
-            false => {
-                let hashes = bytes.as_chunks::<32>().0;
-                let mut starts = Vec::with_capacity(START_SIZE * hashes.len());
-                for hash in hashes {
-                    starts.extend_from_slice(&hash[..START_SIZE]);
-                }
-                starts
-            }
+            false => starts_in(bytes),
         });
     }
     if let Some(size) = rest.pop() {
@@ -499,6 +535,9 @@ impl Store {
         make_folder(folder)?;
         let (mut blocks, index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
         let fail = |error: std::io::Error| format!("{folder}: {error}");
+        // They may be new.
+        let sync = |path: &str| File::open(path)?.sync_all();
+        sync(&format!("{folder}/blocks")).map_err(fail)?;
         let size = blocks.seek(SeekFrom::End(0)).map_err(fail)?;
 
         // The last lines may be incomplete, or their blocks, if the node was
@@ -822,10 +861,16 @@ impl Shelf {
         })
     }
 
-    /// A block without its access list, and the senders of its transactions if they were kept.
-    pub fn block_and_senders(&self, place: &Place) -> Result<(Vec<u8>, Vec<[u8; 20]>), String> {
-        let [block, _, _, senders] = self.parts(place, [true, false, false, true])?;
-        Ok((block, senders.as_chunks::<20>().0.to_vec()))
+    /// A block without its access list, and what was kept for its transactions.
+    pub fn block_and_extras(&self, place: &Place) -> Result<(Vec<u8>, Extras), String> {
+        let [block, _, _, bytes] = self.parts(place, [true, false, false, true])?;
+        Ok((block, Extras { bytes }))
+    }
+
+    /// Only what was kept for the transactions of a block.
+    pub fn extras(&self, place: &Place) -> Result<Extras, String> {
+        let [_, _, _, bytes] = self.parts(place, [false, false, false, true])?;
+        Ok(Extras { bytes })
     }
 
     pub fn read(&self, place: &Place) -> Result<Stored, String> {
@@ -865,9 +910,9 @@ impl Shelf {
             fill(start, &mut head)?;
             stored = sizes_of(&head);
             start += HEAD_SIZE as u64;
-            // Only the head knows how many senders there are. There can't be more than the block
-            // has bytes, but a transaction can be shorter than an address.
-            sizes[3] = std::cmp::min(stored[3], 20 * sizes[0]);
+            // Only the head knows how long this is. There can't be more transactions than the
+            // block has bytes, but one can be shorter than an address.
+            sizes[3] = std::cmp::min(stored[3], (20 + 32) * sizes[0]);
         }
         let mut found = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
         for i in 0..PARTS {
@@ -938,12 +983,14 @@ impl Files {
     /// Writes a block, and returns the hashes of its transactions.
     fn add(&mut self, entry: &Entry, block: &[u8], prepared: Prepared) -> Result<Vec<u8>, String> {
         let Prepared {
-            starts,
+            names,
             packed,
             mut sum,
         } = prepared;
         let mut receipts = Vec::with_capacity(entry.place.receipts_size.unwrap_or(0));
-        let (list, senders) = (&entry.ran.access_list, &entry.ran.senders);
+        let starts = starts_in(&names);
+        let list = &entry.ran.access_list;
+        let extras = [&entry.ran.senders[..], &names].concat();
         for receipt in entry.ran.receipts.iter() {
             put_bytes(&mut receipts, receipt);
         }
@@ -962,7 +1009,7 @@ impl Files {
             packed_list.as_deref().unwrap_or(list),
             few.as_deref().unwrap_or(&receipts),
             // Hashes don't become smaller.
-            senders,
+            &extras,
         ];
         let mut head = Vec::with_capacity(HEAD_SIZE);
         let mut size = HEAD_SIZE;
@@ -1038,6 +1085,9 @@ mod tests {
         let _ = std::fs::remove_dir_all(&folder);
         let folder = folder.to_str().unwrap();
         let transactions = [vec![0x02, 0xc1, 0x01], vec![0x02, 0xc1, 0x02]];
+        let names = transactions
+            .each_ref()
+            .map(|raw| transaction_hash(raw, Fork::Osaka));
         let header = [0xc1, 0x05];
         let block = chain::encode_block(&header, &transactions, None);
         let receipts = [vec![1, 2, 3], vec![4]];
@@ -1071,11 +1121,7 @@ mod tests {
             }
             put_u64(&mut fields, list.len() as u64);
             put_u64(&mut fields, old_receipts.len() as u64);
-            let hashes = [
-                transaction_hash(&transactions[0], Fork::Osaka),
-                transaction_hash(&transactions[1], Fork::Osaka),
-            ];
-            put_bytes(&mut fields, &hashes.concat());
+            put_bytes(&mut fields, &names.concat());
             let all = [&block[..], &list, &old_receipts].concat();
             put_bytes(&mut fields, &keccak256(&all)[..SUM_SIZE]);
             let mut line = Vec::new();
@@ -1110,18 +1156,26 @@ mod tests {
             };
             assert_eq!((stored.block, stored.access_list), (block.clone(), list));
             let shelf = store.shelf(&record.place).unwrap();
-            let found = shelf.block_and_senders(&record.place).unwrap();
-            assert_eq!(found, (block.clone(), senders));
+            let (found, extras) = shelf.block_and_extras(&record.place).unwrap();
+            assert_eq!((found, extras.senders(2)), (block.clone(), &senders[..]));
+            assert_eq!(extras.names(2), names);
+            assert_eq!(shelf.extras(&record.place).unwrap().names(2), names);
             let found = store.receipts(&record.place).unwrap();
             assert_eq!(found.is_some(), place.has_receipts());
         }
         assert!(!records[1].place.has_receipts() && !records[3].place.has_receipts());
         assert_eq!(records[3].starts, None);
-        // Nobody kept the senders then.
+        // Nobody kept anything else then.
         for record in &records[3..5] {
             let shelf = store.shelf(&record.place).unwrap();
-            assert!(shelf.block_and_senders(&record.place).unwrap().1.is_empty());
+            let (_, extras) = shelf.block_and_extras(&record.place).unwrap();
+            assert!(extras.senders(2).is_empty() && extras.names(2).is_empty());
         }
+        // Another older version kept only the senders.
+        let bytes = [[1; 20], [2; 20]].concat();
+        let extras = Extras { bytes };
+        assert_eq!(extras.senders(2), [[1; 20], [2; 20]]);
+        assert!(extras.names(2).is_empty());
         assert_eq!(store.read(&records[3].place).unwrap().block, block);
 
         store.clear().unwrap();
@@ -1422,7 +1476,8 @@ mod tests {
                 let added = store.add(&[0xc1, 1], Fork::Osaka, &block, Some(&ran));
                 let (place, _) = added.unwrap();
                 assert_eq!(place.start, end);
-                let most = place.size() + HEAD_SIZE as u64;
+                // With the hash of its transaction.
+                let most = place.size() + HEAD_SIZE as u64 + 32;
                 assert!(store.end - end <= most);
                 if kind == 0 && size >= 300 {
                     assert!(store.end - end < most / 3);

@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "chain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "curves",
  "evm",
@@ -17,7 +17,7 @@ dependencies = [
 
 [[package]]
 name = "client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "engine",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "engine",
@@ -48,21 +48,21 @@ dependencies = [
 
 [[package]]
 name = "curves"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hashes",
 ]
 
 [[package]]
 name = "disk"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "threads",
 ]
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "evm",
@@ -76,10 +76,11 @@ dependencies = [
 
 [[package]]
 name = "evm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "curves",
  "disk",
+ "flat",
  "hashes",
  "rlp",
  "sphincs",
@@ -89,8 +90,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flat"
+version = "0.2.0"
+dependencies = [
+ "threads",
+]
+
+[[package]]
 name = "genesis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "evm",
@@ -103,11 +111,11 @@ dependencies = [
 
 [[package]]
 name = "hashes"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "import"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "genesis",
@@ -117,11 +125,11 @@ dependencies = [
 
 [[package]]
 name = "json"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "curves",
@@ -140,7 +148,7 @@ dependencies = [
 
 [[package]]
 name = "p2p"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "curves",
  "hashes",
@@ -149,21 +157,21 @@ dependencies = [
 
 [[package]]
 name = "rlp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "u256",
 ]
 
 [[package]]
 name = "sphincs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hashes",
 ]
 
 [[package]]
 name = "stateless"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "engine",
@@ -177,13 +185,14 @@ dependencies = [
 
 [[package]]
 name = "threads"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "trie"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "disk",
+ "flat",
  "hashes",
  "rlp",
  "threads",
@@ -191,4 +200,4 @@ dependencies = [
 
 [[package]]
 name = "u256"
-version = "0.1.0"
+version = "0.2.0"

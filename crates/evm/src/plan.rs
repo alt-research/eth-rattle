@@ -16,10 +16,11 @@ use hashes::keccak256;
 use trie::{EMPTY_ROOT, Nodes, TrieError};
 use u256::U256;
 
-use crate::accesses::{Accesses, last_before};
+use crate::accesses::{Accesses, Touched, last_before};
 use crate::state::{
     Code, EMPTY_CODE_HASH, Encoded, Shelf, State, read_account, read_code, read_slot,
 };
+use crate::ways::{go_to_account, go_to_slot};
 use crate::{Address, Hash};
 
 /// The root of the storage of an account in a plan, which has the slots.
@@ -59,6 +60,8 @@ pub struct Plan {
     loaded_size: AtomicUsize,
     is_unusual: AtomicBool,
     pieces: Vec<Piece>,
+    /// What changes, if reading it doesn't bring the nodes that the next root needs.
+    ways: Vec<Piece>,
 }
 
 /// Some of what a plan reads ahead: an account with some of its slots, from this one on.
@@ -115,6 +118,7 @@ impl Plan {
             shelf: state.shelve(),
             ..Plan::default()
         };
+        let has_ways = state.has_disk() && state.flat().is_some();
         for (address, touched) in &list.accounts {
             let mut planned = Planned {
                 balances: touched.balances.clone(),
@@ -141,6 +145,9 @@ impl Plan {
                 };
                 planned.slots.insert(*key, slot);
             }
+            if has_ways {
+                plan.add_ways(&address, touched);
+            }
             for (part, bytes) in &touched.codes {
                 let hash = keccak256(bytes);
                 let code = Arc::new(Code::new(bytes.clone(), hash));
@@ -152,9 +159,44 @@ impl Plan {
         plan
     }
 
-    /// In how many pieces to read what the block needs of the state before it.
+    /// Adds the ways to what changes.
+    fn add_ways(&mut self, address: &Address, touched: &Touched) {
+        let changed = touched.slots.iter().filter(|(_, new)| !new.is_empty());
+        let mut count = 0;
+        for (key, _) in changed.step_by(SLOTS_AT_ONCE) {
+            count += 1;
+            self.ways.push(Piece {
+                address: *address,
+                first: Some(*key),
+            });
+        }
+        let has_more = !touched.balances.is_empty() || !touched.nonces.is_empty();
+        if count == 0 && (has_more || !touched.codes.is_empty()) {
+            self.ways.push(Piece {
+                address: *address,
+                first: None,
+            });
+        }
+    }
+
+    /// In how many pieces to read what the block needs of the state before it, and what the
+    /// root after it needs.
     pub fn pieces(&self) -> usize {
-        self.pieces.len()
+        self.pieces.len() + self.ways.len()
+    }
+
+    /// Reads the nodes on the way to some of what changes.
+    fn go(&self, piece: &Piece, nodes: &mut Nodes, root: &Hash) -> Result<(), TrieError> {
+        let storage = go_to_account(nodes, root, &keccak256(&piece.address))?;
+        let (Some(planned), Some(first)) = (self.accounts.get(&piece.address), piece.first) else {
+            return Ok(());
+        };
+        let slots = planned.slots.range(first..);
+        let changed = slots.filter(|(_, slot)| !slot.changes.is_empty());
+        for (key, _) in changed.take(SLOTS_AT_ONCE) {
+            go_to_slot(nodes, &storage, key)?;
+        }
+        Ok(())
     }
 
     /// Reads a piece of the state with this root, and the account's code.
@@ -165,7 +207,10 @@ impl Plan {
         root: &Hash,
     ) -> Result<(), TrieError> {
         let Some(piece) = self.pieces.get(piece) else {
-            return Ok(());
+            return match self.ways.get(piece - self.pieces.len()) {
+                Some(way) => self.go(way, nodes, root),
+                None => Ok(()),
+            };
         };
         let Some(planned) = self.accounts.get(&piece.address) else {
             return Ok(());
@@ -175,7 +220,7 @@ impl Plan {
         if let Some(first) = piece.first {
             for (key, slot) in planned.slots.range(first..).take(SLOTS_AT_ONCE) {
                 if slot.before.get().is_none() {
-                    let value = read_slot(nodes, &storage, key)?;
+                    let value = read_slot(nodes, root, &piece.address, &storage, key)?;
                     slot.before.get_or_init(|| value);
                 }
             }
@@ -312,7 +357,7 @@ impl Plan {
             return Ok(Some(*value));
         }
         let before = planned.first(address, nodes, root, &self.is_unusual)?;
-        let value = read_slot(nodes, &storage_root(before), key)?;
+        let value = read_slot(nodes, root, address, &storage_root(before), key)?;
         Ok(Some(*slot.before.get_or_init(|| value)))
     }
 }

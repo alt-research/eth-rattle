@@ -10,7 +10,7 @@ use evm::{
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
-use threads::{Crew, beside, processors};
+use threads::{AtEnd, Crew, beside, processors};
 use trie::{Nodes, TrieError, ordered_root};
 use u256::U256;
 
@@ -32,8 +32,8 @@ use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::seen::Seen;
 use crate::together::{
-    Finished, Turns, run_together, start_listing, start_together, threads_for,
-    threads_with_signatures, warm_up, warmers,
+    Finished, Helpers, Turns, run_together, start_listing, start_together, threads_for,
+    threads_with_signatures, warmers,
 };
 use crate::transaction::{Transaction, find_signers};
 
@@ -446,6 +446,37 @@ impl Head {
         bytes: &[u8],
         extras: Extras<'_>,
     ) -> Result<Traces, Error> {
+        let Some(flat) = self.state.flat() else {
+            return self.advance_once(config, bytes, extras);
+        };
+        self.state.lead_flat();
+        let error = match self.advance_once(config, bytes, extras) {
+            Ok(traces) => {
+                self.state.publish();
+                return Ok(traces);
+            }
+            Err(error) => error,
+        };
+        // Only the tries say for sure that a block isn't valid.
+        self.state.set_flat(None);
+        let result = self.advance_once(config, bytes, extras);
+        if result.is_ok() {
+            flat.turn_off(&format!("only with it, a block had an error: {error:?}"));
+        } else {
+            self.state.set_flat(Some(flat));
+        }
+        result
+    }
+
+    fn advance_once(
+        &mut self,
+        config: &Config,
+        bytes: &[u8],
+        extras: Extras<'_>,
+    ) -> Result<Traces, Error> {
+        if self.next.helpers.is_some() {
+            self.settle();
+        }
         let result = run_block(config, self, bytes, extras);
         self.expect_nothing();
         // If the state isn't known well enough, the block is neither valid nor
@@ -474,14 +505,24 @@ impl Head {
     pub fn expect(&mut self, list: &Arc<Accesses>) {
         self.expect_nothing();
         self.state.go_to(self.header.state_root);
+        self.state.lead_flat();
         if self.state.takes_plan() {
-            self.next.0 = Expected::start(&self.crew, &mut self.state, list).ok();
+            self.next.expected = Expected::start(&self.crew, &mut self.state, list).ok();
         }
+    }
+
+    /// Waits until no thread has anything of the last block, and tidies up after it. A block that
+    /// comes at once does that itself, so this is best when there is time.
+    pub fn settle(&mut self) {
+        if let Some(helpers) = self.next.helpers.take() {
+            helpers.end();
+        }
+        self.state.settle();
     }
 
     /// Ends what `expect` has begun, if no block has come that needs it.
     pub fn expect_nothing(&mut self) {
-        if let Some(expected) = self.next.0.take() {
+        if let Some(expected) = self.next.expected.take() {
             expected.end();
         }
     }
@@ -492,6 +533,7 @@ impl Head {
         self.state.start_trial();
         self.state.start_witness();
         let result = run_block(config, self, bytes, Extras::default());
+        self.settle();
         let problem = self.state.problem();
         let witness = self.state.take_witness();
         self.state.end_trial(self.header.state_root);
@@ -516,6 +558,21 @@ impl Head {
             seen: Arc::clone(&self.seen),
             next: Next::default(),
         })
+    }
+
+    /// What `share` has given, for one more thread. Nobody may have used it.
+    pub fn lend(&self) -> Head {
+        let mut state = self.state.lend();
+        state.keep_all_codes();
+        Head {
+            header: self.header.clone(),
+            hashes: self.hashes.clone(),
+            state,
+            past: self.past.clone(),
+            crew: Arc::clone(&self.crew),
+            seen: Arc::clone(&self.seen),
+            next: Next::default(),
+        }
     }
 
     /// Finds out what a transaction would do that nobody has signed, on the state
@@ -685,7 +742,7 @@ fn run_block(
         }
     }
     // `advance` ends this if nobody here does.
-    let mut expected = &mut next.0;
+    let mut expected = &mut next.expected;
     // Until this has ended, nothing may return.
     let mut started = None;
     if goes_by_plan {
@@ -722,10 +779,24 @@ fn run_block(
             ));
         }
     }
-    let turns = Turns::new(if warm.is_empty() {
+    let turns = Arc::new(Turns::new(if warm.is_empty() {
         0
     } else {
         transactions.len()
+    }));
+    let has_helpers = !warm.is_empty();
+    if has_helpers {
+        let block = block_values(config, &header, &rules, hashes);
+        let helpers = Helpers::new(warm, &transactions, block, &rules, &turns);
+        next.helpers = Some(helpers.start(crew));
+    }
+    let ways = state.ways.clone();
+    // The threads that read ahead for the root wait for more to read, also if this ends early.
+    let _over = AtEnd(|| {
+        turns.end();
+        if let Some(ways) = &ways {
+            ways.end(false);
+        }
     });
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
     let work = || {
@@ -766,8 +837,9 @@ fn run_block(
                 }
                 Ok(())
             };
+            let over = AtEnd(|| turns.end());
             let result = one_by_one();
-            turns.end();
+            drop(over);
             result?;
         }
         let left_out = shortest(&run, state, &missing(extras.listed, &parts.transactions));
@@ -827,37 +899,36 @@ fn run_block(
             }),
             has_listed,
         };
-        Ok((traces, found.bloom, listed, is_done))
-    };
-    let run_all = || {
-        if warm.is_empty() {
-            return work();
+        let mut root = None;
+        if has_helpers {
+            // Nothing else changes the state now.
+            state.end_walks();
+            stop_sharing(state);
+            let draft = turns.take_draft();
+            root = Some(state.commit_from(draft.map(|draft| (draft, header.state_root))));
         }
-        let block = block_values(config, &header, &rules, hashes);
-        let ahead = || warm_up(warm, &transactions, &block, &rules, &turns);
-        beside(ahead, work).1
+        Ok((traces, found.bloom, listed, is_done, root))
     };
     // The root of the transactions depends on nothing else. If they are few, it comes later.
     let find_transactions = || ordered_root(&to_vectors(raw));
     let (transactions_root, result) = if made.transactions_root.is_some() {
-        (made.transactions_root, run_all())
+        (made.transactions_root, work())
     } else if has_beside(raw.len()) {
-        beside(find_transactions, run_all)
+        beside(find_transactions, work)
     } else {
-        (None, run_all())
+        (None, work())
     };
-    state.known = None;
-    state.slots = None;
-    state.caller = None;
+    stop_sharing(state);
     if let Some(started) = started {
         started.end();
     }
-    let (traces, bloom, listed, went_by_plan) = result?;
+    let (traces, bloom, listed, went_by_plan, root) = result?;
     if transactions_root.unwrap_or_else(find_transactions) != header.transactions_root {
         return Err(Error::TransactionsRoot);
     }
-    let root = match expected.take() {
-        Some(expected) if went_by_plan => {
+    let root = match (root, expected.take()) {
+        (Some(root), _) => root,
+        (None, Some(expected)) if went_by_plan => {
             let (list, plan) = (Arc::clone(&expected.list), Arc::clone(&expected.plan));
             let early = expected.finish(state);
             state.commit_list(
@@ -866,7 +937,7 @@ fn run_block(
                 early.filter(|root| *root == header.state_root),
             )
         }
-        other => {
+        (None, other) => {
             if let Some(expected) = other {
                 expected.end();
             }
@@ -885,6 +956,14 @@ fn run_block(
         Ok(_) => Err(Error::StateRoot),
         Err(problem) => Err(Error::Unknown(problem)),
     }
+}
+
+/// Takes what others have read, and nothing more from them.
+fn stop_sharing(state: &mut State) {
+    state.known = None;
+    state.slots = None;
+    state.caller = None;
+    state.end_ways();
 }
 
 /// What running a block gives, besides its state.

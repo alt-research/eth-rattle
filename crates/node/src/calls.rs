@@ -2,7 +2,7 @@
 // what they use of the state.
 
 use chain::{
-    Access, AccountChange, Authorization, BlockChange, ChangeError, Changes, Error, Limits,
+    Access, AccountChange, Authorization, BlockChange, ChangeError, Changes, Config, Error, Limits,
     Transaction, Trial,
 };
 use evm::{Address, Fork, Hash, Uses, create_address, is_precompile};
@@ -13,12 +13,11 @@ use crate::answer::{
     Answer, Failure, broken, fail, parameter, to_address, to_bytes, to_hash, to_number, to_wide,
     wrong,
 };
-use crate::node::Node;
 use crate::overrides::{read_accounts, read_block_of_call};
 use crate::show;
 use crate::show::{object, quantity};
-use crate::users::{need_block, no_state};
-use crate::visit::Visit;
+use crate::users::no_state;
+use crate::visit::{Chain, Visit};
 
 /// How much gas a call can use that isn't a transaction.
 pub const MOST_CALL_GAS: u64 = 50_000_000;
@@ -87,7 +86,7 @@ pub fn given<'a>(value: &'a Json, name: &str) -> Option<&'a Json> {
 }
 
 /// Reads what a call is to do, for a block of this fork.
-pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure> {
+pub fn read_call(config: &Config, value: &Json, fork: Fork) -> Result<Call, Failure> {
     if !matches!(value, Json::Object(_)) {
         return Err(wrong("the call"));
     }
@@ -111,7 +110,7 @@ pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure>
         }
     };
     if let Some(id) = number("chainId")? {
-        if id != node.config.chain_id {
+        if id != config.chain_id {
             return Err(fail(-32000, "the call is for another chain"));
         }
     }
@@ -161,7 +160,7 @@ pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure>
         gas,
         transaction: Transaction {
             kind,
-            chain_id: Some(node.config.chain_id),
+            chain_id: Some(config.chain_id),
             nonce: 0,
             max_priority_fee,
             max_fee,
@@ -191,7 +190,7 @@ pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure>
 /// Reads a call, the block after which it is to run, and what it wants to be
 /// different there. These are the first parameters of many methods.
 pub fn read_request(
-    node: &Node,
+    chain: &impl Chain,
     parameters: &[Json],
 ) -> Result<(Call, Hash, Changes, Fork), Failure> {
     let value = parameter(parameters, 0, "the call")?;
@@ -199,7 +198,7 @@ pub fn read_request(
     if given(value, "maxFeePerBlobGas").is_some() && blobs == 0 {
         return Err(fail(-32000, "maxFeePerBlobGas without blobs"));
     }
-    let at = need_block(node, parameters.get(1))?;
+    let at = chain.need(parameters.get(1))?;
     let accounts = match parameters.get(2) {
         Some(accounts) => read_accounts(accounts)?,
         None => Vec::new(),
@@ -208,27 +207,24 @@ pub fn read_request(
         Some(block) => read_block_of_call(block)?,
         None => BlockChange::default(),
     };
-    let (call, changes, fork) = read_with(node, value, &at, accounts, block)?;
+    let (call, changes, fork) = read_with(chain, value, &at, accounts, block)?;
     Ok((call, at, changes, fork))
 }
 
 /// The same when the changes have been read already.
 pub fn read_with(
-    node: &Node,
+    chain: &impl Chain,
     value: &Json,
     at: &Hash,
     accounts: Vec<AccountChange>,
     block: BlockChange,
 ) -> Result<(Call, Changes, Fork), Failure> {
-    let header = match node.block(at) {
-        Some(known) => known.header,
-        None => return Err(no_state()),
-    };
-    let fork = match block.rules(&node.config, &header) {
+    let header = chain.header(at).ok_or(no_state())?;
+    let fork = match block.rules(chain.config(), &header) {
         Some(rules) => rules.fork,
         None => return Err(fail(-32000, "no fork is known for this block")),
     };
-    let call = read_call(node, value, fork)?;
+    let call = read_call(chain.config(), value, fork)?;
     Ok((call, Changes { accounts, block }, fork))
 }
 
