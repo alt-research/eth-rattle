@@ -8,6 +8,7 @@
 // by walking back over it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -181,6 +182,17 @@ pub struct Code {
     is_missing: bool,
     /// The form that loops run faster in, once some run has made it.
     fast: OnceLock<Fast>,
+    runs: Runs,
+}
+
+/// How often some code has begun or gone on to run without its faster form, on all threads.
+#[derive(Debug, Default)]
+struct Runs(AtomicU64);
+
+impl Clone for Runs {
+    fn clone(&self) -> Runs {
+        Runs(AtomicU64::new(self.0.load(Ordering::Relaxed)))
+    }
 }
 
 /// Codes by their hashes.
@@ -210,12 +222,18 @@ impl Code {
             hash,
             is_missing: false,
             fast: OnceLock::new(),
+            runs: Runs::default(),
         }
     }
 
     /// The form that loops run faster in, if a run has made it.
     pub(crate) fn made_fast(&self) -> Option<&Fast> {
         self.fast.get()
+    }
+
+    /// Counts a run without that form, and says how many there were before.
+    pub(crate) fn count_run(&self) -> u64 {
+        self.runs.0.fetch_add(1, Ordering::Relaxed)
     }
 
     /// How many bytes of memory it takes.
@@ -244,7 +262,7 @@ impl Code {
 const HOT_AFTER: u64 = 32;
 
 /// How many bytes of code stay in memory when all of it is on disk.
-const MOST_CODE: usize = 64 << 20;
+const MOST_CODE: usize = 256 << 20;
 
 /// The root of an encoded account's storage, and the hash of its code.
 pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
