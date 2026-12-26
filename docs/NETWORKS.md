@@ -30,7 +30,7 @@ cd hive
 ./hive --client eth-rattle --sim ethereum/engine
 ```
 
-On 20 December 2026, with hive at 28abc34d and the client built with proofs:
+On 26 December 2026, with hive at 28abc34d and the client built with proofs:
 
 | Suite | Passed | What it looks at |
 |---|---|---|
