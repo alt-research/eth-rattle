@@ -134,7 +134,8 @@ a disk with slow random reads and little memory it can take more than a day. Use
   work, so keep a copy of the folder if you may want to go back. Version 3 of the files [makes the
   table smaller](TESTS.md#a-smaller-table), and in version 4 [nodes say where others
   are](TESTS.md#one-read-for-each-node). Older versions refuse a folder that a newer one has written
-  to. Blocks from before are read as they are, and new ones [are packed](TESTS.md#packed-blocks). For
+  to. Blocks from before are read as they are, so [searches for logs](TESTS.md#answers-to-users) take
+longer there, and new ones [are packed](TESTS.md#packed-blocks). For
   this, the files `blocks` and `index` move into a folder `blocks`, so version 0.1.0 and older ones
   stop with `Is a directory` before they change anything.
 - **Files from before version 4.** They work as before, but only nodes that are written from now on

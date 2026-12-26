@@ -1357,6 +1357,17 @@ Most questions about the state are about the newest block. The first one after a
 from the node, and the others share it, so they don't need the node at all. `eth_blockNumber`,
 `eth_chainId` and a few others never do.
 
+A search for logs, or for past fees, often needs blocks that are only on the disk. Each gets a thread of
+its own, up to 24 at once, since a disk answers many reads as fast as one. Nethermind has several threads
+for this too. And the hashes of a block's transactions are beside it, so nobody has to read and hash the
+transactions to say where a log comes from. These are searches over 21 blocks that weren't in memory:
+
+| Search for logs, on 25 December 2026 | Time | From the disk |
+|---|---|---|
+| Blocks without hashes beside them, from an older version | 10.9 ms | 2,400 kB |
+| With hashes, and 8 threads | 6.2 to 7.5 ms | 175 kB |
+| With hashes, and up to 24 threads | 3.2 to 3.5 ms | 175 kB |
+
 These are the times for the same questions about 3,570 blocks of hegota-devnet-0, on a computer with
 32 processors, on 26 December 2026, with version 0.1.0 and now. The answers were the same, but for the
 receipts of frame transactions: these no longer have fields for blobs, as in Geth, ethrex and Nethermind.
