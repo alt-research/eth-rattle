@@ -64,6 +64,13 @@ const RUN_READ: usize = 1 << 14;
 /// how many others a region may have left the memory.
 const REGION_SIZE: u64 = 1 << 20;
 const REGIONS_KEPT: u64 = 1 << 13;
+/// How many bytes come at once with a piece of a copy, up to its last page. A copy has most nodes
+/// of a trie right after some of those below them, and whoever needs a node often needs one of
+/// these next. A disk takes about as long for this as for one page.
+const TOGETHER: u64 = 16 << 10;
+const PAGE: u64 = 4096;
+/// A copy that is smaller than this is in memory soon, and more bytes only take longer there.
+const LARGE_COPY: u64 = 16 << 30;
 /// How much higher the numbers of a copy's tables are, since there can be new tables of
 /// the old files meanwhile.
 const COPY_GAP: u64 = 1 << 20;
@@ -545,6 +552,7 @@ pub struct Disk {
     /// Whether these are the files of another one, from `start_apart`.
     is_apart: bool,
     least_merged: usize,
+    large_copy: u64,
 }
 
 fn write_head(folder: &str, summary: &Summary, label: &[u8]) -> Result<(), Error> {
@@ -880,6 +888,7 @@ impl Disk {
             is_saving: false,
             is_apart: false,
             least_merged: LEAST_MERGED,
+            large_copy: LARGE_COPY,
         };
         Ok((disk, Some(label)))
     }
@@ -914,6 +923,7 @@ impl Disk {
             is_saving: false,
             is_apart: false,
             least_merged: LEAST_MERGED,
+            large_copy: LARGE_COPY,
         })
     }
 
@@ -1097,12 +1107,26 @@ impl Disk {
         if self.is_stale(slot) {
             return Ok(None);
         }
-        let mut bytes = vec![0; PREFIX + slot.size()];
-        self.read_bytes(slot.start(), &mut bytes)?;
-        if bytes[4..PREFIX] != hash[..] {
+        let (start, size) = (slot.start(), PREFIX + slot.size());
+        let first = self.first_with(start, size);
+        let at = (start - first) as usize;
+        let mut bytes = vec![0; at + size];
+        self.read_bytes(first, &mut bytes)?;
+        if bytes[at + 4..at + PREFIX] != hash[..] {
             return Ok(None);
         }
-        Ok(Some(bytes.split_off(PREFIX)))
+        Ok(Some(bytes.split_off(at + PREFIX)))
+    }
+
+    /// Where to start to read a piece, so that the system has those before it in memory after
+    /// that, if they are likely to be next.
+    fn first_with(&self, start: u64, size: usize) -> u64 {
+        let copied = self.summary.base;
+        if copied < self.large_copy || start >= copied || self.fetched.is_some() {
+            return start;
+        }
+        let end = (start + size as u64).div_ceil(PAGE) * PAGE;
+        std::cmp::min(start, end.saturating_sub(TOGETHER))
     }
 
     fn read_piece(&self, slot: &Slot) -> Result<Vec<u8>, Error> {
@@ -1402,6 +1426,7 @@ impl Disk {
             is_saving: false,
             is_apart: false,
             least_merged: self.least_merged,
+            large_copy: self.large_copy,
         };
         View { disk }
     }
@@ -1806,6 +1831,43 @@ mod tests {
         }
         check(&disk, 2000, 19_700);
         assert_eq!(disk.len(), 17_700);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Whoever reads a piece of a large copy with those before it still gets just that piece.
+    #[test]
+    fn reads_together_with_those_before() {
+        let folder = folder("disk-together");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        let bytes = |number: u64| match number % 40 {
+            0 => vec![number as u8; 2 * TOGETHER as usize + number as usize],
+            _ => piece(number),
+        };
+        let mut places = Vec::new();
+        for number in 0..500 {
+            if number == 400 {
+                disk.need_all();
+            }
+            places.push(disk.add(&hash(number), &bytes(number)).unwrap());
+        }
+        disk.commit(b"").unwrap();
+        assert_eq!(disk.first_with(100 * PAGE + 16, 100), 100 * PAGE + 16);
+        disk.large_copy = 0;
+        assert_eq!(disk.first_with(100 * PAGE + 16, 100), 97 * PAGE);
+        assert_eq!(disk.first_with(100 * PAGE + 16, PAGE as usize), 98 * PAGE);
+        let large = disk.first_with(100 * PAGE + 16, TOGETHER as usize);
+        assert_eq!(large, 100 * PAGE + 16);
+        assert_eq!(disk.first_with(STEP, 100), 0);
+        let copied = disk.summary.base;
+        assert_eq!(disk.first_with(copied, 100), copied);
+        for view in [disk.view(), disk.view().wide()] {
+            for (number, near) in (0..500).zip(&places) {
+                let found = view.get_near(&hash(number), *near).unwrap();
+                assert_eq!(found, Some(bytes(number)));
+                assert_eq!(view.get(&hash(number)).unwrap(), found);
+                assert_eq!(view.get_near(&hash(number + 500), *near).unwrap(), None);
+            }
+        }
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

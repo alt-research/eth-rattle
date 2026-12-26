@@ -972,8 +972,8 @@ What to keep in mind:
 ### On hegota-devnet-0
 
 hegota-devnet-0 is a public test network with the rules of Bogota. Seven other clients have
-[images](https://github.com/ethpandaops/hegota-devnets) for it. On 25 December 2026, all eight
-ran the same blocks through the Engine API, four rounds in turns, on a computer with 32
+[images](https://github.com/ethpandaops/hegota-devnets) for it. On 26 December 2026, all eight
+ran the same blocks through the Engine API, @ROUNDS@ rounds in turns, on a computer with 32
 processors (Xeon, 2.2 GHz), 125 GB of memory and a network disk. A block has 7.4 million gas and
 41 transactions on average. Each client ran alone, in a container, with its default settings,
 without other nodes and with all blocks since the first one. In each round, every client started
@@ -981,42 +981,22 @@ with no files in memory and got 10 blocks to warm up, 200 blocks one a second, a
 pause. Then it made 60 blocks of its own from a pool with the transactions of the next three
 blocks, and answered users. Each number is the middle of the rounds, and the best ones are bold:
 
-| Milliseconds, or as the row says | eth-rattle | Besu | Erigon | ethrex | Geth | Nethermind | Nimbus | Reth |
-|---|---|---|---|---|---|---|---|---|
-| `engine_newPayload`, one block a second | **3.3** | 17.4 | 14.6 | 7.0 | 9.3 | 8.1 | 21.3 | 17.5 |
-| The slowest of those 200 | **6.8** | 59.5 | 226 | 12.1 | 19.0 | 21.6 | 50.9 | 36.9 |
-| `engine_newPayload`, without a pause | **2.9** | 12.7 | 79.9 | 6.2 | 8.5 | 6.3 | 26.4 | 16.2 |
-| `engine_forkchoiceUpdated` | **0.47** | 10.21 | 1.84 | 1.04 | 2.97 | 1.03 | 1.19 | 2.07 |
-| Processor time per block, one a second | 32 | 217 | 1,211 | 58 | 67 | 123 | **28** | 326 |
-| `engine_getPayload` | 3.3 | 7.6 | 12.1 | 9.3 | 4.2 | 4.0 | 7.1 | **3.1** |
-| Transactions in that block | **121** | 47 | 45 | 49 | 44 | 120 | **121** | 49 |
-| First answer after the start, s | **1.3** | 13.7 | 1.7 | 3.4 | 2.9 | 9.9 | 12.9 | 1.5 |
-| Own memory, MB | 376 | 1,625 | **329** | 746 | 513 | 995 | 441 | 619 |
-| Files, MB | **7,922** | 8,676 | 11,260 | 8,466 | 8,807 | 8,439 | 8,295 | 8,825 |
+@TABLE1@
 
-| One question at a time, ms | eth-rattle | Besu | Erigon | ethrex | Geth | Nethermind | Nimbus | Reth |
-|---|---|---|---|---|---|---|---|---|
-| `eth_blockNumber` | **0.16** | 0.55 | 0.24 | 0.20 | 0.33 | 0.25 | 0.50 | 0.17 |
-| `eth_getBlockByNumber` | **2.63** | 3.83 | 3.08 | 4.46 | 5.04 | 3.04 | 5.36 | 3.28 |
-| `eth_getBalance` | **0.18** | 0.52 | 0.27 | 0.23 | 0.39 | 0.24 | 0.56 | 0.29 |
-| `eth_getTransactionReceipt` | **0.30** | 2.07 | 0.73 | 3.10 | 1.21 | 1.63 | 1.36 | 1.76 |
-| `eth_getBlockReceipts` | **0.91** | 3.36 | 1.16 | 2.46 | 4.72 | 1.46 | 3.89 | 1.13 |
-| `eth_getLogs` | 5.13 | 48.55 | 31.50 | 10.02 | 26.15 | **4.14** | 34.97 | 14.72 |
-| `eth_getProof` | **0.24** | 0.89 | 0.50 | 0.57 | 0.56 | 0.48 | 0.68 | 0.73 |
-| `eth_call` | **0.20** | 0.84 | 0.38 | 0.51 | 0.52 | 0.39 | 0.64 | 0.48 |
-| `eth_feeHistory` | **1.87** | 10.30 | 2.68 | 3.15 | 9.54 | 17.70 | 24.07 | 4.49 |
+@TABLE2@
 
-| Answers a second to 16 users | eth-rattle | Besu | Erigon | ethrex | Geth | Nethermind | Nimbus | Reth |
-|---|---|---|---|---|---|---|---|---|
-| `eth_blockNumber` | 57,168 | 20,615 | 39,954 | 46,161 | 31,417 | 48,697 | 3,416 | **61,141** |
-| `eth_getBlockByNumber` | 31,561 | 5,117 | 16,690 | **32,942** | 3,275 | 8,721 | 276 | 14,419 |
-| `eth_getBalance` | 47,047 | 21,314 | 35,597 | 42,056 | 28,115 | **48,124** | 3,172 | 35,483 |
-| `eth_getTransactionReceipt` | 40,377 | 13,574 | 28,715 | **45,260** | 25,140 | 24,521 | 1,089 | 28,694 |
-| `eth_getBlockReceipts` | **41,761** | 4,816 | 21,879 | 37,307 | 2,538 | 9,968 | 304 | 19,761 |
-| `eth_getLogs` | **13,764** | 382 | 10,798 | 4,262 | 415 | 1,238 | 47 | 2,015 |
-| `eth_getProof` | **42,497** | 18,374 | 24,658 | 25,579 | 24,486 | 39,825 | 2,316 | 21,992 |
-| `eth_call` | **38,870** | 19,896 | 30,664 | 29,482 | 25,416 | 37,877 | 2,649 | 31,745 |
-| `eth_feeHistory` | **51,730** | 13,312 | 15,633 | 28,911 | 890 | 18,393 | 149 | 2,011 |
+Then 16 users asked the same questions as fast as they could, each with one connection, in three more
+rounds. Each kind of question had one second to warm up and then three that count:
+
+@TABLE3@
+
+The users are `tools/load`, a program with one thread for each. With users in Python, no client gave more
+than about 60,000 answers a second, because the users were no faster:
+
+```sh
+cargo build --release --manifest-path tools/load/Cargo.toml
+tools/load/target/release/load 8545 16 3 QUESTIONS
+```
 
 What to keep in mind:
 
@@ -1377,22 +1357,11 @@ Most questions about the state are about the newest block. The first one after a
 from the node, and the others share it, so they don't need the node at all. `eth_blockNumber`,
 `eth_chainId` and a few others never do.
 
-These are the times for the same questions about blocks 72,283 to 75,853 of hegota-devnet-0, on a
-computer with 32 processors, on 25 December 2026. The times before come from one round with version
-0.1.0, and those of now are the middle of four. The answers were the same, but for the receipts of frame
-transactions: these no longer have fields for blobs, as in Geth, ethrex and Nethermind.
+These are the times for the same questions about 3,570 blocks of hegota-devnet-0, on a computer with
+32 processors, on 26 December 2026, with version 0.1.0 and now. The answers were the same, but for the
+receipts of frame transactions: these no longer have fields for blobs, as in Geth, ethrex and Nethermind.
 
-| Question | One at a time, before | Now | Answers a second to 16 users, before | Now |
-|---|---|---|---|---|
-| `eth_blockNumber` | 0.17 ms | 0.16 ms | 53,981 | 57,168 |
-| `eth_getBlockByNumber`, with transactions | 4.00 ms | 2.63 ms | 593 | 31,561 |
-| `eth_getBalance` | 0.18 ms | 0.18 ms | 47,935 | 47,047 |
-| `eth_getTransactionReceipt` | 0.48 ms | 0.30 ms | 4,971 | 40,377 |
-| `eth_getBlockReceipts` | 2.29 ms | 0.91 ms | 750 | 41,761 |
-| `eth_getLogs`, over 100 blocks | 13.08 ms | 5.13 ms | 152 | 13,764 |
-| `eth_getProof` | 0.27 ms | 0.24 ms | 24,554 | 42,497 |
-| `eth_call` | 0.20 ms | 0.20 ms | 24,024 | 38,870 |
-| `eth_feeHistory` | 8.78 ms | 1.87 ms | 131 | 51,730 |
+@TABLE4@
 
 [Other clients](#on-hegota-devnet-0) got the same questions.
 
