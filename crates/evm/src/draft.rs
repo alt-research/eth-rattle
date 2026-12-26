@@ -151,7 +151,9 @@ impl Drafting {
             return;
         }
         // The storages are most of the work, so they help without the rest too.
-        tell(self.draft());
+        if let Some(draft) = self.draft() {
+            tell(draft);
+        }
 
         let addresses: Vec<&[u8]> = accounts.keys().map(|address| &address[..]).collect();
         let hashes = keccak256_many(&addresses);
@@ -168,8 +170,8 @@ impl Drafting {
         }
         let top = vec![((), self.state.root(), changes, self.top.take())];
         self.top = self.change(top, threads, is_over).pop().map(|(_, top)| top);
-        if !is_over() {
-            tell(self.draft());
+        if let Some(draft) = self.draft().filter(|_| !is_over()) {
+            tell(draft);
         }
     }
 
@@ -214,12 +216,12 @@ impl Drafting {
     }
 
     /// What it has so far. It goes on with a copy.
-    pub fn draft(&self) -> Draft {
-        Draft {
+    pub fn draft(&self) -> Option<Draft> {
+        Some(Draft {
             storages: self.storages.clone(),
             top: self.top.clone(),
-            nodes: self.drafter.made(),
-        }
+            nodes: self.drafter.made()?,
+        })
     }
 }
 
@@ -350,7 +352,7 @@ mod tests {
                 let most = if round % 7 == 6 { 3 } else { u64::MAX };
                 let is_over = || calls.fetch_add(1, Ordering::Relaxed) >= most;
                 drafting.go_on(&last, 4, &is_over, &|_| {});
-                drafting.draft()
+                drafting.draft().unwrap()
             };
             apply(&mut alone, &block);
             apply(&mut helped, &block);

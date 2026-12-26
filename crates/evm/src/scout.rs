@@ -24,6 +24,8 @@ use crate::{Address, Hash};
 const PARTS: usize = 64;
 /// How many slots stay for one block.
 const MOST_SLOTS: usize = 1 << 18;
+/// How many bytes of codes do.
+const MOST_CODE: usize = 1 << 26;
 /// How many slots a scout notes in one run.
 const MOST_MISSING: usize = 1 << 13;
 /// What takes more microseconds than this has come from the disk.
@@ -42,7 +44,8 @@ pub struct Slots {
     /// The accounts and the codes that some thread has read, in the state with this root.
     root: Hash,
     accounts: Vec<Mutex<BTreeMap<Address, Option<Encoded>>>>,
-    codes: Mutex<BTreeMap<Hash, Arc<Code>>>,
+    /// The codes, and how many bytes they have.
+    codes: Mutex<(BTreeMap<Hash, Arc<Code>>, usize)>,
 }
 
 impl Slots {
@@ -60,7 +63,7 @@ impl Slots {
             count: AtomicUsize::new(0),
             root,
             accounts,
-            codes: Mutex::new(BTreeMap::new()),
+            codes: Mutex::new((BTreeMap::new(), 0)),
         }
     }
 
@@ -84,12 +87,15 @@ impl Slots {
     }
 
     pub(crate) fn code(&self, hash: &Hash) -> Option<Arc<Code>> {
-        self.codes.lock().ok()?.get(hash).cloned()
+        self.codes.lock().ok()?.0.get(hash).cloned()
     }
 
     pub(crate) fn add_code(&self, code: &Arc<Code>) {
-        if let Ok(mut codes) = self.codes.lock() {
-            codes.insert(code.hash, Arc::clone(code));
+        if let Ok(mut held) = self.codes.lock() {
+            let (codes, size) = &mut *held;
+            if *size < MOST_CODE && codes.insert(code.hash, Arc::clone(code)).is_none() {
+                *size += code.bytes.len();
+            }
         }
     }
 

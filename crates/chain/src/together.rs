@@ -65,6 +65,9 @@ const DRAFTER_SLEEPS: u64 = 200;
 /// How many transactions a block needs for that, and how many of them may be under way then.
 const FEWEST_TO_DRAFT: usize = 8;
 const MOST_UNDER_WAY: usize = 3;
+/// How often they do that for a block. Each time makes the search for a node longer, and blocks of
+/// mainnet need at most 12.
+const MOST_DRAFTS: usize = 24;
 
 /// From how many threads on whoever runs a block leaves its transactions to them.
 const FEWEST_APART: usize = 8;
@@ -450,8 +453,8 @@ impl Turns {
         let is_open = |way: &&AtomicBool| way.load(Ordering::Relaxed);
         let mut drafting = Drafting::new(state);
         let is_over = || self.has_ended();
-        let mut before = 0;
-        while !self.has_ended() {
+        let (mut before, mut count) = (0, 0);
+        while count < MOST_DRAFTS && !self.has_ended() {
             let runs = self.runs.load(Ordering::Acquire);
             let under_way = self.is_under_way.iter().filter(is_open).count();
             let is_quiet = ways.is_none_or(Ways::is_quiet);
@@ -460,6 +463,7 @@ impl Turns {
                 continue;
             }
             before = runs;
+            count += 1;
             if let Some(ways) = ways {
                 drafting.learn(ways);
             }
@@ -793,7 +797,7 @@ fn scout(
     };
     std::thread::scope(|scope| {
         if !named.accounts.is_empty() && is_wanted() {
-            scope.spawn(|| fetch(base, named));
+            scope.spawn(|| fetch(base, named, is_wanted));
         }
         for (nth, guess) in guesses().into_iter().enumerate() {
             let mut own = base.share_on();
@@ -815,21 +819,25 @@ fn scout(
                         is_known.fetch_or(has_ended, Ordering::Relaxed);
                         return;
                     }
-                    most += WORTH * fetch(base, missing);
+                    most += WORTH * fetch(base, missing, is_wanted);
                 }
             });
         }
     });
 }
 
-/// Reads all this for all threads. Says how much of it has come from the disk.
-fn fetch(base: &State, missing: Missing) -> u64 {
+/// Reads all this for all threads, as long as somebody wants it. Says how much of it has come
+/// from the disk.
+fn fetch(base: &State, missing: Missing, is_wanted: &(dyn Fn() -> bool + Sync)) -> u64 {
     let slots: Vec<SlotName> = missing.slots.into_iter().collect();
     let accounts: Vec<Address> = missing.accounts.into_iter().collect();
     let count = slots.len() + accounts.len();
     let (next, slow) = (AtomicUsize::new(0), AtomicU64::new(0));
     let work = |mut own: State| loop {
         let index = next.fetch_add(1, Ordering::Relaxed);
+        if !is_wanted() {
+            return;
+        }
         let start = Instant::now();
         if let Some(name) = slots.get(index) {
             own.fetch(name);
@@ -1235,7 +1243,7 @@ mod tests {
                 }
             }
             let root = alone.commit().unwrap();
-            let draft = Some((drafting.draft(), root));
+            let draft = Some((drafting.draft().unwrap(), root));
             assert_eq!(state.commit_from(draft), Ok(root), "seed {seed}");
         }
         assert!(taken > 2000 && refused > 2000 && again > 2000);

@@ -640,13 +640,14 @@ impl Drafter {
         &mut self.nodes
     }
 
-    /// What it has made so far. It can go on.
-    pub fn made(&self) -> Drafted {
-        Drafted {
-            late: self.nodes.late.since(&self.before).unwrap_or_default(),
+    /// What it has made so far. It can go on. Gives nothing if nobody can say any more which
+    /// nodes those are.
+    pub fn made(&self) -> Option<Drafted> {
+        Some(Drafted {
+            late: self.nodes.late.since(&self.before)?,
             before: self.before.clone(),
             touched: self.nodes.touched.clone().unwrap_or_default(),
-        }
+        })
     }
 
     /// Does all changes, with some threads. A trie that has failed, or that this hasn't come to
@@ -839,16 +840,17 @@ impl Nodes {
     pub fn adopt(&mut self, made: Drafted) {
         let is_plain = self.own.is_none() && self.added.is_none() && self.used.is_none();
         let since = self.late.since(&made.before);
-        if !is_plain || !since.is_some_and(|since| since.is_empty()) {
-            for (hash, raw) in made.late.into_all() {
-                self.keep(hash, raw);
-            }
-            return;
-        }
+        // Among these are nodes that were there already, and that no other trie may need.
         if let Some(touched) = &mut self.touched {
             touched.extend(made.touched);
         }
-        self.late.append(made.late);
+        if is_plain && since.is_some_and(|since| since.is_empty()) {
+            self.late.append(made.late);
+            return;
+        }
+        for (hash, raw) in made.late.into_all() {
+            self.keep(hash, raw);
+        }
     }
 
     /// Lets nodes go to a disk, and come from there.
@@ -2368,7 +2370,7 @@ mod tests {
             if round % 3 == 2 {
                 drafts.add(vec![round as u8; 50]);
             }
-            drafts.adopt(drafter.made());
+            drafts.adopt(drafter.made().unwrap());
             if round % 2 == 0 {
                 drop(drafter);
                 drafts.settle();
@@ -2382,6 +2384,37 @@ mod tests {
         for root in &roots {
             many.move_to(&mut kept, root).unwrap();
             drafts.move_to(&mut kept_drafts, root).unwrap();
+        }
+    }
+
+    /// A draft can need nodes that were there already, and that no trie needed any more. They
+    /// stay, whether or not others have come since it began.
+    #[test]
+    fn keeps_what_a_draft_has_found() {
+        let key = |number: u64| keccak256(&number.to_be_bytes()).to_vec();
+        let changes = |value: u8| {
+            (0..200)
+                .map(|n| (key(n), vec![value; 40]))
+                .collect::<Vec<_>>()
+        };
+        for has_more in [false, true] {
+            let mut nodes = Nodes::new();
+            let old = nodes.update(&EMPTY_ROOT, changes(1)).unwrap();
+            let new = nodes.update(&old, changes(2)).unwrap();
+            let mut reach = nodes.start_forgetting();
+            reach.reach(&new).unwrap();
+            let mut drafter = Drafter::new(&nodes.share().unwrap());
+            let roots = drafter.change(vec![(new, changes(1))], 1, &|| false);
+            assert_eq!(roots, vec![Some(old)]);
+            if has_more {
+                nodes.add(vec![7; 50]);
+            }
+            nodes.adopt(drafter.made().unwrap());
+            drop(drafter);
+            nodes.end_forgetting(Some(&mut reach.end()));
+            for number in 0..200 {
+                assert_eq!(nodes.get(&old, &key(number)), Ok(Some(vec![1; 40])));
+            }
         }
     }
 
