@@ -248,6 +248,8 @@ impl Table {
     fn new(path: &str, buckets: u64) -> Result<Table, Error> {
         let file = File::create(path)?;
         file.set_len(BUCKET_SIZE as u64 * buckets)?;
+        // The next head can name it before anything is written there.
+        file.sync_all()?;
         Table::open(path, buckets)
     }
 
@@ -926,7 +928,8 @@ impl Disk {
     /// New files, which nothing names yet.
     fn new(folder: &str, pieces: u64, table: u64, is_copy: bool) -> Result<Disk, Error> {
         let path = format!("{folder}/pieces-{pieces}");
-        File::create(&path)?;
+        // Nothing has the place 0, so that much is there even without a piece.
+        File::create(&path)?.set_len(STEP)?;
         let summary = Summary {
             pieces,
             table,
@@ -1568,6 +1571,26 @@ mod tests {
             assert_eq!(disk.get(&hash(number)).unwrap(), Some(piece(number)));
         }
         assert_eq!(disk.get(&hash(to)).unwrap(), None);
+    }
+
+    /// A state can have no pieces at all.
+    #[test]
+    fn opens_without_pieces() {
+        let place = folder("no-pieces");
+        for _ in 0..2 {
+            let (mut disk, _) = Disk::open(&place).unwrap();
+            check(&disk, 0, 0);
+            disk.commit(b"none").unwrap();
+        }
+        let (mut disk, label) = Disk::open(&place).unwrap();
+        assert_eq!(label.as_deref(), Some(b"none".as_slice()));
+        for number in 0..100 {
+            disk.add(&hash(number), &piece(number)).unwrap();
+        }
+        disk.commit(b"some").unwrap();
+        drop(disk);
+        check(&Disk::open(&place).unwrap().0, 0, 100);
+        std::fs::remove_dir_all(&place).unwrap();
     }
 
     /// Somebody who knows where a piece was gets it, also if it isn't there any more.

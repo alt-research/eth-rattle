@@ -535,6 +535,9 @@ impl Store {
         make_folder(folder)?;
         let (mut blocks, index) = (open(&blocks_in(folder))?, open(&index_in(folder))?);
         let fail = |error: std::io::Error| format!("{folder}: {error}");
+        // They may be new.
+        let sync = |path: &str| File::open(path)?.sync_all();
+        sync(&format!("{folder}/blocks")).map_err(fail)?;
         let size = blocks.seek(SeekFrom::End(0)).map_err(fail)?;
 
         // The last lines may be incomplete, or their blocks, if the node was

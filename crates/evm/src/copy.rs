@@ -7,12 +7,14 @@
 //
 // A node goes to the new files after all nodes below it, since it says where they are.
 
+use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 use std::time::Duration;
 
 use disk::{Disk, View};
+use threads::AtEnd;
 use trie::{EMPTY_ROOT, Moved, Moving, TrieError, is_node, parts_below};
 use trie::{with_places, without_places};
 
@@ -166,9 +168,17 @@ impl Copier {
     /// What each of several threads does, until there is nothing left to copy. Each has
     /// its own view of the old files. `end_round` says whether it has worked.
     pub fn work(&self, view: &View) {
+        let has_ended = Cell::new(false);
+        // Otherwise the others would wait for what this one has.
+        let _over = AtEnd(|| {
+            if !has_ended.get() {
+                lock(&self.tasks).problem = Some(String::from("a thread has died"));
+            }
+        });
         if let Err(problem) = self.try_work(view) {
             lock(&self.tasks).problem = Some(problem);
         }
+        has_ended.set(true);
     }
 
     fn try_work(&self, view: &View) -> Result<(), String> {

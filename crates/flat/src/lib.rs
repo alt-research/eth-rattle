@@ -57,6 +57,8 @@ const VERSION: u64 = 1;
 /// The version, the numbers of the base and the first log, how many pages the base has, both
 /// halves of the secret, the base's root, and a sum.
 const HEAD_SIZE: usize = 88;
+/// The version while pages of the base change. One more root comes before the sum then.
+const CHANGING: u64 = 2;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Answer {
@@ -113,6 +115,9 @@ struct Head {
     pages: u64,
     secret: Secret,
     root: Hash,
+    /// The root of the state that pages of the base change to, if they do or did when the
+    /// client ended. Some may have what this state has, so the base is of no use for older ones.
+    toward: Option<Hash>,
 }
 
 pub struct Flat {
@@ -179,31 +184,49 @@ impl Head {
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error),
         };
-        if bytes.len() != HEAD_SIZE || key::u64_at(&bytes, 0) != VERSION {
+        let size = match bytes.len() {
+            0..8 => return Ok(None),
+            _ => match key::u64_at(&bytes, 0) {
+                VERSION => HEAD_SIZE,
+                CHANGING => HEAD_SIZE + 32,
+                _ => return Ok(None),
+            },
+        };
+        if bytes.len() != size {
             return Ok(None);
         }
         let secret = Secret {
             first: key::u64_at(&bytes, 32),
             second: key::u64_at(&bytes, 40),
         };
-        if page::sum_of(&bytes[..HEAD_SIZE - 8], &secret, 0) != key::u64_at(&bytes, HEAD_SIZE - 8) {
+        if page::sum_of(&bytes[..size - 8], &secret, 0) != key::u64_at(&bytes, size - 8) {
             return Ok(None);
         }
         let mut root = [0; 32];
         root.copy_from_slice(&bytes[48..80]);
+        let mut toward = None;
+        if size > HEAD_SIZE {
+            let mut root = [0; 32];
+            root.copy_from_slice(&bytes[80..112]);
+            toward = Some(root);
+        }
         Ok(Some(Head {
             base: key::u64_at(&bytes, 8),
             log: key::u64_at(&bytes, 16),
             pages: key::u64_at(&bytes, 24),
             secret,
             root,
+            toward,
         }))
     }
 
     fn write(&self, folder: &str) -> Result<(), Error> {
-        let mut bytes = Vec::with_capacity(HEAD_SIZE);
+        let mut bytes = Vec::with_capacity(HEAD_SIZE + 32);
         for number in [
-            VERSION,
+            match self.toward {
+                Some(_) => CHANGING,
+                None => VERSION,
+            },
             self.base,
             self.log,
             self.pages,
@@ -213,6 +236,9 @@ impl Head {
             bytes.extend_from_slice(&number.to_le_bytes());
         }
         bytes.extend_from_slice(&self.root);
+        if let Some(toward) = &self.toward {
+            bytes.extend_from_slice(toward);
+        }
         let sum = page::sum_of(&bytes, &self.secret, 0);
         bytes.extend_from_slice(&sum.to_le_bytes());
         let new = format!("{folder}/head.new");
@@ -381,6 +407,8 @@ impl Flat {
         }
         let mut newest: HashMap<Key, Option<Vec<u8>>> = HashMap::new();
         let mut at = *root;
+        let is_toward = |root: &Hash| head.toward.as_ref().is_none_or(|toward| toward == root);
+        let mut is_new_enough = is_toward(&at);
         let mut last = None;
         for number in (head.log..next).rev() {
             let mut records = log::read(&log_path(folder, number), &head.secret)?;
@@ -388,13 +416,14 @@ impl Flat {
                 if record.root == at {
                     last.get_or_insert((number, record.end));
                     at = record.from;
+                    is_new_enough |= is_toward(&at);
                     for change in record.changes {
                         newest.entry(change.key).or_insert(change.value);
                     }
                 }
             }
         }
-        if at != head.root {
+        if at != head.root || !is_new_enough {
             return Ok(None);
         }
         let (number, end) = last.unwrap_or((head.log, 0));
@@ -485,6 +514,7 @@ impl Flat {
             pages: base.pages,
             secret: self.secret,
             root: filling.root,
+            toward: None,
         };
         // From here on, `turn_off` removes the file.
         self.set_base(Some((base, number)));
@@ -922,6 +952,9 @@ impl Flat {
             let path = base_path(&self.folder, next);
             Some(rewrite(&base, &changes, needed, &path, CHANGERS)?)
         } else {
+            if !self.start_changing(&root)? {
+                return Ok(false);
+            }
             self.change(&base, &changes)?;
             base.sync()?;
             None
@@ -944,6 +977,7 @@ impl Flat {
             pages: used.pages,
             secret: self.secret,
             root,
+            toward: None,
         };
         // If this fails, the old head may still be there or not. `turn_off` removes both files.
         if larger.is_some() {
@@ -978,6 +1012,21 @@ impl Flat {
                 self.keys.fetch_sub(1, Ordering::Relaxed);
             }
         }
+        Ok(true)
+    }
+
+    /// Notes on the disk which state the pages of the base change to from now on. Says whether
+    /// they may.
+    fn start_changing(&self, root: &Hash) -> Result<bool, Error> {
+        let _writer = lock(&self.writer);
+        if self.is_off() {
+            return Ok(false);
+        }
+        let Some(mut head) = Head::read(&self.folder)? else {
+            return Err(Error::from(ErrorKind::InvalidData));
+        };
+        head.toward = Some(*root);
+        head.write(&self.folder)?;
         Ok(true)
     }
 
@@ -1075,5 +1124,95 @@ impl Asker {
             }
         }
         Answer::Unknown
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> String {
+        let name = format!("eth-rattle-flat-{name}-{}", std::process::id());
+        let path = std::env::temp_dir().join(name);
+        let _ = std::fs::remove_dir_all(&path);
+        create_dir_all(&path).unwrap();
+        String::from(path.to_str().unwrap())
+    }
+
+    fn copy(from: &str, to: &str, is_wanted: impl Fn(&str) -> bool) {
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().into_string().unwrap();
+            if is_wanted(&name) {
+                std::fs::copy(entry.path(), format!("{to}/{name}")).unwrap();
+            }
+        }
+    }
+
+    /// If the client ends while pages of the base change, some are newer than the head's root. Then
+    /// the base is of no use for a state before the one that they change to, which can come from a
+    /// backup of the tries.
+    #[test]
+    fn a_changing_base_knows_no_older_state() {
+        let (top, crashed, again) = (folder("changing"), folder("crashed"), folder("again"));
+        let account = |i: u8| {
+            let mut hash = [9; 32];
+            hash[0] = i.wrapping_mul(37);
+            hash[1] = i;
+            hash
+        };
+        let roots = [[1; 32], [2; 32], [3; 32]];
+        let (flat, filling) = Flat::start(&top, &roots[0], [7; 16]).unwrap();
+        for i in 0..200 {
+            filling.add(&flat.account(&account(i)), &[1]).unwrap();
+        }
+        flat.finish(filling).unwrap();
+        for step in 1..3 {
+            let change = Change {
+                key: flat.account(&account(step as u8)),
+                value: Some(vec![10 + step as u8]),
+            };
+            flat.add(&roots[step - 1], &roots[step], vec![change]);
+            flat.save(&roots[step]).unwrap();
+            flat.has_saved(&roots[step]);
+        }
+        // This has both logs and the head as they are while the pages change, and then all pages.
+        copy(&top, &crashed, |name| name.starts_with("log-"));
+        assert!(flat.start_changing(&roots[2]).unwrap());
+        copy(&top, &crashed, |name| name == "head");
+        assert!(flat.apply().unwrap());
+        copy(&top, &crashed, |name| name.starts_with("base-"));
+        assert!(Head::read(&top).unwrap().unwrap().toward.is_none());
+        for (index, root) in roots.iter().enumerate() {
+            copy(&crashed, &again, |_| true);
+            let found = Flat::open(&again, root).unwrap();
+            assert_eq!(found.is_some(), index == 2, "state {index}");
+            let Some(found) = found else {
+                continue;
+            };
+            let found = Arc::new(found);
+            let mut asker = Asker::new(Arc::clone(&found));
+            for (i, value) in [(0, 1), (1, 11), (2, 12), (3, 1)] {
+                let answer = asker.get(root, &found.account(&account(i)));
+                assert_eq!(answer, Answer::Value(vec![value]));
+            }
+        }
+
+        // No page changes without that note.
+        let path = base_path(&top, 1);
+        let before = std::fs::read(&path).unwrap();
+        let change = Change {
+            key: flat.account(&account(5)),
+            value: Some(vec![5; 5]),
+        };
+        flat.add(&roots[2], &[4; 32], vec![change]);
+        flat.save(&[4; 32]).unwrap();
+        flat.has_saved(&[4; 32]);
+        remove_file(format!("{top}/head")).unwrap();
+        assert!(flat.try_apply().is_err());
+        assert!(before == std::fs::read(&path).unwrap());
+        for folder in [top, crashed, again] {
+            let _ = std::fs::remove_dir_all(folder);
+        }
     }
 }
