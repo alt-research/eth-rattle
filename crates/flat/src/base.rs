@@ -9,12 +9,16 @@
 // page always notes that something has gone on before that something is on the next page.
 //
 // The number of pages stays the same. If the values need more, they go to a new file.
+//
+// The filter beside the file says of most keys that aren't there that they aren't. It gets a
+// new key before the page does.
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, remove_file};
 use std::io::{Error, ErrorKind};
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
+use crate::filter::{self, BLOCK_SIZE, Filter};
 use crate::key::{Key, Secret};
 use crate::page::{self, Look, PAGE_SIZE, PREFIX, ROOM};
 
@@ -64,6 +68,7 @@ type Journal = Vec<Option<(u64, Vec<u8>)>>;
 #[derive(Clone, Debug)]
 pub(crate) struct Base {
     file: Arc<File>,
+    filter: Arc<Filter>,
     pub(crate) pages: u64,
     secret: Secret,
     /// All pages that were written, and nothing for each `sync`.
@@ -81,11 +86,28 @@ pub(crate) fn room_for(value: &[u8]) -> u64 {
     (PREFIX + value.len()) as u64
 }
 
+/// The name of the filter of the file with this one.
+pub(crate) fn filter_path(path: &str) -> String {
+    format!("{path}.filter")
+}
+
+/// Removes both files, if they are there.
+pub(crate) fn remove(path: &str) -> Result<(), Error> {
+    for path in [path, &filter_path(path)] {
+        match remove_file(path) {
+            Err(error) if error.kind() != ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 impl Base {
     /// A new file. Until `fill` has written every page, they all count as damaged.
     pub(crate) fn new(path: &str, pages: u64, secret: Secret) -> Result<Base, Error> {
         let file = File::create(path)?;
         file.set_len((pages + SPARE) * PAGE_SIZE as u64)?;
+        Filter::new(&filter_path(path), pages, secret)?;
         Base::open(path, pages, secret)
     }
 
@@ -96,6 +118,7 @@ impl Base {
         }
         Ok(Base {
             file: Arc::new(file),
+            filter: Arc::new(Filter::open(&filter_path(path), pages, secret)?),
             pages,
             secret,
             #[cfg(test)]
@@ -107,10 +130,22 @@ impl Base {
         self.secret
     }
 
-    pub(crate) fn sync(&self) -> Result<(), Error> {
+    /// Waits until all pages that were written are on the disk.
+    fn sync_pages(&self) -> Result<(), Error> {
         #[cfg(test)]
         self.journal.lock().unwrap().push(None);
         self.file.sync_data()
+    }
+
+    /// Waits until all changes are on the disk, those of the filter too.
+    pub(crate) fn sync(&self) -> Result<(), Error> {
+        self.filter.sync()?;
+        self.sync_pages()
+    }
+
+    /// Reads the whole filter, so that the system has it in memory.
+    pub(crate) fn warm(&self) {
+        self.filter.warm();
     }
 
     /// Where to look for a key first. Larger keys never come before smaller ones.
@@ -134,8 +169,11 @@ impl Base {
     }
 
     pub(crate) fn get(&self, key: &Key) -> Found {
-        let mut bytes = [0; PAGE_SIZE];
         let mut at = self.page_of(key.high);
+        if !self.filter.may_have(at, key) {
+            return Found::Absent;
+        }
+        let mut bytes = [0; PAGE_SIZE];
         while at < self.pages + SPARE {
             if !matches!(self.read(at, &mut bytes), Ok(true)) {
                 return Found::Unknown;
@@ -219,6 +257,7 @@ impl Base {
     /// can't read anything from it any more.
     pub(crate) fn cut(&self) {
         let _ = self.file.set_len(0);
+        self.filter.cut();
     }
 
     /// Makes one change on a page, and says what is left to do on the next one.
@@ -282,27 +321,33 @@ impl Base {
             if is_whole && !went_on {
                 old.extend_from_slice(&bytes);
             }
+            let own = |one: &&Change| self.page_of(one.key.high) == at;
+            let stop = i + changes[i..].iter().take_while(own).count();
+            // What has come from an earlier page is in the filter already, at that page.
+            let added = carried.iter().chain(&changes[i..stop]).filter(own);
+            let added = added.filter(|one| one.value.is_some());
+            self.filter.add(at, added.map(|one| &one.key))?;
             for change in carried {
                 if is_whole {
                     next.extend(Base::put(&mut bytes, change));
                 }
             }
-            while i < changes.len() && self.page_of(changes[i].key.high) == at {
+            for change in &changes[i..stop] {
                 if is_whole {
-                    next.extend(Base::put(&mut bytes, changes[i].clone()));
+                    next.extend(Base::put(&mut bytes, change.clone()));
                 }
-                i += 1;
             }
+            i = stop;
             if is_whole {
                 if page::goes_on(&bytes) && !went_on {
                     page::go_on(&mut old);
                     self.write(at, &mut old)?;
-                    self.sync()?;
+                    self.sync_pages()?;
                 }
                 self.write(at, &mut bytes)?;
                 written += 1;
                 if written % CHANGED_AT_ONCE == 0 {
-                    self.sync()?;
+                    self.sync_pages()?;
                 }
             } else {
                 damaged += 1;
@@ -325,6 +370,7 @@ impl Base {
         let mut left: Vec<Later> = Vec::new();
         let most = std::cmp::min(AT_ONCE as u64, end.saturating_sub(first)) as usize;
         let mut all = vec![0; most * PAGE_SIZE];
+        let mut blocks = vec![0; most * BLOCK_SIZE];
         let mut values = values.into_iter().peekable();
         let mut start = first;
         while start < end {
@@ -333,8 +379,11 @@ impl Base {
                 let at = start + i as u64;
                 let bytes = &mut all[i * PAGE_SIZE..(i + 1) * PAGE_SIZE];
                 page::clear(bytes);
+                let block = &mut blocks[i * BLOCK_SIZE..(i + 1) * BLOCK_SIZE];
+                block.fill(0);
                 let mut next = Vec::new();
                 while let Some(change) = values.next_if(|one| self.page_of(one.key.high) == at) {
+                    filter::set(block, &change.key);
                     if let Some(change) = Base::put(bytes, change) {
                         // Nothing older is on the next page, so there is nothing to take away.
                         if change.value.is_some() {
@@ -349,7 +398,11 @@ impl Base {
                     });
                 }
                 page::seal(bytes, &self.secret, at);
+                filter::seal(block, &self.secret, at);
             }
+            // No key has its place on the spare pages.
+            let named = self.pages.saturating_sub(start).min(count as u64) as usize;
+            self.filter.write(start, &blocks[..named * BLOCK_SIZE])?;
             self.file
                 .write_all_at(&all[..count * PAGE_SIZE], start * PAGE_SIZE as u64)?;
             start += count as u64;
@@ -486,7 +539,7 @@ mod tests {
             }
             check(&base, &model);
         }
-        std::fs::remove_file(path("holds")).unwrap();
+        remove(&path("holds")).unwrap();
     }
 
     /// A crash leaves all that came before some sync, and any part of what came after it.
@@ -506,6 +559,8 @@ mod tests {
                 let mut before = Vec::new();
                 std::io::Read::read_to_end(&mut File::open(path("crash")).unwrap(), &mut before)
                     .unwrap();
+                let filter = filter_path(&path("crash"));
+                let bits = std::fs::read(&filter).unwrap();
                 base.journal.lock().unwrap().clear();
                 let changes = some_changes(&mut dice, &mut model);
                 make_all(&base, &changes);
@@ -516,6 +571,10 @@ mod tests {
                     .rposition(Option::is_none)
                     .unwrap_or(0);
                 base.file.write_all_at(&before, 0).unwrap();
+                // Nobody has waited for the filter yet.
+                if dice.below(2) == 0 {
+                    base.filter.write(0, &bits).unwrap();
+                }
                 for (i, write) in journal[..stop].iter().enumerate() {
                     if let Some((at, bytes)) = write {
                         if i < synced || dice.below(2) == 0 {
@@ -551,7 +610,7 @@ mod tests {
                 check_pages(&base, false);
             }
         }
-        std::fs::remove_file(path("crash")).unwrap();
+        remove(&path("crash")).unwrap();
     }
 
     /// Nothing on a page that was only partly written counts, and the others are fine.
@@ -579,6 +638,6 @@ mod tests {
             }
         }
         assert!(unknown > 5 && unknown < 100, "{unknown}");
-        std::fs::remove_file(path("torn")).unwrap();
+        remove(&path("torn")).unwrap();
     }
 }

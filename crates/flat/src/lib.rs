@@ -3,7 +3,8 @@
 // this can say at any time that it doesn't know something, and then they are asked.
 //
 // - `base-N` has the values of one saved state. `base.rs` says how. Once it is too full, a
-//   larger one takes its place.
+//   larger one takes its place. `base-N.filter` says of most keys without a value that they
+//   have none, as `filter.rs` explains.
 // - `log-N` has what has changed from there to later saved states.
 // - `head` names the base and the first log. It is replaced as a whole.
 // - What has changed since the base's state is in memory too, with a number for each state,
@@ -16,6 +17,7 @@
 // also changes to the branch of the block that runs.
 
 mod base;
+mod filter;
 mod key;
 mod log;
 mod maker;
@@ -27,7 +29,7 @@ use std::io::{Error, ErrorKind, Read, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, RwLock};
 
-use base::{Base, Found, room_for};
+use base::{Base, Found, filter_path, room_for};
 use key::Secret;
 use log::Log;
 use maker::{Maker, finish_later, rewrite};
@@ -402,7 +404,7 @@ impl Flat {
             Err(error) if error.kind() == ErrorKind::InvalidData => return Ok(None),
             Err(error) => return Err(error),
         };
-        let mut kept = vec![format!("{folder}/head"), path];
+        let mut kept = vec![format!("{folder}/head"), filter_path(&path), path];
         for number in head.log..=number {
             kept.push(log_path(folder, number));
         }
@@ -468,13 +470,13 @@ impl Flat {
         let path = base_path(&self.folder, number);
         let made = filling.maker.finish(&path, self.secret);
         if made.is_err() {
-            let _ = remove_file(&path);
+            let _ = base::remove(&path);
         }
         let base = made.map_err(text)?;
         let writer = lock(&self.writer);
         if self.is_off() {
             base.cut();
-            let _ = remove_file(&path);
+            let _ = base::remove(&path);
             return Err(String::from("the flat state is off"));
         }
         let head = Head {
@@ -511,6 +513,14 @@ impl Flat {
     pub fn is_ready(&self) -> bool {
         let base = self.base.read().unwrap_or_else(PoisonError::into_inner);
         base.is_some() && !self.is_off()
+    }
+
+    /// Reads what most answers need, so that the system has it in memory. That is about one byte
+    /// for each value.
+    pub fn warm(&self) {
+        if let Some((base, _)) = self.base() {
+            base.warm();
+        }
     }
 
     pub fn is_off(&self) -> bool {
@@ -559,7 +569,7 @@ impl Flat {
         // Whoever has read something since then sees that this is off before they use it.
         if let Some((base, number)) = self.set_base(None) {
             base.cut();
-            let _ = remove_file(base_path(&self.folder, number));
+            let _ = base::remove(&base_path(&self.folder, number));
         }
         writer.log.cut();
         for number in writer.first..=writer.number {
@@ -920,7 +930,7 @@ impl Flat {
         if self.is_off() {
             if let Some(larger) = larger {
                 larger.cut();
-                let _ = remove_file(base_path(&self.folder, next));
+                let _ = base::remove(&base_path(&self.folder, next));
             }
             return Ok(false);
         }
@@ -945,7 +955,7 @@ impl Flat {
             // asks.
             self.set_base(Some((larger, next)));
             base.cut();
-            let _ = remove_file(base_path(&self.folder, base_number));
+            let _ = base::remove(&base_path(&self.folder, base_number));
         }
         written?;
         writer.first = next;

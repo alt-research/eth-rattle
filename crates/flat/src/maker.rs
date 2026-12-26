@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 
 use threads::share_out;
 
-use crate::base::{Base, Change, Later, SPARE, pages_for, room_for};
+use crate::base::{self, Base, Change, Later, SPARE, pages_for, room_for};
 use crate::key::{Key, Secret, u64_at};
 use crate::page::{MOST_VALUE, PREFIX};
 
@@ -200,7 +200,7 @@ pub(crate) fn rewrite(
     });
     if let Err(error) = written {
         base.cut();
-        let _ = remove_file(path);
+        let _ = base::remove(path);
         return Err(error);
     }
     Ok(base)

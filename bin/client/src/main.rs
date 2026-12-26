@@ -763,9 +763,15 @@ fn fill(shared: &Shared) {
         if let Some(reason) = last.as_ref().and_then(|last| last.reason()) {
             tell(&[format!("doesn't use the flat state any more: {reason}")]);
         }
+        let is_other = match (&flat, &last) {
+            (Some(flat), Some(last)) => !Arc::ptr_eq(flat, last),
+            (flat, _) => flat.is_some(),
+        };
         last = flat;
         if let Some((filler, views)) = filler {
             make_flat(filler, views);
+        } else if let Some(flat) = last.as_ref().filter(|_| is_other) {
+            flat.warm();
         } else if let Some(flat) = last.as_ref().filter(|flat| flat.has_much()) {
             let start = Instant::now();
             // If this fails, then it is off.
