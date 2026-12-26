@@ -12,9 +12,10 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use evm::{
-    Accesses, Address, Block, Brake, Draft, Fork, Guesses, Hash, Known, Lead, Left, Plan, State,
+    Accesses, Address, Block, Brake, Draft, Drafting, Fork, Guesses, Hash, Known, Lead, Left, Plan,
+    State,
 };
-use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Ways, named_in};
+use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Walker, Ways, named_in};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
 use u256::U256;
@@ -59,6 +60,8 @@ const FROM_DISK: u128 = 80;
 /// processors, up to a number.
 const PROCESSORS_PER_DRAFTER: usize = 4;
 const MOST_DRAFTERS: usize = 8;
+/// How many microseconds they sleep if nothing has changed.
+const DRAFTER_SLEEPS: u64 = 200;
 /// How many transactions a block needs for that, and how many of them may be under way then.
 const FEWEST_TO_DRAFT: usize = 8;
 const MOST_UNDER_WAY: usize = 3;
@@ -370,6 +373,8 @@ pub(crate) struct Turns {
     has_changed: Condvar,
     /// Whether no transaction runs ahead again.
     is_once: AtomicBool,
+    /// How often one has run ahead.
+    runs: AtomicUsize,
     /// Whether some thread makes the next tries, or has, and what that has given.
     has_drafter: AtomicBool,
     draft: Mutex<Option<Draft>>,
@@ -394,6 +399,7 @@ impl Turns {
             changes: Mutex::new(0),
             has_changed: Condvar::new(),
             is_once: AtomicBool::new(false),
+            runs: AtomicUsize::new(0),
             has_drafter: AtomicBool::new(
                 transactions < FEWEST_TO_DRAFT || processors() < PROCESSORS_PER_DRAFTER,
             ),
@@ -436,29 +442,38 @@ impl Turns {
         self.is_over.load(Ordering::Relaxed) > 0
     }
 
-    /// Makes the tries as they will be if no transaction leaves anything else any more. `state`
-    /// has one that only reads. This waits until nearly all have run.
-    fn make_draft(&self, state: &Mutex<Option<State>>) {
-        let is_open = |way: &&AtomicBool| way.load(Ordering::Relaxed);
-        while self.is_under_way.iter().filter(is_open).count() > MOST_UNDER_WAY {
-            if self.has_ended() {
-                return;
-            }
-            std::thread::sleep(Duration::from_micros(200));
-        }
-        let Some(mut state) = state.lock().ok().and_then(|mut state| state.take()) else {
-            return;
-        };
+    /// Makes the tries as they will be if no transaction leaves anything else any more, and again
+    /// whenever one does, until the block has ended. This begins when nearly all have run.
+    /// `state` is one that only reads.
+    fn make_drafts(&self, state: State, ways: Option<&Ways>) {
         let threads = (processors() / PROCESSORS_PER_DRAFTER).clamp(1, MOST_DRAFTERS);
-        let made = Draft::new(&mut state, &self.guesses, threads, &|| self.has_ended());
-        if let Ok(mut draft) = self.draft.lock() {
-            *draft = Some(made);
+        let is_open = |way: &&AtomicBool| way.load(Ordering::Relaxed);
+        let mut drafting = Drafting::new(state);
+        let is_over = || self.has_ended();
+        let mut before = 0;
+        while !self.has_ended() {
+            let runs = self.runs.load(Ordering::Acquire);
+            let under_way = self.is_under_way.iter().filter(is_open).count();
+            let is_quiet = ways.is_none_or(Ways::is_quiet);
+            if runs == before || under_way > MOST_UNDER_WAY || !is_quiet {
+                std::thread::sleep(Duration::from_micros(DRAFTER_SLEEPS));
+                continue;
+            }
+            before = runs;
+            if let Some(ways) = ways {
+                drafting.learn(ways);
+            }
+            drafting.go_on(&self.guesses, threads, &is_over, &|made| {
+                if let Ok(mut draft) = self.draft.lock() {
+                    *draft = Some(made);
+                }
+            });
         }
     }
 
-    /// What `make_draft` has given, once all threads have ended.
-    pub fn into_draft(self) -> Option<Draft> {
-        self.draft.into_inner().ok()?
+    /// The last draft of the next tries.
+    pub fn take_draft(&self) -> Option<Draft> {
+        self.draft.lock().ok()?.take()
     }
 
     /// Shows to the others what a transaction has written now that the block itself had to
@@ -517,6 +532,7 @@ impl Turns {
             None => Turn::Taken,
         };
         self.is_under_way[index].store(false, Ordering::Relaxed);
+        self.runs.fetch_add(1, Ordering::Release);
         drop(turn);
         if has_changed {
             self.tell();
@@ -603,67 +619,140 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     states
 }
 
+/// What one of the threads does that help a block without a list.
+enum Role {
+    /// Runs transactions ahead.
+    Runner(State),
+    /// Reads what they are going to need.
+    Scout(State),
+    /// Reads what the next root needs.
+    Walker(Walker),
+}
+
 /// Runs transactions on states of their own while the block runs them one after another, so
 /// that what they read comes from the disk at the same time. If nothing that one has seen is
 /// different when its turn comes, the block takes what it has done. Those that the block has
 /// come to already are left out. These threads also read the transactions, each just before
 /// it runs.
-pub(crate) fn warm_up(
-    states: Vec<State>,
-    transactions: &Incoming,
-    block: &Block,
-    rules: &Rules,
-    turns: &Turns,
-) {
-    let ahead = |time| {
-        let is_over = Arc::clone(&turns.is_over);
-        Some(Box::new(Brake::ahead(is_over, time)))
-    };
-    let reader = &Mutex::new(states.first().map(State::share_on));
-    std::thread::scope(|scope| {
-        if let Some((own, ways)) = states
-            .first()
-            .and_then(|own| Some((own, own.ways.as_ref()?)))
-        {
-            for _ in 0..WALKERS {
-                let (walker, ways) = (own.walker(), Arc::clone(ways));
-                scope.spawn(move || walker.work(&ways));
-            }
-        }
+///
+/// The block doesn't wait for them in the end. Each has a state of its own, so what they still
+/// do then changes nothing, and they notice soon.
+pub(crate) struct Helpers {
+    roles: Vec<Mutex<Option<Role>>>,
+    /// For whoever makes the next tries.
+    reader: Mutex<Option<State>>,
+    transactions: Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    turns: Arc<Turns>,
+    ways: Option<Arc<Ways>>,
+}
+
+impl Helpers {
+    pub fn new(
+        states: Vec<State>,
+        transactions: &Arc<Incoming>,
+        block: Block,
+        rules: &Rules,
+        turns: &Arc<Turns>,
+    ) -> Helpers {
+        let mut roles = Vec::with_capacity(states.len() + SCOUTS + WALKERS);
+        let first = states.first();
+        let ways = first.and_then(|first| first.ways.clone());
+        let reader = first.map(State::share_on);
         // Those that come from the disk are worth a scout.
-        if let Some(first) = states.first().filter(|first| first.slots.is_some()) {
+        if let Some(first) = first.filter(|first| first.slots.is_some()) {
             for _ in 0..SCOUTS {
-                let mut base = first.share_on();
-                base.brake = ahead(Duration::from_secs(MOST_AHEAD));
-                scope.spawn(move || {
-                    while let Some(index) = turns.calls.next() {
-                        let Ok(transaction) = transactions.get(index).as_ref() else {
-                            continue;
-                        };
-                        let is_wanted = || turns.is_under_way[index].load(Ordering::Relaxed);
-                        scout(&base, &transaction.data, &is_wanted, &|own, guess| {
-                            own.brake = ahead(Duration::from_millis(MOST_LOOKING));
-                            let guesses = Some((Arc::clone(&turns.guesses), index));
-                            look(own, block, rules, transaction, guesses, guess)
-                        });
-                    }
-                });
+                roles.push(Role::Scout(first.share_on()));
             }
         }
-        for mut own in states {
-            scope.spawn(move || {
-                let work = |index: usize| {
-                    let transaction = transactions.get(index).as_ref().ok()?;
-                    transactions.find_signers();
-                    own.brake = ahead(Duration::from_secs(MOST_AHEAD));
-                    own.caller = own.slots.is_some().then(|| turns.caller(index));
-                    let guesses = Arc::clone(&turns.guesses);
-                    run_ahead(&mut own, block, rules, transaction, Some((guesses, index)))
-                };
-                turns.run_all(work, || turns.make_draft(reader));
+        if let (Some(first), Some(_)) = (first, &ways) {
+            for _ in 0..WALKERS {
+                roles.push(Role::Walker(first.walker()));
+            }
+        }
+        // The runners begin first.
+        let mut all: Vec<Role> = states.into_iter().map(Role::Runner).collect();
+        all.append(&mut roles);
+        Helpers {
+            roles: all.into_iter().map(|role| Mutex::new(Some(role))).collect(),
+            reader: Mutex::new(reader),
+            transactions: Arc::clone(transactions),
+            block,
+            rules: *rules,
+            turns: Arc::clone(turns),
+            ways,
+        }
+    }
+
+    /// Lets the crew begin, with a thread for each role.
+    pub fn start(self, crew: &Crew) -> Begun<Helpers> {
+        let count = self.roles.len();
+        crew.begin(Arc::new(self), count, count)
+    }
+
+    fn brake(&self, time: Duration) -> Option<Box<Brake>> {
+        Some(Box::new(Brake::ahead(
+            Arc::clone(&self.turns.is_over),
+            time,
+        )))
+    }
+
+    fn run(&self, mut own: State) {
+        let work = |index: usize| {
+            let transaction = self.transactions.get(index).as_ref().ok()?;
+            self.transactions.find_signers();
+            own.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+            own.caller = own.slots.is_some().then(|| self.turns.caller(index));
+            let guesses = Some((Arc::clone(&self.turns.guesses), index));
+            run_ahead(&mut own, &self.block, &self.rules, transaction, guesses)
+        };
+        let draft = || {
+            let reader = self.reader.lock().ok().and_then(|mut reader| reader.take());
+            if let Some(reader) = reader {
+                self.turns.make_drafts(reader, self.ways.as_deref());
+            }
+        };
+        self.turns.run_all(work, draft);
+    }
+
+    fn look_ahead(&self, mut base: State) {
+        base.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+        while let Some(index) = self.turns.calls.next() {
+            let Ok(transaction) = self.transactions.get(index).as_ref() else {
+                continue;
+            };
+            let is_wanted = || self.turns.is_under_way[index].load(Ordering::Relaxed);
+            scout(&base, &transaction.data, &is_wanted, &|own, guess| {
+                own.brake = self.brake(Duration::from_millis(MOST_LOOKING));
+                let guesses = Some((Arc::clone(&self.turns.guesses), index));
+                look(own, &self.block, &self.rules, transaction, guesses, guess)
             });
         }
-    });
+    }
+}
+
+impl Work for Helpers {
+    type Own = ();
+    type Done = ();
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) {
+        let Some(role) = self.roles[index]
+            .lock()
+            .ok()
+            .and_then(|mut role| role.take())
+        else {
+            return;
+        };
+        match (role, &self.ways) {
+            (Role::Runner(own), _) => self.run(own),
+            (Role::Scout(base), _) => self.look_ahead(base),
+            (Role::Walker(walker), Some(ways)) => walker.work(ways),
+            (Role::Walker(_), None) => {}
+        }
+    }
 }
 
 /// What the scouts of a transaction take unknown slots to hold. With 1, most checks pass. If the
@@ -1114,10 +1203,10 @@ mod tests {
             for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
                 ahead(&mut own, dice.below(transactions.len() as u64) as usize);
             }
-            let draft_at = dice.below(transactions.len() as u64 + 1) as usize;
+            let mut drafting = Drafting::new(own.share_on());
             for (index, transaction) in transactions.iter().enumerate() {
-                if index == draft_at {
-                    turns.make_draft(&Mutex::new(Some(own.share_on())));
+                if dice.below(3) == 0 {
+                    drafting.go_on(&turns.guesses, 4, &|| false, &|_| {});
                 }
                 let finished = turns.take(index, true).0;
                 let (receipt, used) = match finished {
@@ -1146,7 +1235,7 @@ mod tests {
                 }
             }
             let root = alone.commit().unwrap();
-            let draft = turns.into_draft().map(|draft| (draft, root));
+            let draft = Some((drafting.draft(), root));
             assert_eq!(state.commit_from(draft), Ok(root), "seed {seed}");
         }
         assert!(taken > 2000 && refused > 2000 && again > 2000);

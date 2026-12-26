@@ -20,6 +20,8 @@ use crate::{Address, Hash};
 
 /// How many ways a block gets at most.
 const MOST_WAYS: usize = 1 << 17;
+/// How many may be left when others go on with what has been read.
+const MOST_LEFT: usize = 2;
 
 /// To an account, or to one of its slots.
 pub type Way = (Address, Option<U256>);
@@ -29,6 +31,8 @@ pub type Way = (Address, Option<U256>);
 pub struct Ways {
     all: Mutex<Waiting>,
     has_more: Condvar,
+    /// Whether nobody goes any way.
+    is_done: Condvar,
     /// Where the roots of the storages are that they have seen.
     roots: Mutex<Roots>,
 }
@@ -38,7 +42,23 @@ struct Waiting {
     /// Those that nobody has taken yet, and all that there were.
     ways: Vec<Way>,
     before: BTreeSet<Way>,
+    /// How many are being gone.
+    under_way: usize,
     is_over: bool,
+}
+
+/// Somebody goes a way until this is dropped.
+struct Going<'a>(&'a Ways);
+
+impl Drop for Going<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut all) = self.0.all.lock() {
+            all.under_way -= 1;
+            if all.under_way == 0 && all.ways.is_empty() {
+                self.0.is_done.notify_all();
+            }
+        }
+    }
 }
 
 impl Ways {
@@ -57,10 +77,16 @@ impl Ways {
 
     /// Waits for the next one. Gives nothing once there will be no more.
     pub fn next(&self) -> Option<Way> {
+        self.take().map(|(way, _)| way)
+    }
+
+    /// The same, and it counts as under way until the second value is dropped.
+    fn take(&self) -> Option<(Way, Going<'_>)> {
         let mut all = self.all.lock().ok()?;
         loop {
             if let Some(way) = all.ways.pop() {
-                return Some(way);
+                all.under_way += 1;
+                return Some((way, Going(self)));
             }
             if all.is_over {
                 return None;
@@ -80,11 +106,30 @@ impl Ways {
         self.has_more.notify_all();
     }
 
-    pub(crate) fn take_roots(&self) -> Roots {
-        match self.roots.lock() {
-            Ok(mut roots) => std::mem::take(&mut *roots),
-            Err(_) => Roots::default(),
+    /// Waits until all ways that there were have been gone.
+    fn wait(&self) {
+        let Ok(mut all) = self.all.lock() else {
+            return;
+        };
+        while all.under_way > 0 || !all.ways.is_empty() {
+            all = match self.is_done.wait(all) {
+                Ok(all) => all,
+                Err(_) => return,
+            };
         }
+    }
+
+    /// Whether nearly all ways that there are have been gone.
+    pub fn is_quiet(&self) -> bool {
+        let is_quiet = |all: &Waiting| all.ways.is_empty() && all.under_way <= MOST_LEFT;
+        self.all.lock().is_ok_and(|all| is_quiet(&all))
+    }
+
+    /// Where the roots of some storages are.
+    pub(crate) fn roots(&self) -> Roots {
+        self.roots
+            .lock()
+            .map_or_else(|_| Roots::default(), |roots| roots.clone())
     }
 }
 
@@ -106,14 +151,26 @@ impl Walker {
         }
     }
 
+    /// Helps with the last ways, and waits for those of others. So this ends even if no other
+    /// thread has begun.
+    pub(crate) fn end(self, ways: &Ways) {
+        ways.end(true);
+        self.work(ways);
+        ways.wait();
+    }
+
     /// Goes all ways that come, until there will be no more.
     pub fn work(mut self, ways: &Ways) {
-        while let Some((address, key)) = ways.next() {
+        while let Some(((address, key), _going)) = ways.take() {
+            let is_known = self.storages.contains_key(&address);
             // If that fails, whoever needs the nodes finds out.
             let _ = self.go(&address, key.as_ref());
-        }
-        if let Ok(mut roots) = ways.roots.lock() {
-            roots.add(self.nodes.take_roots());
+            if let (false, Some(root)) = (is_known, self.storages.get(&address)) {
+                let place = self.nodes.place_of_root(root);
+                if let Ok(mut roots) = ways.roots.lock() {
+                    roots.add(place);
+                }
+            }
         }
     }
 

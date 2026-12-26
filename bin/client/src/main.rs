@@ -651,12 +651,15 @@ fn rehearse(shared: &Shared) {
     }
 }
 
-/// Makes new tables of what is on the disk when it is time. That takes long if there is
-/// much, so it doesn't hold the node.
+/// Tidies up after a block, and makes new tables of what is on the disk when it is time. That
+/// takes long if there is much, so it doesn't hold the node.
 fn tidy(shared: &Shared) {
     loop {
         thread::sleep(Duration::from_secs(1));
-        let merge = shared.node_after_others().start_merge();
+        let mut node = shared.node_after_others();
+        node.settle();
+        let merge = node.start_merge();
+        drop(node);
         if let Some(merge) = merge {
             let result = merge.run();
             let ended = shared.node_when_saved().end_merge(merge, result);

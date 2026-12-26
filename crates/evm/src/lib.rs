@@ -30,7 +30,7 @@ pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
 pub use copy::{Copier, Prepared};
-pub use draft::Draft;
+pub use draft::{Draft, Drafting};
 pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
 pub use fill::Filler;

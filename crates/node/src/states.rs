@@ -475,6 +475,7 @@ impl Node {
 
     /// The nodes of states in memory, for `Copier::prepare`.
     pub fn start_moving(&mut self) -> Moving {
+        self.settle();
         self.runner.state.nodes().start_moving()
     }
 
@@ -491,6 +492,7 @@ impl Node {
         copier: &Copier,
         prepared: &mut Prepared,
     ) -> Result<Disk, String> {
+        self.settle();
         let oldest = match self.saves.first() {
             Some((_, first)) => *first,
             None => return Err(String::from("no state is on disk")),

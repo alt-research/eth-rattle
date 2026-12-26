@@ -21,7 +21,7 @@ use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
-use crate::draft::{Draft, Drafted};
+use crate::draft::{Ahead, Draft};
 use crate::early::{Made, Making};
 use crate::fill::Filler;
 use crate::flats::{
@@ -110,17 +110,15 @@ impl Default for Encoded {
     }
 }
 
-/// Whether an account may be different from what the tries have. If there is none now, there may
-/// have been one.
 /// Where to begin with some changes of a trie, and what of them is left to do then.
 fn begin(
-    drafted: Option<&Drafted>,
+    ahead: Option<&Arc<Ahead>>,
     root: Hash,
     changes: Changes,
     nodes: &mut Nodes,
 ) -> Result<(Hash, Changes), TrieError> {
-    let rest = match drafted {
-        Some(drafted) => drafted.rest(&root, &changes, nodes)?,
+    let rest = match ahead {
+        Some(ahead) => ahead.rest(&root, &changes, nodes)?,
         None => None,
     };
     Ok(rest.unwrap_or((root, changes)))
@@ -147,6 +145,8 @@ pub(crate) fn encode_slot_for_tries(value: &U256) -> Vec<u8> {
     encoded
 }
 
+/// Whether an account may be different from what the tries have. If there is none now, there may
+/// have been one.
 fn has_changed(account: &Option<Account>) -> bool {
     match account {
         Some(account) => account.is_changed || !account.written.is_empty(),
@@ -1045,6 +1045,13 @@ impl State {
         Walker::new(self.nodes.share_on(), self.root)
     }
 
+    /// Reads what is left of what the next root needs, with those that have begun.
+    pub fn end_walks(&self) {
+        if let (Some(ways), Ok(nodes)) = (&self.ways, self.nodes.share()) {
+            Walker::new(nodes, self.root).end(ways);
+        }
+    }
+
     /// Says that something will change. With made-up values, that means nothing.
     fn note_way(&self, address: &Address, key: Option<U256>) {
         if let (Some(ways), None) = (&self.ways, &self.scout) {
@@ -1052,10 +1059,10 @@ impl State {
         }
     }
 
-    /// Takes what the threads have found that read ahead for the root. They must have ended.
+    /// Takes what the threads have found so far that read ahead for the root.
     pub fn end_ways(&mut self) {
         if let Some(ways) = self.ways.take() {
-            self.nodes.add_roots(ways.take_roots());
+            self.nodes.add_roots(ways.roots());
         }
     }
 
@@ -1120,6 +1127,11 @@ impl State {
         }
     }
 
+    /// Puts what is in memory together, when no other thread has any of it.
+    pub fn settle(&mut self) {
+        self.nodes.settle();
+    }
+
     /// Puts the accounts into the tries, and returns the new root. No
     /// transaction may be under way.
     pub fn commit(&mut self) -> Result<Hash, Unknown> {
@@ -1154,11 +1166,12 @@ impl State {
         (keccak256_many(&addresses), keccak256_many(&keys))
     }
 
-    /// Adds the tries with all that has changed since the last commit. Returns the new root, and
-    /// what is different in a flat state.
+    /// Adds the tries with all that has changed since the last commit, from those that somebody has
+    /// made ahead. Returns the new root, and what is different in a flat state.
     pub(crate) fn make_tries(
         &mut self,
-        draft: Option<&Draft>,
+        storages: &BTreeMap<Address, Arc<Ahead>>,
+        top: Option<&Arc<Ahead>>,
         flat: &Option<Arc<Flat>>,
     ) -> Result<(Hash, Vec<FlatChange>), TrieError> {
         let mut flat_changes = Vec::new();
@@ -1190,13 +1203,8 @@ impl State {
                 }
             }
             if !slots.is_empty() {
-                let drafted = draft.and_then(|draft| draft.storages.get(address));
-                tries.push(begin(
-                    drafted,
-                    account.storage_root,
-                    slots,
-                    &mut self.nodes,
-                )?);
+                let ahead = storages.get(address);
+                tries.push(begin(ahead, account.storage_root, slots, &mut self.nodes)?);
                 places.push(*address);
             }
         }
@@ -1232,8 +1240,7 @@ impl State {
             }
             changes.push((hash.to_vec(), encoded));
         }
-        let drafted = draft.and_then(|draft| draft.top.as_ref());
-        let top = begin(drafted, self.root, changes, &mut self.nodes)?;
+        let top = begin(top, self.root, changes, &mut self.nodes)?;
         let mut root = self.root;
         for new in self.nodes.update_all(vec![top])? {
             root = new;
@@ -1250,16 +1257,15 @@ impl State {
         self.lost.clear();
         let mut made = None;
         // A witness needs the nodes that were there before.
-        if let Some((mut draft, root)) = draft.filter(|_| self.read.is_none()) {
-            for nodes in std::mem::take(&mut draft.nodes) {
-                self.nodes.add_own(nodes);
-            }
-            made = self.make_tries(Some(&draft), &flat).ok();
+        if let Some((draft, root)) = draft.filter(|_| self.read.is_none()) {
+            let (storages, top) = (draft.storages, draft.top);
+            self.nodes.adopt(draft.nodes);
+            made = self.make_tries(&storages, top.as_ref(), &flat).ok();
             made = made.filter(|(new, _)| *new == root);
         }
         let (root, changes) = match made {
             Some(made) => made,
-            None => self.make_tries(None, &flat)?,
+            None => self.make_tries(&BTreeMap::new(), None, &flat)?,
         };
         let before = std::mem::replace(&mut self.root, root);
         self.last_commit = Some(Commit {

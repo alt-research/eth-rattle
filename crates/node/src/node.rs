@@ -1270,6 +1270,11 @@ impl Node {
         self.runner.expect_nothing();
     }
 
+    /// Tidies up after the last block, which is best while nobody waits for the node.
+    pub fn settle(&mut self) {
+        self.runner.settle();
+    }
+
     /// Whether a valid block has all transactions that the consensus layer has listed for
     /// it last, except for those that couldn't be in there.
     pub fn has_listed(&self, block: &Hash) -> bool {
@@ -1625,6 +1630,7 @@ impl Node {
                 }
             }
         }
+        self.settle();
         let keeping = self.runner.state.start_keep(roots, written)?;
         Some(Forget { keeping })
     }
@@ -1632,6 +1638,7 @@ impl Node {
     /// Ends what `end_save_apart` has begun. It takes long to drop what this returns, but that
     /// doesn't need the node.
     pub fn end_forget(&mut self, reached: Result<Reached, String>) -> Result<Reached, String> {
+        self.settle();
         let state = &mut self.runner.state;
         let ended = match reached {
             Ok(reached) => state.end_keep(Ok(reached)).map_err(is_damaged),
@@ -1747,6 +1754,7 @@ impl Node {
         }
         self.failed = Some(Instant::now());
         let blocks = self.store.paths()?;
+        self.settle();
         let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
@@ -1773,6 +1781,7 @@ impl Node {
 
     fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
+        self.settle();
         let written = self.runner.state.end_save(saved.state)?;
         self.saved = saved.number;
         self.saves.push((saved.number, saved.hash));

@@ -2,38 +2,42 @@
 //
 // Most blocks wait for one or two long transactions in the end, when all others have run ahead
 // and the processors have little to do. What those others leave is known then, apart from what
-// the block changes once more. So this makes the new tries from that. When the block has ended,
-// only what turned out to be something else has to change in them, instead of all.
+// the block changes once more. So this makes the new tries from that, and again whenever a
+// transaction leaves something else. When the block has ended, only what is different has to
+// change in them, instead of all.
 //
 // Nothing of this has to be right. A trie's root says all that is in it, whatever the way there,
 // and a commit that ends with another root than the block has does its work again without this.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use hashes::keccak256_many;
-use trie::{Changes, NodeMap, Nodes, TrieError};
+use trie::{Changes, Drafter, IsOver, Nodes, TrieError};
 
 use crate::guesses::Guesses;
-use crate::state::{State, encode_for_tries, encode_slot_for_tries};
+use crate::state::{Encoded, State, encode_for_tries, encode_slot_for_tries};
+use crate::ways::Ways;
 use crate::{Address, Hash};
 
 /// A trie that has been changed.
 #[derive(Debug)]
-pub(crate) struct Drafted {
+pub(crate) struct Ahead {
     before: Hash,
     after: Hash,
     changes: BTreeMap<Vec<u8>, Vec<u8>>,
 }
 
+/// The tries that differ from those before the block, and the nodes that they need.
 #[derive(Debug)]
 pub struct Draft {
-    pub(crate) storages: BTreeMap<Address, Drafted>,
+    pub(crate) storages: BTreeMap<Address, Arc<Ahead>>,
     /// The trie of all accounts.
-    pub(crate) top: Option<Drafted>,
-    pub(crate) nodes: Vec<NodeMap>,
+    pub(crate) top: Option<Arc<Ahead>>,
+    pub(crate) nodes: trie::Drafted,
 }
 
-impl Drafted {
+impl Ahead {
     /// What still has to change so that this trie is the one that `changes` make of the trie with
     /// the root `before`. Returns the root to begin with too.
     pub(crate) fn rest(
@@ -48,81 +52,84 @@ impl Drafted {
         let mut rest = Vec::new();
         let mut found = 0;
         for (key, value) in changes {
-            let drafted = self.changes.get(key);
-            found += drafted.is_some() as usize;
-            if drafted != Some(value) {
+            let ahead = self.changes.get(key);
+            found += usize::from(ahead.is_some());
+            if ahead != Some(value) {
                 rest.push((key.clone(), value.clone()));
             }
         }
         if found < self.changes.len() {
-            let keys: BTreeMap<&Vec<u8>, ()> = changes.iter().map(|(key, _)| (key, ())).collect();
+            let keys: BTreeSet<&Vec<u8>> = changes.iter().map(|(key, _)| key).collect();
             for key in self.changes.keys() {
-                if !keys.contains_key(key) {
+                if !keys.contains(key) {
                     let value = nodes.get(before, key)?.unwrap_or_default();
                     rest.push((key.clone(), value));
                 }
             }
         }
         // It isn't worth it if most of it is wrong.
-        if rest.len() >= changes.len() {
+        if !changes.is_empty() && rest.len() >= changes.len() {
             return Ok(None);
         }
         Ok(Some((self.after, rest)))
     }
 }
 
-/// Does all of `tries`, and adds the new nodes. The first of each is only a name.
-fn change<T: Clone>(
-    nodes: &Nodes,
-    tries: Vec<(T, Hash, Changes)>,
-    threads: usize,
-    is_over: &(dyn Fn() -> bool + Sync),
-    made: &mut Vec<NodeMap>,
-) -> Vec<(T, Drafted)> {
-    let changes = tries.iter().map(|(_, root, new)| (*root, new.clone()));
-    let (roots, own) = nodes.draft_all(changes.collect(), threads, is_over);
-    made.extend(own);
-    let mut out = Vec::with_capacity(tries.len());
-    for ((name, before, changes), after) in tries.into_iter().zip(roots) {
-        if let Some(after) = after {
-            let changes = changes.into_iter().collect();
-            out.push((
-                name,
-                Drafted {
-                    before,
-                    after,
-                    changes,
-                },
-            ));
-        }
-    }
-    out
+/// Makes drafts, each from the last one.
+#[derive(Debug)]
+pub struct Drafting {
+    /// One that only reads, as of the last commit.
+    state: State,
+    drafter: Drafter,
+    storages: BTreeMap<Address, Arc<Ahead>>,
+    top: Option<Arc<Ahead>>,
+    /// Accounts whose slots change, without any other change that is known.
+    accounts: BTreeMap<Address, Option<Encoded>>,
 }
 
-impl Draft {
-    /// Makes the tries after a block with some threads. `state` is one that only reads, for the
-    /// state before the block. Stops soon after `is_over` says so, with what it has.
-    pub fn new(
-        state: &mut State,
+/// A trie to change. The first of it is only a name.
+type Wanted<T> = (T, Hash, Changes, Option<Arc<Ahead>>);
+
+impl Drafting {
+    pub fn new(mut state: State) -> Drafting {
+        Drafting {
+            drafter: Drafter::new(state.nodes()),
+            state,
+            storages: BTreeMap::new(),
+            top: None,
+            accounts: BTreeMap::new(),
+        }
+    }
+
+    /// Learns where the storages are from those that go the ways.
+    pub fn learn(&mut self, ways: &Ways) {
+        self.drafter.nodes().add_roots(ways.roots());
+    }
+
+    /// Makes the tries after all that the transactions have left so far, with some threads.
+    /// Tells what it has whenever a part is done. Stops soon after `is_over` says so.
+    pub fn go_on(
+        &mut self,
         guesses: &Guesses,
         threads: usize,
-        is_over: &(dyn Fn() -> bool + Sync),
-    ) -> Draft {
+        is_over: &IsOver<'_>,
+        tell: &dyn Fn(Draft),
+    ) {
         let last = guesses.last();
         let mut accounts = last.accounts;
         for address in last.slots.keys() {
-            if !accounts.contains_key(address) {
-                if let Ok(Some(account)) = state.encoded_account(address) {
-                    accounts.insert(*address, account);
-                }
+            if accounts.contains_key(address) {
+                continue;
+            }
+            if !self.accounts.contains_key(address) {
+                let found = self.state.encoded_account(address).ok().flatten();
+                self.accounts.insert(*address, found);
+            }
+            if let Some(Some(account)) = self.accounts.get(address) {
+                accounts.insert(*address, account.clone());
             }
         }
-        let mut draft = Draft {
-            storages: BTreeMap::new(),
-            top: None,
-            nodes: Vec::new(),
-        };
-        let mut tries = Vec::with_capacity(last.slots.len());
+        let mut wanted = Vec::with_capacity(last.slots.len());
         for (address, slots) in &last.slots {
             let Some(account) = accounts.get(address) else {
                 continue;
@@ -134,16 +141,17 @@ impl Draft {
             for (hash, (_, value)) in hashes.iter().zip(slots) {
                 changes.push((hash.to_vec(), encode_slot_for_tries(value)));
             }
-            tries.push((*address, account.storage_root, changes));
+            let old = self.storages.remove(address);
+            wanted.push((*address, account.storage_root, changes, old));
         }
         // What takes longest begins first.
-        tries.sort_by_key(|(_, _, changes)| std::cmp::Reverse(changes.len()));
-        let nodes = state.nodes();
-        let drafted = change(nodes, tries, threads, is_over, &mut draft.nodes);
-        draft.storages = drafted.into_iter().collect();
+        wanted.sort_by_key(|(_, _, changes, _)| std::cmp::Reverse(changes.len()));
+        self.storages = self.change(wanted, threads, is_over).into_iter().collect();
         if is_over() {
-            return draft;
+            return;
         }
+        // The storages are most of the work, so they help without the rest too.
+        tell(self.draft());
 
         let addresses: Vec<&[u8]> = accounts.keys().map(|address| &address[..]).collect();
         let hashes = keccak256_many(&addresses);
@@ -151,30 +159,78 @@ impl Draft {
         for (hash, (address, account)) in hashes.iter().zip(&accounts) {
             let mut account = account.clone();
             if last.slots.contains_key(address) {
-                match draft.storages.get(address) {
-                    Some(drafted) => account.storage_root = drafted.after,
+                match self.storages.get(address) {
+                    Some(ahead) => account.storage_root = ahead.after,
                     None => continue,
                 }
             }
             changes.push((hash.to_vec(), encode_for_tries(&account)));
         }
-        let top = vec![((), state.root(), changes)];
-        let nodes = state.nodes();
-        let mut top = change(nodes, top, threads, is_over, &mut draft.nodes);
-        draft.top = top.pop().map(|(_, drafted)| drafted);
-        draft
+        let top = vec![((), self.state.root(), changes, self.top.take())];
+        self.top = self.change(top, threads, is_over).pop().map(|(_, top)| top);
+        if !is_over() {
+            tell(self.draft());
+        }
+    }
+
+    /// Does all changes, each from what the trie was the last time. One that this hasn't come to
+    /// stays as it was then.
+    fn change<T>(
+        &mut self,
+        wanted: Vec<Wanted<T>>,
+        threads: usize,
+        is_over: &IsOver<'_>,
+    ) -> Vec<(T, Arc<Ahead>)> {
+        let mut out = Vec::with_capacity(wanted.len());
+        let (mut tries, mut names) = (Vec::new(), Vec::new());
+        for (name, before, changes, old) in wanted {
+            let rest = old.as_ref().map(|old| {
+                let rest = old.rest(&before, &changes, self.drafter.nodes());
+                rest.ok().flatten()
+            });
+            match (rest.flatten(), old) {
+                (Some((_, rest)), Some(old)) if rest.is_empty() => out.push((name, old)),
+                (rest, old) => {
+                    tries.push(rest.unwrap_or_else(|| (before, changes.clone())));
+                    names.push((name, before, changes, old));
+                }
+            }
+        }
+        let roots = self.drafter.change(tries, threads, is_over);
+        for ((name, before, changes, old), after) in names.into_iter().zip(roots) {
+            let new = after.map(|after| {
+                let changes = changes.into_iter().collect();
+                Arc::new(Ahead {
+                    before,
+                    after,
+                    changes,
+                })
+            });
+            if let Some(ahead) = new.or(old) {
+                out.push((name, ahead));
+            }
+        }
+        out
+    }
+
+    /// What it has so far. It goes on with a copy.
+    pub fn draft(&self) -> Draft {
+        Draft {
+            storages: self.storages.clone(),
+            top: self.top.clone(),
+            nodes: self.drafter.made(),
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::sync::atomic::{AtomicU64, Ordering};
 
     use u256::U256;
 
     use super::*;
     use crate::guesses::Changed;
-    use crate::state::Encoded;
 
     fn next(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;
@@ -252,7 +308,7 @@ mod tests {
         let all: BTreeSet<Address> = owners.iter().chain(accounts.keys()).copied().collect();
         for address in all {
             let found = state.encoded_account(&address).unwrap();
-            let mut account = found.unwrap_or_else(Encoded::new);
+            let mut account = found.unwrap_or_default();
             let had = account.balance;
             if owners.contains(&address) {
                 account.nonce = 1;
@@ -284,11 +340,17 @@ mod tests {
             let mistakes = [0, 3, 20, 100][round % 4];
             let draft = {
                 let mut reader = helped.share().unwrap();
-                let guesses = guess(&mut reader, &block, &mut seed, mistakes);
-                let calls = std::sync::atomic::AtomicU64::new(0);
+                let first = guess(&mut reader, &block, &mut seed, 10);
+                let last = guess(&mut reader, &block, &mut seed, mistakes);
+                let mut drafting = Drafting::new(reader);
+                if round % 3 > 0 {
+                    drafting.go_on(&first, 4, &|| false, &|_| {});
+                }
+                let calls = AtomicU64::new(0);
                 let most = if round % 7 == 6 { 3 } else { u64::MAX };
-                let is_over = || calls.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= most;
-                Draft::new(&mut reader, &guesses, 4, &is_over)
+                let is_over = || calls.fetch_add(1, Ordering::Relaxed) >= most;
+                drafting.go_on(&last, 4, &is_over, &|_| {});
+                drafting.draft()
             };
             apply(&mut alone, &block);
             apply(&mut helped, &block);
@@ -302,6 +364,9 @@ mod tests {
             // Somebody who expects another root makes the tries without the draft.
             let expected = if round % 5 == 4 { [9; 32] } else { wanted };
             assert_eq!(helped.commit_from(Some((draft, expected))), Ok(wanted));
+            if round % 5 == 1 {
+                helped.settle();
+            }
             for index in 0..5 {
                 for key in 0..300 {
                     let (address, key) = (address(index), number(key));

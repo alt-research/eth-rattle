@@ -728,6 +728,10 @@ fn knows_the_ways_to_all_changes() {
                 scope.spawn(move || walker.work(ways));
             }
             let root = change(&mut own, &mut Random(seed));
+            if round % 2 == 0 {
+                state.end_walks();
+                assert!(ways.is_quiet());
+            }
             ways.end(true);
             root
         });
@@ -771,6 +775,14 @@ fn knows_the_ways_to_all_changes() {
         }
     }
     assert!(accounts > 1000 && slots > 200, "{accounts} {slots}");
+
+    // Whoever needs the root goes them alone if no other thread has begun.
+    let ways = Arc::new(Ways::new());
+    state.ways = Some(Arc::clone(&ways));
+    change(&mut state, &mut random);
+    assert!(!ways.is_quiet());
+    state.end_walks();
+    assert!(ways.is_quiet() && ways.next().is_none());
 
     // Nobody goes them if the block was invalid.
     let ways = Arc::new(Ways::new());

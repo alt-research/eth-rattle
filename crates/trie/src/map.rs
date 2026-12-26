@@ -10,7 +10,7 @@
 use std::collections::HashMap;
 use std::collections::hash_map::{Entry, RandomState};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 type Hash = [u8; 32];
 
@@ -165,6 +165,113 @@ impl AllNodes {
     }
 }
 
+/// Nodes in a few maps, of which no two have the same one. Copies share the maps, and what comes
+/// after that goes to a new one. So a copy takes no time, whatever there is.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Layers(Vec<Arc<AllNodes>>);
+
+impl Layers {
+    pub fn len(&self) -> usize {
+        self.0.iter().map(|layer| layer.len()).sum()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(|layer| layer.is_empty())
+    }
+
+    pub fn get(&self, hash: &Hash) -> Option<&Vec<u8>> {
+        self.0.iter().rev().find_map(|layer| layer.get(hash))
+    }
+
+    /// Adds a node unless it is there. Says whether it has.
+    pub fn add(&mut self, hash: Hash, raw: Vec<u8>) -> bool {
+        if self.get(&hash).is_some() {
+            return false;
+        }
+        if let Some(layer) = self.0.last_mut().and_then(Arc::get_mut) {
+            return layer.add(hash, raw);
+        }
+        let mut layer = AllNodes::new();
+        layer.add(hash, raw);
+        self.0.push(Arc::new(layer));
+        true
+    }
+
+    pub fn remove(&mut self, hash: &Hash) -> Option<Vec<u8>> {
+        for layer in &mut self.0 {
+            if layer.contains_key(hash) {
+                return Arc::make_mut(layer).remove(hash);
+            }
+        }
+        None
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (&Hash, &Vec<u8>)> {
+        self.0.iter().flat_map(|layer| layer.iter())
+    }
+
+    pub fn values(&self) -> impl Iterator<Item = &Vec<u8>> {
+        self.iter().map(|(_, raw)| raw)
+    }
+
+    /// All maps, to change them. Those that somebody else has too are copied.
+    pub fn all_mut(&mut self) -> impl Iterator<Item = &mut AllNodes> {
+        self.0.iter_mut().map(Arc::make_mut)
+    }
+
+    pub fn into_all(self) -> impl Iterator<Item = (Hash, Vec<u8>)> {
+        self.0.into_iter().flat_map(|layer| {
+            let layer = Arc::try_unwrap(layer).unwrap_or_else(|layer| (*layer).clone());
+            layer.into_all()
+        })
+    }
+
+    /// Makes one map of those that nobody else has.
+    pub fn merge(&mut self) {
+        let mut whole = AllNodes::new();
+        for layer in std::mem::take(&mut self.0) {
+            match Arc::try_unwrap(layer) {
+                Ok(mut layer) => {
+                    if layer.len() > whole.len() {
+                        std::mem::swap(&mut layer, &mut whole);
+                    }
+                    whole.extend(layer.into_all());
+                }
+                Err(layer) => self.0.push(layer),
+            }
+        }
+        if !whole.is_empty() {
+            self.0.push(Arc::new(whole));
+        }
+    }
+
+    /// What has come since these were like `before`, unless they have changed in another way.
+    pub fn since(&self, before: &Layers) -> Option<Layers> {
+        let new = self.0.get(before.0.len()..)?;
+        let mut pairs = self.0.iter().zip(&before.0);
+        let is_same = pairs.all(|(now, before)| Arc::ptr_eq(now, before));
+        is_same.then(|| Layers(new.to_vec()))
+    }
+
+    /// Adds others, of which none may be here.
+    pub fn append(&mut self, mut others: Layers) {
+        self.0.append(&mut others.0);
+    }
+
+    /// Takes away what others have.
+    pub fn leave_out(&mut self, others: &Layers) {
+        for other in &others.0 {
+            let before = self.0.len();
+            self.0.retain(|layer| !Arc::ptr_eq(layer, other));
+            if self.0.len() == before {
+                for hash in other.keys() {
+                    self.remove(hash);
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use hashes::keccak256;
@@ -198,6 +305,53 @@ mod tests {
         copy.extend(all.clone().into_all());
         assert_eq!((copy.len(), copy.values().count()), (3333, 3333));
         assert!(all.iter().all(|(hash, raw)| copy.get(hash) == Some(raw)));
+    }
+
+    #[test]
+    fn copies_share_the_layers() {
+        let hash = |number: u32| keccak256(&number.to_be_bytes());
+        let raw = |number: u32| number.to_be_bytes().to_vec();
+        let mut all = Layers::default();
+        let mut copies: Vec<(u32, Layers)> = Vec::new();
+        for number in 0..3000u32 {
+            assert!(all.add(hash(number), raw(number)));
+            assert!(!all.add(hash(number / 2), Vec::new()));
+            if number % 300 == 299 {
+                copies.push((number + 1, all.clone()));
+            }
+            if number == 2000 {
+                // What a copy has stays apart, and the rest comes together.
+                copies.truncate(2);
+                all.merge();
+                assert_eq!(all.0.len(), 3);
+            }
+        }
+        for (count, copy) in &copies {
+            assert_eq!(copy.len(), *count as usize);
+            for number in 0..3000 {
+                let wanted = (number < *count).then(|| raw(number));
+                assert_eq!(copy.get(&hash(number)), wanted.as_ref());
+            }
+        }
+        let before = all.clone();
+        assert!(all.since(&before).unwrap().is_empty());
+        all.add(hash(5000), raw(5000));
+        let new = all.since(&before).unwrap();
+        assert_eq!((new.len(), all.len()), (1, 3001));
+        assert!(before.since(&all).is_none());
+        let mut other = before.clone();
+        other.append(new);
+        assert_eq!(other.get(&hash(5000)), Some(&raw(5000)));
+
+        // A copy keeps what goes here.
+        assert_eq!(all.remove(&hash(1)), Some(raw(1)));
+        assert_eq!(all.remove(&hash(1)), None);
+        assert_eq!((all.len(), before.len()), (3000, 3000));
+        assert!(all.since(&before).is_none() && before.get(&hash(1)).is_some());
+        all.leave_out(&copies[1].1);
+        assert_eq!((all.len(), all.values().count()), (2401, 2401));
+        assert_eq!(all.get(&hash(599)), None);
+        assert_eq!(all.into_all().count(), 2401);
     }
 
     /// Hashes that differ in few bits still get numbers that differ in all.

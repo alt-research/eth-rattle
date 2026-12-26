@@ -197,6 +197,9 @@ impl Client {
 
     /// Starts it again with the same files, after a crash.
     fn restart(&mut self, options: &[&str]) {
+        // A block is written just after the answer. Whoever wants all of it waits for that.
+        self.user("debug_getRawReceipts", "[\"latest\"]");
+        self.user("debug_getRawBlock", "[\"latest\"]");
         self.stop();
         let mut old = Client::start_with(self.folder.clone(), GENESIS, options);
         std::mem::swap(self, &mut old);
