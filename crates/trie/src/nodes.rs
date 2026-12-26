@@ -1457,6 +1457,78 @@ impl Nodes {
         Ok(roots)
     }
 
+    /// Does the same while other threads have these nodes, so it returns the new ones apart. A
+    /// trie that has failed, or that this hasn't come to before `is_over`, has no new root.
+    pub fn draft_all(
+        &self,
+        tries: Vec<(Hash, Changes)>,
+        threads: usize,
+        is_over: &(dyn Fn() -> bool + Sync),
+    ) -> (Vec<Option<Hash>>, Vec<NodeMap>) {
+        let mut lead = self.share_on();
+        let mut all = Vec::with_capacity(tries.len());
+        let mut parts = Vec::new();
+        for (index, (root, changes)) in tries.into_iter().enumerate() {
+            let entries = sorted(changes);
+            let size = entries.first().map_or(0, |entry| entry.path.len() / 2);
+            let mut opened = None;
+            if entries.len() >= CHANGES_PER_THREAD {
+                opened = lead.open(&root, size).ok().filter(Opened::has_parts);
+            }
+            if opened.is_none() {
+                parts.push((index, None, 0, entries.len()));
+            }
+            let mut at = 0;
+            while opened.is_some() && at < entries.len() {
+                let (start, nibble) = (at, entries[at].path[0]);
+                while at < entries.len() && entries[at].path[0] == nibble {
+                    at += 1;
+                }
+                parts.push((index, Some(nibble as usize), start, at));
+            }
+            all.push((root, entries, opened));
+        }
+        let work = |own: &mut Nodes, index: usize| {
+            if is_over() {
+                return None;
+            }
+            let (trie, nibble, start, end) = parts[index];
+            let (root, entries, opened) = &all[trie];
+            let entries = &entries[start..end];
+            let links = opened.as_ref().and_then(|opened| opened.links.as_ref());
+            let link = match (nibble, links) {
+                (Some(nibble), Some(links)) => own.change(&links[nibble], entries, 1),
+                _ => own.change(&own.top(root), entries, 0),
+            };
+            Some((link.ok()?, own.take_own()))
+        };
+        let results = share_out(parts.len(), threads, || self.share_on(), work);
+
+        let mut made = Vec::with_capacity(results.len() + 1);
+        let mut links: Vec<Option<Vec<Part>>> = Vec::with_capacity(all.len());
+        links.resize_with(all.len(), || Some(Vec::new()));
+        for ((trie, nibble, _, _), result) in parts.iter().zip(results) {
+            match (&mut links[*trie], result) {
+                (Some(links), Some((link, nodes))) => {
+                    let nibble = nibble.unwrap_or(0);
+                    links.push(Part { nibble, link });
+                    made.push(nodes);
+                }
+                (links, _) => *links = None,
+            }
+        }
+        let mut roots = Vec::with_capacity(all.len());
+        for ((_, _, opened), links) in all.iter().zip(links) {
+            roots.push(match (opened, links) {
+                (Some(opened), Some(links)) => lead.close(opened, links).ok(),
+                (None, Some(mut links)) => links.pop().map(|part| lead.root_of(part.link)),
+                (_, None) => None,
+            });
+        }
+        made.push(lead.take_own());
+        (roots, made)
+    }
+
     /// Applies changes, which are sorted and agree on their first `depth`
     /// nibbles, to the node that those lead to.
     fn change(&mut self, link: &Link, changes: &[Entry], depth: usize) -> Result<Link, TrieError> {
@@ -2150,6 +2222,7 @@ mod tests {
         let mut seed = 7;
         let mut one = Nodes::new();
         let mut many = Nodes::new();
+        let mut drafts = Nodes::new();
         let mut roots = vec![EMPTY_ROOT; 5];
         for round in 0..60 {
             let mut tries = Vec::new();
@@ -2175,13 +2248,25 @@ mod tests {
             for (root, changes) in tries.clone() {
                 wanted.push(one.update(&root, changes).unwrap());
             }
+            // The same as a draft, which others can add later.
+            let shared = drafts.share().unwrap();
+            let (drafted, made) = shared.draft_all(tries.clone(), 4, &|| false);
+            let drafted: Vec<Hash> = drafted.into_iter().flatten().collect();
+            assert_eq!(drafted, wanted);
+            let (stopped, _) = shared.draft_all(tries.clone(), 4, &|| true);
+            assert!(stopped.iter().all(Option::is_none));
+            drop(shared);
+            for nodes in made {
+                drafts.add_own(nodes);
+            }
             assert_eq!(many.update_all(tries).unwrap(), wanted);
             roots = wanted;
         }
         // All nodes of the last tries are there.
-        let mut kept = Nodes::new();
+        let (mut kept, mut kept_drafts) = (Nodes::new(), Nodes::new());
         for root in &roots {
             many.move_to(&mut kept, root).unwrap();
+            drafts.move_to(&mut kept_drafts, root).unwrap();
         }
     }
 

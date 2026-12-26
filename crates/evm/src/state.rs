@@ -16,17 +16,18 @@ use disk::{Disk, View};
 use flat::{Change as FlatChange, Flat};
 use hashes::{keccak256, keccak256_many};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
-use trie::{EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
+use trie::{Changes, EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
+use crate::draft::{Draft, Drafted};
 use crate::early::{Made, Making};
 use crate::fill::Filler;
 use crate::flats::{
     Step, encode_account, encode_slot, find_account, find_slot, flat_of, lose_storage, use_flat,
 };
-use crate::guesses::{Guesses, Writes};
+use crate::guesses::{Changed, Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
 use crate::plan::{PLANNED_ROOT, Plan};
@@ -67,6 +68,16 @@ impl Account {
         }
     }
 
+    /// What the trie has of it, with the root that its storage had after the last commit.
+    fn encoded(&self, code_hash: Hash) -> Encoded {
+        Encoded {
+            nonce: self.nonce,
+            balance: self.balance,
+            storage_root: self.storage_root,
+            code_hash,
+        }
+    }
+
     /// Whether EIP-161 calls for its removal, if something touches it.
     fn is_empty(&self) -> bool {
         self.nonce == 0 && self.balance.is_zero() && self.code == EMPTY_CODE
@@ -101,6 +112,41 @@ impl Default for Encoded {
 
 /// Whether an account may be different from what the tries have. If there is none now, there may
 /// have been one.
+/// Where to begin with some changes of a trie, and what of them is left to do then.
+fn begin(
+    drafted: Option<&Drafted>,
+    root: Hash,
+    changes: Changes,
+    nodes: &mut Nodes,
+) -> Result<(Hash, Changes), TrieError> {
+    let rest = match drafted {
+        Some(drafted) => drafted.rest(&root, &changes, nodes)?,
+        None => None,
+    };
+    Ok(rest.unwrap_or((root, changes)))
+}
+
+/// An account as the trie of all has it.
+pub(crate) fn encode_for_tries(account: &Encoded) -> Vec<u8> {
+    let mut fields = Vec::new();
+    put_u64(&mut fields, account.nonce);
+    put_u256(&mut fields, &account.balance);
+    put_bytes(&mut fields, &account.storage_root);
+    put_bytes(&mut fields, &account.code_hash);
+    let mut encoded = Vec::new();
+    put_list(&mut encoded, &fields);
+    encoded
+}
+
+/// A slot as the trie of a storage has it, which is nothing for zero.
+pub(crate) fn encode_slot_for_tries(value: &U256) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    if !value.is_zero() {
+        put_u256(&mut encoded, value);
+    }
+    encoded
+}
+
 fn has_changed(account: &Option<Account>) -> bool {
     match account {
         Some(account) => account.is_changed || !account.written.is_empty(),
@@ -611,8 +657,31 @@ impl Left {
         let Some((guesses, index)) = &self.starts.guesses else {
             return false;
         };
+        let changes = old.map(Left::changes).unwrap_or_default();
+        guesses.note_accounts(*index, changes, self.changes());
         let old = old.map(Left::writes).unwrap_or_default();
         guesses.replace(*index, &old, &self.writes())
+    }
+
+    /// The accounts that are different after it, with the roots that their storages had before.
+    fn changes(&self) -> Vec<Changed> {
+        let mut changes = Vec::new();
+        for (address, found) in &self.accounts {
+            let Some((account, held)) = found.as_ref().filter(|(account, _)| account.is_changed)
+            else {
+                continue;
+            };
+            let start = self.starts.accounts.get(address);
+            let before = start.and_then(|start| start.account.as_ref());
+            let had = before.map(|before| before.balance).unwrap_or_default();
+            changes.push(Changed {
+                address: *address,
+                account: account.encoded(held.code.hash),
+                added: account.balance.wrapping_sub(&had),
+                has_nonce: start.is_none_or(|start| start.has_nonce),
+            });
+        }
+        changes
     }
 
     /// Whether others have since shown that a slot will hold something else than this has
@@ -943,6 +1012,14 @@ impl State {
         }
     }
 
+    /// An account as of the last commit.
+    pub(crate) fn encoded_account(
+        &mut self,
+        address: &Address,
+    ) -> Result<Option<Encoded>, TrieError> {
+        Ok(self.read_account_once(address)?.flatten())
+    }
+
     /// The same state for a scout, or for a thread that only reads.
     pub fn share_on(&self) -> State {
         let mut state = State::new();
@@ -1046,10 +1123,16 @@ impl State {
     /// Puts the accounts into the tries, and returns the new root. No
     /// transaction may be under way.
     pub fn commit(&mut self) -> Result<Hash, Unknown> {
+        self.commit_from(None)
+    }
+
+    /// The same, where most of the work may be done already. The root has to be the one that
+    /// comes with a draft, or this doesn't use it.
+    pub fn commit_from(&mut self, draft: Option<(Draft, Hash)>) -> Result<Hash, Unknown> {
         if let Some(problem) = self.problem {
             return Err(problem);
         }
-        self.update_tries().map_err(Unknown::Trie)
+        self.update_tries(draft).map_err(Unknown::Trie)
     }
 
     /// The hashes of the addresses of all accounts that may have changed, and of the numbers of
@@ -1071,13 +1154,14 @@ impl State {
         (keccak256_many(&addresses), keccak256_many(&keys))
     }
 
-    fn update_tries(&mut self) -> Result<Hash, TrieError> {
-        let flat = self.flat_to_change();
+    /// Adds the tries with all that has changed since the last commit. Returns the new root, and
+    /// what is different in a flat state.
+    pub(crate) fn make_tries(
+        &mut self,
+        draft: Option<&Draft>,
+        flat: &Option<Arc<Flat>>,
+    ) -> Result<(Hash, Vec<FlatChange>), TrieError> {
         let mut flat_changes = Vec::new();
-        if let Some(flat) = &flat {
-            self.lose_storages(flat, &mut flat_changes)?;
-        }
-        self.lost.clear();
         let (names, slots) = self.changed_names();
         let mut hashes = names.iter();
         let mut slot_hashes = slots.iter();
@@ -1102,15 +1186,17 @@ impl State {
                             value: encode_slot(value),
                         });
                     }
-                    let mut encoded = Vec::new();
-                    if !value.is_zero() {
-                        put_u256(&mut encoded, value);
-                    }
-                    slots.push((slot.to_vec(), encoded));
+                    slots.push((slot.to_vec(), encode_slot_for_tries(value)));
                 }
             }
             if !slots.is_empty() {
-                tries.push((account.storage_root, slots));
+                let drafted = draft.and_then(|draft| draft.storages.get(address));
+                tries.push(begin(
+                    drafted,
+                    account.storage_root,
+                    slots,
+                    &mut self.nodes,
+                )?);
                 places.push(*address);
             }
         }
@@ -1129,22 +1215,13 @@ impl State {
                 if !account.is_changed {
                     continue;
                 }
-                let new = roots.next_if(|(place, _)| *place == address);
-                let storage_root = new.map_or(account.storage_root, |(_, root)| root);
-                let mut fields = Vec::new();
-                put_u64(&mut fields, account.nonce);
-                put_u256(&mut fields, &account.balance);
-                put_bytes(&mut fields, &storage_root);
-                let code_hash = self.codes[account.code].code.hash;
-                put_bytes(&mut fields, &code_hash);
-                put_list(&mut encoded, &fields);
+                let mut now = account.encoded(self.codes[account.code].code.hash);
+                if let Some((_, root)) = roots.next_if(|(place, _)| *place == address) {
+                    now.storage_root = root;
+                }
+                encoded = encode_for_tries(&now);
                 if flat.is_some() {
-                    flat_value = Some(encode_account(&Encoded {
-                        nonce: account.nonce,
-                        balance: account.balance,
-                        storage_root,
-                        code_hash,
-                    }));
+                    flat_value = Some(encode_account(&now));
                 }
             }
             if let Some(flat) = &flat {
@@ -1155,20 +1232,47 @@ impl State {
             }
             changes.push((hash.to_vec(), encoded));
         }
-        let before = self.root;
-        for root in self.nodes.update_all(vec![(self.root, changes)])? {
-            self.root = root;
+        let drafted = draft.and_then(|draft| draft.top.as_ref());
+        let top = begin(drafted, self.root, changes, &mut self.nodes)?;
+        let mut root = self.root;
+        for new in self.nodes.update_all(vec![top])? {
+            root = new;
         }
+        Ok((root, flat_changes))
+    }
+
+    fn update_tries(&mut self, draft: Option<(Draft, Hash)>) -> Result<Hash, TrieError> {
+        let flat = self.flat_to_change();
+        let mut lost = Vec::new();
+        if let Some(flat) = &flat {
+            self.lose_storages(flat, &mut lost)?;
+        }
+        self.lost.clear();
+        let mut made = None;
+        // A witness needs the nodes that were there before.
+        if let Some((mut draft, root)) = draft.filter(|_| self.read.is_none()) {
+            for nodes in std::mem::take(&mut draft.nodes) {
+                self.nodes.add_own(nodes);
+            }
+            made = self.make_tries(Some(&draft), &flat).ok();
+            made = made.filter(|(new, _)| *new == root);
+        }
+        let (root, changes) = match made {
+            Some(made) => made,
+            None => self.make_tries(None, &flat)?,
+        };
+        let before = std::mem::replace(&mut self.root, root);
         self.last_commit = Some(Commit {
             before,
-            after: self.root,
+            after: root,
             accounts: self.accounts.keys().copied().collect(),
         });
         if flat.is_some() {
+            lost.extend(changes);
             self.steps.push(Step {
                 before,
-                after: self.root,
-                changes: flat_changes,
+                after: root,
+                changes: lost,
             });
         }
         self.accounts.clear();

@@ -9,6 +9,7 @@ use std::sync::Mutex;
 use u256::U256;
 
 use crate::Address;
+use crate::state::Encoded;
 
 /// How many parts there are, so that threads seldom wait for each other.
 const PARTS: usize = 64;
@@ -19,9 +20,45 @@ pub(crate) type Writes = Vec<(Address, U256, U256)>;
 /// For each slot, what each transaction leaves there, by its place in the block.
 type Part = BTreeMap<(Address, U256), BTreeMap<usize, U256>>;
 
+/// What a transaction makes of an account.
+#[derive(Clone, Debug)]
+pub(crate) struct Changed {
+    pub address: Address,
+    /// The account after it, if it was the only one.
+    pub account: Encoded,
+    /// What it adds to the balance. Taking something away goes around past zero.
+    pub added: U256,
+    pub has_nonce: bool,
+}
+
+/// What the last transactions leave in slots and accounts.
+#[derive(Debug, Default)]
+pub(crate) struct Last {
+    pub slots: BTreeMap<Address, Vec<(U256, U256)>>,
+    /// Without the new roots of their storages.
+    pub accounts: BTreeMap<Address, Encoded>,
+}
+
 #[derive(Debug)]
 pub struct Guesses {
     parts: Vec<Mutex<Part>>,
+    /// The same for the accounts that change. No transaction starts from these, since the block
+    /// itself changes most of them once more.
+    accounts: Mutex<BTreeMap<Address, BTreeMap<usize, Changed>>>,
+}
+
+/// An account after all of some changes, which each began with the account before the block.
+fn after_all(changes: &BTreeMap<usize, Changed>) -> Option<Encoded> {
+    let mut account = changes.last_key_value()?.1.account.clone();
+    let (_, first) = changes.first_key_value()?;
+    account.balance = first.account.balance.wrapping_sub(&first.added);
+    for change in changes.values() {
+        account.balance = account.balance.wrapping_add(&change.added);
+        if change.has_nonce {
+            account.nonce = change.account.nonce;
+        }
+    }
+    Some(account)
 }
 
 impl Default for Guesses {
@@ -36,7 +73,48 @@ impl Guesses {
         for _ in 0..PARTS {
             parts.push(Mutex::new(BTreeMap::new()));
         }
-        Guesses { parts }
+        Guesses {
+            parts,
+            accounts: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    /// Notes how a transaction changes accounts, instead of what `old` says.
+    pub(crate) fn note_accounts(&self, index: usize, old: Vec<Changed>, new: Vec<Changed>) {
+        if let Ok(mut accounts) = self.accounts.lock() {
+            for change in old {
+                if let Some(changes) = accounts.get_mut(&change.address) {
+                    changes.remove(&index);
+                }
+            }
+            for change in new {
+                let changes = accounts.entry(change.address).or_default();
+                changes.insert(index, change);
+            }
+        }
+    }
+
+    /// What the whole block leaves, as far as these say.
+    pub(crate) fn last(&self) -> Last {
+        let mut last = Last::default();
+        for part in &self.parts {
+            if let Ok(part) = part.lock() {
+                for ((address, key), slot) in part.iter() {
+                    if let Some((_, value)) = slot.last_key_value() {
+                        let slots = last.slots.entry(*address).or_default();
+                        slots.push((*key, *value));
+                    }
+                }
+            }
+        }
+        if let Ok(accounts) = self.accounts.lock() {
+            for (address, changes) in accounts.iter() {
+                if let Some(account) = after_all(changes) {
+                    last.accounts.insert(*address, account);
+                }
+            }
+        }
+        last
     }
 
     fn part(&self, address: &Address, key: &U256) -> &Mutex<Part> {
@@ -91,6 +169,44 @@ mod tests {
         assert_eq!(guesses.get(5, &address, &key), Some(value(20)));
         assert_eq!(guesses.get(6, &address, &key), Some(value(50)));
         assert_eq!(guesses.get(6, &[2; 20], &key), None);
+    }
+
+    #[test]
+    fn knows_what_the_block_leaves() {
+        let guesses = Guesses::new();
+        let (address, other) = ([1; 20], [2; 20]);
+        let number = |number: u64| U256::from_u64(number);
+        let writes = |value| vec![(address, number(7), number(value))];
+        guesses.replace(5, &Vec::new(), &writes(50));
+        guesses.replace(2, &Vec::new(), &writes(20));
+        guesses.replace(3, &Vec::new(), &vec![(address, number(8), number(30))]);
+        // It had 100 before the block.
+        let change = |address, nonce, balance: u64, has_nonce| Changed {
+            address,
+            account: Encoded {
+                nonce,
+                balance: number(balance),
+                ..Encoded::new()
+            },
+            added: number(balance).wrapping_sub(&number(100)),
+            has_nonce,
+        };
+        guesses.note_accounts(4, Vec::new(), vec![change(other, 1, 70, false)]);
+        let first = vec![change(other, 2, 150, true), change(address, 9, 100, true)];
+        guesses.note_accounts(1, Vec::new(), first.clone());
+        let last = guesses.last();
+        let mut slots = last.slots.get(&address).cloned().unwrap();
+        slots.sort();
+        assert_eq!(slots, [(number(7), number(50)), (number(8), number(30))]);
+        assert_eq!(last.slots.len(), 1);
+        let other_after = last.accounts.get(&other).unwrap();
+        assert_eq!((other_after.nonce, other_after.balance), (2, number(120)));
+        assert_eq!(last.accounts.get(&address).unwrap().nonce, 9);
+        // Then the first one no longer touches one of them.
+        guesses.note_accounts(1, first, vec![change(other, 2, 110, true)]);
+        let last = guesses.last();
+        assert_eq!(last.accounts.get(&other).unwrap().balance, number(80));
+        assert!(!last.accounts.contains_key(&address));
     }
 
     #[test]

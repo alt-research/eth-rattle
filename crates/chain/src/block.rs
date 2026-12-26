@@ -929,7 +929,8 @@ fn run_block(
             if let Some(expected) = other {
                 expected.end();
             }
-            state.commit()
+            let draft = turns.into_draft();
+            state.commit_from(draft.map(|draft| (draft, header.state_root)))
         }
     };
     let receipts_root = listed.and_then(|listed| listed.end());

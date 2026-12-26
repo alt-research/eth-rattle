@@ -11,7 +11,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use evm::{Accesses, Address, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
+use evm::{
+    Accesses, Address, Block, Brake, Draft, Fork, Guesses, Hash, Known, Lead, Left, Plan, State,
+};
 use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Ways, named_in};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
@@ -52,6 +54,14 @@ const LATER: u64 = 1500;
 const FREE_LOOKS: u64 = 5000;
 const WORTH: u64 = 600;
 const FROM_DISK: u128 = 80;
+
+/// How many threads make the next tries while the last transactions run: one for so many
+/// processors, up to a number.
+const PROCESSORS_PER_DRAFTER: usize = 4;
+const MOST_DRAFTERS: usize = 8;
+/// How many transactions a block needs for that, and how many of them may be under way then.
+const FEWEST_TO_DRAFT: usize = 8;
+const MOST_UNDER_WAY: usize = 3;
 
 /// From how many threads on whoever runs a block leaves its transactions to them.
 const FEWEST_APART: usize = 8;
@@ -360,6 +370,9 @@ pub(crate) struct Turns {
     has_changed: Condvar,
     /// Whether no transaction runs ahead again.
     is_once: AtomicBool,
+    /// Whether some thread makes the next tries, or has, and what that has given.
+    has_drafter: AtomicBool,
+    draft: Mutex<Option<Draft>>,
     /// Not 0 once the block needs no more of them.
     is_over: Arc<AtomicUsize>,
 }
@@ -381,6 +394,10 @@ impl Turns {
             changes: Mutex::new(0),
             has_changed: Condvar::new(),
             is_once: AtomicBool::new(false),
+            has_drafter: AtomicBool::new(
+                transactions < FEWEST_TO_DRAFT || processors() < PROCESSORS_PER_DRAFTER,
+            ),
+            draft: Mutex::new(None),
             is_over: Arc::new(AtomicUsize::new(0)),
         }
     }
@@ -417,6 +434,31 @@ impl Turns {
 
     fn has_ended(&self) -> bool {
         self.is_over.load(Ordering::Relaxed) > 0
+    }
+
+    /// Makes the tries as they will be if no transaction leaves anything else any more. `state`
+    /// has one that only reads. This waits until nearly all have run.
+    fn make_draft(&self, state: &Mutex<Option<State>>) {
+        let is_open = |way: &&AtomicBool| way.load(Ordering::Relaxed);
+        while self.is_under_way.iter().filter(is_open).count() > MOST_UNDER_WAY {
+            if self.has_ended() {
+                return;
+            }
+            std::thread::sleep(Duration::from_micros(200));
+        }
+        let Some(mut state) = state.lock().ok().and_then(|mut state| state.take()) else {
+            return;
+        };
+        let threads = (processors() / PROCESSORS_PER_DRAFTER).clamp(1, MOST_DRAFTERS);
+        let made = Draft::new(&mut state, &self.guesses, threads, &|| self.has_ended());
+        if let Ok(mut draft) = self.draft.lock() {
+            *draft = Some(made);
+        }
+    }
+
+    /// What `make_draft` has given, once all threads have ended.
+    pub fn into_draft(self) -> Option<Draft> {
+        self.draft.into_inner().ok()?
     }
 
     /// Shows to the others what a transaction has written now that the block itself had to
@@ -483,8 +525,9 @@ impl Turns {
     }
 
     /// Runs each transaction ahead once, and again whenever its guesses have changed, until
-    /// the block has ended.
-    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>) {
+    /// the block has ended. The first thread that has nothing to run does `draft`.
+    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>, draft: impl FnOnce()) {
+        let mut draft = Some(draft);
         loop {
             let before = match self.changes.lock() {
                 Ok(changes) => *changes,
@@ -498,6 +541,12 @@ impl Turns {
                 has_run |= self.run(index, || work(index));
             }
             if has_run {
+                continue;
+            }
+            if !self.has_drafter.swap(true, Ordering::Relaxed) {
+                if let Some(draft) = draft.take() {
+                    draft();
+                }
                 continue;
             }
             let Ok(mut changes) = self.changes.lock() else {
@@ -570,6 +619,7 @@ pub(crate) fn warm_up(
         let is_over = Arc::clone(&turns.is_over);
         Some(Box::new(Brake::ahead(is_over, time)))
     };
+    let reader = &Mutex::new(states.first().map(State::share_on));
     std::thread::scope(|scope| {
         if let Some((own, ways)) = states
             .first()
@@ -602,14 +652,15 @@ pub(crate) fn warm_up(
         }
         for mut own in states {
             scope.spawn(move || {
-                turns.run_all(|index| {
+                let work = |index: usize| {
                     let transaction = transactions.get(index).as_ref().ok()?;
                     transactions.find_signers();
                     own.brake = ahead(Duration::from_secs(MOST_AHEAD));
                     own.caller = own.slots.is_some().then(|| turns.caller(index));
                     let guesses = Arc::clone(&turns.guesses);
                     run_ahead(&mut own, block, rules, transaction, Some((guesses, index)))
-                });
+                };
+                turns.run_all(work, || turns.make_draft(reader));
             });
         }
     });
@@ -1063,7 +1114,11 @@ mod tests {
             for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
                 ahead(&mut own, dice.below(transactions.len() as u64) as usize);
             }
+            let draft_at = dice.below(transactions.len() as u64 + 1) as usize;
             for (index, transaction) in transactions.iter().enumerate() {
+                if index == draft_at {
+                    turns.make_draft(&Mutex::new(Some(own.share_on())));
+                }
                 let finished = turns.take(index, true).0;
                 let (receipt, used) = match finished {
                     Some(finished) if state.could_take(&finished.left) => {
@@ -1090,8 +1145,9 @@ mod tests {
                     again += 1;
                 }
             }
-            let roots = (state.commit().unwrap(), alone.commit().unwrap());
-            assert_eq!(roots.0, roots.1, "seed {seed}");
+            let root = alone.commit().unwrap();
+            let draft = turns.into_draft().map(|draft| (draft, root));
+            assert_eq!(state.commit_from(draft), Ok(root), "seed {seed}");
         }
         assert!(taken > 2000 && refused > 2000 && again > 2000);
     }
