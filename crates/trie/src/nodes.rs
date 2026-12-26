@@ -25,6 +25,7 @@ use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
 use threads::{processors, share_out};
 
+use crate::map::{AllNodes, NodeMap};
 use crate::{Entry, compact, listed, nibbles};
 
 type Hash = [u8; 32];
@@ -396,10 +397,7 @@ fn sorted(changes: Changes) -> Vec<Entry> {
 
 const MOST_THREADS: usize = 16;
 /// How many changes are worth another thread.
-const CHANGES_PER_THREAD: usize = 64;
-
-/// Nodes in their encoded form, in no order. They can have places after them.
-pub type NodeMap = HashMap<Hash, Vec<u8>>;
+const CHANGES_PER_THREAD: usize = 24;
 
 /// A witness needs a node read before it was rebuilt, even if the same
 /// encoding was later added to memory for the first time.
@@ -413,10 +411,10 @@ enum FirstUse {
 #[derive(Debug, Default)]
 pub struct Nodes {
     /// Those that aren't on disk, or not for sure. Other threads may have them too.
-    encoded: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
     /// Those that have come while another thread had the others, since a copy of all takes long.
     /// None is in both.
-    late: Arc<NodeMap>,
+    late: Arc<AllNodes>,
     /// Those that this thread has added, if `encoded` is another one's.
     own: Option<NodeMap>,
     disk: Option<Disk>,
@@ -450,7 +448,7 @@ struct Cached {
 /// The nodes in memory at one time, before the disk makes way for a copy.
 #[derive(Debug)]
 pub struct Moving {
-    encoded: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
 }
 
 impl Moving {
@@ -458,9 +456,9 @@ impl Moving {
     /// need the nodes themselves, and others can use them meanwhile.
     pub fn run(self) -> Result<Moved, TrieError> {
         let values = values_in(self.encoded.values())?;
-        let mut now = NodeMap::with_capacity(self.encoded.len());
+        let mut now = AllNodes::with_capacity(self.encoded.len());
         for (hash, raw) in self.encoded.iter() {
-            now.insert(*hash, plain(raw).to_vec());
+            now.add(*hash, plain(raw).to_vec());
         }
         Ok(Moved {
             before: self.encoded,
@@ -474,8 +472,8 @@ impl Moving {
 /// takes long to let go of them too.
 #[derive(Debug)]
 pub struct Moved {
-    before: Arc<NodeMap>,
-    now: Arc<NodeMap>,
+    before: Arc<AllNodes>,
+    now: Arc<AllNodes>,
     values: Vec<Vec<u8>>,
 }
 
@@ -508,7 +506,7 @@ where
 }
 
 /// Takes the places off all of these.
-fn strip(all: &mut NodeMap) {
+fn strip(all: &mut AllNodes) {
     for raw in all.values_mut() {
         let size = plain(raw).len();
         raw.truncate(size);
@@ -518,12 +516,12 @@ fn strip(all: &mut NodeMap) {
 /// The nodes in memory at one time, to find those that tries still need.
 #[derive(Debug)]
 pub struct Reach {
-    encoded: Arc<NodeMap>,
-    late: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
+    late: Arc<AllNodes>,
     has_disk: bool,
     /// Those that are on the disk by now.
     written: HashSet<Hash>,
-    reached: NodeMap,
+    reached: AllNodes,
 }
 
 impl Reach {
@@ -547,7 +545,7 @@ impl Reach {
                     }
                     match self.encoded.get(hash).or_else(|| self.late.get(hash)) {
                         Some(raw) => {
-                            self.reached.insert(*hash, raw.clone());
+                            self.reached.add(*hash, raw.clone());
                             decode_held(raw)?
                         }
                         None if self.has_disk => continue,
@@ -579,10 +577,10 @@ impl Reach {
 /// takes long to let go of them too.
 #[derive(Debug)]
 pub struct Reached {
-    encoded: Arc<NodeMap>,
-    late: Arc<NodeMap>,
+    encoded: Arc<AllNodes>,
+    late: Arc<AllNodes>,
     written: HashSet<Hash>,
-    now: Arc<NodeMap>,
+    now: Arc<AllNodes>,
 }
 
 /// A copy has only what is in memory.
@@ -601,8 +599,8 @@ impl Clone for Nodes {
 impl Nodes {
     pub fn new() -> Nodes {
         Nodes {
-            encoded: Arc::new(NodeMap::new()),
-            late: Arc::new(NodeMap::new()),
+            encoded: Arc::new(AllNodes::new()),
+            late: Arc::new(AllNodes::new()),
             own: None,
             disk: None,
             view: None,
@@ -674,7 +672,7 @@ impl Nodes {
         }
         let mut nodes = self.clone();
         nodes.added = None;
-        nodes.own = Some(NodeMap::new());
+        nodes.own = Some(NodeMap::default());
         // Its cache comes with the first node that it reads from the disk. A block has many such
         // threads, and a larger cache for each of them took longer to make than it saved.
         if let Some(disk) = &self.disk {
@@ -687,7 +685,7 @@ impl Nodes {
     pub fn share_on(&self) -> Nodes {
         let mut nodes = self.clone();
         nodes.added = None;
-        nodes.own = Some(NodeMap::new());
+        nodes.own = Some(NodeMap::default());
         if let Some(view) = &self.view {
             nodes.view = Some(view.view());
         }
@@ -742,12 +740,15 @@ impl Nodes {
         if let Some(touched) = &mut self.touched {
             touched.insert(hash);
         }
-        let is_new = if self.encoded.contains_key(&hash) {
-            false
-        } else if let (true, Some(all)) = (self.late.is_empty(), Arc::get_mut(&mut self.encoded)) {
-            all.insert(hash, raw).is_none()
-        } else {
-            Arc::make_mut(&mut self.late).insert(hash, raw).is_none()
+        let all = match self.late.is_empty() {
+            true => Arc::get_mut(&mut self.encoded),
+            false => None,
+        };
+        let is_new = match all {
+            Some(all) => all.add(hash, raw),
+            None => {
+                !self.encoded.contains_key(&hash) && Arc::make_mut(&mut self.late).add(hash, raw)
+            }
         };
         if is_new {
             if let Some(added) = &mut self.added {
@@ -760,11 +761,12 @@ impl Nodes {
     }
 
     /// All nodes in memory, to change them. If another thread has them too, they are copied.
-    fn join(&mut self) -> &mut NodeMap {
+    fn join(&mut self) -> &mut AllNodes {
         let encoded = Arc::make_mut(&mut self.encoded);
         if !self.late.is_empty() {
             let late = std::mem::take(&mut self.late);
-            encoded.extend(Arc::try_unwrap(late).unwrap_or_else(|late| (*late).clone()));
+            let late = Arc::try_unwrap(late).unwrap_or_else(|late| (*late).clone());
+            encoded.extend(late.into_all());
         }
         encoded
     }
@@ -885,7 +887,7 @@ impl Nodes {
     }
 
     /// All nodes in memory.
-    pub(crate) fn into_encoded(mut self) -> NodeMap {
+    pub(crate) fn into_encoded(mut self) -> AllNodes {
         self.join();
         Arc::try_unwrap(self.encoded).unwrap_or_else(|encoded| (*encoded).clone())
     }
@@ -1028,7 +1030,7 @@ impl Nodes {
                 Link::Hash(hash, _) => match self.join().remove(hash) {
                     Some(raw) => {
                         let node = decode_held(&raw)?;
-                        other.join().insert(*hash, raw);
+                        other.join().add(*hash, raw);
                         node
                     }
                     None if self.disk.is_some() || other.held(hash).is_some() => continue,
@@ -1070,7 +1072,7 @@ impl Nodes {
             late: Arc::clone(&self.late),
             has_disk: self.disk.is_some() || self.view.is_some(),
             written: HashSet::new(),
-            reached: NodeMap::new(),
+            reached: AllNodes::new(),
         }
     }
 
@@ -1104,7 +1106,7 @@ impl Nodes {
         if Arc::ptr_eq(&reached.encoded, &self.encoded) {
             // What has come meanwhile is in `late`, with those that were there before.
             if Arc::ptr_eq(&reached.late, &self.late) {
-                self.late = Arc::new(NodeMap::new());
+                self.late = Arc::new(AllNodes::new());
             } else {
                 let late = Arc::make_mut(&mut self.late);
                 for hash in reached.late.keys() {
@@ -1359,7 +1361,7 @@ impl Nodes {
 
     /// Takes what this thread has added to the nodes of another one so far.
     pub fn take_own(&mut self) -> NodeMap {
-        self.own.replace(NodeMap::new()).unwrap_or_default()
+        self.own.replace(NodeMap::default()).unwrap_or_default()
     }
 
     /// Does the same as `update` for many tries, with several threads if there is enough to do.
@@ -1424,7 +1426,7 @@ impl Nodes {
                 let (_, links, entries) = &all[*trie];
                 let depth = if links.is_some() { 1 } else { 0 };
                 let link = own.change(link, &entries[*start..*end], depth)?;
-                Ok((link, own.own.replace(NodeMap::new())))
+                Ok((link, own.own.replace(NodeMap::default())))
             },
         );
 
@@ -1983,7 +1985,7 @@ mod tests {
         let root = nodes.update(&EMPTY_ROOT, changes).unwrap();
         let mut part = Nodes::new();
         assert_eq!(part.get(&root, &[1, 1]), Err(TrieError::Missing(root)));
-        part.add(nodes.encoded[&root].clone());
+        part.add(nodes.encoded.get(&root).unwrap().clone());
         assert_eq!(part.get(&root, &[0x21, 1]), Ok(None));
         assert!(part.get(&root, &[1, 1]).is_err());
         assert!(part.update(&root, vec![(vec![1, 1], vec![9])]).is_err());

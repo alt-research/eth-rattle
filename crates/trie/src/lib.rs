@@ -4,6 +4,7 @@
 // `Nodes` keeps tries that change, such as the state. `Walk` goes over a range of
 // entries, and `check_range` checks one that somebody else has sent.
 
+mod map;
 mod nodes;
 mod range;
 #[cfg(test)]
@@ -12,10 +13,10 @@ mod whole;
 use hashes::{keccak256, keccak256_many};
 use rlp::{put_bytes, put_list};
 
+pub use map::NodeMap;
 use nodes::shared;
 pub use nodes::{
-    Changes, EMPTY_ROOT, Moved, Moving, NodeMap, Nodes, Opened, Part, Reach, Reached, Roots,
-    TrieError,
+    Changes, EMPTY_ROOT, Moved, Moving, Nodes, Opened, Part, Reach, Reached, Roots, TrieError,
 };
 pub use nodes::{RootOf, is_node, parts_below, with_known_places, with_places, without_places};
 pub use range::{Below, Checked, Walk, WrongRange, below, check_range, read_path, write_path};

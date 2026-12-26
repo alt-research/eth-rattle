@@ -371,7 +371,7 @@ impl Making {
             }
         };
         let mut made = Made {
-            nodes: NodeMap::new(),
+            nodes: NodeMap::default(),
             top: None,
             root: None,
         };
@@ -454,7 +454,7 @@ impl Work for Making {
                 };
                 storing.has_worked = result.is_ok();
                 result.map(|()| Made {
-                    nodes: NodeMap::new(),
+                    nodes: NodeMap::default(),
                     top: None,
                     root: None,
                 })
