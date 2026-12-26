@@ -64,6 +64,10 @@ const RUN_READ: usize = 1 << 14;
 /// how many others a region may have left the memory.
 const REGION_SIZE: u64 = 1 << 20;
 const REGIONS_KEPT: u64 = 1 << 13;
+/// How many pieces of a region somebody has to need before all of it is read, and among how many
+/// in all regions. Millions of accounts have the same storage as another one, which is anywhere.
+const NEEDED: u64 = 8;
+const NEEDS_KEPT: u64 = 1 << 17;
 /// How many bytes come at once with a piece of a copy, up to its last page. A copy has most nodes
 /// of a trie right after some of those below them, and whoever needs a node often needs one of
 /// these next. A disk takes about as long for this as for one page.
@@ -169,23 +173,33 @@ struct Fetched {
     /// For each region, how many had been read when it was, or zero.
     all: Vec<AtomicU64>,
     count: AtomicU64,
+    /// For each other one, how many pieces of it somebody has needed lately, in the last 8 bits,
+    /// and how many of all regions before the first of these.
+    needed: Vec<AtomicU64>,
+    needs: AtomicU64,
 }
 
 impl Fetched {
     fn new(end: u64) -> Fetched {
-        let mut all = Vec::new();
-        all.resize_with((end / REGION_SIZE) as usize + 1, || AtomicU64::new(0));
+        let regions = (end / REGION_SIZE) as usize + 1;
+        let (mut all, mut needed) = (Vec::new(), Vec::new());
+        all.resize_with(regions, || AtomicU64::new(0));
+        needed.resize_with(regions, || AtomicU64::new(0));
         Fetched {
             all,
             count: AtomicU64::new(1),
+            needed,
+            needs: AtomicU64::new(0),
         }
     }
 
-    /// Reads the region with this place if nobody has done that lately. If that fails, whoever
-    /// needs a piece there hears of it.
-    fn fetch(&self, file: &File, end: u64, at: u64) {
+    /// Notes that somebody needs the piece at this place. Reads the whole region if others there
+    /// were needed lately and nobody has done that yet. If that fails, whoever needs a piece there
+    /// hears of it.
+    fn need(&self, file: &File, end: u64, at: u64) {
         let index = at / REGION_SIZE;
-        let Some(region) = self.all.get(index as usize) else {
+        let place = index as usize;
+        let (Some(region), Some(needed)) = (self.all.get(place), self.needed.get(place)) else {
             return;
         };
         let (last, now) = (
@@ -195,6 +209,19 @@ impl Fetched {
         if last != 0 && now.saturating_sub(last) <= REGIONS_KEPT {
             return;
         }
+        let need = self.needs.fetch_add(1, Ordering::Relaxed);
+        let lately = needed.load(Ordering::Relaxed);
+        let (mut first, mut times) = (lately >> 8, lately & 0xff);
+        if times == 0 || need.saturating_sub(first) > NEEDS_KEPT {
+            (first, times) = (need, 0);
+        }
+        times += 1;
+        if times < NEEDED {
+            // If another thread does the same now, one of the two doesn't count.
+            needed.store(first << 8 | times, Ordering::Relaxed);
+            return;
+        }
+        needed.store(0, Ordering::Relaxed);
         let swapped = region.compare_exchange(last, now, Ordering::Relaxed, Ordering::Relaxed);
         if swapped.is_ok() {
             self.count.fetch_add(1, Ordering::Relaxed);
@@ -602,9 +629,9 @@ impl View {
     }
 
     /// The same for somebody who goes through most of the pieces, also with more views of this
-    /// one. What was saved together is in one place, but in the order of the hashes. So this has
-    /// the system read a whole region when somebody needs the first piece there. A disk can do
-    /// only so many reads in a second, however small they are.
+    /// one. What was saved together is in one place, but maybe in the order of the hashes. So this
+    /// has the system read a whole region when somebody needs more than a few pieces there. A disk
+    /// can do only so many reads in a second, however small they are.
     pub fn wide(mut self) -> View {
         self.disk.fetched = Some(Arc::new(Fetched::new(self.disk.end)));
         self
@@ -627,6 +654,9 @@ impl View {
 
     /// The same if somebody knows where it was once.
     pub fn find_near(&self, hash: &Hash, near: u64) -> Result<Option<Place>, String> {
+        if near == 0 {
+            return self.find(hash);
+        }
         let slot = near_slot(hash, near);
         match self.disk.is_at(&slot, hash) {
             Ok(true) => Ok(Some(Place(slot))),
@@ -1097,8 +1127,9 @@ impl Disk {
         if self.is_stale(slot) {
             return Ok(false);
         }
+        self.need(slot);
         let mut bytes = [0; PREFIX];
-        self.read_bytes(slot.start(), &mut bytes)?;
+        read_at(&self.pieces, slot.start(), &mut bytes)?;
         Ok(bytes[4..] == hash[..])
     }
 
@@ -1107,11 +1138,12 @@ impl Disk {
         if self.is_stale(slot) {
             return Ok(None);
         }
+        self.need(slot);
         let (start, size) = (slot.start(), PREFIX + slot.size());
         let first = self.first_with(start, size);
         let at = (start - first) as usize;
         let mut bytes = vec![0; at + size];
-        self.read_bytes(first, &mut bytes)?;
+        read_at(&self.pieces, first, &mut bytes)?;
         if bytes[at + 4..at + PREFIX] != hash[..] {
             return Ok(None);
         }
@@ -1137,17 +1169,16 @@ impl Disk {
             let at = (start - written) as usize;
             piece.copy_from_slice(&self.buffer[at..at + slot.size()]);
         } else {
-            self.read_bytes(start, &mut piece)?;
+            read_at(&self.pieces, start, &mut piece)?;
         }
         Ok(piece)
     }
 
-    /// Reads bytes of pieces that are in the file.
-    fn read_bytes(&self, at: u64, bytes: &mut [u8]) -> Result<(), Error> {
+    /// Says that somebody is about to read a piece.
+    fn need(&self, slot: &Slot) {
         if let Some(fetched) = &self.fetched {
-            fetched.fetch(&self.pieces, self.end, at);
+            fetched.need(&self.pieces, self.end, slot.start());
         }
-        read_at(&self.pieces, at, bytes)
     }
 
     // Writing.
@@ -1904,17 +1935,55 @@ mod tests {
                 });
             }
         });
-        // Every region was read once.
+        // Every region was read once, except for one that a large piece fills.
         let fetched = view.disk.fetched.as_ref().unwrap();
-        assert_eq!(fetched.all.len() as u64, disk.bytes() / REGION_SIZE + 1);
-        assert!(fetched.all.iter().all(|it| it.load(Ordering::Relaxed) != 0));
+        let regions = disk.bytes() / REGION_SIZE + 1;
+        assert_eq!(fetched.all.len() as u64, regions);
+        let read = fetched.all.iter();
+        let read = read.filter(|it| it.load(Ordering::Relaxed) != 0).count() as u64;
+        assert!(2 * read > regions, "{read} of {regions}");
         let count_read = fetched.count.load(Ordering::Relaxed);
-        assert_eq!(count_read, fetched.all.len() as u64 + 1);
+        assert_eq!(count_read, read + 1);
         // After enough others, a region is read again.
         fetched.count.fetch_add(REGIONS_KEPT, Ordering::Relaxed);
-        assert!(view.find_near(&hash(3), 0).unwrap().is_some());
+        for number in 1..=NEEDED {
+            assert_eq!(
+                fetched.count.load(Ordering::Relaxed),
+                count_read + REGIONS_KEPT
+            );
+            assert!(view.find_near(&hash(number), 0).unwrap().is_some());
+        }
         assert!(fetched.count.load(Ordering::Relaxed) > count_read + REGIONS_KEPT);
         assert_eq!(view.find_near(&hash(count), 0).unwrap(), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Who needs only a few pieces of a region doesn't get all of it, except if these come soon
+    /// after each other.
+    #[test]
+    fn wide_views_read_no_region_for_few_pieces() {
+        let folder = folder("disk-few");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        for number in 0..4 * REGION_SIZE / 1000 {
+            disk.add(&hash(number), &[7; 1000]).unwrap();
+        }
+        disk.commit(b"").unwrap();
+        let view = disk.view().wide();
+        let fetched = view.disk.fetched.as_ref().unwrap();
+        let count = || fetched.count.load(Ordering::Relaxed);
+        let need = |number| assert!(view.find_near(&hash(number), 0).unwrap().is_some());
+        // The first of these are in the first region, and the others in the third one.
+        for number in 0..NEEDED - 1 {
+            need(number);
+            need(2 * REGION_SIZE / 1000 + number);
+        }
+        assert_eq!(count(), 1);
+        need(NEEDED);
+        assert_eq!(count(), 2);
+        // Now what was needed in the third one is too long ago.
+        fetched.needs.fetch_add(NEEDS_KEPT, Ordering::Relaxed);
+        need(2 * REGION_SIZE / 1000 + NEEDED);
+        assert_eq!(count(), 2);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
