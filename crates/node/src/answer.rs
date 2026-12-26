@@ -61,7 +61,7 @@ const ENGINE_METHODS: [&str; 35] = [
 ];
 
 pub const NAME: &str = "eth-rattle";
-pub const VERSION: &str = "0.1.0";
+pub const VERSION: &str = "0.2.0";
 
 /// What this client calls itself.
 pub fn client_name() -> String {

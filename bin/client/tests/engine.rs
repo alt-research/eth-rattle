@@ -1312,7 +1312,7 @@ fn gives_numbers_to_programs_that_watch_it() {
         );
         assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
         for line in [
-            "build_info{version=\"0.1.0\"} 1",
+            "build_info{version=\"0.2.0\"} 1",
             "block_seconds_bucket{le=\"8.000\"} 1",
             "block_seconds_bucket{le=\"+Inf\"} 1",
             "block_seconds_count 1",
