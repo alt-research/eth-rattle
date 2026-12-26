@@ -339,8 +339,20 @@ impl Node {
         self.open_flat();
     }
 
+    /// If a flat state is off, says why. That can have happened at any time since it was opened,
+    /// also while the node ran the blocks after the last save.
+    pub(crate) fn look_at_flat(&mut self) {
+        let Some(reason) = self.last_flat.as_ref().and_then(|flat| flat.reason()) else {
+            return;
+        };
+        let problem = format!("doesn't use the flat state any more: {reason}");
+        self.problems.push(problem);
+        self.last_flat = None;
+    }
+
     /// If this fails, the node goes on without it.
     fn open_flat(&mut self) {
+        self.look_at_flat();
         let Some(FlatPlace {
             folder,
             secret,
@@ -373,6 +385,7 @@ impl Node {
                 }
             }
         };
+        self.last_flat = Some(Arc::clone(&flat));
         self.runner.state.set_flat(Some(flat));
     }
 

@@ -754,7 +754,7 @@ fn make_flat(filler: Filler, views: Vec<DiskView>) {
 }
 
 /// Makes a flat state if there should be one and isn't, and writes to it now and then what has
-/// changed. Neither holds the node. Says too if a flat state is off.
+/// changed. Neither holds the node.
 fn fill(shared: &Shared) {
     let mut last: Option<Arc<Flat>> = None;
     loop {
@@ -763,9 +763,6 @@ fn fill(shared: &Shared) {
             let mut node = shared.node_after_others();
             (node.flat(), node.take_filler(FILL_THREADS))
         };
-        if let Some(reason) = last.as_ref().and_then(|last| last.reason()) {
-            tell(&[format!("doesn't use the flat state any more: {reason}")]);
-        }
         let is_other = match (&flat, &last) {
             (Some(flat), Some(last)) => !Arc::ptr_eq(flat, last),
             (flat, _) => flat.is_some(),

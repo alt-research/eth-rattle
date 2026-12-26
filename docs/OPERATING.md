@@ -42,8 +42,7 @@ soon. `--flat on` makes the file for a state of any size.
   full, or that the chain has left the block whose state was saved last. Its files are gone then, and all goes on
   with the tries. The next start makes a new one.
 
-`eth_rattle_flat_state` is 2 while it is in use, 1 while it is being made, and 0 without one. If it is given up
-while the client starts, only this number says so. The next start makes a new one.
+`eth_rattle_flat_state` is 2 while it is in use, 1 while it is being made, and 0 without one.
 
 ## As a service
 
