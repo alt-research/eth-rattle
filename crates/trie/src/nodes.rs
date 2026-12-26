@@ -890,6 +890,19 @@ impl Nodes {
         Arc::try_unwrap(self.encoded).unwrap_or_else(|encoded| (*encoded).clone())
     }
 
+    /// All nodes that have come since `start_trial`, each after those below it.
+    pub(crate) fn into_added(mut self) -> Vec<(Hash, Vec<u8>)> {
+        let added = self.added.take().unwrap_or_default();
+        let mut all = self.into_encoded();
+        let mut out = Vec::with_capacity(added.len());
+        for hash in added {
+            if let Some(raw) = all.remove(&hash) {
+                out.push((hash, raw));
+            }
+        }
+        out
+    }
+
     pub fn has_disk(&self) -> bool {
         self.disk.is_some()
     }
