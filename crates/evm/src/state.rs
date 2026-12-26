@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use disk::{Disk, View};
 use flat::{Change as FlatChange, Flat};
-use hashes::keccak256;
+use hashes::{keccak256, keccak256_many};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
@@ -30,7 +30,7 @@ use crate::jumps::destinations;
 use crate::known::Known;
 use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
-use crate::scout::{Caller, Scout, SlotName, Slots};
+use crate::scout::{Caller, Guess, Missing, Scout, SlotName, Slots};
 use crate::starts::{Found, Starts};
 use crate::steps::Fast;
 use crate::trace::{Trace, TracedAccount};
@@ -95,6 +95,15 @@ impl Encoded {
 impl Default for Encoded {
     fn default() -> Encoded {
         Encoded::new()
+    }
+}
+
+/// Whether an account may be different from what the tries have. If there is none now, there may
+/// have been one.
+fn has_changed(account: &Option<Account>) -> bool {
+    match account {
+        Some(account) => account.is_changed || !account.written.is_empty(),
+        None => true,
     }
 }
 
@@ -783,7 +792,10 @@ impl State {
                 self.is_off_plan |= self.plan.is_some();
                 match self.ahead().and_then(|ahead| ahead.read_account(address)) {
                     Some(found) => found.clone(),
-                    None => read_account(&mut self.nodes, &self.root, address)?,
+                    None => match self.read_account_once(address)? {
+                        Some(found) => found,
+                        None => return Ok(None),
+                    },
                 }
             }
         };
@@ -849,25 +861,76 @@ impl State {
 
     // Scouts.
 
-    /// From now on, this takes a slot that nobody has read yet to hold `answer`, and notes it.
-    /// So nothing that it does counts.
-    pub fn start_scouting(&mut self, answer: U256) {
-        self.scout = Some(Scout::new(answer));
+    /// Reads an account unless another thread has. Gives nothing for one that a scout skips.
+    fn read_account_once(
+        &mut self,
+        address: &Address,
+    ) -> Result<Option<Option<Encoded>>, TrieError> {
+        let slots = match &self.slots {
+            Some(slots) if self.read.is_none() => Some(Arc::clone(slots)),
+            _ => None,
+        };
+        let Some(slots) = slots else {
+            return read_account(&mut self.nodes, &self.root, address).map(Some);
+        };
+        if let Some(found) = slots.account(&self.root, address) {
+            return Ok(Some(found));
+        }
+        if let Some(scout) = &mut self.scout {
+            if scout.skips(address) {
+                return Ok(None);
+            }
+        }
+        let since = Instant::now();
+        let found = read_account(&mut self.nodes, &self.root, address)?;
+        slots.add_account(&self.root, address, &found);
+        if let Some(caller) = &mut self.caller {
+            caller.has_waited(since.elapsed());
+        }
+        Ok(Some(found))
     }
 
-    /// The slots that nobody had read.
-    pub fn end_scouting(&mut self) -> BTreeSet<SlotName> {
+    /// From now on, this takes a guess for what nobody has read yet, and notes that. So nothing
+    /// that it does counts.
+    pub fn start_scouting(&mut self, guess: Guess) {
+        self.scout = Some(Scout::new(guess));
+    }
+
+    /// What nobody had read.
+    pub fn end_scouting(&mut self) -> Missing {
         self.scout
             .take()
             .map(Scout::into_missing)
             .unwrap_or_default()
     }
 
-    /// The same state for a thread that only reads slots.
+    /// Tells a scout which place in a code reads the next slot.
+    pub(crate) fn start_place(&mut self, code: usize, at: usize) {
+        if let Some(scout) = &mut self.scout {
+            scout.start(code, at);
+        }
+    }
+
+    /// Tells it what that slot holds.
+    pub(crate) fn end_place(&mut self, value: &U256) {
+        if let Some(scout) = &mut self.scout {
+            scout.end(value);
+        }
+    }
+
+    /// Reads an account for the others, and its code.
+    pub fn fetch_account(&mut self, address: &Address) {
+        if self.slots.is_some() && !self.ends_reads() && self.read_account(address).is_ok() {
+            self.code_of(address);
+        }
+    }
+
+    /// The same state for a scout, or for a thread that only reads.
     pub fn share_on(&self) -> State {
         let mut state = State::new();
         state.nodes = self.nodes.share_on();
         state.root = self.root;
+        state.shelf = Arc::clone(&self.shelf);
         state.slots = self.slots.clone();
         state.brake = self.brake.clone();
         state
@@ -971,6 +1034,25 @@ impl State {
         self.update_tries().map_err(Unknown::Trie)
     }
 
+    /// The hashes of the addresses of all accounts that may have changed, and of the numbers of
+    /// all slots that were written, in the order in which they are here.
+    fn changed_names(&self) -> (Vec<Hash>, Vec<Hash>) {
+        let mut addresses: Vec<&[u8]> = Vec::with_capacity(self.accounts.len());
+        let mut keys = Vec::new();
+        for (address, account) in &self.accounts {
+            if has_changed(account) {
+                addresses.push(address);
+            }
+            if let Some(account) = account {
+                let written = account.written.iter();
+                let there = written.filter(|key| account.storage.contains_key(*key));
+                keys.extend(there.map(|key| key.to_be_bytes()));
+            }
+        }
+        let keys: Vec<&[u8]> = keys.iter().map(|key| &key[..]).collect();
+        (keccak256_many(&addresses), keccak256_many(&keys))
+    }
+
     fn update_tries(&mut self) -> Result<Hash, TrieError> {
         let flat = self.flat_to_change();
         let mut flat_changes = Vec::new();
@@ -978,21 +1060,24 @@ impl State {
             self.lose_storages(flat, &mut flat_changes)?;
         }
         self.lost.clear();
+        let (names, slots) = self.changed_names();
+        let mut hashes = names.iter();
+        let mut slot_hashes = slots.iter();
         let mut tries = Vec::new();
         let mut places = Vec::new();
         for (address, account) in &self.accounts {
+            if !has_changed(account) {
+                continue;
+            }
+            let hash = hashes.next().copied().unwrap_or_default();
             let Some(account) = account else {
                 continue;
             };
             let mut slots = Vec::with_capacity(account.written.len());
-            let hash = match &flat {
-                Some(_) if !account.written.is_empty() => keccak256(address),
-                _ => [0; 32],
-            };
             for key in &account.written {
                 // Those from before its storage was cleared aren't there any more.
                 if let Some(value) = account.storage.get(key) {
-                    let slot = keccak256(&key.to_be_bytes());
+                    let slot = slot_hashes.next().copied().unwrap_or_default();
                     if let Some(flat) = &flat {
                         flat_changes.push(FlatChange {
                             key: flat.slot(&hash, &slot),
@@ -1013,8 +1098,13 @@ impl State {
         }
         let roots = self.nodes.update_all(tries)?;
         let mut roots = places.iter().zip(roots).peekable();
-        let mut changes = Vec::with_capacity(self.accounts.len());
+        let mut hashes = names.iter();
+        let mut changes = Vec::with_capacity(names.len());
         for (address, found) in &self.accounts {
+            if !has_changed(found) {
+                continue;
+            }
+            let hash = hashes.next().copied().unwrap_or_default();
             let mut encoded = Vec::new();
             let mut flat_value = None;
             if let Some(account) = found {
@@ -1039,7 +1129,6 @@ impl State {
                     }));
                 }
             }
-            let hash = keccak256(address);
             if let Some(flat) = &flat {
                 flat_changes.push(FlatChange {
                     key: flat.account(&hash),
@@ -1715,7 +1804,16 @@ impl State {
         }
         let code = match &self.plan {
             Some(plan) => plan.load_code(&hash, &self.nodes),
-            None => read_code(&self.nodes, &hash).map(|bytes| Arc::new(Code::new(bytes, hash))),
+            None => match self.slots.as_ref().and_then(|slots| slots.code(&hash)) {
+                Some(code) => Ok(code),
+                None => read_code(&self.nodes, &hash).map(|bytes| {
+                    let code = Arc::new(Code::new(bytes, hash));
+                    if let Some(slots) = &self.slots {
+                        slots.add_code(&code);
+                    }
+                    code
+                }),
+            },
         };
         match code {
             Ok(code) => self.fill(

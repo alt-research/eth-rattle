@@ -712,7 +712,10 @@ impl<'a> Evm<'a> {
                 gas::COLD_SLOT
             };
             frame.charge(cost)?;
-            return frame.push(self.state.slot(&address, &key));
+            self.state.start_place(frame.code, frame.pc);
+            let value = self.state.slot(&address, &key);
+            self.state.end_place(&value);
+            return frame.push(value);
         }
         if op == 0x55 {
             let value = frame.pop()?;

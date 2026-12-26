@@ -6,13 +6,12 @@
 // the list is made again from what the transactions really did. If it is the same, then
 // each has run as it would have after the others.
 
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use evm::{Accesses, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
-use evm::{Caller, Calls, SlotName, Slots, Unknown, Ways};
+use evm::{Accesses, Address, Block, Brake, Fork, Guesses, Hash, Known, Lead, Left, Plan, State};
+use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Ways};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
 use u256::U256;
@@ -42,12 +41,16 @@ const SCOUTS: usize = 4;
 const MOST_READERS: usize = 32;
 /// How many threads read what the next root needs, if there is a flat state.
 const WALKERS: usize = 16;
-/// How often a scout runs a transaction again with what it has found, and for how many
-/// milliseconds each time.
-const ROUNDS: usize = 8;
-const MOST_SCOUTING: u64 = 200;
-/// How many new slots are enough to read them before the next run.
-const ENOUGH: usize = 32;
+/// How many milliseconds a run with a guess may take, and how many microseconds later each guess
+/// begins than the last one, since most transactions that call for a scout are done soon.
+const MOST_LOOKING: u64 = 50;
+const LATER: u64 = 1500;
+/// For how many microseconds a guess may run a transaction, and for how many more after each read
+/// from the disk that it has saved the transaction. Others need the processors too. A read that
+/// takes at least `FROM_DISK` microseconds has come from there.
+const FREE_LOOKS: u64 = 5000;
+const WORTH: u64 = 600;
+const FROM_DISK: u128 = 80;
 
 /// From how many threads on whoever runs a block leaves its transactions to them.
 const FEWEST_APART: usize = 8;
@@ -524,7 +527,7 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     let known = Arc::new(Known::new());
     state.known = Some(Arc::clone(&known));
     if state.has_disk() {
-        state.slots = Some(Arc::new(Slots::new()));
+        state.slots = Some(Arc::new(Slots::new(state.root())));
         // Otherwise reading an account or a slot brings the nodes too.
         if state.flat().is_some() {
             state.ways = Some(Arc::new(Ways::new()));
@@ -579,17 +582,18 @@ pub(crate) fn warm_up(
         // Those that come from the disk are worth a scout.
         if let Some(first) = states.first().filter(|first| first.slots.is_some()) {
             for _ in 0..SCOUTS {
-                let (mut own, mut base) = (first.share_on(), first.share_on());
+                let mut base = first.share_on();
                 base.brake = ahead(Duration::from_secs(MOST_AHEAD));
                 scope.spawn(move || {
                     while let Some(index) = turns.calls.next() {
                         let Ok(transaction) = transactions.get(index).as_ref() else {
                             continue;
                         };
-                        scout(&base, |answer| {
-                            own.brake = ahead(Duration::from_millis(MOST_SCOUTING));
+                        let is_wanted = || turns.is_under_way[index].load(Ordering::Relaxed);
+                        scout(&base, &is_wanted, &|own, guess| {
+                            own.brake = ahead(Duration::from_millis(MOST_LOOKING));
                             let guesses = Some((Arc::clone(&turns.guesses), index));
-                            look(&mut own, block, rules, transaction, guesses, answer)
+                            look(own, block, rules, transaction, guesses, guess)
                         });
                     }
                 });
@@ -610,56 +614,109 @@ pub(crate) fn warm_up(
     });
 }
 
-/// What a scout takes unknown slots to hold. With 1, most checks pass. If the transaction fails,
-/// maybe it wants something that isn't there yet, or that is in another part of the slot.
-fn answers() -> [U256; 3] {
-    [u256::ONE, u256::ZERO, U256::from_be_bytes(&[1; 32])]
+/// What the scouts of a transaction take unknown slots to hold. With 1, most checks pass. If the
+/// transaction fails, maybe it wants something that isn't there yet, a large number, or what is in
+/// another part of the slot. The same place in a loop mostly reads slots with about the same.
+fn guesses() -> [Guess; 6] {
+    let guess = |answer, goes_by_place, skips_accounts| Guess {
+        answer,
+        goes_by_place,
+        skips_accounts,
+    };
+    let mut large = [0; 32];
+    large[19] = 1;
+    [
+        guess(u256::ONE, true, false),
+        guess(u256::ONE, false, true),
+        guess(u256::ZERO, true, true),
+        guess(u256::ZERO, false, false),
+        guess(U256::from_be_bytes(&large), true, false),
+        guess(U256::from_be_bytes(&[1; 32]), false, true),
+    ]
 }
 
-/// Reads all slots that a transaction needs, many at a time. `look` runs it with some answer for
-/// unknown slots, and gives those and whether it has worked.
-fn scout(base: &State, mut look: impl FnMut(U256) -> (BTreeSet<SlotName>, bool)) {
-    for _ in 0..ROUNDS {
-        let mut found = BTreeSet::new();
-        for answer in answers() {
-            let (mut new, has_worked) = look(answer);
-            found.append(&mut new);
-            if has_worked || found.len() >= ENOUGH {
-                break;
-            }
+/// Reads all that a transaction needs, much of it at the same time. Some threads each run it with
+/// a guess for what nobody has read yet, note that, read it, and begin again, as long as the
+/// transaction needs that and it is worth it. `look` gives what a run has missed, and whether it
+/// has come to its end.
+fn scout(
+    base: &State,
+    is_wanted: &(dyn Fn() -> bool + Sync),
+    look: &(dyn Fn(&mut State, Guess) -> (Missing, bool) + Sync),
+) {
+    let is_known = &AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        for (nth, guess) in guesses().into_iter().enumerate() {
+            let mut own = base.share_on();
+            scope.spawn(move || {
+                let is_over = || is_known.load(Ordering::Relaxed) || !is_wanted();
+                let first = Instant::now() + Duration::from_micros(LATER * nth as u64);
+                while Instant::now() < first {
+                    if is_over() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+                let (mut spent, mut most) = (Duration::ZERO, FREE_LOOKS);
+                while spent < Duration::from_micros(most) && !is_over() {
+                    let start = Instant::now();
+                    let (missing, has_ended) = look(&mut own, guess);
+                    spent += start.elapsed();
+                    if missing.slots.is_empty() && missing.accounts.is_empty() {
+                        is_known.fetch_or(has_ended, Ordering::Relaxed);
+                        return;
+                    }
+                    most += WORTH * fetch(base, missing);
+                }
+            });
         }
-        if found.is_empty() {
+    });
+}
+
+/// Reads all this for all threads. Says how much of it has come from the disk.
+fn fetch(base: &State, missing: Missing) -> u64 {
+    let slots: Vec<SlotName> = missing.slots.into_iter().collect();
+    let accounts: Vec<Address> = missing.accounts.into_iter().collect();
+    let count = slots.len() + accounts.len();
+    let (next, slow) = (AtomicUsize::new(0), AtomicU64::new(0));
+    let work = |mut own: State| loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let start = Instant::now();
+        if let Some(name) = slots.get(index) {
+            own.fetch(name);
+        } else if let Some(address) = accounts.get(index - slots.len()) {
+            own.fetch_account(address);
+        } else {
             return;
         }
-        let names: Vec<SlotName> = found.into_iter().collect();
-        let (names, next) = (&names, &AtomicUsize::new(0));
-        std::thread::scope(|scope| {
-            for _ in 0..std::cmp::min(MOST_READERS, names.len()) {
-                let mut own = base.share_on();
-                scope.spawn(move || {
-                    while let Some(name) = names.get(next.fetch_add(1, Ordering::Relaxed)) {
-                        own.fetch(name);
-                    }
-                });
-            }
-        });
-    }
+        if start.elapsed().as_micros() >= FROM_DISK {
+            slow.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let work = &work;
+    std::thread::scope(|scope| {
+        for _ in 1..std::cmp::min(MOST_READERS, count) {
+            let own = base.share_on();
+            scope.spawn(move || work(own));
+        }
+        work(base.share_on());
+    });
+    slow.load(Ordering::Relaxed)
 }
 
-/// Runs a transaction as if all slots that nobody has read held `answer`. Gives those, and
-/// whether it has worked.
+/// Runs a transaction with a guess for what nobody has read. Gives that, and whether it has come
+/// to its end.
 fn look(
     own: &mut State,
     block: &Block,
     rules: &Rules,
     transaction: &Transaction,
     guesses: Option<(Arc<Guesses>, usize)>,
-    answer: U256,
-) -> (BTreeSet<SlotName>, bool) {
-    own.start_scouting(answer);
+    guess: Guess,
+) -> (Missing, bool) {
+    own.start_scouting(guess);
     let run = run_ahead(own, block, rules, transaction, guesses);
-    let has_worked = run.is_some_and(|run| run.receipt.success);
-    (own.end_scouting(), has_worked)
+    (own.end_scouting(), run.is_some())
 }
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
@@ -728,18 +785,24 @@ mod tests {
         rules.fork = Fork::Osaka;
 
         let mut own = state.share().unwrap();
-        let slots = Arc::new(Slots::new());
+        let slots = Arc::new(Slots::new(state.root()));
         own.slots = Some(Arc::clone(&slots));
         let base = own.share_on();
-        let mut runs = 0;
-        scout(&base, |answer| {
-            runs += 1;
-            look(&mut own, &block, &rules, &transaction, None, answer)
+        let look = |own: &mut State, guess| look(own, &block, &rules, &transaction, None, guess);
+        // Nobody reads anything if the transaction has ended already.
+        scout(&base, &|| false, &|_, _| panic!("it isn't wanted"));
+        let runs = AtomicUsize::new(0);
+        scout(&base, &|| true, &|own, guess| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            look(own, guess)
         });
-        assert!(runs <= 5, "{runs}");
-        // Now it finds all of them.
-        let (missing, has_worked) = look(&mut own, &block, &rules, &transaction, None, u256::ONE);
-        assert!(missing.is_empty() && has_worked);
+        let runs = runs.load(Ordering::Relaxed);
+        assert!(runs <= 40, "{runs}");
+        // Now each guess finds all of them.
+        for guess in guesses() {
+            let (missing, has_ended) = look(&mut own, guess);
+            assert!(missing.slots.is_empty() && missing.accounts.is_empty() && has_ended);
+        }
         let (_, root) = state
             .prove_account(&contract)
             .map(|(root, _)| ((), root))
@@ -970,14 +1033,14 @@ mod tests {
             let mut own = state.share().unwrap();
             // Sometimes with values that others have read, and scouts among them.
             if dice.below(2) == 0 {
-                state.slots = Some(Arc::new(Slots::new()));
+                state.slots = Some(Arc::new(Slots::new(state.root())));
                 own.slots = state.slots.clone();
-                let (mut scouting, base) = (own.share_on(), own.share_on());
+                let base = own.share_on();
                 for (index, transaction) in transactions.iter().enumerate() {
                     if dice.below(3) == 0 {
-                        scout(&base, |answer| {
+                        scout(&base, &|| true, &|own, guess| {
                             let guesses = Some((Arc::clone(&turns.guesses), index));
-                            look(&mut scouting, &block, &rules, transaction, guesses, answer)
+                            look(own, &block, &rules, transaction, guesses, guess)
                         });
                     }
                 }
