@@ -3,10 +3,13 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use chain::{Config, Header};
+use engine::{Readers, Underway, read_payload};
 use hashes::keccak256;
 use json::{Json, hex, parse, to_hex, write};
-use node::{Node, respond};
+use node::{Node, Status, respond};
 use rlp::{put_bytes, put_list, put_u64, put_u256};
+use trie::ordered_root;
 use u256::U256;
 
 const GENESIS: &str = include_str!("../../../bin/client/tests/genesis-1.json");
@@ -27,6 +30,42 @@ const SUM: [u8; 20] = [0xcc; 20];
 const HASHES: [u8; 20] = [0xee; 20];
 /// One that checks two pairs of points with the contract at 8, again and again.
 const PAIRS: [u8; 20] = [0xdd; 20];
+
+/// The signature of an account by its private key, with the nonce 1, which is for tests only.
+fn sign(key: u64, message: &[u8]) -> (u64, U256, U256) {
+    let number = |digits| U256::from_be_slice(&hex(digits).unwrap());
+    let order = number("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    let r = number("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+    let hash = U256::from_be_slice(&keccak256(message));
+    let s = hash.add_mod(&r.mul_mod(&U256::from_u64(key), &order), &order);
+    let other = order.wrapping_sub(&s);
+    let (parity, s) = if other < s { (1, other) } else { (0, s) };
+    (parity, r, s)
+}
+
+/// A transaction of type 0.
+fn old_transaction(sender: u64, nonce: u64, to: &[u8; 20]) -> Vec<u8> {
+    let mut fields = Vec::new();
+    put_u64(&mut fields, nonce);
+    put_u64(&mut fields, 50_000_000_000);
+    put_u64(&mut fields, 300_000);
+    put_bytes(&mut fields, to);
+    put_u64(&mut fields, 0);
+    put_bytes(&mut fields, &[]);
+    let mut message = Vec::new();
+    let mut signed = fields.clone();
+    put_u64(&mut signed, 1337);
+    put_u64(&mut signed, 0);
+    put_u64(&mut signed, 0);
+    put_list(&mut message, &signed);
+    let (parity, r, s) = sign(sender, &message);
+    put_u64(&mut fields, 2 * 1337 + 35 + parity);
+    put_u256(&mut fields, &r);
+    put_u256(&mut fields, &s);
+    let mut raw = Vec::new();
+    put_list(&mut raw, &fields);
+    raw
+}
 
 struct Tester {
     node: Node,
@@ -110,20 +149,17 @@ impl Tester {
         put_list(&mut fields, &[]);
         let mut message = vec![2];
         put_list(&mut message, &fields);
-        // With the nonce 1, which is for tests only.
-        let number = |digits| U256::from_be_slice(&hex(digits).unwrap());
-        let order = number("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
-        let r = number("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
-        let hash = U256::from_be_slice(&keccak256(&message));
-        let s = hash.add_mod(&r.mul_mod(&U256::from_u64(sender), &order), &order);
-        let other = order.wrapping_sub(&s);
-        let (parity, s) = if other < s { (1, other) } else { (0, s) };
+        let (parity, r, s) = sign(sender, &message);
         put_u64(&mut fields, parity);
         put_u256(&mut fields, &r);
         put_u256(&mut fields, &s);
         let mut raw = vec![2];
         put_list(&mut raw, &fields);
-        text(&self.call("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(&raw))))
+        self.send_raw(&raw)
+    }
+
+    fn send_raw(&mut self, raw: &[u8]) -> String {
+        text(&self.call("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(raw))))
     }
 
     /// Waits until the node would make a better block.
@@ -519,4 +555,90 @@ fn answers_without_the_node() {
     // The chain goes over to a branch.
     assert_eq!(tester.choose(&other), other);
     check_quick(&mut tester.node, "0x1");
+}
+
+/// The parameters of a call with a payload whose transactions are others. The block's hash and
+/// the root of the transactions are the right ones for that. `mark` makes it another block.
+fn with_transactions(
+    config: &Config,
+    header: &[u8],
+    made: &Json,
+    items: &[Vec<u8>],
+    mark: bool,
+) -> String {
+    let (mut header, rules) = Header::decode(header, config).unwrap();
+    header.transactions_root = ordered_root(items);
+    header.extra_data = vec![mark as u8];
+    let hash = to_hex(&keccak256(&header.encode(rules.fork)));
+    let mut texts = Vec::new();
+    for item in items {
+        texts.push(Json::Text(to_hex(item)));
+    }
+    let mut payload = made.get("executionPayload").unwrap().clone();
+    if let Json::Object(members) = &mut payload {
+        for (name, value) in members {
+            match name.as_str() {
+                "transactions" => *value = Json::List(texts.clone()),
+                "blockHash" => *value = Json::Text(hash.clone()),
+                "extraData" => *value = Json::Text(to_hex(&header.extra_data)),
+                _ => (),
+            }
+        }
+    }
+    let requests = write(made.get("executionRequests").unwrap());
+    format!("[{},[],\"{NO_BLOCK}\",{requests}]", write(&payload))
+}
+
+/// Transactions of type 0 whose borders in the payload aren't where they end. The root is that of
+/// the wrong items, so for other clients the block isn't valid, though whoever puts the items
+/// together finds good transactions.
+#[test]
+fn refuses_transactions_with_other_borders() {
+    for count in [2, 9] {
+        let mut tester = Tester::start("borders");
+        let mut all = Vec::new();
+        for nonce in 0..count {
+            all.push(old_transaction(1, nonce, &[0xaa; 20]));
+            tester.send_raw(&all[nonce as usize]);
+        }
+        let head = tester.head();
+        let id = tester.ask(&head, 1);
+        let made = tester.call("engine_getPayloadV6", &format!("[{}]", write(&id)));
+        let good = tester.fetch(&id);
+        assert_eq!(good.1, count as usize);
+        let header = tester.call("debug_getRawHeader", &format!("[\"{}\"]", good.0));
+        let header = header.bytes().unwrap();
+        let config = tester.node.config.clone();
+
+        // The first two are one item, all of them are, or a part of the first is in the second.
+        let mut joined = vec![all[..2].concat()];
+        joined.extend_from_slice(&all[2..]);
+        let cut = 1 + all[0][1..].iter().position(|byte| *byte >= 0xc0).unwrap();
+        let mut moved = all.clone();
+        moved[1] = [&all[0][cut..], &all[1]].concat();
+        moved[0].truncate(cut);
+        let readers = Readers::default();
+        for items in [joined, vec![all.concat()], moved] {
+            // Also if threads have read them already.
+            for is_ahead in [false, true] {
+                let parameters = with_transactions(&config, &header, &made, &items, is_ahead);
+                let call =
+                    format!("{{\"method\":\"engine_newPayloadV5\",\"params\":{parameters}}}");
+                let call = Arc::new(parse(call.as_bytes()).unwrap());
+                let ahead = match is_ahead {
+                    true => readers.read_any(&config, &call).and_then(Underway::finish),
+                    false => None,
+                };
+                assert_eq!(ahead.is_some(), is_ahead);
+                let read = call.get("params").unwrap().items();
+                let payload = read_payload(&config, 5, read, ahead).unwrap();
+                match tester.node.insert(payload) {
+                    Status::Invalid { last_valid, .. } => assert_eq!(to_hex(&last_valid), head),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // The right ones are still valid.
+        assert_eq!(tester.fetch(&id), good);
+    }
 }

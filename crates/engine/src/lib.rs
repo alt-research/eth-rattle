@@ -14,7 +14,7 @@ use chain::{Attributes, Config, Header, Made, NO_OMMERS, Transaction, blob_hashe
 use evm::{Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
-use rlp::{put_bytes, put_list, put_u64};
+use rlp::{Reader, put_bytes, put_list, put_u64};
 use trie::ordered_root;
 use u256::U256;
 
@@ -198,6 +198,13 @@ fn blobs_alone(transactions: &[&[u8]]) -> Option<Vec<Hash>> {
     Some(found)
 }
 
+/// Whether a transaction ends where it says so, if it is of type 0. All others get their lengths
+/// from the block.
+fn is_whole(transaction: &[u8]) -> bool {
+    let mut reader = Reader::new(transaction);
+    !reader.next_is_list() || (reader.raw().is_ok() && reader.is_empty())
+}
+
 /// Whether a version of the method takes blocks of a fork.
 fn is_for(version: u64, fork: Fork) -> bool {
     match fork {
@@ -270,7 +277,14 @@ pub fn read_payload(
         Some(root) => root,
         None => ordered_root(&read),
     };
-    made.transactions_root = Some(transactions_root);
+    if transactions.iter().all(|raw| is_whole(raw)) {
+        made.transactions_root = Some(transactions_root);
+    } else {
+        // The block gets them without their borders, so it may have others than this root stands
+        // for. Whoever runs it has to look for itself.
+        made.transactions_root = None;
+        made.transactions = None;
+    }
     let mut header = Header {
         hash: hash(payload, "blockHash")?,
         parent_hash: hash(payload, "parentHash")?,
