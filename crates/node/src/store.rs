@@ -230,6 +230,8 @@ struct Files {
     written: u64,
     /// Everything up to here is surely on the disk.
     safe: Mark,
+    /// The same when `start_sync` was called last.
+    safe_before: Mark,
     /// Whether the system couldn't write something after that. It says so only once, and then it
     /// may count as written.
     is_unsure: bool,
@@ -646,6 +648,7 @@ impl Store {
             is_torn: false,
             written: 0,
             safe: Mark::default(),
+            safe_before: Mark::default(),
             is_unsure: false,
         };
         files.cut().map_err(fail)?;
@@ -752,6 +755,7 @@ impl Store {
         self.shelf.count.store(self.shelf.known, Ordering::SeqCst);
         (files.end, files.index_end) = (0, 0);
         files.safe = files.mark();
+        files.safe_before = files.safe;
         (self.end, self.line) = (0, 0);
         let result = files.cut();
         result.map_err(|error| format!("{}: {error}", self.folder))
@@ -763,6 +767,7 @@ impl Store {
         self.settle()?;
         let mut files = lock(&self.files)?;
         files.write_again()?;
+        files.safe_before = files.safe;
         let paths = [blocks_in(&self.folder), index_in(&self.folder)];
         Ok((paths, files.mark()))
     }
@@ -771,6 +776,8 @@ impl Store {
     pub fn end_sync(&mut self, mark: Mark, are_safe: bool) {
         if let Ok(mut files) = lock(&self.files) {
             if !are_safe {
+                // Another wait may have ended well since then, but it hears nothing of this.
+                files.safe = files.safe_before;
                 files.is_unsure = true;
             } else if mark.written >= files.safe.written {
                 files.safe = mark;
@@ -1037,6 +1044,21 @@ impl Shelf {
     }
 }
 
+/// Whether the line of a block has the same header as the block, of which these are the bytes in
+/// the file. The sum says nothing of the line itself.
+fn has_header(record: &Record, stored: &[u8]) -> bool {
+    let size = record.place.block_size;
+    // The first block of a chain has nothing else.
+    if size == 0 {
+        return true;
+    }
+    let Some(block) = unpack(stored.to_vec(), size) else {
+        return false;
+    };
+    let header = Reader::of_list(&block).and_then(|mut parts| parts.raw());
+    header.is_ok_and(|header| header == record.header)
+}
+
 impl Files {
     fn is_whole(&self, record: &Record) -> std::io::Result<bool> {
         let sum = match &record.sum {
@@ -1045,14 +1067,20 @@ impl Files {
         };
         let mut bytes = vec![0; record.size as usize];
         self.blocks.read_exact_at(&mut bytes, record.place.start)?;
+        let mut size = record.place.block_size;
         if record.place.is_packed {
-            // The head is only known after the block has run, so it comes last in the sum.
-            if bytes.len() < HEAD_SIZE {
+            let Some(head) = bytes.first_chunk() else {
                 return Ok(false);
-            }
+            };
+            size = sizes_of(head)[0];
+            // The head is only known after the block has run, so it comes last in the sum.
             bytes.rotate_left(HEAD_SIZE);
         }
-        Ok(keccak256(&bytes)[..SUM_SIZE] == sum[..])
+        let is_right = keccak256(&bytes)[..SUM_SIZE] == sum[..];
+        Ok(is_right
+            && bytes
+                .get(..size)
+                .is_some_and(|block| has_header(record, block)))
     }
 
     fn mark(&self) -> Mark {
@@ -1521,6 +1549,7 @@ mod tests {
         add(&mut store, 2);
         let (_, mark) = store.start_sync().unwrap();
         add(&mut store, 3);
+        store.sync().unwrap();
         store.end_sync(mark, false);
         let read = || [blocks_in, index_in].map(|path| std::fs::read(path(folder)).unwrap());
         let whole = read();
@@ -1557,8 +1586,8 @@ mod tests {
             for (at, bytes) in [blocks_in, index_in].iter().zip(&whole) {
                 std::fs::write(at(folder), bytes).unwrap();
             }
+            lock(&store.files).unwrap().safe_before = safe;
             store.end_sync(safe, false);
-            lock(&store.files).unwrap().safe = safe;
             let size = std::fs::metadata(path(folder)).unwrap().len();
             zero(path, size);
             assert!(store.start_sync().err().unwrap().contains("are lost"));
@@ -1580,6 +1609,28 @@ mod tests {
         put_list(&mut line, &fields);
         let found = record(&mut Reader::new(&line), 0).ok().unwrap();
         assert_eq!(found.size, u64::MAX);
+    }
+
+    /// The power can fail while a part of a line is written. The sum is only that of the block.
+    #[test]
+    fn drops_blocks_with_another_header() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-head-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=5 {
+            add(&mut store, number);
+        }
+        drop(store);
+        let records = open(folder).1;
+        let mut index = std::fs::read(index_in(folder)).unwrap();
+        // Before the header is one byte of the line, and before its number another one.
+        let at = records[3].place.line as usize + 2;
+        assert_eq!(index[at], 4);
+        index[at] = 0;
+        std::fs::write(index_in(folder), &index).unwrap();
+        assert_eq!(reopened(folder), [1, 2, 3]);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// When a disk is full, the last line may be there only in part. What comes once there
