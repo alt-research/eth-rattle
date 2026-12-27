@@ -5,6 +5,9 @@ use crate::field::{AnyField, Arithmetic, Short};
 /// A point in affine coordinates, or `None` at infinity.
 pub type Affine<E> = Option<(E, E)>;
 
+/// Points that aren't infinity, as x and y.
+pub(crate) type Points<E> = Vec<(E, E)>;
+
 /// A point in Jacobian coordinates: x / z^2 and y / z^3. It is at infinity if
 /// z is zero.
 #[derive(Clone, Copy)]
@@ -400,7 +403,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         &self,
         point: &(F::Element, F::Element),
         count: usize,
-    ) -> (Vec<(F::Element, F::Element)>, F::Element) {
+    ) -> (Points<F::Element>, F::Element) {
         let f = self.field;
         let twice = self.double(&self.jacobian(&Some(*point)));
         let step = (twice.x, twice.y);
@@ -443,7 +446,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         &self,
         point: &(F::Element, F::Element),
         count: usize,
-    ) -> Vec<(F::Element, F::Element)> {
+    ) -> Points<F::Element> {
         let f = self.field;
         let (mut multiples, z) = self.odd_multiples_over(point, count);
         let inverse = f.invert(&z);
@@ -460,7 +463,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
     /// point's first odd multiples.
     pub(crate) fn add_two(
         &self,
-        numbers: [(&Digits, &Vec<(F::Element, F::Element)>); 2],
+        numbers: [(&Digits, &Points<F::Element>); 2],
     ) -> Jacobian<F::Element> {
         let mut at = std::cmp::max(numbers[0].0.count, numbers[1].0.count);
         let mut result = self.infinity();
