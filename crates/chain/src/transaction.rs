@@ -272,6 +272,22 @@ pub fn blob_hashes(bytes: &[u8]) -> Result<Vec<Hash>, TransactionError> {
     Ok(hashes)
 }
 
+/// How much gas an encoded transaction may use, read without what comes after that. A transaction
+/// that is wrong may still give some.
+pub(crate) fn gas_limit(bytes: &[u8]) -> Option<u64> {
+    let (before, list) = match bytes.first()? {
+        0xc0..=0xff => (2, bytes),
+        1 => (3, &bytes[1..]),
+        2..=4 => (4, &bytes[1..]),
+        _ => return None,
+    };
+    let mut reader = Reader::of_list(list).ok()?;
+    for _ in 0..before {
+        reader.raw().ok()?;
+    }
+    reader.u64().ok()
+}
+
 /// `known` is the sender, if somebody has found it before.
 fn decode_legacy(
     bytes: &[u8],

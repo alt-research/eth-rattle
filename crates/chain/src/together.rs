@@ -588,9 +588,20 @@ impl Turns {
     }
 
     /// Runs each transaction ahead once, and again whenever its guesses have changed, until
-    /// the block has ended. The first thread that has nothing to run does `draft`.
-    fn run_all(&self, mut work: impl FnMut(usize) -> Result<Finished, Miss>, draft: impl FnOnce()) {
+    /// the block has ended. Those in `first` begin before all others. The first thread that has
+    /// nothing to run does `draft`.
+    fn run_all(
+        &self,
+        first: &[usize],
+        mut work: impl FnMut(usize) -> Result<Finished, Miss>,
+        draft: impl FnOnce(),
+    ) {
         let mut draft = Some(draft);
+        for &index in first {
+            if index >= self.next.load(Ordering::Relaxed) && !self.has_ended() {
+                self.run(index, || work(index));
+            }
+        }
         loop {
             let before = match self.changes.lock() {
                 Ok(changes) => *changes,
@@ -794,7 +805,7 @@ impl Helpers {
                 self.turns.make_drafts(reader, self.ways.as_deref());
             }
         };
-        self.turns.run_all(work, draft);
+        self.turns.run_all(self.transactions.longest(), work, draft);
     }
 
     /// A state for a scout, or for somebody who reads for one.
