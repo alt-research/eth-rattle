@@ -991,9 +991,10 @@ impl Nodes {
             (None, None) => Ok(None),
         };
         match found {
-            Ok(Some(raw)) => Ok(raw),
+            // The files have no sums of their own. Code can look like a node with places after it.
+            Ok(Some(raw)) if keccak256(plain(&raw)) == *hash || keccak256(&raw) == *hash => Ok(raw),
             Ok(None) => Err(TrieError::Missing(*hash)),
-            Err(_) => Err(TrieError::Disk),
+            _ => Err(TrieError::Disk),
         }
     }
 
