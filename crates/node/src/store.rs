@@ -206,6 +206,15 @@ fn sizes_of(head: &[u8; HEAD_SIZE]) -> [usize; PARTS] {
     [size(0), size(4), size(8), size(12)]
 }
 
+/// How far both files are at some time.
+#[derive(Clone, Copy, Default)]
+pub struct Mark {
+    end: u64,
+    index_end: u64,
+    /// How many blocks have come since the start.
+    written: u64,
+}
+
 /// The open files.
 struct Files {
     folder: String,
@@ -217,9 +226,13 @@ struct Files {
     index_end: u64,
     /// Whether something that isn't a whole line may come after that.
     is_torn: bool,
-    /// How many blocks were written, and how many of them are surely on the disk.
+    /// How many blocks have come since the start.
     written: u64,
-    synced: u64,
+    /// Everything up to here is surely on the disk.
+    safe: Mark,
+    /// Whether the system couldn't write something after that. It says so only once, and then it
+    /// may count as written.
+    is_unsure: bool,
 }
 
 /// What a line of the index says about a block, besides what comes from the block itself.
@@ -632,12 +645,19 @@ impl Store {
             index_end: good,
             is_torn: false,
             written: 0,
-            synced: 0,
+            safe: Mark::default(),
+            is_unsure: false,
         };
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
         let safe = synced_at.map_or(0, |index| index + 1);
+        if let Some(next) = last.get(safe) {
+            files.safe.end = next.place.start;
+            files.safe.index_end = next.place.line;
+        } else {
+            files.safe = files.mark();
+        }
         let check = |_: &mut (), index: usize| files.is_whole(&last[safe + index]);
         let count = threads::processors();
         let checks = threads::share_out(last.len() - safe, count, || (), check);
@@ -731,32 +751,37 @@ impl Store {
         self.shelf.known += 1;
         self.shelf.count.store(self.shelf.known, Ordering::SeqCst);
         (files.end, files.index_end) = (0, 0);
+        files.safe = files.mark();
         (self.end, self.line) = (0, 0);
         let result = files.cut();
         result.map_err(|error| format!("{}: {error}", self.folder))
     }
 
-    /// The files that `sync` waits for, and what to give to `note_synced` after that. Somebody
-    /// can do it without the store.
-    pub fn paths(&mut self) -> Result<([String; 2], u64), String> {
+    /// The files that `sync` waits for, and what to give to `end_sync` after that. Somebody can
+    /// do it without the store.
+    pub fn start_sync(&mut self) -> Result<([String; 2], Mark), String> {
         self.settle()?;
-        let written = lock(&self.files)?.written;
+        let mut files = lock(&self.files)?;
+        files.write_again()?;
         let paths = [blocks_in(&self.folder), index_in(&self.folder)];
-        Ok((paths, written))
+        Ok((paths, files.mark()))
     }
 
-    /// Somebody has waited for those files.
-    pub fn note_synced(&mut self, written: u64) {
+    /// Somebody has waited for those files, or couldn't.
+    pub fn end_sync(&mut self, mark: Mark, are_safe: bool) {
         if let Ok(mut files) = lock(&self.files) {
-            files.synced = std::cmp::max(files.synced, written);
+            if !are_safe {
+                files.is_unsure = true;
+            } else if mark.written >= files.safe.written {
+                files.safe = mark;
+            }
         }
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
     pub fn sync(&mut self) -> Result<(), String> {
         self.settle()?;
-        let result = lock(&self.files)?.sync();
-        result.map_err(|error| format!("{}: {error}", self.folder))
+        lock(&self.files)?.sync()
     }
 
     /// Adds a block, with what is left of it if it has been run.
@@ -1030,11 +1055,56 @@ impl Files {
         Ok(keccak256(&bytes)[..SUM_SIZE] == sum[..])
     }
 
-    fn sync(&mut self) -> std::io::Result<()> {
-        self.blocks.sync_all()?;
-        self.index.sync_all()?;
-        self.synced = self.written;
+    fn mark(&self) -> Mark {
+        Mark {
+            end: self.end,
+            index_end: self.index_end,
+            written: self.written,
+        }
+    }
+
+    fn sync(&mut self) -> Result<(), String> {
+        self.write_again()?;
+        if let Err(error) = self.blocks.sync_all().and_then(|()| self.index.sync_all()) {
+            self.is_unsure = true;
+            return Err(format!("{}: {error}", self.folder));
+        }
+        self.safe = self.mark();
         Ok(())
+    }
+
+    /// If the system may have given up on something, writes all again that isn't surely on the
+    /// disk.
+    fn write_again(&mut self) -> Result<(), String> {
+        if !self.is_unsure {
+            return Ok(());
+        }
+        let written = self.try_write_again();
+        written.map_err(|error| format!("{}: {error}", self.folder))?;
+        self.is_unsure = false;
+        Ok(())
+    }
+
+    fn try_write_again(&mut self) -> std::io::Result<()> {
+        let lost = || {
+            std::io::Error::other(
+                "some of the last blocks are lost, so no state goes to the disk before a restart",
+            )
+        };
+        let size = (self.index_end - self.safe.index_end) as usize;
+        let lines = threads::read_part(&self.index, self.safe.index_end, size)?;
+        let mut reader = Reader::new(&lines);
+        while !reader.is_empty() {
+            let line = self.index_end - reader.rest().len() as u64;
+            let record = record(&mut reader, line).map_err(|_| lost())?;
+            // It may have come from the disk again.
+            if !self.is_whole(&record)? {
+                return Err(lost());
+            }
+            let block = threads::read_part(&self.blocks, record.place.start, record.size as usize)?;
+            self.blocks.write_all_at(&block, record.place.start)?;
+        }
+        self.index.write_all_at(&lines, self.safe.index_end)
     }
 
     /// Cuts off what comes after the good part of both files.
@@ -1106,8 +1176,8 @@ impl Files {
         }
         // A save can take long or fail while many blocks come, and after a power cut a start checks
         // only the last ones.
-        if self.written - self.synced >= CHECKED as u64 / 2 {
-            self.sync()?;
+        if self.written - self.safe.written >= CHECKED as u64 / 2 {
+            self.sync().map_err(std::io::Error::other)?;
         }
         self.is_torn = true;
         self.blocks.seek(SeekFrom::Start(self.end))?;
@@ -1418,15 +1488,15 @@ mod tests {
         let (mut store, _) = open(folder);
         let left = |store: &Store| {
             let files = lock(&store.files).unwrap();
-            files.written - files.synced
+            files.written - files.safe.written
         };
         for number in 0..2 * CHECKED {
             add(&mut store, number as u8 & 0x7f);
             assert!(left(&store) <= CHECKED as u64 / 2);
         }
-        let (_, written) = store.paths().unwrap();
+        let (_, mark) = store.start_sync().unwrap();
         add(&mut store, 1);
-        store.note_synced(written);
+        store.end_sync(mark, true);
         assert_eq!(left(&store), 1);
         add(&mut store, 2);
         drop(store);
@@ -1434,6 +1504,67 @@ mod tests {
         let synced = keccak256(&[0xc1, 1]);
         let store = Store::open(folder, Some(&synced), &[0; 32], |_| Ok(())).unwrap();
         assert_eq!(left(&store), 1);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The system says only once that it couldn't write something. All since the last time that it
+    /// could is written again before anything counts on it.
+    #[test]
+    fn writes_again_what_may_be_lost() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-lost-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        add(&mut store, 1);
+        store.sync().unwrap();
+        let safe = lock(&store.files).unwrap().mark();
+        add(&mut store, 2);
+        let (_, mark) = store.start_sync().unwrap();
+        add(&mut store, 3);
+        store.end_sync(mark, false);
+        let read = || [blocks_in, index_in].map(|path| std::fs::read(path(folder)).unwrap());
+        let whole = read();
+        // What was safe isn't touched, so that this shows what is written.
+        let zero = |path: fn(&str) -> String, end: u64| {
+            let file = File::options().write(true).open(path(folder)).unwrap();
+            file.write_all_at(&vec![0; end as usize], 0).unwrap();
+        };
+        zero(blocks_in, safe.end);
+        zero(index_in, safe.index_end);
+        let zeroed = read();
+        let old = std::time::UNIX_EPOCH;
+        let written = |path: fn(&str) -> String| {
+            let about = std::fs::metadata(path(folder)).unwrap();
+            about.modified().unwrap() != old
+        };
+        let make_old = || {
+            for path in [blocks_in, index_in] {
+                let file = File::options().write(true).open(path(folder)).unwrap();
+                file.set_modified(old).unwrap();
+            }
+        };
+        make_old();
+        let (_, mark) = store.start_sync().unwrap();
+        assert!(written(blocks_in) && written(index_in));
+        assert_eq!(read(), zeroed);
+        store.end_sync(mark, true);
+        make_old();
+        store.start_sync().unwrap();
+        assert!(!written(blocks_in) && !written(index_in));
+
+        // If the system has only the old bytes any more, no state may count on them.
+        for path in [blocks_in, index_in] {
+            for (at, bytes) in [blocks_in, index_in].iter().zip(&whole) {
+                std::fs::write(at(folder), bytes).unwrap();
+            }
+            store.end_sync(safe, false);
+            lock(&store.files).unwrap().safe = safe;
+            let size = std::fs::metadata(path(folder)).unwrap().len();
+            zero(path, size);
+            assert!(store.start_sync().err().unwrap().contains("are lost"));
+            assert!(store.sync().is_err());
+        }
+        drop(store);
         std::fs::remove_dir_all(folder).unwrap();
     }
 
