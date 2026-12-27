@@ -38,3 +38,32 @@ fn a_fork_for_blobs_or_a_file_can_change_them() {
     );
     assert_eq!(blobs(times, &more, 20), (Fork::Amsterdam, 2, 3));
 }
+
+/// What `genesis::read` says about a network with Osaka and these numbers.
+fn is_taken(times: &str, blobs: &str) -> bool {
+    let text = format!(
+        r#"{{"config": {{"chainId": 7, "terminalTotalDifficulty": 0, "shanghaiTime": 0,
+        "cancunTime": 0, "pragueTime": 0, {times},
+        "blobSchedule": {{"osaka": {{{blobs}}}}}}}, "alloc": {{}}}}"#
+    );
+    genesis::read(&json::parse(text.as_bytes()).unwrap()).is_ok()
+}
+
+/// With these numbers, the price of a block's blobs would be a division by zero or below it.
+#[test]
+fn numbers_that_give_no_price_are_refused() {
+    let osaka = r#""osakaTime": 0"#;
+    assert!(is_taken(osaka, r#""target": 6, "max": 6"#));
+    assert!(is_taken(osaka, r#""target": 0, "max": 1"#));
+    assert!(!is_taken(osaka, r#""target": 0, "max": 0"#));
+    assert!(!is_taken(osaka, r#""target": 7, "max": 6"#));
+    assert!(!is_taken(osaka, r#""baseFeeUpdateFraction": 0"#));
+    assert!(!is_taken(osaka, r#""max": 18446744073709551615"#));
+}
+
+#[test]
+fn forks_have_to_be_in_order() {
+    assert!(is_taken(r#""osakaTime": 10, "bpo1Time": 10"#, ""));
+    assert!(!is_taken(r#""osakaTime": 10, "bpo1Time": 9"#, ""));
+    assert!(!is_taken(r#""osakaTime": 10, "amsterdamTime": 9"#, ""));
+}

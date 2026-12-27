@@ -109,6 +109,8 @@ fn to_address(text: &str) -> Result<Address, String> {
     Ok(out)
 }
 
+const MOST_BLOBS: u64 = u32::MAX as u64;
+
 /// Reads the forks of a network that had to wait for its merge.
 fn old_forks(fields: &Json) -> Result<Vec<(u64, Rules)>, String> {
     let mut forks = vec![(0, Rules::FRONTIER)];
@@ -172,7 +174,19 @@ fn config(fields: &Json) -> Result<Config, String> {
             rules.blob_max = small(blobs, "max", rules.blob_max)?;
             rules.blob_fraction = small(blobs, "baseFeeUpdateFraction", rules.blob_fraction)?;
         }
-        forks.push((small(fields, time, 0)?, rules));
+        if rules.fork >= Fork::Cancun {
+            // More blobs than this fit into no block, and their gas would be past 64 bits.
+            let has_most = rules.blob_max >= rules.blob_target && rules.blob_max <= MOST_BLOBS;
+            let has_any = rules.fork < Fork::Osaka || rules.blob_max > 0;
+            if !has_most || !has_any || rules.blob_fraction == 0 {
+                return Err(format!("the blobSchedule of {name} can't be right"));
+            }
+        }
+        let start = small(fields, time, 0)?;
+        if forks.last().is_some_and(|(last, _)| start < *last) {
+            return Err(format!("{time} is before an earlier fork"));
+        }
+        forks.push((start, rules));
     }
     let deposit_contract = match member(fields, "depositContractAddress") {
         None => MAINNET_DEPOSIT_CONTRACT,
