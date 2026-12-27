@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 use chain::{Attributes, Choosing, TimeLimits, decode_block};
 use chain::{Config, Error, Head, Header, Rules, execute_block, has_enough_headers};
-use evm::{Fork, Hash, Witness};
+use evm::{Fork, Hash, Unknown, Witness};
 use json::Json;
 use rlp::Reader;
+use trie::TrieError;
 
 use crate::fixture::{bytes, chain_id, config, hash, header, state};
 use crate::flat::Watched;
@@ -127,6 +128,13 @@ fn check_witness(
     match run(nodes, codes, &headers) {
         Ok(head) if head.header.hash == wanted.header.hash => (),
         Ok(_) => return Err("it gives another block".to_string()),
+        // The headers don't say which ommers the last blocks have, and this block may have one of
+        // them again.
+        Err(Error::Unknown(Unknown::Trie(TrieError::Missing(hash))))
+            if headers.iter().any(|header| header.ommers_hash == hash) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(format!("{error:?}")),
     }
     // With too little, nobody can say that the block isn't valid. It may still be, if nobody
