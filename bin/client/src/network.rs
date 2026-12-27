@@ -681,6 +681,13 @@ impl Network {
         self.forks.at(u64::MAX, now).sum == fork.sum
     }
 
+    /// Whether a node that says this of itself can be on the same chain as this one.
+    fn fits(&self, shared: &Shared, fork: &ForkId) -> bool {
+        let node = shared.node();
+        let head = node.head_header();
+        self.forks.fits(fork, head.number, head.timestamp)
+    }
+
     /// Whether the chain has such a fork.
     pub fn has_fork(&self, fork: &ForkId) -> bool {
         self.forks.has(fork)
@@ -809,7 +816,7 @@ impl Network {
         if status.network != own.network || status.first != own.first {
             return Err(broken("it is in another network"));
         }
-        if !self.forks.has(&status.fork) {
+        if !self.fits(shared, &status.fork) {
             return Err(broken("it has other forks"));
         }
         receiver.most = MOST_MESSAGE;

@@ -70,15 +70,18 @@ pub fn make_record(
         put_bytes(&mut content, names[2]);
         put_u64(&mut content, place.udp as u64);
     }
+    sign_record(key, &content, random)
+}
 
+fn sign_record(key: &Key, content: &[u8], random: &mut Random) -> Vec<u8> {
     let mut signed = Vec::new();
-    put_list(&mut signed, &content);
+    put_list(&mut signed, content);
     let made = key.sign(&keccak256(&signed), random);
     let mut signature = made.r.to_vec();
     signature.extend_from_slice(&made.s);
     let mut fields = Vec::new();
     put_bytes(&mut fields, &signature);
-    fields.extend_from_slice(&content);
+    fields.extend_from_slice(content);
     let mut out = Vec::new();
     put_list(&mut out, &fields);
     out
@@ -137,6 +140,7 @@ impl Record {
         let content = reader.rest();
         let number = reader.u64().ok()?;
         let (mut key, mut fork, mut four, mut six) = (None, None, None, None);
+        let mut has_scheme = false;
         let (mut udp, mut tcp, mut udp6, mut tcp6) = (0, 0, 0, 0);
         let mut last: &[u8] = &[];
         while !reader.is_empty() {
@@ -145,15 +149,18 @@ impl Record {
                 return None;
             }
             last = name;
-            if name == b"eth" {
+            if name == b"id" {
+                // How it is signed. There is only one way so far.
+                has_scheme = reader.bytes().ok()? == b"v4";
+            } else if name == b"eth" {
                 fork = Some(read_fork(&mut reader).ok()?);
             } else if name == b"secp256k1" {
                 let short: [u8; 33] = reader.bytes().ok()?.try_into().ok()?;
                 key = Some(expand(&short)?);
             } else if name == b"ip" {
-                four = read_ip(&mut reader).ok()?;
+                four = read_ip(&mut reader).ok()?.filter(IpAddr::is_ipv4);
             } else if name == b"ip6" {
-                six = read_ip(&mut reader).ok()?;
+                six = read_ip(&mut reader).ok()?.filter(IpAddr::is_ipv6);
             } else if name == b"udp" {
                 udp = read_port(&mut reader).ok()?;
             } else if name == b"tcp" {
@@ -170,6 +177,9 @@ impl Record {
         if four.is_none() {
             udp = if udp6 != 0 { udp6 } else { udp };
             tcp = if tcp6 != 0 { tcp6 } else { tcp };
+        }
+        if !has_scheme {
+            return None;
         }
         let key = key?;
         let mut signed = Vec::new();
@@ -250,6 +260,32 @@ pub(crate) mod tests {
         let record = Record::read(&made).unwrap();
         assert_eq!((record.place(), record.tcp), (None, 0));
         assert_eq!(record.fork, Some(fork));
+    }
+
+    /// A record has to say how it is signed, and addresses have their own lengths.
+    #[test]
+    fn records_of_other_kinds() {
+        let mut random = Random::new([5; 32]);
+        let key = Key::fresh(&mut random);
+        let mut make = |scheme: &[u8], name: &[u8], ip: &[u8]| {
+            let mut content = Vec::new();
+            put_u64(&mut content, 1);
+            if !scheme.is_empty() {
+                put_bytes(&mut content, b"id");
+                put_bytes(&mut content, scheme);
+            }
+            put_bytes(&mut content, name);
+            put_bytes(&mut content, ip);
+            put_bytes(&mut content, b"secp256k1");
+            put_bytes(&mut content, &shorten(&key.public));
+            Record::read(&sign_record(&key, &content, &mut random))
+        };
+        assert!(make(b"v4", b"ip", &[7; 4]).unwrap().ip.is_some());
+        assert!(make(b"v4", b"ip6", &[7; 16]).unwrap().ip.is_some());
+        assert!(make(b"v4", b"ip", &[7; 16]).unwrap().ip.is_none());
+        assert!(make(b"v4", b"ip6", &[7; 4]).unwrap().ip.is_none());
+        assert_eq!(make(b"", b"ip", &[7; 4]), None);
+        assert_eq!(make(b"v5", b"ip", &[7; 4]), None);
     }
 
     /// The example of EIP-778, which has no chain.
