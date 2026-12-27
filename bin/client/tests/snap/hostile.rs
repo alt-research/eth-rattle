@@ -3,7 +3,8 @@
 
 use std::sync::atomic::AtomicBool;
 
-use p2p::eth;
+use p2p::discovery::{Found, Place, Signed};
+use p2p::{discovery, eth};
 
 use super::*;
 
@@ -768,4 +769,152 @@ fn crumbs_do_not_hold_up_a_sync() {
     }
     println!("{count} questions");
     assert!(count < 2000, "{count} questions");
+}
+
+// Discovery.
+
+/// A node that only speaks version 4 of the discovery.
+struct Finder {
+    key: Key,
+    random: Random,
+    socket: UdpSocket,
+    client: SocketAddr,
+}
+
+impl Finder {
+    fn new(client: &Client, seed: u8) -> Finder {
+        let name = enode(client);
+        let (_, address, _) = read_enode(&name).unwrap();
+        let mut random = Random::new([seed; 32]);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let patience = Some(Duration::from_millis(500));
+        socket.set_read_timeout(patience).unwrap();
+        Finder {
+            key: Key::fresh(&mut random),
+            random,
+            socket,
+            client: address.parse().unwrap(),
+        }
+    }
+
+    fn place(&self) -> Place {
+        let address = self.socket.local_addr().unwrap();
+        Place {
+            ip: address.ip(),
+            udp: address.port(),
+            tcp: address.port(),
+        }
+    }
+
+    fn seal(&mut self, packet: &discovery::Packet) -> Vec<u8> {
+        let place = self.place();
+        let sealed = packet.seal(&self.key, &place, &place, now() + 20, &mut self.random);
+        sealed.1
+    }
+
+    fn send(&mut self, packet: &discovery::Packet) {
+        let bytes = self.seal(packet);
+        self.socket.send_to(&bytes, self.client).unwrap();
+    }
+
+    fn receive(&self) -> Option<Signed> {
+        let mut buffer = [0; 2000];
+        let (size, _) = self.socket.recv_from(&mut buffer).ok()?;
+        Signed::open(&buffer[..size])
+    }
+
+    /// Says that it is there, and returns the client's ping.
+    fn meet(&mut self) -> [u8; 32] {
+        let place = self.place();
+        self.send(&discovery::Packet::Ping {
+            number: None,
+            tcp: place.tcp,
+        });
+        loop {
+            let signed = self.receive().unwrap();
+            if matches!(signed.packet, discovery::Packet::Ping { .. }) {
+                return signed.hash;
+            }
+        }
+    }
+}
+
+fn pong(ping: [u8; 32]) -> discovery::Packet {
+    discovery::Packet::Pong {
+        number: None,
+        ping,
+        seen: None,
+    }
+}
+
+/// Nobody can show in the name of another address that it is there. Otherwise a client could
+/// be made to send a lot to somebody who hasn't asked for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn answers_come_from_where_the_question_went() {
+    let client = start_open("elsewhere");
+    let mut finder = Finder::new(&client, 0x51);
+    let ping = finder.meet();
+    // Stands for any address that somebody writes on a packet.
+    let elsewhere = UdpSocket::bind("127.0.0.2:0").unwrap();
+    let patience = Some(Duration::from_millis(500));
+    elsewhere.set_read_timeout(patience).unwrap();
+    let bytes = finder.seal(&pong(ping));
+    elsewhere.send_to(&bytes, finder.client).unwrap();
+    let bytes = finder.seal(&discovery::Packet::AskRecord);
+    elsewhere.send_to(&bytes, finder.client).unwrap();
+    assert!(elsewhere.recv_from(&mut [0; 2000]).is_err());
+
+    // It counts from the right one.
+    finder.send(&pong(ping));
+    finder.send(&discovery::Packet::AskRecord);
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let signed = finder.receive();
+        let packet = signed.map(|signed| signed.packet);
+        if let Some(discovery::Packet::Record { record, .. }) = packet {
+            assert!(Record::read(&record).is_some());
+            break;
+        }
+    }
+}
+
+/// A node that is asked for others can name 16 of them, and not as many as it can send in the
+/// time for an answer.
+#[test]
+fn few_nodes_for_one_question() {
+    let client = start_open("named");
+    let mut finder = Finder::new(&client, 0x52);
+    let ping = finder.meet();
+    finder.send(&pong(ping));
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(20), "it doesn't ask");
+        match finder.receive().map(|signed| (signed.hash, signed.packet)) {
+            Some((_, discovery::Packet::Find(_))) => break,
+            Some((hash, discovery::Packet::Ping { .. })) => finder.send(&pong(hash)),
+            _ => (),
+        }
+    }
+    // All of these are at the same place, which gets a ping for each.
+    let named = Finder::new(&client, 0x53);
+    let mut keys = Random::new([0x54; 32]);
+    for _ in 0..10 {
+        let mut nodes = Vec::new();
+        for _ in 0..12 {
+            nodes.push(Found {
+                key: Key::fresh(&mut keys).public,
+                place: named.place(),
+            });
+        }
+        finder.send(&discovery::Packet::Nodes(nodes));
+    }
+    let (start, mut count) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(5) {
+        let packet = named.receive().map(|signed| signed.packet);
+        count += matches!(packet, Some(discovery::Packet::Ping { .. })) as usize;
+    }
+    // Each gets up to three, one after another.
+    assert!(count > 0 && count <= 3 * 16, "{count}");
 }
