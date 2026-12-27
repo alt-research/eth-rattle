@@ -551,6 +551,10 @@ impl Tester {
 
     /// Does the next round of a copy. Somebody may do something else before its end.
     fn copy(&mut self) {
+        // The client does this in its first second. The new files don't have that state.
+        if self.filler.is_none() {
+            self.filler = self.node().take_filler(1);
+        }
         if self.copier.is_none() {
             self.node().want_copy();
             self.copier = self.node().start_copy().unwrap();
