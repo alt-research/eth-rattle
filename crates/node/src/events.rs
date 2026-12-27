@@ -3,11 +3,15 @@
 // subscription.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use evm::Hash;
 use json::Json;
 
 use crate::answer::{Failure, fail, parameter, to_hash, to_number, wrong};
+use crate::calls::given;
 use crate::node::Node;
 use crate::pages::Page;
 use crate::show::{data, object, quantity, text};
@@ -16,10 +20,14 @@ use crate::users::{LogFilter, progress, read_log_filter, show_header, show_waiti
 /// How many events are kept.
 const MOST_EVENTS: usize = 1 << 16;
 const MOST_FILTERS: usize = 1024;
-/// About how many logs or other things come at once. The next time has the rest.
-const MOST_NEWS: usize = 10_000;
-/// How many subscriptions a connection can have.
+/// How long about the text of all news is that comes at once, and how many milliseconds the node
+/// may be needed for that. The next time has the rest.
+const MOST_NEWS: usize = 16_000_000;
+const MOST_TIME: u64 = 100;
+/// How many subscriptions a connection can have, and how many addresses and topics in all of
+/// them.
 const MOST_SUBSCRIPTIONS: usize = 128;
+const MOST_WANTED: usize = 10_000;
 /// The receipts of how many transactions somebody can wait for, as in geth.
 const MOST_RECEIPTS: usize = 200;
 
@@ -72,8 +80,8 @@ enum Kind {
         /// The numbers of the first and last block, if it matters.
         first: Option<u64>,
         last: Option<u64>,
-        /// The request, for all logs since the first block.
-        request: Json,
+        /// How the user has called these blocks, for all logs since the first one.
+        range: Vec<(&'static str, Json)>,
     },
     /// The receipts of these transactions, or of all if there are none, in one list for
     /// each block.
@@ -98,6 +106,33 @@ pub struct Filters {
     asked: u64,
 }
 
+/// How much news there may still be.
+struct Room {
+    left: usize,
+    until: Instant,
+}
+
+impl Room {
+    fn new() -> Room {
+        Room {
+            left: MOST_NEWS,
+            until: Instant::now() + Duration::from_millis(MOST_TIME),
+        }
+    }
+
+    /// Whether the rest has to wait, since there is a lot already or others want the node.
+    fn is_over(&self, node: &Node) -> bool {
+        self.left == 0 || node.urgent.load(Ordering::Relaxed) > 0 || Instant::now() > self.until
+    }
+
+    /// Adds something as text, which takes less memory than the tree.
+    fn put(&mut self, out: &mut Vec<Json>, news: Json) {
+        let text = json::write(&news);
+        self.left = self.left.saturating_sub(text.len());
+        out.push(Json::Written(Arc::new(text)));
+    }
+}
+
 impl Filter {
     fn new(node: &Node, kind: Kind) -> Filter {
         Filter {
@@ -107,8 +142,9 @@ impl Filter {
         }
     }
 
-    /// What has happened since the last time, or nothing if that was too long ago.
-    fn news(&mut self, node: &mut Node) -> Result<Option<Vec<Json>>, Failure> {
+    /// What has happened since the last time, or nothing if that was too long ago. It is about
+    /// one event at least.
+    fn news(&mut self, node: &mut Node, room: &mut Room) -> Result<Option<Vec<Json>>, Failure> {
         let mut out = Vec::new();
         if let Kind::Syncing { said } = &mut self.kind {
             self.next = node.events.next();
@@ -125,36 +161,36 @@ impl Filter {
             }
             return Ok(Some(out));
         }
-        while self.next < node.events.next() && out.len() < MOST_NEWS {
+        while self.next < node.events.next() {
             let event = match node.events.get(self.next) {
                 Some(event) => event,
                 None => return Ok(None),
             };
             self.next += 1;
             match (&self.kind, event) {
-                (Kind::Blocks, Event::Added(block)) => out.push(data(&block)),
+                (Kind::Blocks, Event::Added(block)) => room.put(&mut out, data(&block)),
                 (Kind::Headers, Event::Added(block)) => {
                     if let Some(header) = show_header(node, &block)? {
-                        out.push(header);
+                        room.put(&mut out, header);
                     }
                 }
-                (Kind::Transactions { whole: false }, Event::Waits(hash)) => out.push(data(&hash)),
+                (Kind::Transactions { whole: false }, Event::Waits(hash)) => {
+                    room.put(&mut out, data(&hash));
+                }
                 (Kind::Transactions { whole: true }, Event::Waits(hash)) => {
                     if let Some(transaction) = show_waiting(node, &hash)? {
-                        out.push(transaction);
+                        room.put(&mut out, transaction);
                     }
                 }
                 (Kind::Receipts { of }, Event::Added(block)) => {
                     // Nobody knows the receipts of blocks that have only been stored.
-                    if !node.block(&block).is_some_and(|known| known.was_run()) {
-                        continue;
-                    }
+                    let was_run = node.block(&block).is_some_and(|known| known.was_run());
                     let wanted = match Page::find(node, &block)? {
-                        Some(page) => page.receipts_of(of)?,
-                        None => continue,
+                        Some(page) if was_run => page.receipts_of(of)?,
+                        _ => Vec::new(),
                     };
                     if !wanted.is_empty() {
-                        out.push(Json::List(wanted));
+                        room.put(&mut out, Json::List(wanted));
                     }
                 }
                 (
@@ -180,11 +216,16 @@ impl Filter {
                     if is_wanted {
                         let is_removed = event == Event::Removed(block);
                         if let Some(page) = Page::find(node, &block)? {
-                            out.extend(page.logs(filter, is_removed)?);
+                            for log in page.logs(filter, is_removed)? {
+                                room.put(&mut out, log);
+                            }
                         }
                     }
                 }
                 _ => (),
+            }
+            if room.is_over(node) {
+                break;
             }
         }
         Ok(Some(out))
@@ -194,7 +235,7 @@ impl Filter {
 /// Reads what logs somebody wants to hear of. Only numbers of blocks count, since
 /// the newest one is always another one.
 fn wanted_logs(request: &Json) -> Result<Kind, Failure> {
-    if request.get("blockHash").is_some() {
+    if given(request, "blockHash").is_some() {
         return Err(wrong("new logs aren't in a block that is there"));
     }
     let number = |name: &str| -> Result<Option<u64>, Failure> {
@@ -212,11 +253,20 @@ fn wanted_logs(request: &Json) -> Result<Kind, Failure> {
             return Err(wrong("the range ends before it starts"));
         }
     }
+    let mut range = Vec::new();
+    for name in ["fromBlock", "toBlock"] {
+        match request.get(name) {
+            // The names of blocks and their numbers are short.
+            Some(Json::Text(value)) if value.len() < 20 => range.push((name, text(value))),
+            None | Some(Json::Null) => {}
+            _ => return Err(wrong(name)),
+        }
+    }
     Ok(Kind::Logs {
         filter: read_log_filter(request)?,
         first,
         last,
-        request: request.clone(),
+        range,
     })
 }
 
@@ -288,7 +338,7 @@ fn answer_filter(node: &mut Node, method: &str, parameters: &[Json]) -> Result<J
     let mut filter = node.filters.kept.remove(&id).ok_or(no_filter())?;
     node.filters.asked += 1;
     filter.asked = node.filters.asked;
-    let result = filter.news(node);
+    let result = filter.news(node, &mut Room::new());
     if let Ok(None) = result {
         return Err(no_filter());
     }
@@ -303,7 +353,11 @@ pub fn wanted_by_filter(node: &mut Node, parameters: &[Json]) -> Result<Json, Fa
     let filter = node.filters.kept.get_mut(&id).ok_or(no_filter())?;
     filter.asked = node.filters.asked;
     match &filter.kind {
-        Kind::Logs { request, .. } => Ok(request.clone()),
+        Kind::Logs { filter, range, .. } => {
+            let mut members = filter.show();
+            members.extend(range.iter().cloned());
+            Ok(object(members))
+        }
         _ => Err(no_filter()),
     }
 }
@@ -350,6 +404,14 @@ impl Subscriptions {
             Some("syncing") => Kind::Syncing { said: None },
             _ => return Err(wrong("there is no such subscription")),
         };
+        let size = |kind: &Kind| match kind {
+            Kind::Logs { filter, .. } => filter.size(),
+            _ => 0,
+        };
+        let others: usize = self.kept.values().map(|filter| size(&filter.kind)).sum();
+        if others + size(&kind) > MOST_WANTED {
+            return Err(fail(-32000, "too many addresses and topics"));
+        }
         self.made += 1;
         self.kept.insert(self.made, Filter::new(node, kind));
         Ok(quantity(self.made))
@@ -359,8 +421,12 @@ impl Subscriptions {
     /// was too long ago.
     pub fn news(&mut self, node: &mut Node) -> Option<Vec<Json>> {
         let mut out = Vec::new();
+        let mut room = Room::new();
         for (id, filter) in self.kept.iter_mut() {
-            for news in filter.news(node).ok()?? {
+            if room.is_over(node) {
+                break;
+            }
+            for news in filter.news(node, &mut room).ok()?? {
                 out.push(object(vec![
                     ("jsonrpc", text("2.0")),
                     ("method", text("eth_subscription")),

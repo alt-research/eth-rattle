@@ -8,11 +8,8 @@ use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
-use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction};
-use chain::{
-    BLOB_GAS, Changes, Choosing, Extras, Rehearsal, Rehearsed, Seen, Simulated, Simulation,
-    SimulationError,
-};
+use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt};
+use chain::{BLOB_GAS, Choosing, Extras, Rehearsal, Rehearsed, Seen};
 use chain::{
     MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
 };
@@ -1010,20 +1007,6 @@ impl Node {
         oldest
     }
 
-    /// Runs blocks of calls after a block, none of which stays. Returns nothing if
-    /// the state there isn't known.
-    pub fn simulate(
-        &mut self,
-        block: &Hash,
-        wanted: &Simulation,
-    ) -> Option<Result<Vec<Simulated>, SimulationError>> {
-        if self.go_to(block) {
-            Some(self.runner.simulate(&self.config, wanted))
-        } else {
-            None
-        }
-    }
-
     /// What somebody needs to run a block without having the state. Returns nothing if
     /// the state there isn't known.
     pub fn witness(&mut self, parent: &Hash, block: &[u8]) -> Result<Option<Witness>, Error> {
@@ -1041,36 +1024,6 @@ impl Node {
         }
         witness.headers.reverse();
         Ok(Some(witness))
-    }
-
-    /// The same as `attempt`, with a trace of what it does.
-    pub fn trace_attempt(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        transaction: &Transaction,
-        options: &TraceOptions,
-    ) -> Option<Result<Trace, Error>> {
-        if self.go_to(block) {
-            let runner = &mut self.runner;
-            Some(runner.trace_attempt(&self.config, changes, transaction, options))
-        } else {
-            None
-        }
-    }
-
-    /// Tries calls one after the other, and traces them.
-    pub fn trace_attempts(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        calls: &[(Transaction, TraceOptions)],
-    ) -> Option<Result<Vec<Trace>, Error>> {
-        if self.go_to(block) {
-            Some(self.runner.trace_attempts(&self.config, changes, calls))
-        } else {
-            None
-        }
     }
 
     /// Runs an encoded block again after its parent, and returns the traces of its
@@ -1104,13 +1057,6 @@ impl Node {
         match &mut self.runner.state.brake {
             Some(brake) => brake.is_on(),
             None => false,
-        }
-    }
-
-    /// Notes that a part of the question had to stop.
-    pub(crate) fn stop_question(&mut self, stop: Stop) {
-        if let Some(brake) = &mut self.runner.state.brake {
-            brake.stop = Some(stop);
         }
     }
 

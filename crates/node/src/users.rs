@@ -2,9 +2,9 @@
 
 use std::time::Instant;
 
-use chain::{Body, Built, Header, Rules, decode_block};
-use chain::{encode_unsigned, next_base_fee, transaction_hash};
-use evm::{Address, Fork, Hash, Witness};
+use chain::{Body, Built, Config, Header, Rules, decode_block};
+use chain::{Transaction, encode_unsigned, next_base_fee, transaction_hash};
+use evm::{Address, Fork, Hash, Stop, Witness};
 use hashes::keccak256;
 use json::{Json, to_hex};
 use rlp::{put_bytes, put_list};
@@ -16,7 +16,7 @@ use crate::answer::{
 };
 use crate::blobs::Sidecar;
 use crate::blocks::Known;
-use crate::calls::read_request;
+use crate::calls::{given, read_request};
 use crate::events::{answer_filters, wanted_by_filter};
 use crate::forks::{capabilities, show_config};
 use crate::node::Node;
@@ -24,10 +24,11 @@ use crate::pages::{Page, Plan, good_tip};
 use crate::parity::answer_traces;
 use crate::show;
 use crate::show::{View, data, object, quantity, text, wide};
-use crate::simulate::simulate;
-use crate::trace::{trace_call, trace_transaction, trace_whole_block};
-use crate::visit::ask;
+use crate::trace::{trace_transaction, trace_whole_block};
+use crate::visit::{Question, ask};
 
+/// How many addresses somebody can search for, and how many topics at each place, as in geth.
+const MOST_WANTED: usize = 1000;
 /// How many blocks can be read for the logs in one answer.
 const MOST_SEARCHED: usize = 20_000;
 /// How many names of nodes wait at most until they are called.
@@ -96,7 +97,7 @@ pub fn no_receipts() -> Failure {
 }
 
 /// Nobody gets to see this, since whoever asks then says why.
-fn stopped() -> Failure {
+pub fn stopped() -> Failure {
     fail(-32000, "stopped")
 }
 
@@ -259,15 +260,15 @@ fn node_info(node: &Node) -> Json {
 }
 
 /// The last blocks that this node found invalid, the newest first.
-fn bad_blocks(node: &Node) -> Answer {
+pub fn show_bad_blocks(blocks: &[Vec<u8>], config: &Config) -> Answer {
     let mut out = Vec::new();
-    for bytes in node.bad_blocks.iter().rev() {
+    for bytes in blocks.iter().rev() {
         let body = match decode_block(bytes) {
             Ok(body) => body,
             Err(_) => continue,
         };
         // One with a header that can't be read has nothing to show.
-        if let Ok((header, rules)) = Header::decode(&body.header, &node.config) {
+        if let Ok((header, rules)) = Header::decode(&body.header, config) {
             let block = show::block(View::of(&header, &rules), &body, bytes.len(), true);
             out.push(object(vec![
                 ("block", block),
@@ -280,7 +281,10 @@ fn bad_blocks(node: &Node) -> Answer {
 }
 
 pub fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
-    let config = &node.config;
+    rules_of(&node.config, header)
+}
+
+pub fn rules_of(config: &Config, header: &Header) -> Result<Rules, Failure> {
     match config.rules_of(header.number, header.timestamp, &header.difficulty) {
         Some(rules) => Ok(rules),
         None => Err(fail(-32000, "no fork is known for this block")),
@@ -300,43 +304,94 @@ pub struct LogFilter {
     addresses: Vec<Address>,
     /// For each place, any of these, or all if there are none.
     topics: Vec<Vec<Hash>>,
+    /// For the addresses and for each place, the bits that each of them sets in a bloom filter.
+    bits: Vec<Vec<Bits>>,
+}
+
+/// Places in a bloom filter, each with a byte and what is set in it.
+type Bits = [(u8, u8); 3];
+
+/// The bits that an address or a topic sets.
+fn bits_of(item: &[u8]) -> Bits {
+    let mut bloom = [0u8; 256];
+    chain::add_to_bloom(&mut bloom, item);
+    let mut out = [(0, 0); 3];
+    let mut count = 0;
+    for (place, byte) in bloom.iter().enumerate() {
+        // There are at most three.
+        if *byte != 0 && count < 3 {
+            out[count] = (place as u8, *byte);
+            count += 1;
+        }
+    }
+    out
 }
 
 /// One value or a list of them. Nothing stands for any.
-fn one_or_more(value: &Json) -> Vec<&Json> {
-    match value {
-        Json::Null => Vec::new(),
-        Json::List(items) => items.iter().collect(),
-        value => vec![value],
+fn one_or_more(value: &Json) -> Result<&[Json], Failure> {
+    let some = match value {
+        Json::Null => &[],
+        Json::List(items) => items.as_slice(),
+        value => std::slice::from_ref(value),
+    };
+    if some.len() > MOST_WANTED {
+        return Err(wrong("too many addresses or topics at one place"));
     }
+    Ok(some)
 }
 
 pub fn read_log_filter(value: &Json) -> Result<LogFilter, Failure> {
     let mut filter = LogFilter {
         addresses: Vec::new(),
         topics: Vec::new(),
+        bits: Vec::new(),
     };
-    if let Some(address) = value.get("address") {
-        for address in one_or_more(address) {
-            filter.addresses.push(to_address(address)?);
-        }
+    let mut bits = Vec::new();
+    for address in one_or_more(value.get("address").unwrap_or(&Json::Null))? {
+        let address = to_address(address)?;
+        bits.push(bits_of(&address));
+        filter.addresses.push(address);
     }
+    filter.bits.push(bits);
     if let Some(topics) = value.get("topics") {
+        if topics.items().len() > 4 {
+            return Err(wrong("a log has at most four topics"));
+        }
         for place in topics.items() {
-            let mut any = Vec::new();
-            for topic in one_or_more(place) {
-                any.push(to_hash(topic)?);
+            let (mut any, mut bits) = (Vec::new(), Vec::new());
+            for topic in one_or_more(place)? {
+                let topic = to_hash(topic)?;
+                bits.push(bits_of(&topic));
+                any.push(topic);
             }
             filter.topics.push(any);
+            filter.bits.push(bits);
         }
-    }
-    if filter.topics.len() > 4 {
-        return Err(wrong("a log has at most four topics"));
     }
     Ok(filter)
 }
 
 impl LogFilter {
+    /// How many addresses and topics it has.
+    pub fn size(&self) -> usize {
+        self.bits.iter().map(Vec::len).sum()
+    }
+
+    /// The members of a request for the same logs.
+    pub fn show(&self) -> Vec<(&'static str, Json)> {
+        let list = |some: &[Hash]| Json::List(some.iter().map(|topic| data(topic)).collect());
+        vec![
+            (
+                "address",
+                Json::List(self.addresses.iter().map(|one| data(one)).collect()),
+            ),
+            (
+                "topics",
+                Json::List(self.topics.iter().map(|any| list(any)).collect()),
+            ),
+        ]
+    }
+
     pub fn fits(&self, log: &evm::Log) -> bool {
         if !self.addresses.is_empty() && !self.addresses.contains(&log.address) {
             return false;
@@ -354,35 +409,20 @@ impl LogFilter {
 
     /// Whether a block with this bloom filter may have such logs.
     pub fn may_be_in(&self, bloom: &[u8]) -> bool {
-        let has = |item: &[u8]| {
-            let mut own = vec![0u8; 256];
-            chain::add_to_bloom(&mut own, item);
-            let mut i = 0;
-            while i < 256 {
-                if own[i] & bloom[i] != own[i] {
-                    return false;
-                }
-                i += 1;
-            }
-            true
+        let has = |bits: &Bits| {
+            let is_set = |(place, byte): &(u8, u8)| bloom[*place as usize] & byte == *byte;
+            bits.iter().all(is_set)
         };
-        if !self.addresses.is_empty() && !self.addresses.iter().any(|address| has(address)) {
-            return false;
-        }
-        for any in &self.topics {
-            if !any.is_empty() && !any.iter().any(|topic| has(topic)) {
-                return false;
-            }
-        }
-        true
+        let fits = |any: &Vec<Bits>| any.is_empty() || any.iter().any(has);
+        self.bits.iter().all(fits)
     }
 }
 
 /// The blocks that a search is about, as their first and last numbers or one
 /// hash.
 fn range(node: &mut Node, value: &Json) -> Result<Vec<Hash>, Failure> {
-    if let Some(hash) = value.get("blockHash") {
-        if value.get("fromBlock").is_some() || value.get("toBlock").is_some() {
+    if let Some(hash) = given(value, "blockHash") {
+        if given(value, "fromBlock").is_some() || given(value, "toBlock").is_some() {
             return Err(wrong("either a block or a range"));
         }
         let hash = to_hash(hash)?;
@@ -471,7 +511,7 @@ fn newest(node: &mut Node) -> Result<Vec<Page>, Failure> {
 }
 
 /// A transaction to sign, with everything that its sender has left out.
-fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
+fn fill(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
     let wanted = parameter(parameters, 0, "the transaction")?;
     let (call, at, _, fork) = read_request(node, &parameters[..1])?;
     let mut transaction = call.transaction;
@@ -483,18 +523,17 @@ fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
             None => node.state(&at).ok_or(no_state())?.nonce(&sender),
         },
     };
-    if transaction.kind == 3 && wanted.get("maxFeePerBlobGas").is_none() {
+    if transaction.kind == 3 && given(wanted, "maxFeePerBlobGas").is_none() {
         let price = next_blob_base_fee(node, &node.head_header().clone())?;
         transaction.max_blob_fee = price.wrapping_add(&price);
     }
-    let has_price = wanted.get("gasPrice").is_some();
-    if !has_price {
-        let tip = match wanted.get("maxPriorityFeePerGas") {
+    if given(wanted, "gasPrice").is_none() {
+        let tip = match given(wanted, "maxPriorityFeePerGas") {
             Some(tip) => to_wide(tip, "maxPriorityFeePerGas")?,
             None => good_tip(&newest(node)?, Instant::now() + node.patience)?,
         };
         transaction.max_priority_fee = tip;
-        if wanted.get("maxFeePerGas").is_none() {
+        if given(wanted, "maxFeePerGas").is_none() {
             let base_fee = next_base_fee(node.head_header()).unwrap_or(u256::ZERO);
             let twice = base_fee.wrapping_add(&base_fee);
             transaction.max_fee = twice.wrapping_add(&tip);
@@ -505,15 +544,45 @@ fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
             ));
         }
     }
-    if call.gas.is_none() {
-        let question = ask(node, "eth_estimateGas", &parameters[..1]).ok_or(no_state())??;
-        match question.answer() {
-            Ok(answer) => transaction.gas = to_number(&answer?)?,
-            Err(stop) => {
-                node.stop_question(stop);
-                return Err(stopped());
-            }
-        }
+    let gas = match call.gas {
+        Some(_) => None,
+        None => Some(ask(node, "eth_estimateGas", &parameters[..1]).ok_or(no_state())??),
+    };
+    Ok(Plan::Filled(Box::new(Filled {
+        transaction,
+        fork,
+        gas,
+    })))
+}
+
+/// A transaction that only wants its gas, if it does.
+pub struct Filled {
+    transaction: Transaction,
+    fork: Fork,
+    /// The question how much.
+    gas: Option<Question>,
+}
+
+impl Filled {
+    pub fn answer(self) -> Result<Answer, Stop> {
+        let gas = match self.gas {
+            Some(question) => match question.answer()? {
+                Ok(gas) => Some(to_number(&gas)),
+                Err(failure) => return Ok(Err(failure)),
+            },
+            None => None,
+        };
+        Ok(show_filled(self.transaction, self.fork, gas))
+    }
+}
+
+fn show_filled(
+    mut transaction: Transaction,
+    fork: Fork,
+    gas: Option<Result<u64, Failure>>,
+) -> Answer {
+    if let Some(gas) = gas {
+        transaction.gas = gas?;
     }
     let raw = encode_unsigned(&transaction);
     let hash = transaction_hash(&raw, fork);
@@ -708,38 +777,85 @@ fn plan_fees(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
 
 // Transactions that wait.
 
-/// The waiting transactions of one account or of all, in two groups: those that
-/// can go into a block, and those that miss one before them. As in other clients,
-/// those of type 3 aren't shown, since they have a pool of their own there.
-fn pool_content(node: &mut Node, only: Option<Address>) -> Answer {
-    let fork = rules(node, node.head_header())?.fork;
-    // By the sender, with the transactions by their nonces.
-    let mut groups = [Vec::new(), Vec::new()];
-    for (sender, nonce, is_blocked, raw) in node.pool_content() {
-        if only.is_some_and(|only| only != sender) || raw[0] == 3 {
-            continue;
-        }
-        let shown = show::transaction(&raw, fork, None).unwrap_or(Json::Null);
-        let member = (format!("{nonce}"), shown);
-        let group: &mut Vec<(Address, Vec<(String, Json)>)> = &mut groups[is_blocked as usize];
-        match group.last_mut() {
-            Some((last, members)) if *last == sender => members.push(member),
-            _ => group.push((sender, vec![member])),
-        }
-    }
-    let mut out = Vec::with_capacity(2);
-    for (name, group) in ["pending", "queued"].into_iter().zip(groups) {
-        let mut members = Vec::with_capacity(group.len());
-        for (sender, transactions) in group {
-            if only.is_some() {
-                members = transactions;
-            } else {
-                members.push((show::address(&sender), Json::Object(transactions)));
+/// A copy of what waits in the pool. To show it is most of the work, and needs no node.
+pub struct Waiting {
+    /// With their senders and nonces, and whether one before them is missing.
+    all: Vec<(Address, u64, bool, Vec<u8>)>,
+    fork: Fork,
+    /// Whether to show only what a single account has sent.
+    only: Option<Address>,
+    /// Whether somebody wants short lines for people.
+    is_short: bool,
+}
+
+fn plan_pool(node: &mut Node, only: Option<Address>, is_short: bool) -> Result<Plan, Failure> {
+    Ok(Plan::Waiting(Box::new(Waiting {
+        fork: rules(node, node.head_header())?.fork,
+        all: node.pool_content(),
+        only,
+        is_short,
+    })))
+}
+
+impl Waiting {
+    /// The transactions of one account or of all, in two groups: those that can go into a block,
+    /// and those that miss one before them. As in other clients, those of type 3 aren't shown,
+    /// since they have a pool of their own there.
+    pub fn show(&self) -> Answer {
+        // By the sender, with the transactions by their nonces.
+        let mut groups = [Vec::new(), Vec::new()];
+        for (sender, nonce, is_blocked, raw) in &self.all {
+            if self.only.is_some_and(|only| only != *sender) || raw[0] == 3 {
+                continue;
+            }
+            let hash = transaction_hash(raw, self.fork);
+            let shown = show::known_transaction(raw, self.fork, Some(*sender), &hash, None);
+            let shown = match shown {
+                Some(shown) if self.is_short => Json::Text(short_line(&shown)?),
+                Some(shown) => shown,
+                None => Json::Null,
+            };
+            let member = (format!("{nonce}"), shown);
+            let group: &mut Vec<(Address, Vec<(String, Json)>)> = &mut groups[*is_blocked as usize];
+            match group.last_mut() {
+                Some((last, members)) if last == sender => members.push(member),
+                _ => group.push((*sender, vec![member])),
             }
         }
-        out.push((name, Json::Object(members)));
+        let mut out = Vec::with_capacity(2);
+        for (name, group) in ["pending", "queued"].into_iter().zip(groups) {
+            let mut members = Vec::with_capacity(group.len());
+            for (sender, transactions) in group {
+                if self.only.is_some() {
+                    members = transactions;
+                } else {
+                    members.push((show::address(&sender), Json::Object(transactions)));
+                }
+            }
+            out.push((name, Json::Object(members)));
+        }
+        Ok(object(out))
     }
-    Ok(object(out))
+}
+
+/// What a transaction wants, for people.
+fn short_line(shown: &Json) -> Result<String, Failure> {
+    let number = |name: &str| -> Result<U256, Failure> {
+        match shown.get(name) {
+            Some(value) => to_wide(value, name),
+            None => Ok(u256::ZERO),
+        }
+    };
+    let to = match shown.get("to").and_then(Json::text) {
+        Some(to) => show::address(&to_address(&text(to))?),
+        None => String::from("contract creation"),
+    };
+    Ok(format!(
+        "{to}: {} wei + {} gas × {} wei",
+        decimal(number("value")?),
+        decimal(number("gas")?),
+        decimal(number("gasPrice")?),
+    ))
 }
 
 /// A number in base 10.
@@ -755,40 +871,6 @@ fn decimal(mut value: U256) -> String {
         }
     }
     digits.iter().rev().map(|digit| *digit as char).collect()
-}
-
-/// The waiting transactions of all accounts as short lines for people.
-fn inspect_pool(node: &mut Node) -> Answer {
-    let content = pool_content(node, None)?;
-    let mut out = Vec::new();
-    for (name, group) in content.members() {
-        let mut accounts = Vec::new();
-        for (sender, transactions) in group.members() {
-            let mut lines = Vec::new();
-            for (nonce, shown) in transactions.members() {
-                let number = |name: &str| -> Result<U256, Failure> {
-                    match shown.get(name) {
-                        Some(value) => to_wide(value, name),
-                        None => Ok(u256::ZERO),
-                    }
-                };
-                let line = format!(
-                    "{}: {} wei + {} gas × {} wei",
-                    match shown.get("to").and_then(Json::text) {
-                        Some(to) => show::address(&to_address(&text(to))?),
-                        None => String::from("contract creation"),
-                    },
-                    decimal(number("value")?),
-                    decimal(number("gas")?),
-                    decimal(number("gasPrice")?),
-                );
-                lines.push((nonce.clone(), Json::Text(line)));
-            }
-            accounts.push((sender.clone(), Json::Object(lines)));
-        }
-        out.push((name.clone(), Json::Object(accounts)));
-    }
-    Ok(Json::Object(out))
 }
 
 fn pool_status(node: &mut Node) -> Answer {
@@ -929,11 +1011,24 @@ pub fn plan(node: &mut Node, method: &str, parameters: &[Json]) -> Option<Result
             Err(failure) => Err(failure),
         },
         "eth_feeHistory" => plan_fees(node, parameters),
+        "eth_fillTransaction" => fill(node, parameters),
         "eth_gasPrice" => {
             let base_fee = next_base_fee(node.head_header()).unwrap_or(u256::ZERO);
             plan_price(node, base_fee)
         }
         "eth_maxPriorityFeePerGas" => plan_price(node, u256::ZERO),
+        "txpool_content" => plan_pool(node, None, false),
+        "txpool_inspect" => plan_pool(node, None, true),
+        "txpool_contentFrom" => {
+            match parameter(parameters, 0, "the address").and_then(to_address) {
+                Ok(sender) => plan_pool(node, Some(sender), false),
+                Err(failure) => Err(failure),
+            }
+        }
+        "debug_getBadBlocks" => Ok(Plan::BadBlocks {
+            blocks: node.bad_blocks.iter().cloned().collect(),
+            config: Box::new(node.config.clone()),
+        }),
         _ => {
             let asked = ask(node, method, parameters)?;
             asked.map(|question| Plan::Question(Box::new(question)))
@@ -1094,8 +1189,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             Err(fail(-32601, "only a WebSocket can have subscriptions"))
         }
         "eth_getTransactionCount" => pending_nonce(node, parameters),
-        "eth_simulateV1" => simulate(node, parameters),
-        "eth_fillTransaction" => fill(node, parameters),
         "eth_getBlockAccessList" => {
             // The pending block's isn't known yet.
             let name = parameter(parameters, 0, "the block")?;
@@ -1113,7 +1206,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             let list = access_list_of(node, &hash)?.ok_or(no_access_list())?;
             Ok(data(&list))
         }
-        "debug_getBadBlocks" => bad_blocks(node),
         "debug_executionWitness" => {
             let hash = need_block(node, Some(parameter(parameters, 0, "the block")?))?;
             witness(node, &hash)
@@ -1130,12 +1222,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_config" => show_config(node),
         "eth_capabilities" => capabilities(node),
         "txpool_status" => pool_status(node),
-        "txpool_inspect" => inspect_pool(node),
-        "txpool_content" => pool_content(node, None),
-        "txpool_contentFrom" => {
-            let sender = to_address(parameter(parameters, 0, "the address")?)?;
-            pool_content(node, Some(sender))
-        }
         "testing_buildBlockV1" | "testing_commitBlockV1" if node.is_for_tests => {
             for_tests(node, method, parameters)
         }
@@ -1156,7 +1242,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 None => Json::Null,
             })
         }
-        "debug_traceCall" => trace_call(node, parameters),
         "debug_traceTransaction" => trace_transaction(node, parameters),
         "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
             trace_whole_block(node, method, parameters)
@@ -1165,9 +1250,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         | "trace_transaction"
         | "trace_get"
         | "trace_filter"
-        | "trace_call"
-        | "trace_callMany"
-        | "trace_rawTransaction"
         | "trace_replayTransaction"
         | "trace_replayBlockTransactions" => answer_traces(node, method, parameters),
         "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {

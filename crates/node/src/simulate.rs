@@ -1,18 +1,18 @@
 // Blocks of calls that nobody will ever add to a chain.
 
-use chain::{Body, Rules, Trial};
+use chain::{Body, Config, Rules, Trial};
 use chain::{Error, Simulated, SimulatedBlock, SimulatedCall, Simulation, SimulationError};
 use chain::{TransactionError, encode_block, transaction_hash};
-use evm::Fork;
+use evm::{Fork, Hash};
 use json::Json;
 
 use crate::answer::{Answer, Failure, broken, fail, parameter, wrong};
 use crate::calls::{MOST_CALL_GAS, change_failure, read_call, revert_text};
-use crate::node::Node;
 use crate::overrides::{read_accounts, read_block};
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text};
-use crate::users::{need_block, no_state, rules};
+use crate::users::{no_state, rules_of, stopped};
+use crate::visit::{Chain, Stops, Visit};
 
 const MOST_BLOCKS: u64 = 256;
 const MOST_CALLS_IN_BLOCK: usize = 5000;
@@ -58,7 +58,7 @@ fn simulation_failure(error: SimulationError) -> Failure {
 /// Reads all blocks, and adds empty ones where there are gaps between their
 /// numbers.
 fn read_blocks(
-    node: &Node,
+    config: &Config,
     items: &[Json],
     (first, mut time): (u64, u64),
 ) -> Result<Vec<SimulatedBlock>, Failure> {
@@ -106,12 +106,12 @@ fn read_blocks(
             ));
         }
         time = timestamp;
-        let fork = match node.config.rules_at(timestamp) {
+        let fork = match config.rules_at(timestamp) {
             Some(rules) => rules.fork,
             // This is before the merge.
             None => Fork::Frontier,
         };
-        let fork = match node.config.rules_of(number, timestamp, &u256::ONE) {
+        let fork = match config.rules_of(number, timestamp, &u256::ONE) {
             Some(rules) if fork < Fork::Shanghai => rules.fork,
             _ => fork,
         };
@@ -128,7 +128,7 @@ fn read_blocks(
             change,
         };
         for value in calls {
-            let call = read_call(&node.config, value, fork)?;
+            let call = read_call(config, value, fork)?;
             block.calls.push(SimulatedCall {
                 transaction: call.transaction,
                 nonce: call.nonce,
@@ -224,7 +224,17 @@ fn show_block(block: &Simulated, rules: &Rules, with_transactions: bool) -> Json
     shown
 }
 
-pub fn simulate(node: &mut Node, parameters: &[Json]) -> Answer {
+/// Blocks to simulate, and how to show them.
+pub struct Simulating {
+    blocks: Simulation,
+    with_transactions: bool,
+}
+
+/// Reads such a question, and after which block that is.
+pub fn read_simulation(
+    chain: &impl Chain,
+    parameters: &[Json],
+) -> Result<(Simulating, Hash), Failure> {
     let wanted = parameter(parameters, 0, "the blocks")?;
     let items = wanted.get("blockStateCalls").map_or(&[][..], Json::items);
     if items.is_empty() {
@@ -233,32 +243,33 @@ pub fn simulate(node: &mut Node, parameters: &[Json]) -> Answer {
     if items.len() as u64 > MOST_BLOCKS {
         return Err(fail(-38026, "too many blocks"));
     }
-    let at = need_block(node, parameters.get(1))?;
-    let header = match node.block(&at) {
-        Some(known) => known.header,
-        None => return Err(no_state()),
-    };
+    let at = chain.need(parameters.get(1))?;
+    let header = chain.header(&at).ok_or(no_state())?;
     let start = (header.number, header.timestamp);
     let is_set = |name: &str| matches!(wanted.get(name), Some(Json::Bool(true)));
-    let simulation = Simulation {
-        blocks: read_blocks(node, items, start)?,
-        is_strict: is_set("validation"),
-        shows_ether: is_set("traceTransfers"),
-        most_gas: MOST_CALL_GAS,
+    let simulating = Simulating {
+        blocks: Simulation {
+            blocks: read_blocks(chain.config(), items, start)?,
+            is_strict: is_set("validation"),
+            shows_ether: is_set("traceTransfers"),
+            most_gas: MOST_CALL_GAS,
+        },
+        with_transactions: is_set("returnFullTransactions"),
     };
-    let blocks = match node.simulate(&at, &simulation) {
-        Some(Ok(blocks)) => blocks,
-        Some(Err(error)) => return Err(simulation_failure(error)),
-        None => return Err(no_state()),
-    };
-    let with_transactions = is_set("returnFullTransactions");
-    let mut out = Vec::with_capacity(blocks.len());
-    for block in &blocks {
-        out.push(show_block(
-            block,
-            &rules(node, &block.header)?,
-            with_transactions,
-        ));
+    Ok((simulating, at))
+}
+
+impl Simulating {
+    pub fn answer(self, visit: &mut Visit) -> Answer {
+        let blocks = visit.simulate(&self.blocks).map_err(simulation_failure)?;
+        let mut out = Vec::with_capacity(blocks.len());
+        for block in &blocks {
+            if visit.must_stop() {
+                return Err(stopped());
+            }
+            let rules = rules_of(visit.config(), &block.header)?;
+            out.push(show_block(block, &rules, self.with_transactions));
+        }
+        Ok(Json::List(out))
     }
-    Ok(Json::List(out))
 }

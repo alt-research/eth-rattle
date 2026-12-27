@@ -147,7 +147,19 @@ impl Reply {
 /// Whether a request is for a call, which can take long and needs the node only at the start.
 pub fn is_call(request: &Json) -> bool {
     let method = request.get("method").and_then(Json::text);
-    method.is_some_and(visit::is_call)
+    // Whoever wants a transaction filled in mostly wants an estimate.
+    method.is_some_and(|name| visit::is_call(name) || name == "eth_fillTransaction")
+}
+
+/// Whether the answer can also take much memory, so that there shouldn't be many at once.
+pub fn is_large(request: &Json) -> bool {
+    match request.get("method").and_then(Json::text) {
+        // Each has a copy of the pool.
+        Some("txpool_content" | "txpool_contentFrom" | "txpool_inspect") => true,
+        Some("debug_getBadBlocks") => true,
+        Some(method) => visit::is_large(method),
+        None => false,
+    }
 }
 
 /// Answers a parsed request. Only who is trusted can use the methods for the
@@ -272,12 +284,8 @@ pub(crate) fn wrap(id: Json, answer: Answer) -> Json {
 fn is_long(method: &str) -> bool {
     matches!(
         method,
-        "eth_simulateV1"
-            | "eth_fillTransaction"
-            | "eth_getLogs"
-            | "eth_getFilterLogs"
-            | "eth_feeHistory"
-    ) || method.starts_with("debug_")
+        "eth_fillTransaction" | "eth_getLogs" | "eth_getFilterLogs" | "eth_feeHistory"
+    ) || (method.starts_with("debug_") || method.starts_with("trace_")) && !visit::is_call(method)
 }
 
 pub fn parameter<'a>(
@@ -454,6 +462,15 @@ fn status(name: &str, last_valid: Option<Hash>, reason: Option<String>) -> Json 
     ])
 }
 
+/// What to say of the newest valid block before an invalid one. One from before the merge is no
+/// block for the consensus layer, which gets zeros then.
+fn valid_before(node: &Node, hash: Hash) -> Hash {
+    match node.block(&hash) {
+        Some(known) if !known.header.difficulty.is_zero() => [0; 32],
+        _ => hash,
+    }
+}
+
 /// Adds whether a block has the listed transactions, for versions that say so.
 fn with_lists(node: &Node, has_lists: bool, status: Json, valid: Option<Hash>) -> Json {
     match status {
@@ -510,6 +527,11 @@ fn take_payload(
         Err(error) => return Err(error.into()),
     };
     let (number, hash) = (payload.number, payload.hash);
+    if let Some(problem) = payload.broken_part() {
+        let hash = to_hex(&hash);
+        news.push(format!("block {number} {hash} is invalid: {problem}"));
+        return Ok((status("INVALID", None, Some(String::from(problem))), None));
+    }
     let line = format!("block {number} {}", short(&hash));
     match node.insert(payload) {
         Status::Valid => {
@@ -529,6 +551,7 @@ fn take_payload(
             // Whoever looks into this needs the whole hash.
             let hash = to_hex(&hash);
             news.push(format!("block {number} {hash} is invalid: {reason}"));
+            let last_valid = valid_before(node, last_valid);
             Ok((status("INVALID", Some(last_valid), Some(reason)), None))
         }
         Status::Failed(problem) => Err(broken(problem)),
@@ -542,6 +565,12 @@ fn forkchoice(
     news: &mut Vec<String>,
 ) -> Answer {
     let choice = read_forkchoice(parameter(parameters, 0, "the forkchoice")?)?;
+    if let (Some(columns), true) = (parameters.get(2), version >= 4) {
+        // This node always wants all of them.
+        if *columns != Json::Null {
+            to_columns(columns)?;
+        }
+    }
     let before = node.head;
     let taken = node.choose(&choice);
     let chosen = match taken {
@@ -551,7 +580,10 @@ fn forkchoice(
             news.push(format!("the head {head} isn't known yet"));
             status("SYNCING", None, None)
         }
-        Choice::Invalid(last_valid) => status("INVALID", last_valid, None),
+        Choice::Invalid(last_valid) => {
+            let last_valid = last_valid.map(|hash| valid_before(node, hash));
+            status("INVALID", last_valid, None)
+        }
         Choice::Refused => return Err(fail(-38002, "invalid forkchoice state")),
     };
     let valid = match taken {
