@@ -155,6 +155,17 @@ fn config(fields: &Json) -> Result<Config, String> {
         if member(fields, time).is_none() {
             continue;
         }
+        // Since Osaka, only the forks for blobs change these numbers (EIP-7892). The others leave
+        // them as they were, unless the file says otherwise.
+        if matches!(name, "osaka" | "amsterdam" | "bogota") {
+            if let Some((_, before)) = forks.last() {
+                if before.fork >= Fork::Cancun {
+                    rules.blob_target = before.blob_target;
+                    rules.blob_max = before.blob_max;
+                    rules.blob_fraction = before.blob_fraction;
+                }
+            }
+        }
         let schedule = member(fields, "blobSchedule").and_then(|all| member(all, name));
         if let Some(blobs) = schedule {
             rules.blob_target = small(blobs, "target", rules.blob_target)?;
