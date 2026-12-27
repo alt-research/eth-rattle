@@ -597,6 +597,8 @@ pub struct State {
     warm_slots: BTreeSet<(Address, U256)>,
     created: BTreeSet<Address>,
     destroyed: BTreeSet<Address>,
+    /// Accounts that have lost slots in this transaction.
+    cleared: BTreeSet<Address>,
     /// Whether something has touched the account of RIPEMD-160's contract, even
     /// in a call that failed.
     touched_ripemd: bool,
@@ -823,6 +825,7 @@ impl State {
             warm_slots: BTreeSet::new(),
             created: BTreeSet::new(),
             destroyed: BTreeSet::new(),
+            cleared: BTreeSet::new(),
             touched_ripemd: false,
             delegations: BTreeMap::new(),
             vouches: BTreeMap::new(),
@@ -2253,7 +2256,8 @@ impl State {
         if !self.originals.contains_key(&(*address, key)) {
             self.originals.insert((*address, key), old);
         }
-        if old == value {
+        // A zero can still be another value than before the transaction.
+        if old == value && !self.cleared.contains(address) {
             return;
         }
         let account = self.account_mut(address);
@@ -2282,6 +2286,7 @@ impl State {
             starts.is_lost = true;
         }
         self.journal.push(Change::Storage(*address, old, old_root));
+        self.cleared.insert(*address);
     }
 
     pub fn transient(&self, address: &Address, key: &U256) -> U256 {
@@ -2728,6 +2733,7 @@ impl State {
         self.warm_slots.clear();
         self.created.clear();
         self.destroyed.clear();
+        self.cleared.clear();
         self.touched_ripemd = false;
         self.delegations.clear();
         self.vouches.clear();
@@ -2747,11 +2753,14 @@ impl State {
     /// Remembers what the transaction has changed, from its journal. The first
     /// change of a value tells what it was before.
     fn note_changes(&mut self) {
-        let accesses = match &mut self.accesses {
+        let mut accesses = match self.accesses.take() {
             Some(accesses) => accesses,
             None => return,
         };
         accesses.collect();
+        // Those that lost their storage, with the slots that were known then, and its root.
+        let mut lost: BTreeMap<Address, (&BTreeMap<U256, U256>, Hash)> = BTreeMap::new();
+        let mut unknown = Vec::new();
         for change in &self.journal {
             match change {
                 Change::Balance(address, old) => {
@@ -2774,13 +2783,47 @@ impl State {
                 }
                 Change::Slot(address, key, old) => {
                     let slot = (*address, *key);
-                    if !accesses.slots_before.contains_key(&slot) {
-                        accesses.slots_before.insert(slot, *old);
+                    if accesses.slots_before.contains_key(&slot) {
+                        continue;
+                    }
+                    let mut before = *old;
+                    // It was zero only because the account has just been created. A few old
+                    // accounts have slots without a nonce or a code.
+                    if let Some((slots, root)) = lost.get(address) {
+                        match slots.get(key) {
+                            Some(value) => before = *value,
+                            None => unknown.push((slot, *root)),
+                        }
+                    }
+                    accesses.slots_before.insert(slot, before);
+                }
+                Change::Storage(address, slots, root) => {
+                    // What the account has written until then counts as read.
+                    let all = (*address, u256::ZERO)..=(*address, u256::MAX);
+                    let mut gone = Vec::new();
+                    for (slot, _) in accesses.slots_before.range(all) {
+                        gone.push(*slot);
+                    }
+                    for slot in gone {
+                        accesses.slots_before.remove(&slot);
+                    }
+                    if !lost.contains_key(address) {
+                        lost.insert(*address, (slots, *root));
                     }
                 }
                 _ => {}
             }
         }
+        for (slot, root) in unknown {
+            // It may have gone again with the rest of the account.
+            if let Some(before) = accesses.slots_before.get_mut(&slot) {
+                match self.read_slot(&slot.0, &root, &slot.1) {
+                    Ok(value) => *before = value,
+                    Err(problem) => self.note(Unknown::Trie(problem)),
+                }
+            }
+        }
+        self.accesses = Some(accesses);
     }
 
     /// Ends a part of the block: adds the values that it has changed to the
@@ -3178,6 +3221,55 @@ mod tests {
         assert_eq!(decode_slot(&[0x81, 0x80]), Ok(U256::from_u64(128)));
         for wrong in [&[][..], &[0x80], &[0], &[5, 0], &[0x81, 5], &[0x82, 0, 5]] {
             assert_eq!(decode_slot(wrong), Err(TrieError::Node), "{wrong:?}");
+        }
+    }
+
+    /// A few old accounts have slots, but no nonce and no code, so a contract can come there.
+    /// What it writes is compared with what was there before the transaction.
+    #[test]
+    fn a_contract_in_place_of_old_slots() {
+        let address = [7; 20];
+        let number = U256::from_u64;
+        let old = BTreeMap::from([(number(1), number(11)), (number(2), number(22))]);
+        // What it writes, whether it destroys itself then, and the slots in the list.
+        let cases = [
+            ([(1, 7), (2, 22)], false, [Some(7), None]),
+            ([(1, 7), (2, 0)], false, [Some(7), Some(0)]),
+            ([(1, 0), (2, 22)], false, [Some(0), None]),
+            ([(1, 7), (2, 0)], true, [None, None]),
+        ];
+        let mut first = State::new();
+        first.insert_account(address, 0, number(1), Vec::new(), old);
+        first.commit().unwrap();
+        for (writes, is_destroyed, wanted) in cases {
+            for is_read_before in [false, true] {
+                let mut state = first.share().unwrap();
+                state.start_accesses();
+                state.end_part();
+                if is_read_before {
+                    assert_eq!(state.slot(&address, &number(2)), number(22));
+                }
+                state.clear_storage(&address);
+                state.set_nonce(&address, 1);
+                for (key, value) in writes {
+                    assert_eq!(state.slot(&address, &number(key)), u256::ZERO);
+                    state.set_slot(&address, number(key), number(value));
+                }
+                if is_destroyed {
+                    state.destroyed.insert(address);
+                }
+                state.finish_transaction(Fork::Amsterdam);
+                state.end_part();
+                assert_eq!(state.problem(), None);
+                let list = state.take_accesses();
+                let slots = &list.accounts[&address].slots;
+                assert_eq!(slots.len(), 2);
+                for (key, value) in [1, 2].into_iter().zip(wanted) {
+                    let changes: Vec<_> =
+                        value.map(|value| (1, number(value))).into_iter().collect();
+                    assert_eq!(slots[&number(key)], changes, "{writes:?} {is_destroyed}");
+                }
+            }
         }
     }
 }
