@@ -965,6 +965,7 @@ fn run_block(
             state.end_walks();
             stop_sharing(state);
             let draft = turns.take_draft();
+            state.set_crew(crew);
             root = Some(state.commit_from(draft.map(|draft| (draft, header.state_root))));
         }
         Ok((traces, found.bloom, listed, is_done, root))

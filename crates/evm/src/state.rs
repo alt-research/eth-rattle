@@ -15,6 +15,7 @@ use disk::{Disk, View};
 use flat::{Change as FlatChange, Flat};
 use hashes::{keccak256, keccak256_many};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
+use threads::{Crew, Work};
 use trie::{Changes, EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
 
@@ -144,6 +145,34 @@ pub(crate) fn encode_slot_for_tries(value: &U256) -> Vec<u8> {
         put_u256(&mut encoded, value);
     }
     encoded
+}
+
+/// Names to hash, as pieces of `NAMES_AT_ONCE`.
+struct Naming<const N: usize>(Vec<[u8; N]>);
+
+impl<const N: usize> Work for Naming<N> {
+    type Own = ();
+    type Done = Vec<Hash>;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) -> Vec<Hash> {
+        let names = self.0.chunks(NAMES_AT_ONCE).nth(index).unwrap_or_default();
+        let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
+        keccak256_many(&names)
+    }
+}
+
+/// The hashes of all names, in order.
+fn hash_all<const N: usize>(names: Vec<[u8; N]>, crew: Option<&Arc<Crew>>) -> Vec<Hash> {
+    let pieces = names.len().div_ceil(NAMES_AT_ONCE);
+    let naming = Arc::new(Naming(names));
+    match crew {
+        Some(crew) => crew.share_out(naming, pieces, NAMING_THREADS).concat(),
+        None => (0..pieces)
+            .flat_map(|index| naming.piece(&mut (), index))
+            .collect(),
+    }
 }
 
 /// Whether an account may be different from what the tries have. If there is none now, there may
@@ -456,6 +485,11 @@ pub const EMPTY_CODE_HASH: Hash = [
 
 /// The contract for RIPEMD-160. On mainnet, block 2675119 removed its empty
 /// account after the only call to it had failed, so that this is a rule now.
+/// How many names one thread hashes at a time.
+const NAMES_AT_ONCE: usize = 128;
+/// How many threads hash the names of a block.
+const NAMING_THREADS: usize = 8;
+
 const RIPEMD160: Address = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
 
 #[derive(Clone, Debug)]
@@ -1184,11 +1218,11 @@ impl State {
     /// The hashes of the addresses of all accounts that may have changed, and of the numbers of
     /// all slots that were written, in the order in which they are here.
     fn changed_names(&self) -> (Vec<Hash>, Vec<Hash>) {
-        let mut addresses: Vec<&[u8]> = Vec::with_capacity(self.accounts.len());
+        let mut addresses = Vec::with_capacity(self.accounts.len());
         let mut keys = Vec::new();
         for (address, account) in &self.accounts {
             if has_changed(account) {
-                addresses.push(address);
+                addresses.push(*address);
             }
             if let Some(account) = account {
                 let written = account.written.iter();
@@ -1196,8 +1230,13 @@ impl State {
                 keys.extend(there.map(|key| key.to_be_bytes()));
             }
         }
-        let keys: Vec<&[u8]> = keys.iter().map(|key| &key[..]).collect();
-        (keccak256_many(&addresses), keccak256_many(&keys))
+        let crew = self.nodes.crew();
+        (hash_all(addresses, crew), hash_all(keys, crew))
+    }
+
+    /// Takes threads that wait for work, which help to commit.
+    pub fn set_crew(&mut self, crew: &Arc<Crew>) {
+        self.nodes.set_crew(crew);
     }
 
     /// Adds the tries with all that has changed since the last commit, from those that somebody has
