@@ -2,7 +2,7 @@
 // between the two.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use evm::{Address, Block, Brake, Evm, Fork, Guesses, Meter, State, Transaction};
@@ -285,17 +285,22 @@ fn guesses() {
     state.set_slot(&CONTRACT, number(1), number(8));
     assert!(!state.could_take(&second));
     // The first one runs again in the block, and leaves something else than it did.
+    state.notes_writes = true;
     state.finish_transaction(Fork::Osaka);
-    state.correct(&first, &guesses, 1);
+    assert!(state.correct(Some(&first), &guesses, 1));
     assert!(second.is_old());
     let (found, second) = run(2, 1, None);
     assert_eq!(found, number(8));
     assert!(state.could_take(&second));
+    // The next one has never run ahead.
+    state.set_slot(&CONTRACT, number(2), number(7));
+    state.finish_transaction(Fork::Osaka);
+    assert!(state.correct(None, &guesses, 2));
+    assert_eq!(run(3, 2, None).0, number(7));
+    assert_eq!(run(3, 1, None).0, number(8));
 }
 
-/// The code of an account, as a state finds it.
-/// The block has come to a transaction that runs ahead. If that has read something outdated, it
-/// ends at once, and otherwise it goes on.
+/// A run ends as soon as others have changed something that it has read, and otherwise goes on.
 #[test]
 fn a_run_that_is_out_of_date_ends() {
     // Reads slot 1, and then counts down from 100,000.
@@ -325,33 +330,40 @@ fn a_run_that_is_out_of_date_ends() {
         gas_price: number(0),
         blob_hashes: Vec::new(),
     };
-    // The place that the block has come to, what an earlier transaction leaves in the slot, and
-    // whether the run comes to its end.
-    for (next, before, after, ends) in [
-        (3, 5, 6, true),
-        (4, 5, 5, true),
-        (4, 5, 6, false),
-        (4, 6, 6, true),
+    // What an earlier transaction leaves in slot 1 first, if anything, and then which one
+    // changes which slot to what, and whether the run comes to its end.
+    for (first, (by, slot, value), ends) in [
+        (Some(8), (1, 1, 8), true),
+        (Some(8), (1, 1, 9), false),
+        // Then the earlier one leaves nothing any more, since 5 was there before.
+        (Some(8), (1, 1, 5), false),
+        (None, (1, 1, 9), false),
+        (None, (1, 2, 9), true),
+        (None, (4, 1, 9), true),
     ] {
         let guesses = Arc::new(Guesses::new());
-        let write = |state: &mut State, value: u64| {
-            let mut earlier = state.share().unwrap();
-            earlier.start_ahead(&PLAIN, 0, Some((Arc::clone(&guesses), 1)));
-            earlier.set_slot(&CONTRACT, number(1), number(value));
-            earlier.finish_transaction(Fork::Osaka);
-            earlier.end_ahead().unwrap()
+        let write = |state: &mut State, by: usize, slot: u64, value: u64| {
+            let mut other = state.share().unwrap();
+            other.start_ahead(&PLAIN, 0, Some((Arc::clone(&guesses), by)));
+            other.set_slot(&CONTRACT, number(slot), number(value));
+            other.finish_transaction(Fork::Osaka);
+            other.end_ahead().unwrap()
         };
-        let first = write(&mut state, before);
-        first.show(None);
+        let old = first.map(|value| write(&mut state, 1, 1, value));
+        if let Some(old) = &old {
+            old.show(None);
+        }
         let mut own = state.share().unwrap();
         own.start_ahead(&SENDER, 1, Some((Arc::clone(&guesses), 3)));
-        assert_eq!(own.slot(&CONTRACT, &number(1)), number(before));
-        write(&mut state, after).show(Some(&first));
-        let (over, place) = (AtomicUsize::new(0), AtomicUsize::new(0));
-        let place = Arc::new(place);
-        let brake = Brake::ahead(Arc::new(over), Duration::from_secs(60), false);
-        own.brake = Some(Box::new(brake.with_turn(Arc::clone(&place), 3)));
-        place.store(next, Ordering::Relaxed);
+        let found = own.slot(&CONTRACT, &number(1));
+        assert_eq!(found, number(first.unwrap_or(5)));
+        write(&mut state, by, slot, value).show(old.as_ref());
+        let brake = Brake::ahead(
+            Arc::new(AtomicUsize::new(0)),
+            Duration::from_secs(60),
+            false,
+        );
+        own.brake = Some(Box::new(brake.ending_when_old()));
         let outcome = Evm {
             state: &mut own,
             block: &block,
@@ -369,10 +381,12 @@ fn a_run_that_is_out_of_date_ends() {
         );
         assert_eq!(outcome.is_ok_and(|outcome| outcome.success), ends);
         own.finish_transaction(Fork::Osaka);
-        assert_eq!(own.end_ahead().is_some(), ends, "{next} {before} {after}");
+        assert_eq!(own.brake.as_ref().unwrap().was_old, !ends);
+        assert_eq!(own.end_ahead().is_some(), ends);
     }
 }
 
+/// The code of an account, as a state finds it.
 fn code_in(state: &mut State, address: &Address) -> Vec<u8> {
     let place = state.code_of(address);
     state.code(place).bytes.clone()

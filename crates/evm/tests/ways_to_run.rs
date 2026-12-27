@@ -628,6 +628,7 @@ fn run_with_ahead(random: &mut Random, state: &mut State, expected: &Expected) -
         state.known = Some(Arc::clone(&known));
         own.known = Some(known);
     }
+    state.notes_writes = true;
     let count = expected.sent.len();
     let guesses = Arc::new(Guesses::new());
     let mut turns: Vec<Ahead> = Vec::new();
@@ -650,9 +651,8 @@ fn run_with_ahead(random: &mut Random, state: &mut State, expected: &Expected) -
             }
             ahead => {
                 let outcome = run(state, expected.fork, sent).unwrap();
-                if let Some((_, left)) = ahead {
-                    state.correct(&left, &guesses, index);
-                }
+                let left = ahead.as_ref().map(|(_, left)| left);
+                state.correct(left, &guesses, index);
                 outcome
             }
         };

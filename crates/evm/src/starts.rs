@@ -97,6 +97,8 @@ pub(crate) struct Starts {
     pub is_lost: bool,
     /// What others that ran ahead leave, and the transaction's place in the block.
     pub guesses: Option<(Arc<Guesses>, usize)>,
+    /// How many changes of these it has looked at.
+    seen: usize,
 }
 
 impl Starts {
@@ -145,20 +147,57 @@ impl Starts {
         guesses.get(*index, address, key)
     }
 
+    /// For a transaction that goes by the guesses as they are now.
+    pub fn new(guesses: Option<(Arc<Guesses>, usize)>) -> Starts {
+        let seen = match &guesses {
+            Some((guesses, _)) => guesses.count_changes(),
+            None => 0,
+        };
+        Starts {
+            guesses,
+            seen,
+            ..Starts::default()
+        }
+    }
+
     /// Whether others have since shown that a slot will hold something else than this has found
     /// there.
     pub fn is_old(&self) -> bool {
+        for (address, start) in &self.accounts {
+            if start
+                .slots
+                .iter()
+                .any(|slot| self.is_outdated(address, slot))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_outdated(&self, address: &Address, slot: &Found) -> bool {
+        match self.guess(address, &slot.key) {
+            Some(now) => now != slot.value,
+            // Whoever would have written it doesn't any more.
+            None => slot.is_guess,
+        }
+    }
+
+    /// The same, but this only looks at what has changed since it was last asked.
+    pub fn has_become_old(&mut self) -> bool {
         let Some((guesses, index)) = &self.guesses else {
             return false;
         };
-        for (address, start) in &self.accounts {
-            for slot in &start.slots {
-                if guesses
-                    .get(*index, address, &slot.key)
-                    .is_some_and(|now| now != slot.value)
-                {
-                    return true;
-                }
+        if guesses.count_changes() == self.seen {
+            return false;
+        }
+        for (address, key) in guesses.changes_before(*index, &mut self.seen) {
+            let Some(start) = self.accounts.get(&address) else {
+                continue;
+            };
+            let mut slots = start.slots.iter().filter(|slot| slot.key == key);
+            if slots.any(|slot| self.is_outdated(&address, slot)) {
+                return true;
             }
         }
         false

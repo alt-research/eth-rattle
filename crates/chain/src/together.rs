@@ -352,12 +352,20 @@ fn keep(
 
 /// What has come of a transaction that runs ahead.
 enum Turn {
-    Waiting,
+    /// Nothing has come of it yet, however often it has begun.
+    Waiting(usize),
     /// Nobody needs to run it ahead any more, since the block has come to it, or that was of
     /// no use.
     Taken,
     /// Also how often it has run.
     Done(Box<Finished>, usize),
+}
+
+/// Why nothing has come of a run.
+enum Miss {
+    /// Others have changed something that it has read.
+    Old,
+    Other,
 }
 
 pub(crate) struct Finished {
@@ -373,7 +381,7 @@ pub(crate) struct Turns {
     turns: Vec<Mutex<Turn>>,
     is_under_way: Vec<AtomicBool>,
     /// The first one that the block hasn't come to.
-    next: Arc<AtomicUsize>,
+    next: AtomicUsize,
     guesses: Arc<Guesses>,
     /// Which transactions need a scout.
     calls: Arc<Calls>,
@@ -398,13 +406,13 @@ impl Turns {
         let mut turns = Vec::with_capacity(transactions);
         let mut is_under_way = Vec::with_capacity(transactions);
         for _ in 0..transactions {
-            turns.push(Mutex::new(Turn::Waiting));
+            turns.push(Mutex::new(Turn::Waiting(0)));
             is_under_way.push(AtomicBool::new(false));
         }
         Turns {
             turns,
             is_under_way,
-            next: Arc::new(AtomicUsize::new(0)),
+            next: AtomicUsize::new(0),
             guesses: Arc::new(Guesses::new()),
             calls: Arc::new(Calls::new()),
             errands: Arc::new(Errands::new()),
@@ -504,8 +512,8 @@ impl Turns {
     }
 
     /// Shows to the others what a transaction has written now that the block itself had to
-    /// run it, after what it did ahead was of no use.
-    pub fn correct(&self, index: usize, left: &Left, state: &State) {
+    /// run it, after what it did ahead, if anything, was of no use.
+    pub fn correct(&self, index: usize, left: Option<&Left>, state: &State) {
         if state.correct(left, &self.guesses, index) {
             self.tell();
         }
@@ -532,32 +540,43 @@ impl Turns {
     }
 
     /// Runs a transaction ahead, unless the block has come to it. It runs again only if it
-    /// would find something else now. Says whether it has run.
-    fn run(&self, index: usize, work: impl FnOnce() -> Option<Finished>) -> bool {
+    /// would find something else now, and at once if it ends because of that. Says whether it has
+    /// run.
+    fn run(&self, index: usize, mut work: impl FnMut() -> Result<Finished, Miss>) -> bool {
         let Ok(mut turn) = self.turns[index].try_lock() else {
             return false;
         };
-        let (old, times) = match &*turn {
-            Turn::Waiting => (None, 0),
-            Turn::Done(old, times)
-                if *times < TIMES_AHEAD
-                    && !self.is_once.load(Ordering::Relaxed)
-                    && old.left.is_old() =>
-            {
-                (Some(&old.left), *times)
+        let may_run = |times: usize| times < TIMES_AHEAD && !self.is_once.load(Ordering::Relaxed);
+        let (old, mut times) = match std::mem::replace(&mut *turn, Turn::Taken) {
+            Turn::Waiting(times) if times == 0 || may_run(times) => (None, times),
+            Turn::Done(old, times) if may_run(times) && old.left.is_old() => (Some(old), times),
+            other => {
+                *turn = other;
+                return false;
             }
-            _ => return false,
         };
         self.is_under_way[index].store(true, Ordering::Relaxed);
         if old.is_some() {
             self.has_changed.notify_one();
         }
-        let finished = work();
+        let finished = loop {
+            let finished = work();
+            times += 1;
+            let has_come = self.next.load(Ordering::Relaxed) > index;
+            if !matches!(finished, Err(Miss::Old)) || has_come || !may_run(times) {
+                break finished;
+            }
+        };
         self.end_quest(index);
-        let has_changed = finished.as_ref().is_some_and(|new| new.left.show(old));
-        *turn = match finished {
-            Some(finished) => Turn::Done(Box::new(finished), times + 1),
-            None => Turn::Taken,
+        let mut has_changed = false;
+        *turn = match (finished, old) {
+            (Ok(finished), old) => {
+                has_changed = finished.left.show(old.as_ref().map(|old| &old.left));
+                Turn::Done(Box::new(finished), times)
+            }
+            // What this has shown stays until the block itself has run the transaction.
+            (Err(_), Some(old)) => Turn::Done(old, TIMES_AHEAD),
+            (Err(_), None) => Turn::Taken,
         };
         self.is_under_way[index].store(false, Ordering::Relaxed);
         self.runs.fetch_add(1, Ordering::Release);
@@ -570,7 +589,7 @@ impl Turns {
 
     /// Runs each transaction ahead once, and again whenever its guesses have changed, until
     /// the block has ended. The first thread that has nothing to run does `draft`.
-    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>, draft: impl FnOnce()) {
+    fn run_all(&self, mut work: impl FnMut(usize) -> Result<Finished, Miss>, draft: impl FnOnce()) {
         let mut draft = Some(draft);
         loop {
             let before = match self.changes.lock() {
@@ -741,18 +760,21 @@ impl Helpers {
 
     fn run(&self, mut own: State) {
         let work = |index: usize| {
-            let transaction = self.transactions.get(index).as_ref().ok()?;
+            let Ok(transaction) = self.transactions.get(index).as_ref() else {
+                return Err(Miss::Other);
+            };
             self.transactions.find_signers();
             let mut run = |trusts: bool| {
-                let next = Arc::clone(&self.turns.next);
-                own.brake = Some(Box::new(self.brake(trusts).with_turn(next, index)));
+                own.brake = Some(Box::new(self.brake(trusts).ending_when_old()));
                 own.caller = own.slots.is_some().then(|| self.turns.caller(index));
                 let guesses = Some((Arc::clone(&self.turns.guesses), index));
                 let done = run_ahead(&mut own, &self.block, &self.rules, transaction, guesses);
-                (
-                    done,
-                    own.brake.as_ref().is_some_and(|brake| brake.was_wrong),
-                )
+                let brake = own.brake.as_ref();
+                let miss = match brake.is_some_and(|brake| brake.was_old) {
+                    true => Miss::Old,
+                    false => Miss::Other,
+                };
+                (done.ok_or(miss), brake.is_some_and(|brake| brake.was_wrong))
             };
             match run(true) {
                 // A proof is wrong. Now all results are waited for.
@@ -1444,6 +1466,7 @@ mod tests {
 
             let turns = Turns::new(transactions.len());
             let mut own = state.share().unwrap();
+            state.notes_writes = true;
             // Sometimes with values that others have read, and scouts among them.
             if dice.below(2) == 0 {
                 state.slots = Some(Arc::new(Slots::new(state.root())));
@@ -1464,7 +1487,9 @@ mod tests {
             let ahead = |own: &mut State, index: usize| {
                 let guesses = Some((Arc::clone(&turns.guesses), index));
                 turns.run(index, || {
-                    run_ahead(own, &block, &rules, &transactions[index], guesses)
+                    let guesses = guesses.clone();
+                    let run = run_ahead(own, &block, &rules, &transactions[index], guesses);
+                    run.ok_or(Miss::Other)
                 });
             };
             for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
@@ -1486,10 +1511,9 @@ mod tests {
                         let mut used = Usage::default();
                         let receipt =
                             execute_transaction(&mut state, &block, &rules, transaction, &mut used);
-                        if let Some(finished) = finished {
-                            refused += 1;
-                            turns.correct(index, &finished.left, &state);
-                        }
+                        refused += finished.is_some() as usize;
+                        let left = finished.as_ref().map(|finished| &finished.left);
+                        turns.correct(index, left, &state);
                         (receipt.unwrap(), used)
                     }
                 };

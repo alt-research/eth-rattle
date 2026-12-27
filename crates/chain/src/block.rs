@@ -830,6 +830,7 @@ fn run_block(
         transactions.len()
     }));
     let has_helpers = !warm.is_empty();
+    state.notes_writes = has_helpers;
     if has_helpers {
         let block = block_values(config, &header, &rules, hashes);
         let helpers = Helpers::new(warm, &transactions, block, &rules, &turns);
@@ -876,12 +877,15 @@ fn run_block(
                             state.caller = state.slots.is_some().then(|| turns.caller(index));
                             run.add(state, transaction).map_err(fail)?;
                             turns.end_quest(index);
-                            if let Some(finished) = finished {
+                            if finished.is_some() {
                                 refused += 1;
                                 if refused > taken + MOST_REFUSED {
                                     turns.run_once();
                                 }
-                                turns.correct(index, &finished.left, state);
+                            }
+                            if has_helpers {
+                                let left = finished.as_ref().map(|finished| &finished.left);
+                                turns.correct(index, left, state);
                             }
                         }
                     }
@@ -1019,6 +1023,7 @@ fn stop_sharing(state: &mut State) {
     state.known = None;
     state.slots = None;
     state.caller = None;
+    state.notes_writes = false;
     state.end_ways();
 }
 

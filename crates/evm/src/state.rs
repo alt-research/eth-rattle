@@ -19,7 +19,7 @@ use trie::{Changes, EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
-use crate::brake::{Brake, Stop};
+use crate::brake::Brake;
 use crate::calls::DEPTH_LIMIT;
 use crate::draft::{Ahead, Draft};
 use crate::early::{Made, Making};
@@ -627,6 +627,9 @@ pub struct State {
     pub slots: Option<Arc<Slots>>,
     /// Calls a scout if this waits for too many slots.
     pub caller: Option<Caller>,
+    /// Whether to note which slots each transaction writes to, and those of the last one.
+    pub notes_writes: bool,
+    wrote: BTreeSet<(Address, U256)>,
     /// Where to say what the root after this block will need, if threads read that ahead.
     pub ways: Option<Arc<Ways>>,
     /// Set while this only looks for the slots that a transaction reads.
@@ -813,6 +816,8 @@ impl State {
             known: None,
             slots: None,
             caller: None,
+            notes_writes: false,
+            wrote: BTreeSet::new(),
             ways: None,
             scout: None,
         }
@@ -1094,20 +1099,15 @@ impl State {
         }
     }
 
-    /// Whether a brake is on. Once the block waits for a transaction that runs ahead, that has to
-    /// go on only if everything that it has read is still so.
+    /// Whether a brake is on.
     pub(crate) fn must_stop(&mut self) -> bool {
         let Some(brake) = &mut self.brake else {
             return false;
         };
-        if brake.is_on() {
-            return true;
+        if brake.ends_when_old && !brake.was_old {
+            brake.was_old = self.starts.as_mut().is_some_and(Starts::has_become_old);
         }
-        if brake.has_come() && self.starts.as_ref().is_some_and(Starts::is_old) {
-            brake.stop = Some(Stop::Waiting);
-            return true;
-        }
-        false
+        brake.is_on()
     }
 
     /// Whether this is only for a transaction that ran ahead of its block, which is over.
@@ -2528,6 +2528,14 @@ impl State {
 
     /// Ends the transaction, and returns its logs.
     pub fn finish_transaction(&mut self, fork: Fork) -> Vec<Log> {
+        self.wrote.clear();
+        if self.notes_writes {
+            for change in &self.journal {
+                if let Change::Slot(address, key, _) = change {
+                    self.wrote.insert((*address, *key));
+                }
+            }
+        }
         let mut trace = self.trace.take();
         if let Some(trace) = &mut trace {
             trace.accounts.before = self.traced_accounts(trace, true);
@@ -2825,10 +2833,7 @@ impl State {
         self.drop_transaction();
         self.accounts.clear();
         self.problem = None;
-        self.starts = Some(Starts {
-            guesses,
-            ..Starts::default()
-        });
+        self.starts = Some(Starts::new(guesses));
         if let Some(account) = self.find(sender) {
             account.nonce = nonce;
         }
@@ -2879,17 +2884,15 @@ impl State {
         Some(Left { starts, accounts })
     }
 
-    /// What the state holds in the slots that a transaction has written when it ran ahead,
-    /// for those after it. It has now run here. Says whether that is something else.
-    pub fn correct(&self, left: &Left, guesses: &Guesses, index: usize) -> bool {
-        let old = left.writes();
-        let mut new = Vec::with_capacity(old.len());
-        for (address, key, _) in &old {
-            if let Some(Some(account)) = self.accounts.get(address) {
-                if let Some(value) = account.storage.get(key) {
-                    new.push((*address, *key, *value));
-                }
-            }
+    /// Shows what the last transaction has written to those that run ahead, instead of what it did
+    /// when it ran ahead itself. Says whether that is something else. `notes_writes` has to be set.
+    pub fn correct(&self, left: Option<&Left>, guesses: &Guesses, index: usize) -> bool {
+        let old = left.map(Left::writes).unwrap_or_default();
+        let mut new = Vec::with_capacity(self.wrote.len());
+        for (address, key) in &self.wrote {
+            let account = self.accounts.get(address).and_then(Option::as_ref);
+            let value = account.and_then(|account| account.storage.get(key));
+            new.push((*address, *key, value.copied().unwrap_or(u256::ZERO)));
         }
         guesses.replace(index, &old, &new)
     }
