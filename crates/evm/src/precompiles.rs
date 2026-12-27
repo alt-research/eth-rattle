@@ -168,6 +168,24 @@ pub fn run_precompile(
     }
 }
 
+/// The gas that a check of a proof takes and what it gives if the proof is right. Nothing for
+/// other contracts, and for inputs that aren't as long as they have to be. Whoever uses this has to
+/// find out whether the contract gives the same.
+pub(crate) fn given_if_right(
+    fork: Fork,
+    address: &Address,
+    input: &[u8],
+) -> Option<(u64, Vec<u8>)> {
+    let size = input.len() as u64;
+    let of_pairs = |unit: u64| (size > 0 && size.is_multiple_of(unit)).then_some(size / unit);
+    match number_of(address)? {
+        0x08 if fork >= Fork::Istanbul => Some((45000 + 34000 * of_pairs(192)?, boolean(true))),
+        0x0a if size == 192 => Some((POINT_COST, evaluated())),
+        0x0f => Some((37700 + 32600 * of_pairs(384)?, boolean(true))),
+        _ => None,
+    }
+}
+
 /// A 32-byte word that is one or zero.
 fn boolean(value: bool) -> Vec<u8> {
     let mut out = vec![0u8; 32];
@@ -250,9 +268,11 @@ fn blake2f(input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt> {
     Ok((rest, out))
 }
 
+const POINT_COST: u64 = 50000;
+
 /// The check of a blob's value at a point, from EIP-4844.
 fn point_evaluation(input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt> {
-    let rest = pay(gas, 50000)?;
+    let rest = pay(gas, POINT_COST)?;
     if input.len() != 192 {
         return Err(Halt);
     }
@@ -266,7 +286,11 @@ fn point_evaluation(input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt> {
         Ok(true) => {}
         _ => return Err(Halt),
     }
-    // The number of field elements in a blob, and the field's modulus.
+    Ok((rest, evaluated()))
+}
+
+/// What that gives: the number of field elements in a blob, and the field's modulus.
+fn evaluated() -> Vec<u8> {
     let mut out = vec![0u8; 32];
     out[30] = 0x10;
     out.extend_from_slice(&[
@@ -274,7 +298,7 @@ fn point_evaluation(input: &[u8], gas: u64) -> Result<(u64, Vec<u8>), Halt> {
         0x05, 0x53, 0xbd, 0xa4, 0x02, 0xff, 0xfe, 0x5b, 0xfe, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00,
         0x00, 0x01,
     ]);
-    Ok((rest, out))
+    out
 }
 
 /// The cost of a sum of `count` products.

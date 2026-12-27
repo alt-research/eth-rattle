@@ -315,7 +315,7 @@ fn most_fees(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
 }
 
 /// The same together with what it sends.
-fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
+pub(crate) fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
     most_fees(transaction, blob_gas)?.checked_add(&transaction.value)
 }
 
@@ -525,6 +525,8 @@ pub struct Limits {
     pub as_in_a_block: bool,
     /// EIP-7825's limit for its gas.
     pub gas_cap: bool,
+    /// Somebody has signed it, so everything has to be as in a block.
+    pub is_signed: bool,
 }
 
 /// Runs a transaction that nobody has signed, and adds what it uses to `used`. If
@@ -539,6 +541,11 @@ pub fn try_transaction(
 ) -> Result<(Receipt, Trial), TransactionError> {
     if transaction.frames.is_some() {
         return Err(TransactionError::Type);
+    }
+    if limits.is_signed {
+        let checked = check(state, block, rules, transaction, used);
+        state.drop_transaction();
+        checked?;
     }
     let nonce = state.nonce(&transaction.sender);
     if limits.as_in_a_block && transaction.nonce < nonce {

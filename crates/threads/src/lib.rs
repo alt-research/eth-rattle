@@ -2,6 +2,7 @@
 
 mod bell;
 mod crew;
+mod sleepers;
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
@@ -11,6 +12,7 @@ use std::thread;
 
 pub use bell::Bell;
 pub use crew::{Begun, Crew, Work};
+pub use sleepers::Sleepers;
 
 /// How many bytes one thread reads at once, and how many threads read a file.
 const READ_SIZE: usize = 1 << 20;

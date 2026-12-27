@@ -39,6 +39,18 @@ fn a_fork_for_blobs_or_a_file_can_change_them() {
     assert_eq!(blobs(times, &more, 20), (Fork::Amsterdam, 2, 3));
 }
 
+/// Later forks for blobs keep the other rules, and a file has to say their numbers.
+#[test]
+fn later_forks_for_blobs() {
+    let times = r#""osakaTime": 0, "amsterdamTime": 10, "bpo3Time": 20, "bpo5Time": 30"#;
+    let third = r#""bpo3": {"target": 20, "max": 30, "baseFeeUpdateFraction": 9007716}"#;
+    let all = format!(r#"{third}, "bpo5": {{"target": 1, "max": 2, "baseFeeUpdateFraction": 9}}"#);
+    assert_eq!(blobs(times, &all, 19), (Fork::Amsterdam, 6, 9));
+    assert_eq!(blobs(times, &all, 20), (Fork::Amsterdam, 20, 30));
+    assert_eq!(blobs(times, &all, 30), (Fork::Amsterdam, 1, 2));
+    assert!(!is_taken(r#""osakaTime": 0, "bpo3Time": 20"#, ""));
+}
+
 /// What `genesis::read` says about a network with Osaka and these numbers.
 fn is_taken(times: &str, blobs: &str) -> bool {
     let text = format!(

@@ -442,6 +442,19 @@ pub fn read_attributes(
     value: &Json,
     parent: &Header,
 ) -> Result<Attributes, PayloadError> {
+    match read_wanted(config, version, value, parent) {
+        // Since Cancun there is one answer to everything that is wrong with them.
+        Err(PayloadError::Parameters(name)) if version >= 3 => Err(PayloadError::Attributes(name)),
+        read => read,
+    }
+}
+
+fn read_wanted(
+    config: &Config,
+    version: u64,
+    value: &Json,
+    parent: &Header,
+) -> Result<Attributes, PayloadError> {
     let timestamp = small(value, "timestamp")?;
     let prev_randao = hash(value, "prevRandao")?;
     let mut coinbase: Address = [0; 20];

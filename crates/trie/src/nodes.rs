@@ -24,7 +24,7 @@ use disk::{Disk, View};
 use flat::{Asker, Flat};
 use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
-use threads::{processors, share_out};
+use threads::{Crew, Work, processors, share_out};
 
 use crate::map::{AllNodes, Layers, NodeMap};
 use crate::{Entry, compact, listed, nibbles};
@@ -447,6 +447,8 @@ pub struct Nodes {
     roots: Roots,
     /// What has the values of the tries too, for whoever doesn't need the nodes.
     flat: Option<Asker>,
+    /// Threads that wait for work, if there are any. A copy doesn't have them.
+    crew: Option<Arc<Crew>>,
 }
 
 /// A node from the disk.
@@ -704,6 +706,39 @@ struct ChangePlan {
     parts: Vec<ToChange>,
 }
 
+impl ChangePlan {
+    /// Does one of the parts. All that this adds comes with the result.
+    fn change(&self, own: &mut Nodes, index: usize) -> Changed {
+        let part = &self.parts[index];
+        let trie = &self.tries[part.trie];
+        let entries = &trie.entries[part.range.clone()];
+        let link = match &trie.links {
+            Some(links) => own.change(&links[part.nibble], entries, 1),
+            None => own.change(&trie.link, entries, 0),
+        };
+        link.map(|link| (link, own.take_own()))
+    }
+}
+
+/// The parts for the threads of a crew.
+struct ChangeWork {
+    shared: Nodes,
+    plan: ChangePlan,
+}
+
+impl Work for ChangeWork {
+    type Own = Nodes;
+    type Done = Changed;
+
+    fn start(&self) -> Nodes {
+        self.shared.share_on()
+    }
+
+    fn piece(&self, own: &mut Nodes, index: usize) -> Changed {
+        self.plan.change(own, index)
+    }
+}
+
 type Changed = Result<(Link, NodeMap), TrieError>;
 
 impl Nodes {
@@ -721,7 +756,17 @@ impl Nodes {
             touched: None,
             roots: Roots::default(),
             flat: None,
+            crew: None,
         }
+    }
+
+    /// Takes threads that wait for work, so that `update_all` needs no new ones.
+    pub fn set_crew(&mut self, crew: &Arc<Crew>) {
+        self.crew = Some(Arc::clone(crew));
+    }
+
+    pub fn crew(&self) -> Option<&Arc<Crew>> {
+        self.crew.as_ref()
     }
 
     /// Takes a flat state with the values of these tries, or stops to use one.
@@ -1543,13 +1588,21 @@ impl Nodes {
 
         let plan = self.plan(tries)?;
         let shared = self.share().map_err(|_| TrieError::Disk)?;
-        let results = Nodes::change_parts(&shared, &plan, threads, &|| false);
+        let work = Arc::new(ChangeWork { shared, plan });
+        let plan = &work.plan;
+        let results = match &self.crew {
+            Some(crew) => crew.share_out(Arc::clone(&work), plan.parts.len(), threads),
+            None => {
+                let change = |own: &mut Nodes, index: usize| plan.change(own, index);
+                share_out(plan.parts.len(), threads, || work.shared.share_on(), change)
+            }
+        };
         let mut results = plan.parts.iter().zip(results).peekable();
         let mut roots = Vec::with_capacity(plan.tries.len());
         for (index, trie) in plan.tries.iter().enumerate() {
             let mut found = Vec::new();
             while let Some((part, result)) = results.next_if(|(part, _)| part.trie == index) {
-                found.push((part, result.unwrap_or(Err(TrieError::Disk))));
+                found.push((part, result));
             }
             roots.push(self.close_parts(trie, found)?);
         }
@@ -1604,18 +1657,9 @@ impl Nodes {
         threads: usize,
         is_over: &IsOver<'_>,
     ) -> Vec<Option<Changed>> {
-        let change = |own: &mut Nodes, index: usize| {
-            if is_over() {
-                return None;
-            }
-            let part = &plan.parts[index];
-            let trie = &plan.tries[part.trie];
-            let entries = &trie.entries[part.range.clone()];
-            let link = match &trie.links {
-                Some(links) => own.change(&links[part.nibble], entries, 1),
-                None => own.change(&trie.link, entries, 0),
-            };
-            Some(link.map(|link| (link, own.take_own())))
+        let change = |own: &mut Nodes, index: usize| match is_over() {
+            true => None,
+            false => Some(plan.change(own, index)),
         };
         share_out(plan.parts.len(), threads, || shared.share_on(), change)
     }

@@ -3,8 +3,9 @@
 // Each of them would otherwise start from the state before the block. These are only
 // guesses: the block still compares all that a transaction has read when its turn comes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use u256::U256;
 
@@ -45,6 +46,10 @@ pub struct Guesses {
     /// The same for the accounts that change. No transaction starts from these, since the block
     /// itself changes most of them once more.
     accounts: Mutex<BTreeMap<Address, BTreeMap<usize, Changed>>>,
+    /// Each change of a guess for a slot, with the transaction that has made it, and how many
+    /// there are.
+    changes: Mutex<Vec<(usize, Address, U256)>>,
+    count: AtomicUsize,
 }
 
 /// An account after all of some changes, which each began with the account before the block.
@@ -76,7 +81,29 @@ impl Guesses {
         Guesses {
             parts,
             accounts: Mutex::new(BTreeMap::new()),
+            changes: Mutex::new(Vec::new()),
+            count: AtomicUsize::new(0),
         }
+    }
+
+    /// How often a guess for a slot has changed.
+    pub(crate) fn count_changes(&self) -> usize {
+        self.count.load(Ordering::Acquire)
+    }
+
+    /// The slots that an earlier transaction than this one has changed after the first `seen`
+    /// changes, which then become all of them.
+    pub(crate) fn changes_before(&self, index: usize, seen: &mut usize) -> Vec<(Address, U256)> {
+        let mut out = Vec::new();
+        if let Ok(changes) = self.changes.lock() {
+            for (by, address, key) in changes.get(*seen..).unwrap_or(&[]) {
+                if *by < index {
+                    out.push((*address, *key));
+                }
+            }
+            *seen = changes.len();
+        }
+        out
     }
 
     /// Notes how a transaction changes accounts, instead of what `old` says.
@@ -132,22 +159,36 @@ impl Guesses {
     /// Puts what a transaction leaves in the place of what it has left when it last ran. Says
     /// whether that is something else.
     pub(crate) fn replace(&self, index: usize, old: &Writes, new: &Writes) -> bool {
-        let mut has_changed = false;
+        let mut changed = Vec::new();
+        // Both can have thousands of slots.
+        let mut still = BTreeSet::new();
+        if !old.is_empty() {
+            still.extend(new.iter().map(|(address, key, _)| (*address, *key)));
+        }
         for (address, key, _) in old {
-            if new.iter().any(|(a, k, _)| a == address && k == key) {
+            if still.contains(&(*address, *key)) {
                 continue;
             }
             if let Ok(mut part) = self.part(address, key).lock() {
                 if let Some(slot) = part.get_mut(&(*address, *key)) {
-                    has_changed |= slot.remove(&index).is_some();
+                    if slot.remove(&index).is_some() {
+                        changed.push((index, *address, *key));
+                    }
                 }
             }
         }
         for (address, key, value) in new {
             if let Ok(mut part) = self.part(address, key).lock() {
                 let slot = part.entry((*address, *key)).or_default();
-                has_changed |= slot.insert(index, *value) != Some(*value);
+                if slot.insert(index, *value) != Some(*value) {
+                    changed.push((index, *address, *key));
+                }
             }
+        }
+        let has_changed = !changed.is_empty();
+        if let (true, Ok(mut changes)) = (has_changed, self.changes.lock()) {
+            changes.append(&mut changed);
+            self.count.store(changes.len(), Ordering::Release);
         }
         has_changed
     }
@@ -220,5 +261,18 @@ mod tests {
         assert!(guesses.replace(0, &old, &new));
         assert_eq!(guesses.get(1, &address, &key), None);
         assert_eq!(guesses.get(1, &address, &other), Some(U256::from_u64(2)));
+        // Only what is in neither list stays.
+        let number = |number: u64| U256::from_u64(number);
+        let writes = |from: u64, to: u64| -> Writes {
+            (from..to)
+                .map(|i| (address, number(i), number(i + 1)))
+                .collect()
+        };
+        assert!(guesses.replace(5, &Vec::new(), &writes(100, 300)));
+        assert!(guesses.replace(5, &writes(100, 300), &writes(200, 400)));
+        for i in 100..400 {
+            let expected = (i >= 200).then(|| number(i + 1));
+            assert_eq!(guesses.get(6, &address, &number(i)), expected);
+        }
     }
 }

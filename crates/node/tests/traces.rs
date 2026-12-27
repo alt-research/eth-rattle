@@ -167,6 +167,72 @@ fn traces_calls_that_follow_each_other() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Accounts and the block can be different for calls in this form too.
+#[test]
+fn changes_come_before_the_calls() {
+    let (mut node, folder) = start("changed-calls");
+    // It gives the block's number.
+    let to = "0x3333333333333333333333333333333333333333";
+    let call = format!(r#"{{"to":"{to}","gas":"0xfffff"}}"#);
+    let changes = format!(r#"{{"{to}":{{"code":"0x4360005260206000f3"}}}},{{"number":"0x2a"}}"#);
+    let output = |path: &str| format!("{path}.trace.0.result.output");
+    let number = "0x000000000000000000000000000000000000000000000000000000000000002a";
+    let one = format!(r#"[{call},["trace"],"latest",{changes}]"#);
+    let answer = ask(&mut node, "trace_call", &one);
+    check(&answer, &[(&output("result"), number)]);
+    let many = format!(r#"[[[{call},["trace"]],[{call},["trace"]]],"latest",{changes}]"#);
+    let answer = ask(&mut node, "trace_callMany", &many);
+    check(
+        &answer,
+        &[(&output("result.0"), number), (&output("result.1"), number)],
+    );
+    let plain = format!(r#"[{call},["trace"],"latest",null]"#);
+    let answer = ask(&mut node, "trace_call", &plain);
+    check(&answer, &[(&output("result"), "0x")]);
+
+    // What isn't known has to be an error.
+    let wrong = format!(r#"[{call},["trace"],"latest",{{"{to}":{{"kode":"0x"}}}}]"#);
+    let answer = ask(&mut node, "trace_call", &wrong);
+    check(&answer, &[("error.code", "-32602")]);
+    let answer = ask(
+        &mut node,
+        "debug_traceCall",
+        &format!(r#"[{call},"latest",{{"txIndex":"0x0"}}]"#),
+    );
+    check(&answer, &[("error.code", "-32602")]);
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// What is in a request, and is almost right.
+#[test]
+fn reads_requests_strictly() {
+    let (mut node, folder) = start("strict");
+    let topic = format!("0x{}", "11".repeat(32));
+    let logs = format!(r#"[{{"fromBlock":"0x0","topics":[[null,"{topic}"]]}}]"#);
+    let answer = ask(&mut node, "eth_getLogs", &logs);
+    check(&answer, &[("result", "[]"), ("error", "null")]);
+    for address in ["0x123", &format!("0x{}", "1".repeat(39))] {
+        let answer = ask(
+            &mut node,
+            "eth_getBalance",
+            &format!(r#"["{address}","latest"]"#),
+        );
+        check(&answer, &[("error.code", "-32602")]);
+    }
+    for (id, code) in [
+        ("[1]", "-32600"),
+        ("{}", "-32600"),
+        ("\"a\"", "null"),
+        ("null", "null"),
+    ] {
+        let text = format!(r#"{{"id":{id},"method":"eth_chainId","params":[]}}"#);
+        let request = json::parse(text.as_bytes()).unwrap();
+        let answer = node::respond(&mut node, &request, false, &mut Vec::new());
+        check(&answer, &[("error.code", code)]);
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 #[test]
 fn shows_what_an_instruction_could_not_pay() {
     let (mut node, folder) = start("unpaid");

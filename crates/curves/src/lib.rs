@@ -9,6 +9,8 @@ mod base;
 mod bls12381;
 mod bn254;
 mod constants;
+#[cfg(test)]
+mod edges;
 mod field;
 mod inverse;
 mod kzg;

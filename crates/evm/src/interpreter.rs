@@ -8,11 +8,8 @@ use crate::env::Fork;
 use crate::frame::{Frame, Region, STACK_LIMIT, copy_padded, cost_of_words};
 use crate::gas::Meter;
 use crate::state::Log;
+use crate::steps::{self, End};
 use crate::{Address, Halt, gas};
-
-/// As how many jumps a run counts, in the choice of what code is worth its faster form. On
-/// mainnet, code runs about 240 instructions until it calls, returns or ends.
-const JUMPS_PER_RUN: u64 = 16;
 
 /// What a frame leaves to its caller.
 #[derive(Debug)]
@@ -25,7 +22,7 @@ pub enum Action {
 }
 
 /// What to do after an instruction.
-enum Flow {
+pub(crate) enum Flow {
     Next,
     Leave(Action),
 }
@@ -40,7 +37,17 @@ impl<'a> Evm<'a> {
         if self.state.trace.is_some() {
             return self.trace_frame(frame, depth);
         }
-        self.run_code(frame, depth, false).unwrap_or(Action::Halt)
+        let mut action = self.run_code(frame, depth, false).unwrap_or(Action::Halt);
+        // With what a scout has made up, checks fail that wouldn't really, and nobody would see
+        // what comes behind them. So it goes back and takes the other way.
+        while matches!(action, Action::Revert(_) | Action::Halt)
+            && self.state.has_guessed()
+            && !self.must_stop()
+            && frame.turn_back()
+        {
+            action = self.run_code(frame, depth, false).unwrap_or(Action::Halt);
+        }
+        action
     }
 
     /// The same without a trace. With `only_one` this stops after one instruction,
@@ -59,21 +66,29 @@ impl<'a> Evm<'a> {
         // The frame's own are behind while the most common instructions run.
         let mut pc = frame.pc;
         let mut left = frame.gas.left;
-        // Loops of the most common instructions run faster in another form, which
-        // is made once enough jumps have shown that it is worth it. Its instructions
-        // are the same in all forks since Shanghai.
+        // Code that runs often is faster in another form. Its instructions are the same
+        // in all forks since Shanghai.
         let hot_after = self.state.hot_after;
-        let may_be_fast = !is_special && has_push0 && hot_after != u64::MAX;
-        let mut fast = if may_be_fast {
-            shared.made_fast()
+        let is_scouting = self.state.is_scouting();
+        let may_be_fast = !is_special
+            && !is_scouting
+            && has_push0
+            && hot_after != u64::MAX
+            && code.len() < steps::MOST_CODE;
+        let fast = if may_be_fast {
+            Some(shared.fast())
         } else {
             None
         };
-        let mut jumps_to_hot = hot_after.saturating_mul(1 + code.len() as u64 / 64);
-        // Code that many transactions run is worth it too, without any long loop.
-        if may_be_fast && fast.is_none() {
-            let before = shared.count_run().saturating_mul(JUMPS_PER_RUN);
-            jumps_to_hot = jumps_to_hot.saturating_sub(before);
+        // A run starts there, and goes on there behind a call.
+        if let Some(fast) = fast
+            && let Some(first) = fast.step_at(&shared, pc, hot_after, &mut self.state.credit)
+        {
+            if let End::Leave(action) = self.run_steps(frame, &shared, fast, first, depth) {
+                return Some(action);
+            }
+            pc = frame.pc;
+            left = frame.gas.left;
         }
         loop {
             if pc >= code.len() {
@@ -202,6 +217,17 @@ impl<'a> Evm<'a> {
                             let to = stack[size - 1];
                             let is_taken = op == 0x56 || !stack[size - 2].is_zero();
                             stack.truncate(size - taken);
+                            if is_scouting && op == 0x57 {
+                                let other = if is_taken {
+                                    Some(pc)
+                                } else {
+                                    let to = to.to_u64().map(|to| to as usize);
+                                    to.filter(|to| shared.is_destination(*to))
+                                };
+                                if let Some(other) = other {
+                                    frame.note_other_way(other);
+                                }
+                            }
                             if is_taken {
                                 match to.to_u64() {
                                     Some(to)
@@ -209,29 +235,23 @@ impl<'a> Evm<'a> {
                                             && shared.is_destination(to as usize) =>
                                     {
                                         pc = to as usize;
-                                        if may_be_fast {
-                                            if fast.is_none() {
-                                                if jumps_to_hot == 0 {
-                                                    fast = Some(shared.fast());
-                                                } else {
-                                                    jumps_to_hot -= 1;
-                                                }
+                                        if let Some(fast) = fast
+                                            && let Some(first) = fast.step_at(
+                                                &shared,
+                                                pc,
+                                                hot_after,
+                                                &mut self.state.credit,
+                                            )
+                                        {
+                                            frame.pc = pc;
+                                            frame.gas.left = left;
+                                            let end =
+                                                self.run_steps(frame, &shared, fast, first, depth);
+                                            if let End::Leave(action) = end {
+                                                return Some(action);
                                             }
-                                            let entry = match fast {
-                                                Some(fast) => fast.entry(to).map(|at| (fast, at)),
-                                                None => None,
-                                            };
-                                            if let Some((fast, at)) = entry {
-                                                frame.pc = pc;
-                                                frame.gas.left = left;
-                                                if let Some(action) =
-                                                    self.run_steps(frame, fast, at)
-                                                {
-                                                    return Some(action);
-                                                }
-                                                pc = frame.pc;
-                                                left = frame.gas.left;
-                                            }
+                                            pc = frame.pc;
+                                            left = frame.gas.left;
                                         }
                                     }
                                     _ => {
@@ -336,47 +356,7 @@ impl<'a> Evm<'a> {
             if state == 2 {
                 frame.pc = pc;
                 frame.gas.left = left;
-                // The others, by their first digit. PUSH, DUP and SWAP are all above.
-                let flow = match op >> 4 {
-                    0x0 | 0x1 => {
-                        if op == 0x00 {
-                            Ok(Flow::Leave(Action::Return(Vec::new())))
-                        } else {
-                            next(self.compute(frame, op))
-                        }
-                    }
-                    0x2 => next(hash(frame, op)),
-                    0x3 => next(self.surroundings(frame, op)),
-                    0x4 => next(self.block_values(frame, op)),
-                    0x5 => {
-                        if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
-                            next(self.storage(frame, op))
-                        } else {
-                            next(self.memory_and_flow(frame, op))
-                        }
-                    }
-                    0xa => {
-                        if op == 0xaa && self.fork >= Fork::Bogota {
-                            match self.approve(frame) {
-                                Ok(action) => Ok(Flow::Leave(action)),
-                                Err(Halt) => Err(Halt),
-                            }
-                        } else if op == 0xa7 && self.fork >= Fork::Bogota {
-                            match self.set_self_delegate(frame) {
-                                Ok(()) => Ok(Flow::Leave(Action::Return(Vec::new()))),
-                                Err(Halt) => Err(Halt),
-                            }
-                        } else if op == 0xa5 && self.fork >= Fork::Bogota1 {
-                            next(self.vouch(frame))
-                        } else {
-                            next(self.log(frame, op as usize - 0xa0))
-                        }
-                    }
-                    0xb if self.fork >= Fork::Bogota => next(self.frame_values(frame, op)),
-                    0xe if self.fork >= Fork::Amsterdam => next(self.reach(frame, op)),
-                    0xf => self.system(frame, op, depth),
-                    _ => Err(Halt),
-                };
+                let flow = self.other(frame, op, depth);
                 match flow {
                     Ok(Flow::Next) => {}
                     Ok(Flow::Leave(action)) => return Some(action),
@@ -398,6 +378,50 @@ impl<'a> Evm<'a> {
                 frame.gas.left = left;
                 return Some(Action::Halt);
             }
+        }
+    }
+
+    /// The others, by their first digit. PUSH, DUP and SWAP are all in `run_code`.
+    pub(crate) fn other(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
+        match op >> 4 {
+            0x0 | 0x1 => {
+                if op == 0x00 {
+                    Ok(Flow::Leave(Action::Return(Vec::new())))
+                } else {
+                    next(self.compute(frame, op))
+                }
+            }
+            0x2 => next(hash(frame, op)),
+            0x3 => next(self.surroundings(frame, op)),
+            0x4 => next(self.block_values(frame, op)),
+            0x5 => {
+                if op == 0x54 || op == 0x55 || op == 0x5c || op == 0x5d {
+                    next(self.storage(frame, op))
+                } else {
+                    next(self.memory_and_flow(frame, op))
+                }
+            }
+            0xa => {
+                if op == 0xaa && self.fork >= Fork::Bogota {
+                    match self.approve(frame) {
+                        Ok(action) => Ok(Flow::Leave(action)),
+                        Err(Halt) => Err(Halt),
+                    }
+                } else if op == 0xa7 && self.fork >= Fork::Bogota {
+                    match self.set_self_delegate(frame) {
+                        Ok(()) => Ok(Flow::Leave(Action::Return(Vec::new()))),
+                        Err(Halt) => Err(Halt),
+                    }
+                } else if op == 0xa5 && self.fork >= Fork::Bogota1 {
+                    next(self.vouch(frame))
+                } else {
+                    next(self.log(frame, op as usize - 0xa0))
+                }
+            }
+            0xb if self.fork >= Fork::Bogota => next(self.frame_values(frame, op)),
+            0xe if self.fork >= Fork::Amsterdam => next(self.reach(frame, op)),
+            0xf => self.system(frame, op, depth),
+            _ => Err(Halt),
         }
     }
 
@@ -690,10 +714,7 @@ impl<'a> Evm<'a> {
 
     /// Whether a brake ends this call. Nothing runs for long without a jump or a call.
     pub(crate) fn must_stop(&mut self) -> bool {
-        match &mut self.state.brake {
-            Some(brake) => brake.is_on(),
-            None => false,
-        }
+        self.state.must_stop()
     }
 
     fn jump(&mut self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {

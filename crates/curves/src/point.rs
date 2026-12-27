@@ -1,9 +1,12 @@
 // Points of short Weierstrass curves, y^2 = x^3 + a x + b, over any field.
 
-use crate::field::{Arithmetic, Field, Short};
+use crate::field::{AnyField, Arithmetic, Short};
 
 /// A point in affine coordinates, or `None` at infinity.
 pub type Affine<E> = Option<(E, E)>;
+
+/// Points that aren't infinity, as x and y.
+pub(crate) type Points<E> = Vec<(E, E)>;
 
 /// A point in Jacobian coordinates: x / z^2 and y / z^3. It is at infinity if
 /// z is zero.
@@ -92,7 +95,11 @@ pub(crate) fn digits(value: &Short, is_negative: bool, width: usize) -> Digits {
 }
 
 /// The same for a number modulo the order of a group. The negative of a large one is shorter.
-pub(crate) fn digits_modulo(scalars: &Field<4>, scalar: &Short, width: usize) -> Digits {
+pub(crate) fn digits_modulo<const IS_FULL: bool>(
+    scalars: &AnyField<4, IS_FULL>,
+    scalar: &Short,
+    width: usize,
+) -> Digits {
     let is_negative = scalars.is_large(scalar);
     let shorter = if is_negative {
         scalars.neg(scalar)
@@ -162,12 +169,11 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
             f.mul(&f.sub(&p.x, &zz), &f.add(&p.x, &zz))
         };
         let yy = f.square(&p.y);
-        let yyyy = f.square(&yy);
         let s = f.mul(&p.x, &yy);
         // The slope and z are half of what they usually are, which takes fewer additions.
         let m = f.half(&f.add(&f.add(&third, &third), &third));
         let x = f.sub(&f.square(&m), &f.add(&s, &s));
-        let y = f.sub(&f.mul(&m, &f.sub(&s, &x)), &yyyy);
+        let y = f.mul_and_sub(&m, &f.sub(&s, &x), &yy, &yy);
         Jacobian {
             x,
             y,
@@ -201,7 +207,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         let hhh = f.mul(&h, &hh);
         let v = f.mul(&u1, &hh);
         let x = f.sub(&f.sub(&f.square(&r), &hhh), &f.add(&v, &v));
-        let y = f.sub(&f.mul(&r, &f.sub(&v, &x)), &f.mul(&s1, &hhh));
+        let y = f.mul_and_sub(&r, &f.sub(&v, &x), &s1, &hhh);
         Jacobian {
             x,
             y,
@@ -280,7 +286,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         let hhh = f.mul(&h, &hh);
         let v = f.mul(&p.x, &hh);
         let x = f.sub(&f.sub(&f.square(&r), &hhh), &f.add(&v, &v));
-        let y = f.sub(&f.mul(&r, &f.sub(&v, &x)), &f.mul(&p.y, &hhh));
+        let y = f.mul_and_sub(&r, &f.sub(&v, &x), &p.y, &hhh);
         Jacobian {
             x,
             y,
@@ -389,48 +395,75 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         sum
     }
 
-    /// The first odd multiples of a point.
-    pub(crate) fn odd_multiples(
+    /// The first odd multiples of a point, as x and y for a z that they share.
+    ///
+    /// Where `a` isn't zero, these are on another curve, unless z is divided out. The order of
+    /// the point has to be above twice `count`.
+    pub(crate) fn odd_multiples_over(
         &self,
         point: &(F::Element, F::Element),
         count: usize,
-    ) -> Vec<(F::Element, F::Element)> {
+    ) -> (Points<F::Element>, F::Element) {
         let f = self.field;
-        let step = self.double(&self.jacobian(&Some(*point)));
-        let mut multiple = self.jacobian(&Some(*point));
+        let twice = self.double(&self.jacobian(&Some(*point)));
+        let step = (twice.x, twice.y);
+        // If the z of all points lacks that of the double, the double is easier to add.
+        let square = f.square(&twice.z);
+        let mut multiple = Jacobian {
+            x: f.mul(&point.0, &square),
+            y: f.mul(&point.1, &f.mul(&square, &twice.z)),
+            z: f.one(),
+        };
         let mut multiples = Vec::with_capacity(count);
-        // The products of all z before each one.
         let mut before = Vec::with_capacity(count);
         let mut product = f.one();
         while multiples.len() < count {
             if !multiples.is_empty() {
-                multiple = self.add(&multiple, &step);
+                multiple = self.add_affine(&multiple, &step);
             }
             multiples.push(multiple);
             before.push(product);
             product = f.mul(&product, &multiple.z);
         }
-        // One inversion does for all of them.
-        let mut inverse = f.invert(&product);
+        // They share the product of all z. Each one lacks what comes before it and after it.
         let mut out = vec![*point; count];
+        let mut after = f.one();
         let mut at = count;
         while at > 0 {
             at -= 1;
             let multiple = &multiples[at];
-            let of_z = f.mul(&inverse, &before[at]);
-            inverse = f.mul(&inverse, &multiple.z);
-            let square = f.square(&of_z);
+            let factor = f.mul(&before[at], &after);
+            let square = f.square(&factor);
             let x = f.mul(&multiple.x, &square);
-            out[at] = (x, f.mul(&multiple.y, &f.mul(&square, &of_z)));
+            out[at] = (x, f.mul(&multiple.y, &f.mul(&square, &factor)));
+            after = f.mul(&after, &multiple.z);
         }
-        out
+        (out, f.mul(&product, &twice.z))
+    }
+
+    /// The same in affine coordinates.
+    pub(crate) fn odd_multiples(
+        &self,
+        point: &(F::Element, F::Element),
+        count: usize,
+    ) -> Points<F::Element> {
+        let f = self.field;
+        let (mut multiples, z) = self.odd_multiples_over(point, count);
+        let inverse = f.invert(&z);
+        let square = f.square(&inverse);
+        let cube = f.mul(&square, &inverse);
+        for (x, y) in multiples.iter_mut() {
+            *x = f.mul(x, &square);
+            *y = f.mul(y, &cube);
+        }
+        multiples
     }
 
     /// The sum of two products of points and numbers, each from the number's digits and the
     /// point's first odd multiples.
     pub(crate) fn add_two(
         &self,
-        numbers: [(&Digits, &Vec<(F::Element, F::Element)>); 2],
+        numbers: [(&Digits, &Points<F::Element>); 2],
     ) -> Jacobian<F::Element> {
         let mut at = std::cmp::max(numbers[0].0.count, numbers[1].0.count);
         let mut result = self.infinity();

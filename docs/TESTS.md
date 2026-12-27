@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 9bf50a251c787dec0777709f33c4c0f7febffa7e5d7d78adabbbfa42de655faa
+# 1498de2b1261b7bcfea758aab26e3d983c52a2e1e72f29e127b362307ce98102
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# 97375aeb40ac15ca75af82747b8f07d86121b77cc0158ceb3cb1c6a2bdd478df
-# 1e0977171215cbdb822c89599a816e730edf73d87f7ae125b7aaca760f8572c0
-# d70584d39b925c6be647bf28b5dfbcb1297149d7b42f46cd339f43e53494aa06
+# 723eee5feecffc11053a9c39a4e8ec36a9e88b13a464230cbb6563598e848b67
+# 109a3ffbeab92a0d480b4483aca66e6b588bffdfd34676f0ccd281dd699a5fc7
+# b75d76e4448161af10851c47f392fd48d814f4ab13fed6c938cff796a1376b52
 sha256sum bazel-bin/bin/client/client
-# cad54430ee63ed637b2ca5364265e388e856f94546f4ba88971917d404420bfe
+# 945ceca6f762e67cadcbec5ed3290ac236e2c526c786efd47edfed0852470f36
 ```
 
 An earlier version was also built with stable rustc 1.98 on x86-64 Linux, in release
@@ -113,8 +113,9 @@ bazel-bin/tests/conformance/conformance reorg --hegota-devnet-0 fixtures/blockch
 ```
 
 Without `--hegota-devnet-0` after the kind of tests, those for Bogota run with the rules of
-hegota-devnet-1, and many of them fail. The other commands are the same as above, but with it. The archive takes 25 GB once it is unpacked, and
-20 GB without `blockchain_tests_engine_x`, which has the same tests once more.
+hegota-devnet-1, and many of them fail. The other commands are the same as above, but with it. The archive
+takes 25 GB once it is unpacked, and 20 GB without `blockchain_tests_engine_x`, which has the same tests once
+more.
 
 - The table leaves out 31,478 state tests, 34,254 blockchain tests and 351 transaction tests
   for [forks before the merge](#the-forks-before-the-merge). They pass too, which makes
@@ -196,18 +197,18 @@ still plain code without assembly, which a proof couldn't cover, so clients with
 fields are faster at these. Pairings have become faster since: see [the longest
 transactions](#the-longest-transactions).
 
-Loops are another such thing. Code that has jumped often, or that many transactions have run, takes a second form
-([steps.rs](../crates/evm/src/steps.rs)): it is cut at its jumps, with one check of the gas and
-the stack for each part, and a PUSH is joined to the instruction after it. Whatever this form
-doesn't have, and every part whose check fails, runs byte by byte as before, so both ways give
-the same. The idea of one check for each part is that of evmone's advanced interpreter. A test
-runs 6,000 random programs both ways, with gas that ends anywhere.
-All official tests of the tables above also pass with a build in which every code runs in this
-form from its first jump on.
+Loops are another such thing. Code that runs often takes a second form
+([steps.rs](../crates/evm/src/steps.rs)), 256 bytes at a time. It is cut at its jumps, with one check
+of the gas and the stack for each part. Inside a part, the stack doesn't move: each step names the
+places that it reads and writes, so most of PUSH, DUP, SWAP and POP need no step at all. Whatever this
+form doesn't have, and every part whose check fails, runs byte by byte as before, so both ways give
+the same. The idea of one check for each part is that of evmone's advanced interpreter. A test runs
+random programs both ways, with gas that ends anywhere. All official tests of the tables above also
+pass with a build in which every code runs in this form from its first jump on.
 
 The loop that fills the blocks of Hoodi has 12 instructions and counts until its gas is nearly
 gone. 60 calls of it with 16 million gas each took 1.64 s on one thread of a shared 2.2 GHz Xeon,
-and take 0.52 s in this form, with the program that is built with the proofs. Of the 88 files
+and took 0.52 s in an earlier version of this form, with the program that is built with the proofs. Of the 88 files
 with benchmarks of single instructions, those for SWAP run 15% faster since then and those for
 PUSH 6% slower, though they don't use this form: the compiler lays out the loop of the
 interpreter differently. All 88 together take 1% less time, and the 20 blocks of mainnet the same.
@@ -720,17 +721,22 @@ open. Tests move the files of an older version, also after a stop in the middle 
 
 A block without an access list doesn't say what its transactions read. Some read hundreds of slots, one
 after another, and each one that isn't in memory is a wait for the disk. Once a transaction has waited
-for 8 of them, scouts run it too, with guesses for what nobody has read yet. They note what that was,
-have up to 32 threads read it at the same time, and begin again with the real values, until nothing
-new comes or the transaction is done.
+for four of them, scouts run it too, with guesses for what nobody has read yet. As soon as a scout wants
+something, one of 32 threads reads it, while the scout goes on. It begins again with the real values,
+until nothing new comes or the transaction is done.
 
-One guess for all unknown slots isn't enough, since code goes other ways with other values. So there are six
-scouts: such a slot holds 1, 0, a large number, or what the last known slot held that the same place
-in the code has read. An account that nobody has read is either read at once, or taken for one that
-isn't there. The next scout begins 1.5 ms after the last one, and only if the transaction still runs. Each
-one that finds little stops soon, because the transactions need the processors too. ethrex had these
-ideas first, and tries its guesses one after another. What is kept are values by the root of their
-storage, so they are right for any state, and what the scouts' runs gave is thrown away.
+A guess that is wrong often fails a check of the contract, and nothing after it would run. So a scout goes
+back to the last branch then, and takes the other way.
+
+One guess for all unknown slots isn't enough, since code goes other ways with other values. So there are
+three scouts: such a slot holds 1, 0, or what the last known slot held that the same place in the code has
+read. An account that nobody has read is either read at once, or taken for one that isn't there. The next
+scout begins 1.5 ms after the last one, and only if the transaction still runs. There were six for a while. On
+300 blocks of mainnet, the last three found 14% of what came from the disk and used 42% of the scouts' time,
+and blocks took as long without them. Scouts that find little stop soon, because the transactions need
+the processors too. ethrex had these ideas first, and tries its guesses one after another. What is kept are
+values by the root of their storage, so they are right for any state, and what the scouts' runs gave is thrown
+away.
 
 A transaction can also name what it needs. Some ask over a hundred contracts one after another, and
 the addresses of all are in the input. So a scout first reads every account that the input names.
@@ -824,9 +830,8 @@ but without proofs, since they had clocks added:
 With 32 processors, the block took over 90 of 100 transactions. Most of the others change the same
 balances of USDT or USDC as one before them.
 
-**This hasn't run on mainnet itself yet.** The state comes from a disk there, and that takes most of the
-time. In a simulation on 16 of these blocks, in which each part of the state takes about 0.15 ms when a
-block first reads it, a block took 0.25 s instead of 1.5 s. A real disk may give more or less.
+All of the state was in memory here. [On mainnet](#beside-ethrex-on-mainnet) it comes from a disk, and that takes
+much of the time.
 
 A block can be made so that each transaction depends on the one before. Then all of this is for
 nothing. With the version of 23 December, such blocks took up to 5% longer than without it with 32
@@ -1022,6 +1027,39 @@ Without a filled pool, the slowest block took 90 to 102 ms before, and 50 to 54 
 What this doesn't say: these blocks are small. Blocks of mainnet have no lists before Amsterdam, and
 most of their time goes to [reads from the disk](#a-smaller-table), which this doesn't change.
 
+### The slowest blocks of mainnet
+
+A block of mainnet mostly waits for its last few long transactions. Version 0.2.0 took a tenth longer than ethrex
+for the block in the middle, but nearly half longer for the slowest twentieth. On 27 December 2026, these things changed:
+
+- Scouts [go on past failed checks](#slots-that-a-transaction-will-read), and others read what they want while they run.
+- A pairing or a blob's proof is nearly always right. A transaction that runs ahead goes on as if it
+  were, while another thread finds out. If it isn't, that run doesn't count.
+- A run begins again as soon as something that it has read is out of date, instead of at its end.
+- A transaction runs ahead even if its sender gets its funds only in this block.
+- Transactions with the highest gas limits begin first.
+- Code that runs often takes [a faster form](#blocks-that-take-the-most-time), in which each step names its
+  places on the stack.
+- The fields of the curves are written for the machine code that Rattle makes of them: with masks instead
+  of jumps, and each carry used right after its chain. ECRECOVER takes 50 instead of 66 µs, and a
+  multiplication on BN254 52 instead of 67 µs.
+- What a block reads for itself, such as the counts of requests and the slots of old hashes, is read before it
+  comes. The idea is from Nethermind.
+- Waking a thread takes a virtual machine some microseconds. Each first write to a slot did that, while others
+  waited for the same lock. Now nobody wakes a thread while one is on its way, or with a lock held. In long
+  transactions, an SSTORE took 14.5 µs on average before, and less than 3 µs after that.
+
+[The comparison with ethrex](#beside-ethrex-on-mainnet) has the times before and after.
+
+| Test | |
+|---|---|
+| Random programs in both forms | `crates/evm/tests/steps.rs` and `crates/evm/tests/ways_to_run.rs` |
+| Curves against their definitions, one bit at a time | `crates/evm/tests/curves.rs` |
+| Fields at the largest numbers that they allow | `crates/curves/src/edges.rs` |
+| Proofs that are wrong after a transaction has gone on | `nothing_counts_that_took_a_wrong_proof_to_be_right` in `crates/chain/src/together.rs` |
+| Proofs that nobody has paid for take no time | `crates/evm/tests/unpaid_proofs.rs` |
+| No work is left while all threads sleep | `crates/threads/src/sleepers.rs` |
+
 ### Beside other clients
 
 On 20 and 21 December 2026, each client got the same 90 blocks of Hoodi, 4,250,701 to 4,250,790,
@@ -1056,6 +1094,23 @@ What to keep in mind:
   the few that they ran here.
 - eth-rattle ran often while it was made faster, and its blocks were the same ones. Nobody tuned
   the other clients.
+
+**On 27 December 2026, version 0.3.0 of eth-rattle took turns with Reth again**, three each. These were the 211
+blocks 4,250,801 to 4,251,011, with 106 million gas on average, and the rest was as above. But the
+machine has other processors now (Intel Xeon, 2.20 GHz), so these numbers can't be compared with those above.
+
+| | eth-rattle 0.3.0 | Reth 2.12.1 |
+|---|---|---|
+| Small blocks | **6.7 to 7.0 ms** | 14.7 to 15.4 ms |
+| Full blocks | **13.1 to 13.3 ms** | 18.0 to 18.7 ms |
+| All | **10.0 to 10.1 ms** | 16.8 to 17.1 ms |
+| Middle | **11.5 to 11.6 ms** | 15.5 to 15.7 ms |
+| 95 of 100 blocks within | **15 ms** | 33 to 35 ms |
+| The slowest | **34 to 36 ms** | 70 to 85 ms |
+| Processor time per block | **0.14 s** | 0.72 to 0.74 s |
+| Own memory | **0.3 GB** | 0.6 GB |
+
+With the averages of the three turns, eth-rattle was faster on 207 of the 211 blocks. It had no flat state here.
 
 ### On hegota-devnet-0
 
@@ -1121,7 +1176,7 @@ tools/load/target/release/load 8545 16 3 QUESTIONS
 What to keep in mind:
 
 - **These blocks and this state are small.** The state is in memory after a while, so this says
-  nothing about mainnet. [There](#beside-ethrex-on-mainnet), ethrex is far faster.
+  nothing about mainnet, where only [ethrex was measured](#beside-ethrex-on-mainnet) too.
 - The blocks have access lists and signatures of a new kind. The other clients' images are
   versions for a test network, not releases, and nobody tuned them.
 - Clients that put fewer transactions into their own blocks have less to do for that.
@@ -1135,52 +1190,70 @@ What to keep in mind:
   of it out, so its blocks have a tenth of the size.
 - eth-rattle was made faster with these measurements, so it had an advantage that no other
   client had.
-- Here and on mainnet, eth-rattle was a build from some hours before version 0.2.0. After that came only
+- eth-rattle was a build from some hours before version 0.2.0. After that came only
   fixes that a review had asked for. They cost no time: 1,201 other blocks of this network took 2.18 ms on
   average before them and 2.15 ms after, in four turns each.
 
 ### Beside ethrex on mainnet
 
-**On mainnet, ethrex is still faster on average.** On 26 December 2026, version 35.0.0-rc.3 of it and
-eth-rattle took turns on the same new blocks, one a second through the Engine API. The computer has 32
-processors (EPYC 7B12), 125 GB of memory and a network disk. Both states are from the same block. Both
-clients began with no files in memory, and first ran the blocks before these without a pause: 300 of
-them in the first comparison, and 1,900 in the second. eth-rattle had a [flat state](#a-flat-state) and
-tries in [the new order](#nodes-next-to-those-below-them). A block has 30.7 million gas and 190
-transactions on average.
+**On mainnet, eth-rattle is faster on average now than version 35.0.0-rc.3 of ethrex.** On 27 December 2026,
+the two took turns on the same new blocks, one a second through the Engine API. The computer has 32 processors
+(Intel Xeon, 2.20 GHz), 125 GB of memory and a network disk. Both states are from the same block. Both clients
+began with no files in memory, and first ran the 300 blocks before these without a pause. eth-rattle had a [flat
+state](#a-flat-state) and tries in [the new order](#nodes-next-to-those-below-them). A block has 30.5 million gas on
+average.
 
-| Blocks 26,711,722 to 26,712,021, three turns each | eth-rattle | ethrex |
+| Blocks 26,711,722 to 26,712,321, three turns each | eth-rattle | ethrex |
 |---|---|---|
-| Average | 63.6 to 64.3 ms | 51.5 to 52.2 ms |
-| Middle | 53.9 to 55.4 ms | 48.2 to 50.3 ms |
-| 95 of 100 blocks within | 156 to 157 ms | 108 to 112 ms |
-| The slowest | 429 to 462 ms | 168 to 180 ms |
-| Reads from the disk for a block | 979 to 980 | 614 to 624 |
-| Processor time for a block | 634 to 637 ms | 971 to 998 ms |
-| Memory of its own | 3.3 to 3.4 GB | 19.5 to 19.7 GB |
+| Average | **41.8 to 42.4 ms** | 61.4 to 61.7 ms |
+| Middle | **37.9 to 38.5 ms** | 42.7 to 43.6 ms |
+| 95 of 100 blocks within | **79 to 83 ms** | 125 to 128 ms |
+| The slowest | **171 to 355 ms** | 575 to 589 ms |
+| Processor time until the answer | 478 to 485 ms | **342 to 345 ms** |
+| Processor time for a block, with the work after it | **533 to 540 ms** | 992 to 1,005 ms |
+| Reads from the disk for a block, with those after it | 983 to 985 | **558 to 561** |
+| Memory of its own | **3.8 to 3.9 GB** | 28.1 GB |
 
-| Blocks 26,713,322 to 26,713,621, one turn each | eth-rattle | ethrex |
+eth-rattle was faster on 438 of these 600 blocks. A large part of the difference in the average is from 16 blocks,
+for which ethrex took more than 0.3 seconds in each turn, and 0.56 on average. Without those, it is 41.3 ms against
+47.9.
+
+After 1,900 blocks without a pause, both have more in memory. This comparison has one turn each, and eth-rattle is version
+0.3.0:
+
+| Blocks 26,713,322 to 26,713,621 | eth-rattle | ethrex |
 |---|---|---|
-| Average | 55.4 ms | 45.3 ms |
-| Middle | 39.7 ms | 35.3 ms |
-| 95 of 100 blocks within | 134 ms | 96 ms |
-| The slowest | 525 ms | 275 ms |
-| Reads from the disk for a block | 2,115 | 621 |
-| Processor time for a block | 623 ms | 929 ms |
-| Memory of its own | 4.3 GB | 38.0 GB |
+| Average | **36.2 ms** | 46.6 ms |
+| Middle | **30.5 ms** | 35.9 ms |
+| 95 of 100 blocks within | **75 ms** | 105 ms |
+| The slowest | **218 ms** | 301 ms |
+| Processor time for a block, with the work after it | **502 ms** | 878 ms |
+| Reads from the disk for a block, with those after it | 995 | **619** |
+| Memory of its own | **5.1 GB** | 34.6 GB |
 
-Reads and processor time include what a client does after its answer. During the first minute and a half
-of this turn, eth-rattle also wrote all changes since its start to the file of its flat state.
+eth-rattle was faster on 248 of these 300 blocks. The day before, version 0.2.0 took 55.4 ms for them on average, and
+ethrex 45.3.
+
+On 26 December, version 0.2.0 of eth-rattle was still slower on the same computer:
+
+| Blocks 26,711,722 to 26,712,021, after 300 others | eth-rattle 0.2.0 | ethrex | eth-rattle on 27 December |
+|---|---|---|---|
+| Average | 63.6 to 64.3 ms | 51.5 to 52.2 ms | 43.0 to 44.3 ms |
+| Middle | 53.9 to 55.4 ms | 48.2 to 50.3 ms | 39.8 to 40.6 ms |
+| 95 of 100 blocks within | 156 to 157 ms | 108 to 112 ms | 101 to 111 ms |
+| The slowest | 429 to 462 ms | 168 to 180 ms | 171 to 355 ms |
+
+On these, ethrex took 52.0 to 52.2 ms again on 27 December.
 
 What to keep in mind:
 
 - ethrex writes down which pages it uses most, and reads up to 8 GB of them at the start. eth-rattle
   begins with nothing in memory.
 - ethrex keeps many accounts and slots in memory of its own, and eth-rattle leaves that to the system.
-- The day before, without these changes, eth-rattle took 207 ms on average for 300 such blocks and
-  ethrex 52. The slowest one took eth-rattle 1.7 seconds.
-- About two thirds of what is left is waiting for one or two long transactions, whose slots depend on
-  each other or that compute much.
+- eth-rattle reads more from the disk, and uses more processors at once until its answer. On a computer with
+  fewer of them, the result can be another one.
+- This is one computer, and a few hours of mainnet. The last fixes of version 0.3.0 came after this comparison.
+  With them, the same 600 blocks took 41.9 ms on average in one more turn.
 - No other client was measured on mainnet.
 
 ## hegota-devnet-1
@@ -1472,6 +1545,22 @@ Known and left as they are: the pool doesn't look for what frames may not do bef
 (EIP-8141), users can add peers and remove old states, and ten nodes that announce a transaction and
 never send it can delay it by about a minute.
 
+Later that day, two more reviews went through what [makes the slowest blocks
+faster](#the-slowest-blocks-of-mainnet), before it became part of a version. They found no wrong result, no
+crash and no wait without an end:
+
+| What | Runs without a difference |
+|---|---|
+| Two random contracts that call each other, with nearly full stacks, jumps to wrong places, and gas that is just enough or one less, in both forms of the interpreter | 3.45 million |
+| Results of transactions that ran ahead in random blocks, against running each in its turn | 591,000, of which the block took 294,000 |
+| ECRECOVER, P-256 and the contracts for BN254, BLS12-381 and KZG against revm-precompile 43.0.3, with the gas | Over 50 million |
+| Multiples of points against the crates k256 and p256 and arkworks | 5.9 million |
+
+But they found work that nobody had paid for. New code could get many windows of the faster form for little
+gas, so 16 million gas took up to 0.46 seconds. Now a run has to do as much in the slow form first as making the
+window takes, and the same took 0.06 seconds. Long lists of changed slots were compared one by one, and answers of
+contracts were remembered that take less time to work out again.
+
 The reviewers are the ones that wrote the client. What is missing is somebody outside who looks for
 more, with more time. And it has run for days, not for months.
 
@@ -1588,6 +1677,87 @@ Those that don't pass:
 
 Two more state tests aren't counted: ethereumjs's sample gives no base fee, and
 nethermind's is for Gnosis Chain.
+
+### All that the clients' own tests have
+
+On 27 December 2026, the tests that seven clients keep in their own code were read out and run against
+eth-rattle, as far as they say something about Ethereum: also those that are written as code, like the tables of
+Go, Java, C#, Rust and Nim. They are from Geth 3c308e7, Besu 7c0b305, Erigon b728284, ethrex bf29627, Nethermind
+5c04054, Nimbus f9943b0 and Reth 83faa4a. For the EVM, evmone be2bba8 and revm 61eb0f2 came in place of Reth.
+
+**The EVM**: instructions with their gas, precompiled contracts, whole transactions as `t8n` tools run them, and frame
+transactions with their signatures. Many of those that are code were translated by hand.
+
+| From | Passed | Differs | Not run |
+|---|---|---|---|
+| Geth | 3,849 | 1 | 17 |
+| Erigon | 2,977 | 5 | 1 |
+| Nimbus | 2,718 | 1 | 18 |
+| Besu | 1,893 | 3 | 45 |
+| ethrex | 7,287 | 0 | 218 |
+| Nethermind | 2,609 | 0 | 257 |
+| evmone, with 294,922 single checks | 710 | 0 | about 46 |
+| revm | 152 | 0 | 45 |
+
+**The chain and the network**: fork ids, first blocks, base fees, difficulties, node records, handshakes,
+messages, proofs and roots of tries, encodings of transactions, and which transaction takes the place of
+another in the pool.
+
+| From | Passed | Differs | Not run |
+|---|---|---|---|
+| Nimbus | 18,732 | 2 | 0 |
+| Geth | 1,997 | 0 | 240 |
+| Erigon | 1,212 | 0 | 50 |
+| ethrex | 430 | 0 | 87 |
+| Nethermind | 372 | 4 | 117 |
+| Besu | 280 | 1 | 157 |
+| Reth | 50 | 0 | 93 |
+
+**Questions and traces**, sent to `client` as its users and a consensus client would:
+
+| From | Passed | Differs | Not run |
+|---|---|---|---|
+| Besu | 1,536 | 153 | 32 |
+| Nethermind | 374 | 91 | 44 |
+| Geth | 369 | 36 | 28 |
+| Erigon | 120 | 20 | 32 |
+| Reth | 20 | 4 | 0 |
+| Nimbus | 6 | 1 | 1 |
+
+The first runs had 11, 44 and 336 that differ. Faults of eth-rattle were behind some of these, and are fixed:
+
+- A few old accounts have slots, but no nonce and no code. If a contract came to such an address and wrote to
+  one of these slots, the block's access list was wrong. **On a network with Amsterdam, versions 0.1.0 and 0.2.0 refuse
+  such a block.** Mainnet has about 28 such accounts, but a contract only gets such an address if
+  somebody finds two inputs with the same hash.
+- The client stayed connected to nodes that don't know a fork that has started, against EIP-2124.
+- Files for a network that say `daoForkSupport` without a block for that fork, as Geth's for Sepolia, gave a
+  fork at block 0.
+- Node records without `id` were taken. To take the place of another, a transaction with frames had to offer more for
+  each unit of gas, and not in all.
+- `trace_rawTransaction` took transactions that no block could have, and `trace_call` and `trace_callMany`
+  ignored changes of accounts and of the block.
+- Some wrong requests had another error than the Engine API wants, or none.
+- On hegota-devnet-0, a transaction with frames had the wrong hash if a claim in it could be none. No block can have
+  such a transaction.
+
+What still differs is mostly the form. The clients word their errors in their own ways, Besu and Nethermind have
+their own forms of some traces, and a block that Besu makes isn't one that eth-rattle makes. Where two clients
+expect different answers, eth-rattle can't have both. Some tests are wrong themselves: one of Besu takes a node that
+EIP-2124 refuses, one of Erigon wants an empty account to go that can't be there since the merge, and one of Geth has
+a root of zeros as its result. These are smaller differences that are known and left as they are:
+
+- Requests without `jsonrpc`, and numbers with zeros in front, are taken. A request without an `id` gets an
+  answer.
+- Names that a filter for logs doesn't have are ignored.
+- `eth_createAccessList` with only a tip has no price. `eth_simulateV1` wants fees for blobs also before Cancun.
+- The reasons why a call was undone are only read in their usual place, and codes of `Panic` have no names.
+- In traces with `stateOverrides`, BLOCKHASH of the block before a changed number is zero.
+- A file for a network without `chainId` is for network 1, and one with extra data of more than 32 bytes is taken.
+
+Not run were tests of what is inside a client, such as its database, its imports and the limits of its pool, of
+networks such as Gnosis Chain and BSC, of old versions of messages, and of drafts of EIPs that have changed since.
+For lack of time, some that are code were left out too. Nothing of these clients' code or data is in this repository.
 
 ## Against the specs
 

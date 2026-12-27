@@ -39,8 +39,12 @@ const FORKS: [(&str, &str, Rules); 8] = [
     ("amsterdamTime", "amsterdam", Rules::AMSTERDAM),
     ("bogotaTime", "bogota", Rules::BOGOTA1),
 ];
-/// Forks that aren't supported, so that the chain ends where one starts.
-const LATER_FORKS: [&str; 3] = ["bpo3Time", "bpo4Time", "bpo5Time"];
+/// Later forks that only change the number of blobs. Geth has them after all others.
+const LATER_FORKS: [(&str, &str); 3] = [
+    ("bpo3Time", "bpo3"),
+    ("bpo4Time", "bpo4"),
+    ("bpo5Time", "bpo5"),
+];
 
 /// Reads a number, which can be one in JSON, or a string in base 10 or 16.
 fn to_number(value: &Json) -> Option<U256> {
@@ -142,16 +146,41 @@ fn old_forks(fields: &Json) -> Result<Vec<(u64, Rules)>, String> {
     }
 }
 
-fn config(fields: &Json) -> Result<Config, String> {
-    let mut end: Option<u64> = None;
-    for name in LATER_FORKS {
-        if member(fields, name).is_some() {
-            let time = small(fields, name, 0)?;
-            if end.is_none() || end > Some(time) {
-                end = Some(time);
-            }
+/// The numbers of blobs that a file has for a fork.
+fn schedule_of<'a>(fields: &'a Json, name: &str) -> Option<&'a Json> {
+    member(fields, "blobSchedule").and_then(|all| member(all, name))
+}
+
+/// Adds a fork that starts at `time`, with the numbers of blobs that the file has for it.
+fn add_fork(
+    forks: &mut Vec<(u64, Rules)>,
+    fields: &Json,
+    time: &str,
+    name: &str,
+    mut rules: Rules,
+) -> Result<(), String> {
+    if let Some(blobs) = schedule_of(fields, name) {
+        rules.blob_target = small(blobs, "target", rules.blob_target)?;
+        rules.blob_max = small(blobs, "max", rules.blob_max)?;
+        rules.blob_fraction = small(blobs, "baseFeeUpdateFraction", rules.blob_fraction)?;
+    }
+    if rules.fork >= Fork::Cancun {
+        // More blobs than this fit into no block, and their gas would be past 64 bits.
+        let has_most = rules.blob_max >= rules.blob_target && rules.blob_max <= MOST_BLOBS;
+        let has_any = rules.fork < Fork::Osaka || rules.blob_max > 0;
+        if !has_most || !has_any || rules.blob_fraction == 0 {
+            return Err(format!("the blobSchedule of {name} can't be right"));
         }
     }
+    let start = small(fields, time, 0)?;
+    if forks.last().is_some_and(|(last, _)| start < *last) {
+        return Err(format!("{time} is before an earlier fork"));
+    }
+    forks.push((start, rules));
+    Ok(())
+}
+
+fn config(fields: &Json) -> Result<Config, String> {
     let mut forks = vec![(0, Rules::PARIS)];
     for (time, name, mut rules) in FORKS {
         if member(fields, time).is_none() {
@@ -168,25 +197,21 @@ fn config(fields: &Json) -> Result<Config, String> {
                 }
             }
         }
-        let schedule = member(fields, "blobSchedule").and_then(|all| member(all, name));
-        if let Some(blobs) = schedule {
-            rules.blob_target = small(blobs, "target", rules.blob_target)?;
-            rules.blob_max = small(blobs, "max", rules.blob_max)?;
-            rules.blob_fraction = small(blobs, "baseFeeUpdateFraction", rules.blob_fraction)?;
+        add_fork(&mut forks, fields, time, name, rules)?;
+    }
+    for (time, name) in LATER_FORKS {
+        if member(fields, time).is_none() {
+            continue;
         }
-        if rules.fork >= Fork::Cancun {
-            // More blobs than this fit into no block, and their gas would be past 64 bits.
-            let has_most = rules.blob_max >= rules.blob_target && rules.blob_max <= MOST_BLOBS;
-            let has_any = rules.fork < Fork::Osaka || rules.blob_max > 0;
-            if !has_most || !has_any || rules.blob_fraction == 0 {
-                return Err(format!("the blobSchedule of {name} can't be right"));
-            }
+        let rules = match forks.last() {
+            Some((_, rules)) if rules.fork >= Fork::Osaka => rules.clone(),
+            _ => return Err(format!("{time} without osakaTime isn't supported")),
+        };
+        // Nobody has settled these numbers yet, so a file has to say them.
+        if schedule_of(fields, name).is_none() {
+            return Err(format!("{time} needs a blobSchedule for {name}"));
         }
-        let start = small(fields, time, 0)?;
-        if forks.last().is_some_and(|(last, _)| start < *last) {
-            return Err(format!("{time} is before an earlier fork"));
-        }
-        forks.push((start, rules));
+        add_fork(&mut forks, fields, time, name, rules)?;
     }
     let deposit_contract = match member(fields, "depositContractAddress") {
         None => MAINNET_DEPOSIT_CONTRACT,
@@ -203,7 +228,9 @@ fn config(fields: &Json) -> Result<Config, String> {
     let mut dao_block = None;
     if !terminal_difficulty.is_zero() {
         before_merge = old_forks(fields)?;
-        if matches!(member(fields, "daoForkSupport"), Some(Json::Bool(true))) {
+        // Some files say yes without a block, and mean that there is no such fork.
+        let is_for = matches!(member(fields, "daoForkSupport"), Some(Json::Bool(true)));
+        if is_for && member(fields, "daoForkBlock").is_some() {
             dao_block = Some(small(fields, "daoForkBlock", 0)?);
         }
     }
@@ -215,7 +242,7 @@ fn config(fields: &Json) -> Result<Config, String> {
         dao_block,
         other_blocks,
         forks,
-        end,
+        end: None,
     })
 }
 

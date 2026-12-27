@@ -1006,6 +1006,8 @@ fn refuses_what_is_wrong() {
     assert_eq!(code(client.choose(&first, &attributes(0))), "-38003");
     let wrong = attributes(1).replace("\"slotNumber\":\"0x1\",", "");
     assert_eq!(code(client.choose(&first, &wrong)), "-38003");
+    let wrong = attributes(1).replace("\"slotNumber\":\"0x1\",", "\"slotNumber\":true,");
+    assert_eq!(code(client.choose(&first, &wrong)), "-38003");
 
     let (status, body) = post(&client.rpc, None, "{");
     assert_eq!(status, 200);
@@ -1312,7 +1314,7 @@ fn gives_numbers_to_programs_that_watch_it() {
         );
         assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
         for line in [
-            "build_info{version=\"0.2.0\"} 1",
+            concat!("build_info{version=\"", env!("CARGO_PKG_VERSION"), "\"} 1"),
             "block_seconds_bucket{le=\"8.000\"} 1",
             "block_seconds_bucket{le=\"+Inf\"} 1",
             "block_seconds_count 1",

@@ -6,7 +6,7 @@
 // Most transactions pay the same account for their gas. So a balance that is only added to
 // or paid from may be another one, as long as each payment would still have worked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use u256::U256;
@@ -29,9 +29,12 @@ pub(crate) struct Found {
 #[derive(Clone, Debug)]
 pub(crate) struct Start {
     pub account: Option<Encoded>,
-    /// Whether its nonce isn't that of the state before the block, since the sender has
-    /// other transactions first.
+    /// Whether it isn't as in the state before the block, since the sender has other transactions
+    /// first, or gets something first.
     pub is_later: bool,
+    /// Whether this is the transaction's sender. It can't be empty, since its nonce goes up before
+    /// anything asks.
+    pub is_sender: bool,
     /// Whether anything has seen or changed the nonce.
     pub has_nonce: bool,
     /// Whether anything has seen the balance itself.
@@ -49,6 +52,7 @@ impl Start {
         Start {
             account,
             is_later: false,
+            is_sender: false,
             has_nonce: false,
             is_exact: false,
             spare: None,
@@ -76,7 +80,7 @@ impl Start {
         match &self.spare {
             None => has_more || (!before.balance.is_zero() && !now.is_zero()),
             Some(spare) => {
-                has_more
+                (has_more || self.is_sender)
                     && match before.balance.checked_sub(now) {
                         Some(missing) => missing <= *spare,
                         None => true,
@@ -93,6 +97,8 @@ pub(crate) struct Starts {
     pub is_lost: bool,
     /// What others that ran ahead leave, and the transaction's place in the block.
     pub guesses: Option<(Arc<Guesses>, usize)>,
+    /// How many changes of these it has looked at.
+    seen: usize,
 }
 
 impl Starts {
@@ -139,6 +145,76 @@ impl Starts {
     pub fn guess(&self, address: &Address, key: &U256) -> Option<U256> {
         let (guesses, index) = self.guesses.as_ref()?;
         guesses.get(*index, address, key)
+    }
+
+    /// For a transaction that goes by the guesses as they are now.
+    pub fn new(guesses: Option<(Arc<Guesses>, usize)>) -> Starts {
+        let seen = match &guesses {
+            Some((guesses, _)) => guesses.count_changes(),
+            None => 0,
+        };
+        Starts {
+            guesses,
+            seen,
+            ..Starts::default()
+        }
+    }
+
+    /// Whether others have since shown that a slot will hold something else than this has found
+    /// there.
+    pub fn is_old(&self) -> bool {
+        for (address, start) in &self.accounts {
+            if start
+                .slots
+                .iter()
+                .any(|slot| self.is_outdated(address, slot))
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn is_outdated(&self, address: &Address, slot: &Found) -> bool {
+        match self.guess(address, &slot.key) {
+            Some(now) => now != slot.value,
+            // Whoever would have written it doesn't any more.
+            None => slot.is_guess,
+        }
+    }
+
+    /// The same, but this only looks at what has changed since it was last asked.
+    pub fn has_become_old(&mut self) -> bool {
+        let Some((guesses, index)) = &self.guesses else {
+            return false;
+        };
+        if guesses.count_changes() == self.seen {
+            return false;
+        }
+        // Both the changes and the slots can be thousands.
+        let mut changed: BTreeMap<Address, BTreeSet<U256>> = BTreeMap::new();
+        for (address, key) in guesses.changes_before(*index, &mut self.seen) {
+            if self.accounts.contains_key(&address) {
+                changed.entry(address).or_default().insert(key);
+            }
+        }
+        for (address, keys) in &changed {
+            let slots = self.accounts.get(address).map(|start| &start.slots[..]);
+            let mut slots = slots.unwrap_or(&[]).iter();
+            if slots.any(|slot| keys.contains(&slot.key) && self.is_outdated(address, slot)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Lets the transaction find its sender like this, whatever the state has.
+    pub fn fund(&mut self, address: &Address, account: Encoded) {
+        if let Some(start) = self.accounts.get_mut(address) {
+            start.is_later = true;
+            start.is_sender = true;
+            start.account = Some(account);
+        }
     }
 
     /// Lets the transaction find another nonce than the state has.

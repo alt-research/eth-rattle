@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "chain"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "curves",
  "evm",
@@ -17,21 +17,21 @@ dependencies = [
 
 [[package]]
 name = "curves"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hashes",
 ]
 
 [[package]]
 name = "disk"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "threads",
 ]
 
 [[package]]
 name = "engine"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chain",
  "evm",
@@ -45,7 +45,7 @@ dependencies = [
 
 [[package]]
 name = "evm"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "curves",
  "disk",
@@ -60,14 +60,14 @@ dependencies = [
 
 [[package]]
 name = "flat"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "threads",
 ]
 
 [[package]]
 name = "genesis"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "chain",
  "evm",
@@ -80,11 +80,11 @@ dependencies = [
 
 [[package]]
 name = "hashes"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "json"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "random_blocks"
@@ -105,25 +105,25 @@ dependencies = [
 
 [[package]]
 name = "rlp"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "u256",
 ]
 
 [[package]]
 name = "sphincs"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "hashes",
 ]
 
 [[package]]
 name = "threads"
-version = "0.2.0"
+version = "0.3.0"
 
 [[package]]
 name = "trie"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "disk",
  "flat",
@@ -134,4 +134,4 @@ dependencies = [
 
 [[package]]
 name = "u256"
-version = "0.2.0"
+version = "0.3.0"

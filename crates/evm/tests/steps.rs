@@ -1,5 +1,5 @@
-// Loops run in a faster form once they have jumped often. It has to give the same as the
-// interpreter does byte by byte, whatever the code is and wherever its gas ends.
+// Code that runs often gets a faster form. It has to give the same as the interpreter does
+// byte by byte, whatever the code is and wherever its gas ends.
 
 use evm::{Address, Block, Evm, Fork, Meter, State, Transaction};
 use u256::U256;
@@ -278,6 +278,209 @@ fn gives_the_same_as_byte_by_byte() {
     }
     // Enough of them have ended well, and not just failed at once.
     assert!(hot > 2000, "{hot}");
+}
+
+/// A value that instructions treat in ways of their own: small, a power of two, one less, near
+/// the largest, or anything.
+fn special(random: &mut Random) -> Vec<u8> {
+    let mut word = [0u8; 32];
+    let bit = random.next(256) as usize;
+    match random.next(7) {
+        0 | 1 => word[31] = random.next(70) as u8,
+        2 => word[31 - bit / 8] = 1 << (bit % 8),
+        3 => {
+            word[32 - bit / 8..].fill(0xff);
+            word[31 - bit / 8] = (1 << (bit % 8)) - 1;
+        }
+        4 => {
+            word.fill(0xff);
+            word[31] = random.next(256) as u8;
+        }
+        5 => {
+            word[30] = random.next(8) as u8;
+            word[31] = random.next(256) as u8;
+        }
+        _ => {
+            for byte in &mut word {
+                *byte = random.next(256) as u8;
+            }
+        }
+    }
+    let start = word.iter().position(|byte| *byte != 0).unwrap_or(31);
+    let mut code = vec![0x5f + (32 - start) as u8];
+    code.extend(&word[start..]);
+    code
+}
+
+/// Long code without many jumps, that moves the stack a lot and calculates with what it
+/// finds there, so that values end up far from where they started.
+fn shuffle(random: &mut Random) -> Vec<u8> {
+    const TWO: [u8; 21] = [
+        0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x0a, 0x0b, 0x10, 0x11, 0x12, 0x13, 0x14, 0x16,
+        0x17, 0x18, 0x1a, 0x1b, 0x1c, 0x1d,
+    ];
+    let mut code = Vec::new();
+    let mut height = 0;
+    // Now and then a stack that is nearly full.
+    let base = if random.next(8) == 0 {
+        850 + random.next(180)
+    } else {
+        20
+    };
+    while height < base {
+        code.push(if height % 7 == 0 {
+            0x5a
+        } else {
+            0x5f + (height % 5 == 0) as u8
+        });
+        if height % 7 != 0 && height % 5 == 0 {
+            code.push(height as u8);
+        }
+        height += 1;
+    }
+    let size = 50 + random.next(700) as usize;
+    let end = code.len() + size;
+    while code.len() < end {
+        let kind = random.next(100);
+        let (bytes, takes, gives): (Vec<u8>, u64, u64) = match kind {
+            0..=14 => (special(random), 0, 1),
+            15..=34 => {
+                let from = random.next(16);
+                (vec![0x80 + from as u8], from + 1, from + 2)
+            }
+            35..=54 => {
+                let from = random.next(16);
+                (vec![0x90 + from as u8], from + 2, from + 2)
+            }
+            55..=60 => (vec![0x50], 1, 0),
+            61..=80 => (vec![TWO[random.next(TWO.len() as u64) as usize]], 2, 1),
+            81 | 82 => (vec![0x08 + random.next(2) as u8], 3, 1),
+            83 | 84 => (vec![if random.next(2) == 0 { 0x15 } else { 0x19 }], 1, 1),
+            85 => (vec![0x5a + random.next(2) as u8], 0, 1),
+            86 => (vec![0x5b], 0, 0),
+            // Memory and the input, at places near and sometimes far.
+            87..=89 => (vec![0x61, 0, random.next(256) as u8, 0x51], 0, 1),
+            90..=92 => (vec![0x61, 0, random.next(256) as u8, 0x52], 1, 0),
+            93 => (vec![0x61, random.next(4) as u8, 7, 0x53], 1, 0),
+            94 => (vec![0x60, random.next(9) as u8, 0x35], 0, 1),
+            95 => (vec![0x60, random.next(99) as u8, 0x60, 32, 0x20], 0, 1),
+            96 => (vec![0x60, random.next(3) as u8, 0x54], 0, 1),
+            97 => (vec![0x60, random.next(3) as u8, 0x5c], 0, 1),
+            98 => (
+                vec![[0x51, 0x35, 0x59, 0x1e][random.next(4) as usize]],
+                1,
+                1,
+            ),
+            // A JUMPI over one instruction, with a condition from the stack.
+            _ => {
+                let to = code.len() + 5;
+                let turns = random.next(3) as usize;
+                let mut bytes = vec![0x15; turns];
+                let to = to + turns;
+                bytes.extend([0x61, (to >> 8) as u8, to as u8, 0x57, 0x19, 0x5b]);
+                (bytes, 2, 1)
+            }
+        };
+        if takes > height || height + 2 > 1024 && gives > takes && random.next(20) > 0 {
+            code.push(0x50);
+            height = height.saturating_sub(1);
+            continue;
+        }
+        code.extend(bytes);
+        height = height + gives - takes;
+    }
+    // Everything that is left matters for what this returns.
+    for _ in 0..height.saturating_sub(1).min(60) {
+        code.extend([0x18, 0x60, 3, 0x02]);
+    }
+    code.extend([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+    code
+}
+
+#[test]
+fn gives_the_same_however_the_stack_moves() {
+    let mut random = Random(827);
+    let mut good = 0;
+    for round in 0..6000 {
+        let code = shuffle(&mut random);
+        let fork = if round % 2 == 0 {
+            Fork::Osaka
+        } else {
+            Fork::Amsterdam
+        };
+        for gas in [random.next(9_000), 40_000 + random.next(40_000), 9_000_000] {
+            let slow = run(&code, gas, u64::MAX, fork);
+            for hot_after in [0, 1] {
+                let fast = run(&code, gas, hot_after, fork);
+                assert_eq!(slow, fast, "code {code:02x?} with {gas} gas");
+            }
+            if slow.starts_with("true") {
+                good += 1;
+            }
+        }
+    }
+    assert!(good > 3000, "{good}");
+}
+
+/// A few values that trade places again and again, with a part that ends each time.
+#[test]
+fn puts_values_back_in_any_order() {
+    let mut random = Random(99);
+    for _ in 0..20_000 {
+        let count = 2 + random.next(8);
+        let mut code = Vec::new();
+        for value in 0..count {
+            // Half of them are zero, for the JUMPI below.
+            code.extend([0x60, 0x11 * (value as u8 + 1) * (value % 2) as u8]);
+        }
+        for _ in 0..1 + random.next(4) {
+            code.push(0x5b);
+            // More values than places in between, and then again as many.
+            let mut height = count;
+            for _ in 0..random.next(40) {
+                match random.next(5) {
+                    0 | 1 if height < 20 => {
+                        code.push(0x80 + random.next(height.min(16)) as u8);
+                        height += 1;
+                    }
+                    2 if height > count => {
+                        code.push(0x50);
+                        height -= 1;
+                    }
+                    3 if height > 2 => {
+                        code.push(0x01);
+                        height -= 1;
+                    }
+                    _ if height > 1 => {
+                        code.push(0x90 + random.next((height - 1).min(16)) as u8);
+                    }
+                    _ => {}
+                }
+            }
+            while height > count {
+                code.push(0x50);
+                height -= 1;
+            }
+            while height < count {
+                code.push(0x80);
+                height += 1;
+            }
+            // Maybe a JUMPI over a NOT, that asks for one of the values that move.
+            if random.next(3) > 0 {
+                code.push(0x80 + random.next(count) as u8);
+                let to = code.len() + 5;
+                code.extend([0x61, (to >> 8) as u8, to as u8, 0x57, 0x19]);
+            }
+        }
+        code.push(0x5b);
+        for _ in 1..count {
+            code.extend([0x61, 0x01, 0x01, 0x02, 0x01]);
+        }
+        code.extend([0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        let slow = run(&code, 1_000_000, u64::MAX, Fork::Osaka);
+        assert!(slow.starts_with("true"));
+        assert_eq!(slow, run(&code, 1_000_000, 0, Fork::Osaka), "{code:02x?}");
+    }
 }
 
 /// The loop that fills the blocks of Hoodi: it counts until the gas is nearly gone.

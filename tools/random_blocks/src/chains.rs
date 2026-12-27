@@ -40,6 +40,9 @@ impl Chain {
     fn run(&mut self, round: &Round, case: &Case, dice: &mut Dice) -> Result<Hash, Error> {
         let rules = &round.network.rules;
         let block = case.encode(rules);
+        if dice.one_in(2) {
+            self.real.prepare();
+        }
         let mut made = Made {
             transactions_root: Some(ordered_root(&case.transactions)),
             ..Made::default()

@@ -287,6 +287,7 @@ fn simulate_call(
     let limits = Limits {
         as_in_a_block: wanted.is_strict,
         gas_cap: wanted.is_strict,
+        is_signed: false,
     };
     let (block, rules) = (&run.block, &run.rules);
     let (mut receipt, trial) =

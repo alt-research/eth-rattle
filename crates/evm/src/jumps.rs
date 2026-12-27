@@ -13,9 +13,11 @@ fn zeros(bytes: u64) -> u64 {
     (top_bits >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56
 }
 
-/// One bit for each byte of some code, set at the valid destinations.
-pub fn destinations(code: &[u8]) -> Vec<u64> {
+/// One bit for each byte of some code, set at the valid destinations. Also how far from
+/// each 256th byte the first instruction starts, since a PUSH may reach over it.
+pub fn destinations(code: &[u8]) -> (Vec<u64>, Vec<u8>) {
     let mut out = Vec::with_capacity(code.len().div_ceil(WINDOW));
+    let mut firsts = Vec::with_capacity(code.len().div_ceil(4 * WINDOW));
     // How many bytes at the start of a window belong to the last PUSH before it.
     let mut taken = 0;
     for part in code.chunks(WINDOW) {
@@ -32,6 +34,9 @@ pub fn destinations(code: &[u8]) -> Vec<u64> {
             // PUSH1 is 0x60, and PUSH32 is 0x7f.
             pushes |= zeros(eight & 0xe0e0_e0e0_e0e0_e0e0 ^ 0x6060_6060_6060_6060) << i;
             i += 8;
+        }
+        if out.len() % 4 == 0 {
+            firsts.push(taken as u8);
         }
         // The bytes that instructions can be at, as far as it is known.
         let mut free = u64::MAX << taken;
@@ -52,7 +57,7 @@ pub fn destinations(code: &[u8]) -> Vec<u64> {
         }
         out.push(found & free);
     }
-    out
+    (out, firsts)
 }
 
 #[cfg(test)]
@@ -60,10 +65,14 @@ mod tests {
     use super::*;
 
     /// The same, one instruction after another.
-    fn slowly(code: &[u8]) -> Vec<u64> {
+    fn slowly(code: &[u8]) -> (Vec<u64>, Vec<u8>) {
         let mut out = vec![0u64; code.len().div_ceil(WINDOW)];
+        let mut firsts = Vec::new();
         let mut at = 0;
         while at < code.len() {
+            if at / 256 >= firsts.len() {
+                firsts.push((at % 256) as u8);
+            }
             if code[at] == 0x5b {
                 out[at / WINDOW] |= 1 << (at % WINDOW);
             } else if code[at] >= 0x60 && code[at] <= 0x7f {
@@ -71,7 +80,11 @@ mod tests {
             }
             at += 1;
         }
-        out
+        // The last PUSH may take all that is left.
+        if firsts.len() < code.len().div_ceil(256) {
+            firsts.push((at % 256) as u8);
+        }
+        (out, firsts)
     }
 
     #[test]

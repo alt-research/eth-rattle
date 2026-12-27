@@ -1,5 +1,7 @@
 // One call in progress: its stack, its memory and its gas.
 
+use std::ops::{Deref, DerefMut};
+
 use u256::U256;
 
 use crate::gas::Meter;
@@ -8,9 +10,61 @@ use crate::{Address, Halt, gas};
 
 pub const STACK_LIMIT: usize = 1024;
 
+/// A frame's stack. It has all of its room from the start, and later frames use it again.
+#[derive(Clone, Debug)]
+pub struct Stack {
+    /// What is above `size` is of no meaning.
+    pub(crate) values: Box<[U256; STACK_LIMIT]>,
+    pub(crate) size: usize,
+}
+
+impl Stack {
+    pub fn new() -> Stack {
+        Stack {
+            values: Box::new([u256::ZERO; STACK_LIMIT]),
+            size: 0,
+        }
+    }
+
+    /// There has to be room, as there is below `STACK_LIMIT`.
+    pub fn push(&mut self, value: U256) {
+        self.values[self.size] = value;
+        self.size += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<U256> {
+        if self.size == 0 {
+            return None;
+        }
+        self.size -= 1;
+        Some(self.values[self.size])
+    }
+
+    pub fn truncate(&mut self, size: usize) {
+        self.size = self.size.min(size);
+    }
+}
+
+impl Deref for Stack {
+    type Target = [U256];
+
+    fn deref(&self) -> &[U256] {
+        &self.values[..self.size]
+    }
+}
+
+impl DerefMut for Stack {
+    fn deref_mut(&mut self) -> &mut [U256] {
+        &mut self.values[..self.size]
+    }
+}
+
 /// Memory past this size would cost more gas than any block has, and any
 /// smaller size leaves room in 64 bits for its cost.
 const MEMORY_LIMIT: u64 = 1 << 35;
+
+/// How many branches a scout can go back to.
+const MOST_WAYS: usize = 16;
 
 /// What to do with a call's result.
 #[derive(Clone, Copy, Debug)]
@@ -58,7 +112,7 @@ pub struct Frame {
     pub gas: Meter,
     /// What it couldn't pay for, if that has ended it.
     pub unpaid: u64,
-    pub stack: Vec<U256>,
+    pub stack: Stack,
     pub memory: Vec<u8>,
     pub input: Input,
     /// What the last call from here returned.
@@ -71,6 +125,9 @@ pub struct Frame {
     pub purpose: Purpose,
     /// What to go back to if this fails.
     pub snapshot: Snapshot,
+    /// The ways that the last branches of a scout haven't taken: where each begins, and how large
+    /// the stack is there.
+    pub other_ways: Vec<(usize, usize)>,
 }
 
 /// A range of memory that has been paid for.
@@ -81,6 +138,26 @@ pub struct Region {
 }
 
 impl Frame {
+    /// Notes where the way begins that a branch hasn't taken.
+    pub(crate) fn note_other_way(&mut self, at: usize) {
+        if self.other_ways.len() >= MOST_WAYS {
+            self.other_ways.remove(0);
+        }
+        self.other_ways.push((at, self.stack.len()));
+    }
+
+    /// Goes back to the last branch, for the other way, if there is one. The stack below it is
+    /// mostly as it was, since code that is about to fail only puts a message together.
+    pub(crate) fn turn_back(&mut self) -> bool {
+        let Some((at, size)) = self.other_ways.pop() else {
+            return false;
+        };
+        self.pc = at;
+        self.stack.size = size;
+        self.unpaid = 0;
+        true
+    }
+
     pub fn charge(&mut self, amount: u64) -> Result<(), Halt> {
         let result = self.gas.charge(amount);
         if result.is_err() {

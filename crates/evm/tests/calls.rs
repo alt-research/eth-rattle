@@ -153,10 +153,9 @@ fn ends_what_runs_ahead() {
         state.set_slot(&who, U256::from_u64(key), one);
     }
     state.commit().unwrap();
-    state.brake = Some(Box::new(Brake::ahead(
-        Arc::clone(&is_over),
-        Duration::from_secs(60),
-    )));
+    let most = Duration::from_secs(60);
+    let brake = Brake::ahead(Arc::clone(&is_over), most, false);
+    state.brake = Some(Box::new(brake));
 
     assert_eq!(state.slot(&who, &one), one);
     let runs = |state: &mut State| state.brake.as_mut().unwrap().is_on();

@@ -360,6 +360,11 @@ pub fn read_log_filter(value: &Json) -> Result<LogFilter, Failure> {
         for place in topics.items() {
             let (mut any, mut bits) = (Vec::new(), Vec::new());
             for topic in one_or_more(place)? {
+                if *topic == Json::Null {
+                    // As nothing does in place of the list, this stands for any.
+                    (any, bits) = (Vec::new(), Vec::new());
+                    break;
+                }
                 let topic = to_hash(topic)?;
                 bits.push(bits_of(&topic));
                 any.push(topic);
@@ -893,7 +898,7 @@ fn build_for_tests(
     let value = parameter(parameters, 0, "the attributes")?;
     let header = match node.block(parent) {
         Some(known) => known.header,
-        None => return Err(fail(-32000, "this block isn't known")),
+        None => return Err(wrong("this block isn't known")),
     };
     // Which version it is shows in its fields.
     let version = if value.get("slotNumber").is_some() {
@@ -905,7 +910,9 @@ fn build_for_tests(
     } else {
         1
     };
-    let wanted = engine::read_attributes(&node.config, version, value, &header)?;
+    // The errors of the Engine API aren't for this method.
+    let wanted = engine::read_attributes(&node.config, version, value, &header)
+        .map_err(|problem| wrong(&format!("the attributes: {problem:?}")))?;
     let transactions = match parameters.get(1) {
         None | Some(Json::Null) => None,
         Some(list) => {

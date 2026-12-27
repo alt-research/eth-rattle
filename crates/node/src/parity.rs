@@ -17,6 +17,7 @@ use crate::answer::{Answer, Failure, fail, parameter, to_address, to_bytes};
 use crate::answer::{to_hash, to_number, wrong};
 use crate::calls::{read_with, refusal};
 use crate::node::Node;
+use crate::overrides::{read_accounts, read_block_of_call};
 use crate::show::{data, object, quantity, text, wide};
 use crate::trace::{number, too_large, trace_block};
 use crate::users::{no_state, read_block, stopped};
@@ -276,6 +277,17 @@ pub struct Tries {
     changes: Changes,
     /// Whether the answer is a list.
     are_many: bool,
+    are_signed: bool,
+}
+
+/// What is to be different before the calls: accounts, and then the block that they run in.
+fn read_changes(parameters: &[Json], first: usize) -> Result<Changes, Failure> {
+    let empty = Json::Null;
+    let place = |index: usize| parameters.get(index).unwrap_or(&empty);
+    Ok(Changes {
+        accounts: read_accounts(place(first))?,
+        block: read_block_of_call(place(first + 1))?,
+    })
 }
 
 /// Reads such a question, and after which block that is.
@@ -298,12 +310,15 @@ pub fn read_tries(
             }
         }
         let block = past_block(chain, parameters.get(1))?;
-        return Ok((read_calls(chain, &calls, &block, true)?, block));
+        let changes = read_changes(parameters, 2)?;
+        return Ok((read_calls(chain, &calls, &block, changes, true)?, block));
     }
     if method == "trace_call" {
         let wanted = Wanted::read(parameter(parameters, 1, "the types of the traces")?)?;
         let block = past_block(chain, parameters.get(2))?;
-        return Ok((read_calls(chain, &[(first, wanted)], &block, false)?, block));
+        let changes = read_changes(parameters, 3)?;
+        let tries = read_calls(chain, &[(first, wanted)], &block, changes, false)?;
+        return Ok((tries, block));
     }
     // A signed transaction on the newest state, which nobody sends to others.
     let raw = to_bytes(first, "the transaction")?;
@@ -321,6 +336,7 @@ pub fn read_tries(
         wanted: vec![wanted],
         changes: Changes::default(),
         are_many: false,
+        are_signed: true,
     };
     Ok((tries, block))
 }
@@ -330,19 +346,21 @@ fn read_calls(
     chain: &impl Chain,
     calls: &[(&Json, Wanted)],
     block: &Hash,
+    changes: Changes,
     are_many: bool,
 ) -> Result<Tries, Failure> {
     let mut tries = Tries {
         all: Vec::with_capacity(calls.len()),
         wanted: Vec::with_capacity(calls.len()),
-        changes: Changes::default(),
+        changes,
         are_many,
+        are_signed: false,
     };
     for (call, wanted) in calls {
-        let (call, changes, _) = read_with(chain, call, block, Vec::new(), Default::default())?;
+        let change = tries.changes.block.clone();
+        let (call, _, _) = read_with(chain, call, block, Vec::new(), change)?;
         tries.all.push((call.transaction, wanted.options()));
         tries.wanted.push(*wanted);
-        tries.changes = changes;
     }
     Ok(tries)
 }
@@ -350,7 +368,7 @@ fn read_calls(
 impl Tries {
     pub fn answer(self, visit: &mut Visit) -> Answer {
         let traces = visit
-            .trace_attempts(&self.changes, &self.all)
+            .trace_attempts(&self.changes, &self.all, self.are_signed)
             .map_err(refusal)?;
         let mut out = Vec::with_capacity(traces.len());
         for (wanted, trace) in self.wanted.iter().zip(traces) {

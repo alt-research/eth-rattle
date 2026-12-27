@@ -175,6 +175,9 @@ pub fn read_trace(chain: &impl Chain, parameters: &[Json]) -> Result<(Tracing, H
     let (view, options) = read_options(parameters.get(2))?;
     let empty = Json::Null;
     let own = parameters.get(2).unwrap_or(&empty);
+    if own.get("txIndex").is_some_and(|index| *index != Json::Null) {
+        return Err(wrong("txIndex isn't supported here"));
+    }
     let accounts = read_accounts(own.get("stateOverrides").unwrap_or(&empty))?;
     let block = read_block_of_call(own.get("blockOverrides").unwrap_or(&empty))?;
     let (call, changes, fork) = read_with(chain, value, &at, accounts, block)?;

@@ -39,6 +39,9 @@ pub fn capabilities(node: &Node) -> Answer {
     ]))
 }
 
+/// When mainnet began. A fork's place that is no less than this is a time, and not a number.
+const FIRST_TIME: u64 = 1_438_269_973;
+
 /// The forks of a network, as nodes name them to each other by EIP-2124 and
 /// EIP-6122.
 pub struct Forks {
@@ -84,8 +87,8 @@ impl Forks {
         }
     }
 
-    /// The one that a block belongs to.
-    pub fn at(&self, number: u64, time: u64) -> ForkId {
+    /// How many of them have started at a block.
+    fn passed(&self, number: u64, time: u64) -> usize {
         let mut passed = 0;
         while passed < self.numbers.len() && self.numbers[passed] <= number {
             passed += 1;
@@ -95,12 +98,40 @@ impl Forks {
                 passed += (*fork <= time) as usize;
             }
         }
-        self.ids[passed]
+        passed
     }
 
-    /// Whether another node is in a fork that this chain has.
+    /// The one that a block belongs to.
+    pub fn at(&self, number: u64, time: u64) -> ForkId {
+        self.ids[self.passed(number, time)]
+    }
+
+    /// Whether another node is in a fork that this chain has. That says nothing of whether
+    /// it knows the forks after that one.
     pub fn has(&self, id: &ForkId) -> bool {
         self.ids.iter().any(|known| known.sum == id.sum)
+    }
+
+    /// Whether another node can be on the same chain, by the rules of EIP-2124, when the last
+    /// block of this one has this number and time.
+    pub fn fits(&self, id: &ForkId, number: u64, time: u64) -> bool {
+        let passed = self.passed(number, time);
+        let place = match self.ids.iter().position(|known| known.sum == id.sum) {
+            Some(place) => place,
+            None => return false,
+        };
+        if place > passed {
+            // It is further than this one, which knows of all that it has passed.
+            true
+        } else if place < passed {
+            // It is behind, and has to know what comes next.
+            self.ids[place].next == id.next
+        } else {
+            // It may know of another fork, but not of one that would have started already.
+            let is_time = id.next >= FIRST_TIME;
+            let has_started = id.next <= number || is_time && id.next <= time;
+            id.next == 0 || !has_started
+        }
     }
 }
 
@@ -227,6 +258,37 @@ mod tests {
         for (number, time, sum, next) in known {
             let id = forks.at(number, time);
             assert_eq!((u32::from_be_bytes(id.sum), id.next), (sum, next));
+        }
+        // Whether another node fits to one at such a block.
+        let (cancun, prague) = (1_710_338_135, 1_746_612_311);
+        let cases = [
+            // In the same fork. The other one may know of none after it, or of one to come.
+            (7_987_396, 0, 0x668d_b0af, 0, true),
+            (7_987_396, 0, 0x668d_b0af, 99_999_999, true),
+            (30_000_000, cancun, 0x9f3d_2254, 0, true),
+            (30_000_000, cancun, 0x9f3d_2254, prague + 1, true),
+            // But that one can't have started here.
+            (7_987_396, 0, 0x668d_b0af, 7_987_396, false),
+            (30_000_000, cancun + 1, 0x9f3d_2254, cancun + 1, false),
+            (30_000_000, cancun + 1, 0x9f3d_2254, 30_000_000, false),
+            // It is behind, and knows the next fork, or doesn't.
+            (7_987_396, 0, 0xa00b_c324, 7_280_000, true),
+            (7_987_396, 0, 0xa00b_c324, 0, false),
+            (30_000_000, prague, 0x9f3d_2254, prague, true),
+            (30_000_000, prague, 0x9f3d_2254, 0, false),
+            // It is further.
+            (7_279_999, 0, 0x668d_b0af, 0, true),
+            (0, 0, 0x9f3d_2254, 0, true),
+            // It has a fork that nobody knows here.
+            (7_987_396, 0, 0xafec_6b27, 0, false),
+        ];
+        for (number, time, sum, next, fits) in cases {
+            let id = ForkId {
+                sum: u32::to_be_bytes(sum),
+                next,
+            };
+            let case = (number, time, sum, next);
+            assert_eq!(forks.fits(&id, number, time), fits, "{case:?}");
         }
     }
 }

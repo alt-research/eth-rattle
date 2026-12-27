@@ -9,7 +9,7 @@ use evm::{
 };
 use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
-use rlp::{Reader, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
+use rlp::{Reader, RlpError, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
 use threads::{AtEnd, Crew, beside, processors};
 use trie::{Nodes, TrieError, ordered_root};
 use u256::U256;
@@ -28,6 +28,7 @@ use crate::expected::{Expected, Next};
 use crate::header::Header;
 use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
+use crate::ready::{Ready, own_reads};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::seen::Seen;
@@ -63,22 +64,25 @@ const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xfe,
 ];
 /// EIP-4788.
-const BEACON_ROOTS: Address = [
+pub(crate) const BEACON_ROOTS: Address = [
     0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22,
     0xd0, 0xbe, 0xac, 0x02,
 ];
 /// EIP-2935.
-const HISTORY: Address = [
+pub(crate) const HISTORY: Address = [
     0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53,
     0x20, 0x00, 0x29, 0x35,
 ];
+/// How many slots the last two have for the blocks before.
+pub(crate) const BEACON_ROOTS_KEPT: u64 = 8191;
+pub(crate) const HASHES_KEPT: u64 = 8191;
 /// EIP-7002.
-const WITHDRAWAL_REQUESTS: Address = [
+pub(crate) const WITHDRAWAL_REQUESTS: Address = [
     0x00, 0x00, 0x09, 0x61, 0xef, 0x48, 0x0e, 0xb5, 0x5e, 0x80, 0xd1, 0x9a, 0xd8, 0x35, 0x79, 0xa6,
     0x4c, 0x00, 0x70, 0x02,
 ];
 /// EIP-7251.
-const CONSOLIDATION_REQUESTS: Address = [
+pub(crate) const CONSOLIDATION_REQUESTS: Address = [
     0x00, 0x00, 0xbb, 0xdd, 0xc7, 0xce, 0x48, 0x86, 0x42, 0xfb, 0x57, 0x9f, 0x8b, 0x00, 0xf3, 0xa5,
     0x90, 0x00, 0x72, 0x51,
 ];
@@ -319,15 +323,19 @@ fn system_call(
     }
 }
 
-/// Pays out a withdrawal from the consensus layer.
-fn withdraw(state: &mut State, raw: &[u8]) -> Result<(), Error> {
+/// Who gets how many Gwei. Its index and the validator's don't matter here.
+pub(crate) fn read_withdrawal(raw: &[u8]) -> Result<(Address, u64), RlpError> {
     let mut reader = Reader::of_list(raw)?;
-    // Its index and the validator's don't matter here.
     reader.u64()?;
     reader.u64()?;
     let address = reader.address()?;
     let amount = reader.u64()?;
     reader.finish()?;
+    Ok((address, amount))
+}
+
+fn withdraw(state: &mut State, raw: &[u8]) -> Result<(), Error> {
+    let (address, amount) = read_withdrawal(raw)?;
     let amount = U256::from_u128(amount as u128 * GWEI as u128);
     state.add_balance(&address, &amount);
     Ok(())
@@ -483,7 +491,7 @@ impl Head {
         extras: Extras<'_>,
         is_alone: bool,
     ) -> Result<Traces, Error> {
-        if self.next.helpers.is_some() {
+        if self.next.helpers.is_some() || self.next.ready.is_some() {
             self.settle();
         }
         let result = run_block(config, self, bytes, extras, is_alone);
@@ -505,6 +513,7 @@ impl Head {
         self.hashes.insert(0, (header.number, header.hash));
         self.hashes.truncate(KNOWN_HASHES);
         self.past.add(&header, &ommers);
+        self.next.gap = header.timestamp.wrapping_sub(self.header.timestamp);
         self.header = header;
         Ok(traces)
     }
@@ -526,7 +535,26 @@ impl Head {
         if let Some(helpers) = self.next.helpers.take() {
             helpers.end();
         }
+        if let Some(ready) = &mut self.next.ready {
+            ready.end();
+        }
         self.state.settle();
+    }
+
+    /// Lets the crew read what the next block itself is going to need, unless it has. This is
+    /// for when nobody waits, after `settle`.
+    pub fn prepare(&mut self) {
+        let root = self.header.state_root;
+        let is_ready = self
+            .next
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.is_of(&root));
+        if is_ready || !self.state.has_disk() || self.next.expected.is_some() {
+            return;
+        }
+        self.state.go_to(root);
+        self.next.ready = Ready::start(&self.crew, &mut self.state, &self.header, self.next.gap);
     }
 
     /// Ends what `expect` has begun, if no block has come that needs it.
@@ -644,11 +672,12 @@ impl Head {
         let mut block = block_values(config, &self.header, &rules, older);
         block.has_all_hashes = true;
         change_block(&mut block, &rules, &changes.block);
-        if transaction.max_fee.is_zero() {
+        if transaction.max_fee.is_zero() && !limits.is_signed {
             block.base_fee = u256::ZERO;
         }
         // Without blobs, the call can ask what they would cost.
-        if transaction.max_blob_fee.is_zero() && !transaction.blob_hashes.is_empty() {
+        let has_blobs = !transaction.blob_hashes.is_empty();
+        if transaction.max_blob_fee.is_zero() && has_blobs && !limits.is_signed {
             block.blob_base_fee = u256::ZERO;
         }
         let state = &mut self.state;
@@ -748,7 +777,9 @@ fn run_block(
     // turns out that nothing before them matters to them.
     if !goes_by_plan {
         if !is_alone {
-            warm = warmers(state, rules.fork, raw.len());
+            let ready = next.ready.take();
+            let slots = ready.and_then(|ready| ready.slots(&state.root()));
+            warm = warmers(state, rules.fork, raw.len(), slots);
         }
         if warm.is_empty() {
             transactions.prepare_all();
@@ -798,17 +829,23 @@ fn run_block(
         transactions.len()
     }));
     let has_helpers = !warm.is_empty();
+    state.notes_writes = has_helpers;
     if has_helpers {
         let block = block_values(config, &header, &rules, hashes);
         let helpers = Helpers::new(warm, &transactions, block, &rules, &turns);
         next.helpers = Some(helpers.start(crew));
+        turns.read_first(own_reads(&header, &rules, parts.withdrawals.as_deref()));
     }
-    let ways = state.ways.clone();
-    // The threads that read ahead for the root wait for more to read, also if this ends early.
+    let (ways, known) = (state.ways.clone(), state.known.clone());
+    // The threads that read ahead for the root wait for more to read, and those that check proofs
+    // for more of them, also if this ends early.
     let _over = AtEnd(|| {
         turns.end();
         if let Some(ways) = &ways {
             ways.end(false);
+        }
+        if let Some(known) = &known {
+            known.end();
         }
     });
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
@@ -838,19 +875,28 @@ fn run_block(
                             wasted += has_waited as usize;
                             state.caller = state.slots.is_some().then(|| turns.caller(index));
                             run.add(state, transaction).map_err(fail)?;
-                            if let Some(finished) = finished {
+                            turns.end_quest(index);
+                            if finished.is_some() {
                                 refused += 1;
                                 if refused > taken + MOST_REFUSED {
                                     turns.run_once();
                                 }
-                                turns.correct(index, &finished.left, state);
+                            }
+                            if has_helpers {
+                                let left = finished.as_ref().map(|finished| &finished.left);
+                                turns.correct(index, left, state);
                             }
                         }
                     }
                 }
                 Ok(())
             };
-            let over = AtEnd(|| turns.end());
+            let over = AtEnd(|| {
+                turns.end();
+                if let Some(known) = &known {
+                    known.end();
+                }
+            });
             let result = one_by_one();
             drop(over);
             result?;
@@ -918,6 +964,7 @@ fn run_block(
             state.end_walks();
             stop_sharing(state);
             let draft = turns.take_draft();
+            state.set_crew(crew);
             root = Some(state.commit_from(draft.map(|draft| (draft, header.state_root))));
         }
         Ok((traces, found.bloom, listed, is_done, root))
@@ -976,6 +1023,7 @@ fn stop_sharing(state: &mut State) {
     state.known = None;
     state.slots = None;
     state.caller = None;
+    state.notes_writes = false;
     state.end_ways();
 }
 

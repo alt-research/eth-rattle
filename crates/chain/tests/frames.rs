@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use chain::{Receipt, blob_hashes, payload_hash, transaction_hash};
 use chain::{Rules, Transaction, TransactionError, Usage, check_alone, execute_transaction};
-use evm::{Address, Block, FrameError, FrameReceipt, State};
+use evm::{Address, Block, Fork, FrameError, FrameReceipt, State};
 use hashes::keccak256;
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
@@ -130,6 +130,17 @@ fn trusted(key: &[u8], message: &[u8]) -> Frame {
 }
 
 fn encode(sender: &Address, nonce: u64, frames: &[Frame]) -> Vec<u8> {
+    let as_bytes = |out: &mut Vec<u8>, frame: &Frame| put_bytes(out, &frame.data);
+    encode_as(sender, nonce, frames, as_bytes)
+}
+
+/// The same, with the data of each frame in some form.
+fn encode_as(
+    sender: &Address,
+    nonce: u64,
+    frames: &[Frame],
+    put_data: impl Fn(&mut Vec<u8>, &Frame),
+) -> Vec<u8> {
     let mut all = Vec::new();
     for frame in frames {
         let mut limits = Vec::new();
@@ -141,7 +152,7 @@ fn encode(sender: &Address, nonce: u64, frames: &[Frame]) -> Vec<u8> {
         put_bytes(&mut fields, &frame.to);
         put_list(&mut fields, &limits);
         put_u64(&mut fields, frame.value);
-        put_bytes(&mut fields, &frame.data);
+        put_data(&mut fields, frame);
         put_list(&mut all, &fields);
     }
     let mut fees = Vec::new();
@@ -227,6 +238,40 @@ fn slot(state: &mut State, address: &Address, key: u64) -> u64 {
 fn code(state: &mut State, address: &Address) -> Vec<u8> {
     let place = state.code_of(address);
     state.code(place).bytes.clone()
+}
+
+/// On hegota-devnet-0, a claim is just the first 64 bytes, also where it can't be one. Then the
+/// transaction isn't valid, but it has these hashes.
+#[test]
+fn hashes_with_claims_that_are_none() {
+    let mut zero = vec![0; 64];
+    zero.extend_from_slice(&[1, 2, 3]);
+    for data in [vec![5; 10], Vec::new(), vec![5; 64], zero, vec![5; 200]] {
+        let frames = [frame(PROOF, 0, &TRUSTING, &data), approve()];
+        let raw = encode(&WALLET, 0, &frames);
+        let (claim, proof) = data.split_at(data.len().min(64));
+        // What is signed has a list of the claim and the proof's length instead of the data.
+        let elided = encode_as(&WALLET, 0, &frames, |out, frame| {
+            let mut parts = Vec::new();
+            put_bytes(&mut parts, claim);
+            put_u64(&mut parts, proof.len() as u64);
+            if frame.mode == PROOF {
+                put_list(out, &parts);
+            } else {
+                put_bytes(out, &frame.data);
+            }
+        });
+        let signed = keccak256(&elided);
+        let frames = Transaction::decode(&raw, Fork::Bogota).unwrap().frames;
+        assert_eq!(frames.unwrap().signature_hash[..32], signed);
+
+        let mut fields = Vec::new();
+        put_bytes(&mut fields, &signed);
+        put_bytes(&mut fields, &keccak256(&keccak256(proof)));
+        let mut message = vec![6];
+        put_list(&mut message, &fields);
+        assert_eq!(transaction_hash(&raw, Fork::Bogota), keccak256(&message));
+    }
 }
 
 /// The hashes are those that EIP-8141 has: the one that is signed, which is also the

@@ -13,7 +13,7 @@ use crate::frame::{Frame, Input, Purpose, cost_of_words};
 use crate::frames::{FrameRun, is_protocol_verifier};
 use crate::gas::Meter;
 use crate::interpreter::Action;
-use crate::precompiles::{is_precompile, run_precompile};
+use crate::precompiles::{given_if_right, is_precompile, run_precompile};
 use crate::state::{EMPTY_CODE, Log, State};
 use crate::trace::{TracedCall, refused_call, refused_code};
 use crate::{Address, Halt, Hash, gas, max_code_size, max_init_code_size};
@@ -329,7 +329,7 @@ impl<'a> Evm<'a> {
             pc: 0,
             unpaid: 0,
             gas: call.gas,
-            stack: Vec::new(),
+            stack: self.state.take_stack(),
             memory: Vec::new(),
             input: std::mem::take(&mut call.input),
             returned: Vec::new(),
@@ -339,6 +339,7 @@ impl<'a> Evm<'a> {
             is_static: call.is_static,
             purpose: call.purpose,
             snapshot,
+            other_ways: Vec::new(),
         })
     }
 
@@ -368,7 +369,7 @@ impl<'a> Evm<'a> {
             pc: 0,
             unpaid: 0,
             gas: create.gas,
-            stack: Vec::new(),
+            stack: self.state.take_stack(),
             memory: Vec::new(),
             input: Input::default(),
             returned: Vec::new(),
@@ -378,11 +379,18 @@ impl<'a> Evm<'a> {
             is_static: false,
             purpose: create.purpose,
             snapshot,
+            other_ways: Vec::new(),
         })
     }
 
     /// Ends a frame, and undoes what it did if it failed.
     fn finish(&mut self, mut frame: Frame, how: Action) -> Outcome {
+        let outcome = self.end_frame(&mut frame, how);
+        self.state.keep_stack(frame.stack);
+        outcome
+    }
+
+    fn end_frame(&mut self, frame: &mut Frame, how: Action) -> Outcome {
         if let Purpose::Create { .. } = frame.purpose {
             self.state.drop_code(frame.code);
         }
@@ -400,7 +408,7 @@ impl<'a> Evm<'a> {
                 }
                 Purpose::Create { .. } => {
                     let reason = refused_code(self.fork, &returned);
-                    if self.deposit(&mut frame, returned).is_ok() {
+                    if self.deposit(frame, returned).is_ok() {
                         return Outcome {
                             success: true,
                             gas: frame.gas,
@@ -515,7 +523,7 @@ impl<'a> Evm<'a> {
 
     /// Runs the precompiled contract at an address, unless it is known what it gives.
     fn run_or_recall(
-        &self,
+        &mut self,
         address: &Address,
         input: &[u8],
         gas: u64,
@@ -527,6 +535,30 @@ impl<'a> Evm<'a> {
         if let Some((cost, output)) = known.get(address, input, gas) {
             let left = gas.checked_sub(cost).ok_or(Halt)?;
             return Ok((left, output));
+        }
+        if let Some(assumed) = given_if_right(self.fork, address, input) {
+            // Without enough gas it fails, whatever the proof is. Nobody may look for the answer
+            // then, since nobody pays for that.
+            let left = gas.checked_sub(assumed.0).ok_or(Halt)?;
+            if self.state.is_scouting() {
+                // Nobody has to find out at all, since nothing that a scout does counts.
+                return Ok((left, assumed.1));
+            }
+            if let Some(brake) = self.state.brake.as_mut().filter(|brake| brake.trusts())
+                && let Some(check) = known.assume(self.fork, address, input, &assumed)
+            {
+                brake.assume(check);
+                return Ok((left, assumed.1));
+            }
+            if let Some(real) = known.real(address, input) {
+                let (cost, output) = real.ok_or(Halt)?;
+                let left = gas.checked_sub(cost).ok_or(Halt)?;
+                return Ok((left, output));
+            }
+        }
+        if self.state.has_guessed() {
+            // The input may be made up, so nobody else would ask for this.
+            return run_precompile(self.fork, address, input, gas);
         }
         let (left, output) = run_precompile(self.fork, address, input, gas)?;
         known.add(address, input, gas - left, &output);

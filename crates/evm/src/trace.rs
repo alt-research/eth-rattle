@@ -982,7 +982,7 @@ fn only_adds(op: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame::{Input, Purpose};
+    use crate::frame::{Input, Purpose, Stack};
     use crate::{Block, State, Transaction};
 
     const OWN: Address = [1; 20];
@@ -1008,12 +1008,14 @@ mod tests {
         let mut state = State::new();
         // Any jump goes to the JUMPDEST.
         let code = state.add_code(vec![0x5b, op]);
+        let mut stack = Stack::new();
+        stack.size = size;
         let mut frame = Frame {
             code,
             pc: 1,
             unpaid: 0,
             gas: Meter::new(1_000_000, 0),
-            stack: vec![u256::ZERO; size],
+            stack,
             memory: Vec::new(),
             input: Input::default(),
             returned: Vec::new(),
@@ -1025,6 +1027,7 @@ mod tests {
                 adds_account: false,
             },
             snapshot: state.snapshot(),
+            other_ways: Vec::new(),
         };
         let transaction = Transaction {
             origin: OWN,

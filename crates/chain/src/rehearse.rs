@@ -103,8 +103,8 @@ impl Rehearsal {
                 }
                 if let Ok(transaction) = self.transactions.get(index) {
                     self.transactions.find_signers();
-                    let brake =
-                        Brake::ahead(Arc::clone(&self.is_over), Duration::from_millis(MOST_TIME));
+                    let most = Duration::from_millis(MOST_TIME);
+                    let brake = Brake::ahead(Arc::clone(&self.is_over), most, false);
                     own.brake = Some(Box::new(brake));
                     let run = run_ahead(&mut own, &self.block, &self.rules, transaction, None);
                     let used = run.map_or(transaction.gas, |finished| finished.used.gas);

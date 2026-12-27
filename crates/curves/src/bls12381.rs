@@ -34,6 +34,7 @@ pub(crate) const FIELD: Field<6> = Field {
         0x9a793e85b519952d,
         0x11988fe592cae3aa,
     ],
+    top_inverse: 2427,
 };
 /// The numbers modulo the groups' order.
 pub(crate) const SCALARS: Field<4> = Field {
@@ -56,6 +57,7 @@ pub(crate) const SCALARS: Field<4> = Field {
         0x05d314967254398f,
         0x0748d9d99f59ff11,
     ],
+    top_inverse: 564,
 };
 /// Minus the curve's parameter x.
 const X: u64 = 0xd201000000010000;

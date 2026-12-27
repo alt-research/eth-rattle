@@ -2,11 +2,11 @@
 
 use std::sync::OnceLock;
 
-use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
+use crate::field::{Arithmetic, FullField, SHORT_ZERO, Short, from_be_bytes};
 use crate::point::{Curve, Jacobian, digits_modulo};
 
 /// The field of the coordinates.
-pub(crate) const FIELD: Field<4> = Field {
+pub(crate) const FIELD: FullField = FullField {
     modulus: [
         0xffffffffffffffff,
         0x00000000ffffffff,
@@ -26,9 +26,10 @@ pub(crate) const FIELD: Field<4> = Field {
         0xfffffffffffffffe,
         0x00000004fffffffd,
     ],
+    top_inverse: 256,
 };
 /// The numbers modulo the group's order.
-pub(crate) const SCALARS: Field<4> = Field {
+pub(crate) const SCALARS: FullField = FullField {
     modulus: [
         0xf3b9cac2fc632551,
         0xbce6faada7179e84,
@@ -48,6 +49,7 @@ pub(crate) const SCALARS: Field<4> = Field {
         0x2845b2392b6bec59,
         0x66e12d94f3d95620,
     ],
+    top_inverse: 256,
 };
 const B: Short = [
     0x3bce3c3e27d2604b,
@@ -81,7 +83,7 @@ const WIDTH: usize = 5;
 /// The first odd multiples of the generator.
 static G_MULTIPLES: OnceLock<Vec<(Short, Short)>> = OnceLock::new();
 
-fn curve(field: &Field<4>) -> Curve<'_, Field<4>> {
+fn curve(field: &FullField) -> Curve<'_, FullField> {
     Curve {
         field,
         a: field.neg(&field.small(3)),

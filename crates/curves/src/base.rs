@@ -2,7 +2,9 @@
 // much faster than a field of any modulus, and Ethereum needs it for nearly every
 // transaction.
 
-use crate::field::{Arithmetic, raw_add, raw_half, raw_sub};
+use crate::field::{
+    Arithmetic, Wide, line, raw_add, raw_half, raw_sub, raw_sub_with, wide_product, wide_square,
+};
 use crate::inverse::inverse;
 
 /// Four limbs, least significant first, below the modulus.
@@ -22,6 +24,7 @@ const ONE: Element = [1, 0, 0, 0];
 pub struct Base;
 
 /// The sum modulo 2^256, and whether it was more than that.
+#[inline(always)]
 fn add_small(a: &Element, b: u64) -> (Element, bool) {
     let mut out = ZERO;
     let mut is_over;
@@ -33,6 +36,7 @@ fn add_small(a: &Element, b: u64) -> (Element, bool) {
 }
 
 /// The difference modulo 2^256, and whether it was below zero.
+#[inline(always)]
 fn sub_small(a: &Element, b: u64) -> (Element, bool) {
     let mut out = ZERO;
     let mut is_under;
@@ -43,30 +47,67 @@ fn sub_small(a: &Element, b: u64) -> (Element, bool) {
     (out, is_under)
 }
 
-/// Takes the modulus away from a number below twice the modulus, if it isn't below
-/// the modulus. `is_over` says that 2^256 is missing from it.
-fn reduce(a: &Element, is_over: bool) -> Element {
-    let (less, is_large) = add_small(a, EXCESS);
-    if is_over || is_large { less } else { *a }
+/// `EXCESS` if `is_there` is set, and zero otherwise. Whether it is can't be predicted, so this
+/// shouldn't be a jump.
+#[inline(always)]
+fn excess_if(is_there: bool) -> u64 {
+    EXCESS & 0u64.wrapping_sub(is_there as u64)
+}
+
+/// Adds the excess, which is to take the modulus away modulo 2^256, if `is_over` is set.
+/// The sum has to be below 2^256.
+///
+/// A carry out of the lowest limb is rare, as the excess is so small. A jump that is nearly never
+/// taken costs less than to add zeros to the other limbs.
+#[inline(always)]
+fn add_excess(a: &Element, is_over: bool) -> Element {
+    let (lowest, carry) = a[0].overflowing_add(excess_if(is_over));
+    if carry {
+        return add_small(a, EXCESS).0;
+    }
+    [lowest, a[1], a[2], a[3]]
+}
+
+/// Takes the excess away, which is to add the modulus modulo 2^256, if `is_under` is set.
+/// The difference may not be below zero.
+#[inline(always)]
+fn sub_excess(a: &Element, is_under: bool) -> Element {
+    let (lowest, borrow) = a[0].overflowing_sub(excess_if(is_under));
+    if borrow {
+        return sub_small(a, EXCESS).0;
+    }
+    [lowest, a[1], a[2], a[3]]
+}
+
+/// Takes the modulus away from a number below 2^256, if it isn't below the modulus. Those that
+/// aren't are rare, and all have the same highest limb.
+#[inline(always)]
+fn reduce(a: &Element) -> Element {
+    if a[3] == u64::MAX {
+        let (less, is_large) = add_small(a, EXCESS);
+        if is_large {
+            return less;
+        }
+    }
+    *a
 }
 
 /// A number of 512 bits modulo the modulus. 2^256 is as much as the excess.
 #[inline(always)]
-fn reduce_wide(wide: &[u64; 8]) -> Element {
-    let mut out = ZERO;
-    let mut carry = 0u64;
-    let mut i = 0;
-    while i < 4 {
-        (out[i], carry) = wide[i + 4].carrying_mul_add(EXCESS, wide[i], carry);
-        i += 1;
+fn reduce_wide(wide: &Wide<4>) -> Element {
+    let (product, above) = line(&wide.high, EXCESS);
+    let (sum, carry) = raw_add(&wide.low, &product);
+    // At most the excess, as the line is below 2^256 times that.
+    let (low, high) = above.wrapping_add(carry as u64).carrying_mul(EXCESS, 0);
+    let (first, carry) = sum[0].overflowing_add(low);
+    let (second, carry) = sum[1].carrying_add(high, carry);
+    if carry {
+        // Even rarer than above. If this goes on to the end, what is left is below 2^67.
+        let (third, carry) = sum[2].overflowing_add(1);
+        let (fourth, is_over) = sum[3].overflowing_add(carry as u64);
+        return reduce(&add_excess(&[first, second, third, fourth], is_over));
     }
-    let (low, high) = carry.carrying_mul(EXCESS, 0);
-    let mut is_over;
-    (out[0], is_over) = out[0].carrying_add(low, false);
-    (out[1], is_over) = out[1].carrying_add(high, is_over);
-    (out[2], is_over) = out[2].carrying_add(0, is_over);
-    (out[3], is_over) = out[3].carrying_add(0, is_over);
-    reduce(&out, is_over)
+    reduce(&[first, second, sum[2], sum[3]])
 }
 
 impl Base {
@@ -134,68 +175,36 @@ impl Arithmetic for Base {
         ONE
     }
 
+    #[inline(always)]
     fn add(&self, a: &Element, b: &Element) -> Element {
         let (sum, is_over) = raw_add(a, b);
-        reduce(&sum, is_over)
+        reduce(&add_excess(&sum, is_over))
     }
 
+    #[inline(always)]
     fn sub(&self, a: &Element, b: &Element) -> Element {
         let (rest, is_under) = raw_sub(a, b);
-        // To add the modulus is to take away what it lacks to 2^256.
-        if is_under {
-            sub_small(&rest, EXCESS).0
-        } else {
-            rest
-        }
+        sub_excess(&rest, is_under)
     }
 
     #[inline(always)]
     fn mul(&self, a: &Element, b: &Element) -> Element {
-        let mut wide = [0u64; 8];
-        let mut i = 0;
-        while i < 4 {
-            let mut carry = 0u64;
-            let mut j = 0;
-            while j < 4 {
-                (wide[i + j], carry) = a[j].carrying_mul_add(b[i], wide[i + j], carry);
-                j += 1;
-            }
-            wide[i + 4] = carry;
-            i += 1;
-        }
-        reduce_wide(&wide)
+        reduce_wide(&wide_product(a, b))
     }
 
     #[inline(always)]
     fn square(&self, a: &Element) -> Element {
-        // The products of two different limbs come twice.
-        let mut wide = [0u64; 8];
-        let mut i = 0;
-        while i < 3 {
-            let mut carry = 0u64;
-            let mut j = i + 1;
-            while j < 4 {
-                (wide[i + j], carry) = a[j].carrying_mul_add(a[i], wide[i + j], carry);
-                j += 1;
-            }
-            wide[i + 4] = carry;
-            i += 1;
-        }
-        // All shifts come before the sum, so that nothing disturbs its carries.
-        let mut twice = [0u64; 8];
-        let mut squares = [0u64; 8];
-        twice[0] = wide[0] << 1;
-        i = 1;
-        while i < 8 {
-            twice[i] = wide[i] << 1 | wide[i - 1] >> 63;
-            i += 1;
-        }
-        i = 0;
-        while i < 4 {
-            (squares[2 * i], squares[2 * i + 1]) = a[i].carrying_mul(a[i], 0);
-            i += 1;
-        }
-        reduce_wide(&raw_add(&twice, &squares).0)
+        reduce_wide(&wide_square(a))
+    }
+
+    #[inline(always)]
+    fn mul_and_sub(&self, a: &Element, b: &Element, c: &Element, d: &Element) -> Element {
+        let (first, second) = (wide_product(a, b), wide_product(c, d));
+        let (low, borrow) = raw_sub(&first.low, &second.low);
+        let (high, borrow) = raw_sub_with(&first.high, &second.high, borrow);
+        // The modulus times 2^256 is more than each product.
+        let high = sub_excess(&high, borrow);
+        reduce_wide(&Wide { low, high })
     }
 
     fn neg(&self, a: &Element) -> Element {
@@ -235,12 +244,12 @@ impl Arithmetic for Base {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::field::Field;
+    use crate::field::FullField;
 
     /// The same as the field that takes any modulus.
     #[test]
     fn agrees_with_the_general_field() {
-        let field = Field::new(MODULUS);
+        let field = FullField::new(MODULUS);
         let wide = |a: &Element| field.reduced(a);
         let same = |a: &Element, b: &Element| {
             let b = field.value(b);
@@ -284,8 +293,77 @@ mod tests {
                 same(&Base.add(a, b), &field.add(&wide_a, &wide_b));
                 same(&Base.sub(a, b), &field.sub(&wide_a, &wide_b));
                 same(&Base.mul(a, b), &field.mul(&wide_a, &wide_b));
+                same(
+                    &Base.mul_and_sub(a, b, b, b),
+                    &field.sub(&field.mul(&wide_a, &wide_b), &field.square(&wide_b)),
+                );
             }
         }
         assert_eq!(Base.read(&[0xff; 32]), None);
+    }
+
+    /// Numbers whose limbs make the rare carries happen, which random ones never do.
+    #[test]
+    fn rare_carries_are_right() {
+        let field = FullField::new(MODULUS);
+        let mut seed = 5u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            seed ^ seed >> 31
+        };
+        let mut limb = || {
+            let near = next() % 3;
+            match next() % 8 {
+                0 => near,
+                1 => EXCESS.wrapping_add(near).wrapping_sub(1),
+                2 => EXCESS.wrapping_neg().wrapping_add(near).wrapping_sub(1),
+                3 => next(),
+                // The lower halves of small multiples of the excess, and what those lack.
+                4 => EXCESS.wrapping_mul(next() >> 28),
+                5 => EXCESS.wrapping_mul(next() >> 28).wrapping_neg(),
+                _ => u64::MAX - near,
+            }
+        };
+        let mut number = || [limb(), limb(), limb(), limb()];
+        // How often each kind of rare case came.
+        let mut counts = [0; 5];
+        for round in 0..200_000 {
+            let (mut low, high) = (number(), number());
+            let (product, above) = line(&high, EXCESS);
+            if round % 2 == 0 {
+                // Then the sum below has such limbs, and not the number.
+                low = raw_sub(&low, &product).0;
+            }
+            let (sum, carry) = raw_add(&low, &product);
+            let most = (above + carry as u64) as u128 * EXCESS as u128;
+            let half = sum[1] as u128 * (1 << 64) + sum[0] as u128;
+            let is_carried = half.checked_add(most).is_none();
+            counts[0] += is_carried as usize;
+            counts[1] += (is_carried && sum[2] & sum[3] == u64::MAX) as usize;
+            // 2^256 is as much as the excess.
+            let right = field.add(
+                &field.reduced(&low),
+                &field.mul(&field.reduced(&high), &field.small(EXCESS)),
+            );
+            assert_eq!(reduce_wide(&Wide { low, high }), field.value(&right));
+
+            // Elements are below the modulus.
+            let (Some(a), Some(b)) = (field.element(&low), field.element(&high)) else {
+                counts[2] += 1;
+                continue;
+            };
+            let (sum, is_over) = raw_add(&low, &high);
+            counts[3] += (is_over && sum[0] >= EXCESS.wrapping_neg()) as usize;
+            let (rest, is_under) = raw_sub(&low, &high);
+            counts[4] += (is_under && rest[0] < EXCESS) as usize;
+            assert_eq!(Base.add(&low, &high), field.value(&field.add(&a, &b)));
+            assert_eq!(Base.sub(&low, &high), field.value(&field.sub(&a, &b)));
+            let right = field.sub(&field.square(&a), &field.square(&b));
+            assert_eq!(
+                Base.mul_and_sub(&low, &low, &high, &high),
+                field.value(&right)
+            );
+        }
+        assert!(counts.iter().all(|count| *count > 30), "{counts:?}");
     }
 }
