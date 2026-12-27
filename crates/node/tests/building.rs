@@ -571,6 +571,22 @@ fn ask_all(tester: &mut Tester, block: &str) -> Vec<(Json, String)> {
     out
 }
 
+/// The state goes to the disk in the same steps as in the client. Says whether it was time.
+fn save_apart(tester: &Mutex<Tester>) -> bool {
+    let save = tester.lock().unwrap().node.start_save().unwrap();
+    let Some(save) = save else {
+        return false;
+    };
+    let saved = save.run();
+    let forget = tester.lock().unwrap().node.end_save_apart(saved).unwrap();
+    if let Some(forget) = forget {
+        let reached = forget.run();
+        let old = tester.lock().unwrap().node.end_forget(reached).unwrap();
+        drop(old);
+    }
+    true
+}
+
 /// Questions run without the node, so all kinds of things happen meanwhile: blocks come, the
 /// chain goes over to others and back, states go to the disk, old ones go away, all goes to new
 /// files, and the flat state changes. Whoever asks still gets what was there after their block.
@@ -666,18 +682,7 @@ fn questions_keep_their_state() {
                     parent = block;
                 }
             }
-            // The state goes to the disk in the same steps as in the client.
-            let save = tester.lock().unwrap().node.start_save().unwrap();
-            if let Some(save) = save {
-                let saved = save.run();
-                let forget = tester.lock().unwrap().node.end_save_apart(saved).unwrap();
-                if let Some(forget) = forget {
-                    let reached = forget.run();
-                    let old = tester.lock().unwrap().node.end_forget(reached).unwrap();
-                    drop(old);
-                }
-                saves += 1;
-            }
+            saves += save_apart(&tester) as usize;
             applied += flat.apply().unwrap() as usize;
         }
         assert!(saves >= 2 && applied >= 1, "{saves} {applied}");
@@ -711,11 +716,24 @@ fn questions_keep_their_state() {
         }
         assert!(before >= 50, "{before}");
 
-        // Nobody new can ask about the first block, but whoever has asked gets an answer.
-        for request in questions(&first) {
+        // Once its state is too old, nobody new can ask about the first block, but whoever has asked
+        // gets an answer.
+        let is_gone = |request: &Json| {
             let mut tester = tester.lock().unwrap();
-            let answer = respond(&mut tester.node, &request, false, &mut Vec::new());
-            assert!(answer.get("error").is_some(), "{}", write(&request));
+            let answer = respond(&mut tester.node, request, false, &mut Vec::new());
+            answer.get("error").is_some()
+        };
+        for number in 150..600_u64 {
+            let mut tester = tester.lock().unwrap();
+            let id = tester.ask(&parent, 2 * number);
+            parent = tester.fetch(&id).0;
+            hashes.push(parent.clone());
+            let sure = &hashes[hashes.len() - 5];
+            assert_eq!(tester.finalize(&parent, sure), parent);
+        }
+        while save_apart(&tester) {}
+        for request in questions(&first) {
+            assert!(is_gone(&request), "{}", write(&request));
         }
         for (reply, wanted) in kept {
             assert_eq!(write(&reply.finish().ok().unwrap()), wanted);

@@ -680,10 +680,10 @@ mod tests {
         let read = read_announcement(&announce(&announced)).unwrap();
         assert_eq!(read[..], announced[..MOST_ANNOUNCED]);
 
-        // Each of these is an empty transaction.
-        let many = list(&vec![0x80; MOST_LISTED]);
+        // Each of these is a transaction without fields.
+        let many = list(&vec![0xc0; MOST_LISTED]);
         assert_eq!(transactions(&many, false).unwrap().len(), MOST_LISTED);
-        let many = list(&vec![0x80; MOST_LISTED + 1]);
+        let many = list(&vec![0xc0; MOST_LISTED + 1]);
         assert!(transactions(&many, false).is_err());
         assert!(read_answer(&answer(1, &vec![0xc0; MOST_LISTED + 1])).is_err());
     }
