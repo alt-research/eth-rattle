@@ -39,6 +39,12 @@ use crate::state::Code;
 /// How many bytes of code are made at once.
 pub(crate) const WINDOW: usize = 256;
 
+/// As how many runs through a window byte by byte making one counts.
+const PRICE: u64 = 64;
+
+/// How many such runs count at most for what is made later.
+pub(crate) const MOST_CREDIT: u64 = 1024 * PRICE;
+
 /// No step.
 const NOWHERE: u16 = u16::MAX;
 
@@ -202,6 +208,7 @@ impl Fast {
         code: &Code,
         place: usize,
         hot_after: u64,
+        credit: &mut u64,
     ) -> Option<(&Chunk, usize)> {
         let number = place / WINDOW;
         if number >= self.chunks.len() {
@@ -209,7 +216,7 @@ impl Fast {
         }
         let chunk = match self.chunks[number].get() {
             Some(chunk) => chunk,
-            None => self.warm(code, number, hot_after)?,
+            None => self.warm(code, number, hot_after, credit)?,
         };
         let step = chunk.entries[place % WINDOW];
         if step == NOWHERE {
@@ -220,12 +227,22 @@ impl Fast {
     }
 
     #[inline(never)]
-    fn warm(&self, code: &Code, number: usize, hot_after: u64) -> Option<&Chunk> {
+    fn warm(&self, code: &Code, number: usize, hot_after: u64, credit: &mut u64) -> Option<&Chunk> {
         // It doesn't matter if two threads count as one.
         let heat = self.heats[number].load(Ordering::Relaxed);
         if (heat as u64) < hot_after {
             self.heats[number].store(heat + 1, Ordering::Relaxed);
+            *credit = (*credit + 1).min(MOST_CREDIT);
             return None;
+        }
+        // Making a window takes as long as many short runs through it, and new code comes
+        // cheap. So what has run byte by byte has to be worth it.
+        if hot_after != 0 {
+            if *credit < PRICE {
+                *credit += 1;
+                return None;
+            }
+            *credit -= PRICE;
         }
         Some(self.chunks[number].get_or_init(|| {
             let chunk = Builder::new(code, number).build();
@@ -1317,7 +1334,7 @@ impl<'a> Evm<'a> {
                 }
             }
             if let Some(place) = far {
-                match fast.step_at(code, place, hot_after) {
+                match fast.step_at(code, place, hot_after, &mut self.state.credit) {
                     Some((chunk, step)) => {
                         steps = &chunk.steps[..];
                         words = &chunk.words[..];

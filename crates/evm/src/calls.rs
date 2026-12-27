@@ -536,27 +536,29 @@ impl<'a> Evm<'a> {
             let left = gas.checked_sub(cost).ok_or(Halt)?;
             return Ok((left, output));
         }
-        if self.state.is_scouting() {
-            // Nobody has to find out, since nothing that a scout does counts.
-            if let Some((cost, output)) = given_if_right(self.fork, address, input) {
-                let left = gas.checked_sub(cost).ok_or(Halt)?;
-                return Ok((left, output));
+        if let Some(assumed) = given_if_right(self.fork, address, input) {
+            // Without enough gas it fails, whatever the proof is. Nobody may look for the answer
+            // then, since nobody pays for that.
+            let left = gas.checked_sub(assumed.0).ok_or(Halt)?;
+            if self.state.is_scouting() {
+                // Nobody has to find out at all, since nothing that a scout does counts.
+                return Ok((left, assumed.1));
             }
-            if self.state.has_guessed() {
-                return run_precompile(self.fork, address, input, gas);
-            }
-        }
-        if let Some(brake) = self.state.brake.as_mut().filter(|brake| brake.trusts()) {
-            if let Some(((cost, output), check)) = known.assume(self.fork, address, input) {
-                let left = gas.checked_sub(cost).ok_or(Halt)?;
+            if let Some(brake) = self.state.brake.as_mut().filter(|brake| brake.trusts())
+                && let Some(check) = known.assume(self.fork, address, input, &assumed)
+            {
                 brake.assume(check);
+                return Ok((left, assumed.1));
+            }
+            if let Some(real) = known.real(address, input) {
+                let (cost, output) = real.ok_or(Halt)?;
+                let left = gas.checked_sub(cost).ok_or(Halt)?;
                 return Ok((left, output));
             }
         }
-        if let Some(real) = known.real(address, input) {
-            let (cost, output) = real.ok_or(Halt)?;
-            let left = gas.checked_sub(cost).ok_or(Halt)?;
-            return Ok((left, output));
+        if self.state.has_guessed() {
+            // The input may be made up, so nobody else would ask for this.
+            return run_precompile(self.fork, address, input, gas);
         }
         let (left, output) = run_precompile(self.fork, address, input, gas)?;
         known.add(address, input, gas - left, &output);

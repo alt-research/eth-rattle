@@ -20,6 +20,7 @@ use u256::U256;
 
 use crate::accesses::Accesses;
 use crate::brake::Brake;
+use crate::calls::DEPTH_LIMIT;
 use crate::draft::{Ahead, Draft};
 use crate::early::{Made, Making};
 use crate::fill::Filler;
@@ -34,7 +35,7 @@ use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::scout::{Caller, Errand, Errands, Guess, Scout, Slots};
 use crate::starts::{Found, Starts};
-use crate::steps::{Fast, WINDOW};
+use crate::steps::{Fast, MOST_CREDIT, WINDOW};
 use crate::trace::{Trace, TracedAccount};
 use crate::ways::{Walker, Ways};
 use crate::{Address, Fork, Halt, Hash};
@@ -293,8 +294,12 @@ impl Code {
 /// How often runs come to a window of some code before it is worth the faster form.
 const HOT_AFTER: u64 = 8;
 
-/// How many stacks of 32 KB each thread keeps for later frames.
-const MOST_STACKS: usize = 32;
+/// How many stacks of 32 KB each thread keeps for later frames. A new one takes as long as
+/// thousands of gas, and a call pays for 100. So a block keeps all that it has had at once.
+const MOST_STACKS: usize = DEPTH_LIMIT + 1;
+
+/// How many of them stay for the next block.
+const KEPT_STACKS: usize = 32;
 
 /// How many bytes of code stay in memory when all of it is on disk.
 const MOST_CODE: usize = 256 << 20;
@@ -574,6 +579,8 @@ pub struct State {
     /// How often runs come to a window of some code before it gets its faster form. With 0
     /// that is at the first time, and with `u64::MAX` never. Both give the same.
     pub hot_after: u64,
+    /// How much of the faster form may still be made, in runs without it.
+    pub(crate) credit: u64,
     /// Those that no frame uses now.
     stacks: Vec<Stack>,
 
@@ -792,6 +799,7 @@ impl State {
             trace: None,
             brake: None,
             hot_after: HOT_AFTER,
+            credit: MOST_CREDIT,
             stacks: Vec::new(),
             kept_codes: 1,
             codes_before: None,
@@ -1286,6 +1294,7 @@ impl State {
             });
         }
         self.accounts.clear();
+        self.stacks.truncate(KEPT_STACKS);
         self.kept_codes = self.codes.len();
         Ok(self.root)
     }
@@ -1380,6 +1389,7 @@ impl State {
             return Err(problem);
         }
         self.accounts.clear();
+        self.stacks.truncate(KEPT_STACKS);
         self.plan = None;
         let Some(root) = root else {
             self.change_by(list, plan);
@@ -1433,6 +1443,7 @@ impl State {
         self.plan = None;
         self.problem = None;
         self.accounts.clear();
+        self.stacks.truncate(KEPT_STACKS);
         self.lost.clear();
         self.steps.clear();
         self.moved.clear();

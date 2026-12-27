@@ -52,7 +52,7 @@ const LATER: u64 = 1500;
 /// For how many microseconds the guesses for a transaction may run it in all, and for how many more
 /// after each read from the disk that they have found. Others need the processors too. A read that
 /// takes at least `FROM_DISK` microseconds has come from there.
-const FREE_LOOKS: u64 = 60_000;
+const FREE_LOOKS: u64 = 20_000;
 const WORTH: u64 = 1000;
 const FROM_DISK: u128 = 80;
 

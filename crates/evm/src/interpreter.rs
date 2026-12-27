@@ -82,7 +82,7 @@ impl<'a> Evm<'a> {
         };
         // A run starts there, and goes on there behind a call.
         if let Some(fast) = fast
-            && let Some(first) = fast.step_at(&shared, pc, hot_after)
+            && let Some(first) = fast.step_at(&shared, pc, hot_after, &mut self.state.credit)
         {
             if let End::Leave(action) = self.run_steps(frame, &shared, fast, first, depth) {
                 return Some(action);
@@ -236,8 +236,12 @@ impl<'a> Evm<'a> {
                                     {
                                         pc = to as usize;
                                         if let Some(fast) = fast
-                                            && let Some(first) =
-                                                fast.step_at(&shared, pc, hot_after)
+                                            && let Some(first) = fast.step_at(
+                                                &shared,
+                                                pc,
+                                                hot_after,
+                                                &mut self.state.credit,
+                                            )
                                         {
                                             frame.pc = pc;
                                             frame.gas.left = left;

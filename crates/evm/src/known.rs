@@ -9,7 +9,7 @@ use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
-use crate::precompiles::{given_if_right, run_precompile};
+use crate::precompiles::run_precompile;
 use crate::{Address, Fork};
 
 /// How many bytes of inputs and outputs to keep in all.
@@ -121,22 +121,23 @@ impl Known {
         }
     }
 
-    /// The check of a contract that nearly always says yes, and what it gives then. Another
-    /// thread makes it. Nothing if this is no such call, or if it is known to say no.
+    /// The check of a contract that nearly always says yes, which gives `assumed` then. The call
+    /// has to have enough gas for it. Another thread makes the check. Nothing if it is known to
+    /// say no.
     pub(crate) fn assume(
         &self,
         fork: Fork,
         address: &Address,
         input: &[u8],
-    ) -> Option<(Given, Arc<Check>)> {
+        assumed: &Given,
+    ) -> Option<Arc<Check>> {
         if input.len() > MOST_INPUT {
             return None;
         }
-        let assumed = given_if_right(fork, address, input)?;
         let key = key(address, input);
         let mut checks = self.checks.lock().ok()?;
         if let Some(check) = checks.all.get(&key) {
-            return (!check.is_wrong()).then(|| (assumed, Arc::clone(check)));
+            return (!check.is_wrong()).then(|| Arc::clone(check));
         }
         if checks.is_over || checks.all.len() >= MOST_CHECKS {
             return None;
@@ -153,13 +154,13 @@ impl Known {
         checks.waiting.push_back(Arc::clone(&check));
         drop(checks);
         self.has_more.notify_one();
-        Some((assumed, check))
+        Some(check)
     }
 
     /// What this call really gives, or nothing inside if it fails, if somebody has assumed its
-    /// answer. That may have to be found out first.
+    /// answer. That may have to be found out first, so the call has to have enough gas for it.
     pub(crate) fn real(&self, address: &Address, input: &[u8]) -> Option<Option<Given>> {
-        if input.len() > MOST_INPUT || !is_worth_it(address) {
+        if input.len() > MOST_INPUT {
             return None;
         }
         let checks = self.checks.lock().ok()?;
