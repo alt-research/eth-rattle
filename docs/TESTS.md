@@ -1369,8 +1369,31 @@ places:
 
 ## An experiment with EIP-8288
 
-[EIPS.md](EIPS.md#an-experiment-eip-8288) says what this is. These are its sources and programs, all
-with proofs, and leanVM-rattle at b2f385e is in the programs:
+[EIPS.md](EIPS.md#an-experiment-eip-8288) describes the fork and its limitations.
+Run the local checks for the merged client with leanVM-rattle at b2f385e (protocol 13).
+
+```sh
+cargo test --release --locked -p chain --test frames
+cargo test --release --locked -p node --test combined
+cargo test --release --locked -p node --lib proofs_before_and_after_packing
+```
+
+The Engine tests build and import a block in two nodes, check the proofs after a
+restart, and reject altered proofs even when the header commits to the altered bytes.
+The storage test opens an old directory, appends a packed block and reads both layouts.
+
+A separate local interoperability run used Nethermind PR #16469 at d521d325 with
+local protocol 13 adaptations and BuilderOnly aggregation. An Engine API driver used
+forkchoiceUpdatedV4, getPayloadV8 and newPayloadV7. The clients alternated as builders
+for four blocks on chain 1337, with 12 transactions and 72 signatures per block.
+They agreed on the block hash, transaction, receipt and state roots, gas used and both
+proof-related header fields. Both clients returned the proof via the V3 body methods.
+This run used a driver in place of a consensus client.
+
+### Earlier EIP-8288 results
+
+The following hashes, proof builds and fixture counts describe the earlier experiment
+before the main branch merge. Its programs used leanVM-rattle at b2f385e.
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum

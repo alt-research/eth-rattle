@@ -133,9 +133,9 @@ Both networks charge 12,000 base gas for a frame transaction. The
 defer the reduction to 9,000 in [EIPs #12966](https://github.com/ethereum/EIPs/pull/12966)
 to devnet-2.
 
-EIP-8141 also has rules for which transactions with frames nodes pass on to each other. This client
-only checks the signatures among them, up to 100,000 gas. It passes on all that its pool
-takes.
+For EIP-8141 transactions the pool checks signatures and runs the validation prefix to
+identify the payer. Before EIP-8288 it allows up to 100,000 execution gas and 500,000
+state gas for that prefix.
 
 ### An experiment: EIP-8288
 
@@ -158,6 +158,17 @@ A network has these rules if `config` in its genesis file has `"eip8288": true`,
 | Making and checking the proof | [aggregate](../crates/aggregate/src/lib.rs), with [leanVM-rattle](https://github.com/jiayaoqijia/leanVM-rattle) |
 | `engine_newPayloadV7`, `engine_getPayloadV8` and `engine_getPayloadBodies…V3` with `dependencyProof` | [engine/lib.rs](../crates/engine/src/lib.rs), [node/answer.rs](../crates/node/src/answer.rs) |
 | One proof for the blocks that this client makes, if it runs with `--combine SIGNATURES` | [node/combine.rs](../crates/node/src/combine.rs) |
+
+The EIP-8288 pool allows 300,000 execution gas and 500,000 state gas through payment
+approval, including the PROOF frames. A non-delegating contract wallet may queue up
+to 16 consecutive frame transactions. These are local limits on admission to the pool.
+The node checks blocks independently of what it has seen in the pool.
+
+On disk a packed block carries the proof after the sender and transaction metadata.
+The checksum covers the proof. For these blocks the last index field holds both the
+packed length and proof length. The client can also read the earlier EIP-8288 layout
+with uncompressed blocks and a single proof length. Back up a data directory before
+upgrading. Older clients cannot read the new packed records.
 
 With 32 threads of a virtual machine, one proof takes this long. The check takes 34 to 42 ms,
 however many signatures there are.
