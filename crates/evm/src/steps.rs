@@ -39,11 +39,14 @@ use crate::state::Code;
 /// How many bytes of code are made at once.
 pub(crate) const WINDOW: usize = 256;
 
-/// As how many runs through a window byte by byte making one counts.
-const PRICE: u64 = 64;
+/// As how many runs through a window byte by byte making one counts, and each of its steps. The
+/// shortest run, from one JUMPDEST to the next, costs 12 gas. Making a window takes up to 2
+/// microseconds, and 45 nanoseconds for each step.
+const PRICE: i64 = 64;
+const PRICE_OF_STEP: i64 = 2;
 
 /// How many such runs count at most for what is made later.
-pub(crate) const MOST_CREDIT: u64 = 1024 * PRICE;
+pub(crate) const MOST_CREDIT: i64 = 1024 * PRICE;
 
 /// No step.
 const NOWHERE: u16 = u16::MAX;
@@ -208,7 +211,7 @@ impl Fast {
         code: &Code,
         place: usize,
         hot_after: u64,
-        credit: &mut u64,
+        credit: &mut i64,
     ) -> Option<(&Chunk, usize)> {
         let number = place / WINDOW;
         if number >= self.chunks.len() {
@@ -227,7 +230,7 @@ impl Fast {
     }
 
     #[inline(never)]
-    fn warm(&self, code: &Code, number: usize, hot_after: u64, credit: &mut u64) -> Option<&Chunk> {
+    fn warm(&self, code: &Code, number: usize, hot_after: u64, credit: &mut i64) -> Option<&Chunk> {
         // It doesn't matter if two threads count as one.
         let heat = self.heats[number].load(Ordering::Relaxed);
         if (heat as u64) < hot_after {
@@ -236,17 +239,18 @@ impl Fast {
             return None;
         }
         // Making a window takes as long as many short runs through it, and new code comes
-        // cheap. So what has run byte by byte has to be worth it.
-        if hot_after != 0 {
-            if *credit < PRICE {
-                *credit += 1;
-                return None;
-            }
-            *credit -= PRICE;
+        // cheap. So what has run byte by byte has to be worth it. How long it takes is only known
+        // afterwards, so the last one may still have to be paid for.
+        if hot_after != 0 && *credit < 0 {
+            *credit += 1;
+            return None;
         }
         Some(self.chunks[number].get_or_init(|| {
             let chunk = Builder::new(code, number).build();
             self.size.fetch_add(chunk.size(), Ordering::Relaxed);
+            if hot_after != 0 {
+                *credit -= PRICE + PRICE_OF_STEP * chunk.steps.len() as i64;
+            }
             chunk
         }))
     }
@@ -1350,5 +1354,44 @@ impl<'a> Evm<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// New code comes cheap, so nobody may get many of its windows for little gas.
+    #[test]
+    fn windows_are_paid_for() {
+        const COUNT: usize = 64;
+        // Each window goes on to the next one, and has as many parts as fit behind that.
+        let mut bytes = Vec::new();
+        for number in 0..COUNT {
+            let next = (((number + 1) % COUNT) * WINDOW) as u16;
+            bytes.extend([0x5b, 0x61, (next >> 8) as u8, next as u8, 0x56]);
+            while bytes.len() % WINDOW != 0 {
+                bytes.push(if bytes.len() % 2 == 0 { 0x9f } else { 0x5b });
+            }
+        }
+        let code = Code::new(bytes, [7; 32]);
+        let fast = Fast::new(code.bytes.len());
+        let (mut credit, mut visits, mut made) = (0, 0, 0);
+        while made < COUNT {
+            for number in 0..COUNT {
+                let is_new = fast.chunks[number].get().is_none();
+                let found = fast.step_at(&code, number * WINDOW, 8, &mut credit);
+                visits += is_new as i64;
+                made += (is_new && found.is_some()) as usize;
+            }
+        }
+        let (mut price, mut most) = (0, 0);
+        for chunk in &fast.chunks {
+            let one = PRICE + PRICE_OF_STEP * chunk.get().unwrap().steps.len() as i64;
+            price += one;
+            most = one.max(most);
+        }
+        assert!(most > 800, "{most}");
+        assert!(visits >= price - most, "{visits} visits for {price}");
     }
 }

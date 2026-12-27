@@ -625,7 +625,7 @@ pub struct State {
     /// that is at the first time, and with `u64::MAX` never. Both give the same.
     pub hot_after: u64,
     /// How much of the faster form may still be made, in runs without it.
-    pub(crate) credit: u64,
+    pub(crate) credit: i64,
     /// Those that no frame uses now.
     stacks: Vec<Stack>,
 
