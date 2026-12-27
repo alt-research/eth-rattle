@@ -160,7 +160,7 @@ fn changed(bytes: &[u8], dice: &mut Dice) -> Vec<u8> {
 #[derive(Default)]
 struct Found {
     counts: BTreeMap<String, usize>,
-    longest: Duration,
+    longest: (Duration, String),
 }
 
 impl Found {
@@ -171,6 +171,12 @@ impl Found {
             Err(_) => "invalid",
         };
         *self.counts.entry(format!("{kind}: {what}")).or_default() += 1;
+    }
+
+    fn took(&mut self, time: Duration, kind: &str, place: &str) {
+        if time > self.longest.0 {
+            self.longest = (time, format!("{kind}, {place}"));
+        }
     }
 
     /// Runs a block alone, with threads, and by its list if there is one. Whoever gives one
@@ -203,7 +209,7 @@ impl Found {
                 "{kind}, {place}: with {threads} threads {other:?}, alone {alone:?}"
             );
         }
-        self.longest = self.longest.max(start.elapsed());
+        self.took(start.elapsed(), kind, place);
         alone
     }
 }
@@ -424,7 +430,7 @@ fn check_guest(found: &mut Found, round: &Round, witness: &Witness, dice: &mut D
         }
         let start = Instant::now();
         let (is_valid, other_root) = ask(config, &other);
-        found.longest = found.longest.max(start.elapsed());
+        found.took(start.elapsed(), "messages", place);
         let what = if is_valid { "valid" } else { "not valid" };
         *found.counts.entry(format!("messages: {what}")).or_default() += 1;
         // Only the witness can be another one.
@@ -464,5 +470,6 @@ pub fn run(words: &[String]) {
     for (what, count) in &found.counts {
         println!("{count:8} {what}");
     }
-    println!("the longest took {} ms", found.longest.as_millis());
+    let (time, place) = &found.longest;
+    println!("the longest took {} ms: {place}", time.as_millis());
 }
