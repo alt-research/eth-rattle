@@ -352,12 +352,11 @@ This is the fastest of seven runs on a shared 2.25 GHz EPYC 7B12, where the slow
 It includes reading the JSON files and checking every witness, and a few threads share some of the
 work. The program stops at an integer overflow. No other client was measured there.
 
-On Hoodi, the client takes 13 ms for a block on average, with 104 million gas and the state on a
-network disk. That is 7.9 billion gas per second with 32 processors. Reth and Nethermind take 12 ms
-for the same blocks, Erigon 18 ms and Besu 57 ms. It needs the least memory of the five, 0.2 GB of
-its own where Reth has 0.5 GB and Besu 4.3 GB, and the least processor time: 0.10 s for a block,
-where Nethermind takes 0.21 s and Reth 0.33 s.
-[The table](docs/TESTS.md#beside-other-clients) has all of these. But full blocks of Hoodi mostly repeat one
+On Hoodi, the client takes 10 ms for a block on average, with 106 million gas and the state on a
+network disk. That is 10 billion gas per second with 32 processors. Reth takes 17 ms for the same
+blocks, five times the processor time and twice the memory. A week before, on other blocks and processors,
+an older version took 13 ms, Reth and Nethermind 12 ms, Erigon 18 ms and Besu 57 ms.
+[The tables](docs/TESTS.md#beside-other-clients) have all of these. But full blocks of Hoodi mostly repeat one
 loop and change few slots, and their access lists let the client read the state ahead and run
 transactions at the same time. Mainnet has no such lists before Amsterdam.
 
@@ -367,10 +366,11 @@ the next one, ethrex, in 7.0 ms. [The table](docs/TESTS.md#on-hegota-devnet-0) a
 time, memory, files and answers to users. eth-rattle is first on 15 of 17 counts, but Nimbus needs
 4% less processor time, and Erigon 4% less memory. These blocks and this state are small.
 
-**On mainnet**, the same 600 new blocks took eth-rattle [42 ms](docs/TESTS.md#beside-ethrex-on-mainnet) on
-average and ethrex 62 ms, with the state on a network disk. The middle one took them 38 and 43 ms. eth-rattle needs a
-bit more than half of ethrex's processor time there, and a seventh of its memory. But it reads more from the disk, and uses
-more processor time until its answer. No other client was measured on mainnet.
+**On mainnet**, the same 600 new blocks took eth-rattle [42
+ms](docs/TESTS.md#beside-ethrex-on-mainnet) on average and ethrex 62 ms, with the state on a network
+disk. The middle one took them 38 and 43 ms. eth-rattle needs a bit more than half of ethrex's
+processor time there, and a seventh of its memory. But it reads more from the disk, and uses more
+processor time until its answer. No other client was measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest

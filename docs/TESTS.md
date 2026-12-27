@@ -1095,6 +1095,23 @@ What to keep in mind:
 - eth-rattle ran often while it was made faster, and its blocks were the same ones. Nobody tuned
   the other clients.
 
+**On 27 December 2026, version 0.3.0 of eth-rattle took turns with Reth again**, three each. These were the 211
+blocks 4,250,801 to 4,251,011, with 106 million gas on average, and the rest was as above. But the
+machine has other processors now (Intel Xeon, 2.20 GHz), so these numbers can't be compared with those above.
+
+| | eth-rattle 0.3.0 | Reth 2.12.1 |
+|---|---|---|
+| Small blocks | **6.7 to 7.0 ms** | 14.7 to 15.4 ms |
+| Full blocks | **13.1 to 13.3 ms** | 18.0 to 18.7 ms |
+| All | **10.0 to 10.1 ms** | 16.8 to 17.1 ms |
+| Middle | **11.5 to 11.6 ms** | 15.5 to 15.7 ms |
+| 95 of 100 blocks within | **15 ms** | 33 to 35 ms |
+| The slowest | **34 to 36 ms** | 70 to 85 ms |
+| Processor time per block | **0.14 s** | 0.72 to 0.74 s |
+| Own memory | **0.3 GB** | 0.6 GB |
+
+With the averages of the three turns, eth-rattle was faster on 207 of the 211 blocks. It had no flat state here.
+
 ### On hegota-devnet-0
 
 hegota-devnet-0 is a public test network with the rules of Bogota. Seven other clients have
