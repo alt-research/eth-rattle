@@ -19,7 +19,7 @@ const MOST_CHECKS: usize = 1024;
 const MOST_INPUT: usize = 16 << 10;
 
 /// How many bytes an input can have that the contract's price doesn't depend on.
-const MOST_UNPAID: usize = 4096;
+const MOST_UNPAID: u64 = 4096;
 
 /// Uses up some gas, and gives this output.
 pub(crate) type Given = (u64, Vec<u8>);
@@ -78,17 +78,28 @@ fn key(address: &Address, input: &[u8]) -> Vec<u8> {
     key
 }
 
-/// Whether it takes longer than to look it up. The hashes of a few bytes don't, and neither
-/// does a contract that refuses its input. To look it up copies all of the input, so somebody
-/// has to pay for each byte.
+/// Whether it takes longer than to look it up. The hashes of a few bytes don't, nor does a sum
+/// of two points of BN254, and neither does a contract that refuses its input. To look it up
+/// copies all of the input, so somebody has to pay for each byte.
 fn is_worth_it(address: &Address, input: &[u8], gas: u64) -> bool {
-    match address[19] {
+    let most = match address[19] {
         // Sums and pairings cost at least 38 for each byte.
-        8 | 0x0c | 0x0e | 0x0f => input.len() as u64 <= gas / 32,
-        // The last one is at 0x100.
-        0 | 1 | 5.. => input.len() <= MOST_UNPAID,
-        _ => false,
-    }
+        8 | 0x0c | 0x0e | 0x0f => gas / 32,
+        // These read no more than this, or refuse anything longer. The last one is at 0x100.
+        0x10 => 64,
+        7 => 96,
+        1 | 0x11 => 128,
+        0 => 160,
+        0x0a => 192,
+        0x0b => 256,
+        0x0d => 512,
+        // The input begins with how many rounds there are, and each of them costs 1. Fewer than
+        // 65,536 take less than two milliseconds.
+        9 if !input.starts_with(&[0, 0]) => 213,
+        5 => MOST_UNPAID,
+        _ => return false,
+    };
+    input.len() as u64 <= most
 }
 
 impl Known {
@@ -250,9 +261,9 @@ mod tests {
     #[test]
     fn tells_contracts_apart() {
         let known = Known::new();
-        let (first, second) = (contract(6), contract(7));
-        known.add(&first, &[1, 2], 150, &[3]);
-        assert_eq!(known.get(&first, &[1, 2], 0), Some((150, vec![3])));
+        let (first, second) = (contract(1), contract(7));
+        known.add(&first, &[1, 2], 3000, &[3]);
+        assert_eq!(known.get(&first, &[1, 2], 0), Some((3000, vec![3])));
         assert_eq!(known.get(&second, &[1, 2], 0), None);
         assert_eq!(known.get(&first, &[1], 0), None);
     }
@@ -280,6 +291,17 @@ mod tests {
             known.add(&contract(number), &input, 150, &[1]);
             assert_eq!(known.get(&contract(number), &input, 30_000_000), None);
         }
+        // A sum of two points is done sooner than it is found among many others, and so are a few
+        // rounds of BLAKE2b.
+        let mut blake = vec![0; 213];
+        blake[3] = 12;
+        for (number, input) in [(6, &input[..128]), (9, &blake[..])] {
+            known.add(&contract(number), input, 150, &[1]);
+            assert_eq!(known.get(&contract(number), input, 30_000_000), None);
+        }
+        blake[1] = 1;
+        known.add(&contract(9), &blake, 65_548, &[1]);
+        assert!(known.get(&contract(9), &blake, 65_548).is_some());
         // Two pairs of points, with enough gas for them and with less.
         known.add(&contract(8), &input[..384], 113_000, &[1]);
         assert!(known.get(&contract(8), &input[..384], 113_000).is_some());
