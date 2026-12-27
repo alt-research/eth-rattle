@@ -1457,15 +1457,10 @@ impl Network {
         if done < count {
             return None;
         }
-        let path = match shared.node_after_others().end_parts() {
-            Ok(path) => path,
-            Err(problem) => {
-                tell(&[problem]);
-                return None;
-            }
-        };
-        sync::sync_file(&path);
-        let started = shared.node().start_from(&hash);
+        let path = shared.node_after_others().end_parts();
+        let started = path
+            .and_then(|path| sync::sync_file(&path))
+            .and_then(|()| shared.node().start_from(&hash));
         if let Err(problem) = started {
             tell(&[problem]);
             return None;

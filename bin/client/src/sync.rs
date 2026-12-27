@@ -216,9 +216,10 @@ fn shares_from(note: &[u8]) -> Vec<Share> {
 }
 
 /// Waits until a file is on the disk, so that less is left for whoever holds the node.
-pub fn sync_file(path: &str) {
-    // If this doesn't work, the next step finds that too.
-    let _ = std::fs::File::open(path).and_then(|file| file.sync_all());
+/// If this doesn't work, nobody else finds that out: the system says it only once.
+pub fn sync_file(path: &str) -> Result<(), String> {
+    let result = std::fs::File::open(path).and_then(|file| file.sync_all());
+    result.map_err(|error| format!("{path}: {error}"))
 }
 
 /// The hash after this one, or the last one.
@@ -518,7 +519,7 @@ impl<'a> Task<'a> {
         }
         let path = self.shared.node_after_others().end_parts();
         let result = path.and_then(|path| {
-            sync_file(&path);
+            sync_file(&path)?;
             self.shared.node_after_others().save_parts(&note)
         });
         if let Err(problem) = result {
