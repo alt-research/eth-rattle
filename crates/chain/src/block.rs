@@ -1431,9 +1431,10 @@ pub fn encode_block(
     if let Some(withdrawals) = withdrawals {
         put_list(&mut rest, &withdrawals.concat());
     }
-    // A list goes in as it is, even if it isn't one whole transaction. Then the
-    // block has others than the header's root stands for, and gets refused.
-    let is_list = |transaction: &[u8]| !transaction.is_empty() && transaction[0] >= 0xc0;
+    // A list goes in as it is, but only if it is one whole list. Two of them, or a part of one,
+    // would come out as other transactions than those that the header's root stands for. In a
+    // string, they are refused.
+    let is_list = |transaction: &[u8]| Reader::of_list(transaction).is_ok();
     let mut size = 0;
     for transaction in transactions {
         let transaction = transaction.as_ref();
