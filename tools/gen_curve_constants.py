@@ -23,6 +23,8 @@ import re
 import sys
 
 P = 0x1A0111EA397FE69A4B1BA7B6434BACD764774B84F38512BF6730D2A0F6B0F6241EABFFFEB153FFFFB9FEFFFFFFFFAAAB
+# The prime of BN254, from EIP-196.
+BN254_P = 21888242871839275222246405745257275088696311157297823662689037894645226208583
 R = 0x73EDA753299D7D483339D80809A1D80553BDA402FFFE5BFEFFFFFFFF00000001
 X = -0xD201000000010000
 
@@ -168,10 +170,32 @@ def pair(value):
     return f"[{limbs(value[0])}, {limbs(value[1])}]"
 
 
-def write(name, kind, values, doc=None):
+def gamma(xi, p, count):
+    """The powers of (xi + u)^((p - 1) / 6), in Montgomery form."""
+
+    def times(a, b):
+        return ((a[0] * b[0] - a[1] * b[1]) % p, (a[0] * b[1] + a[1] * b[0]) % p)
+
+    base, left, power = (1, 0), (p - 1) // 6, (xi, 1)
+    while left:
+        if left & 1:
+            base = times(base, power)
+        power = times(power, power)
+        left >>= 1
+    items, value = [], (1, 0)
+    for _ in range(6):
+        parts = (limbs((part << (64 * count)) % p, count) for part in value)
+        items.append(f"[{', '.join(parts)}]")
+        value = times(value, base)
+    return f"[{', '.join(items)}]"
+
+
+def write(name, kind, values, doc=None, is_for_tests=False):
     print()
     if doc:
         print(f"/// {doc}")
+    if is_for_tests:
+        print("#[cfg(test)]")
     print(f"pub const {name}: {kind} = {values};")
 
 
@@ -234,10 +258,15 @@ def main():
     doc = "`A` and `B` of the curve that is 11-isogenous to G1."
     write("G1_SSWU_A", "[u64; 6]", limbs(G1_A), doc)
     write("G1_SSWU_B", "[u64; 6]", limbs(G1_B))
-    write("G2_H_EFF", "[u64; 10]", limbs(cofactor, 10), "The effective cofactor of G2.")
+    doc = "The effective cofactor of G2."
+    write("G2_H_EFF", "[u64; 10]", limbs(cofactor, 10), doc, True)
     x, y = decompress(KZG_S_G2)
     doc = "`[s]G2` of the KZG ceremony, as affine x and y."
     write("KZG_S_G2", "[[[u64; 6]; 2]; 2]", f"[{pair(x)}, {pair(y)}]", doc)
+    doc = "The powers of (1 + u)^((p - 1) / 6) for BLS12-381, from the zeroth, in Montgomery\n/// form."
+    write("BLS12381_GAMMA", "[[[u64; 6]; 2]; 6]", gamma(1, P, 6), doc)
+    doc = "The powers of (9 + u)^((p - 1) / 6) for BN254, from the zeroth, in Montgomery form."
+    write("BN254_GAMMA", "[[[u64; 4]; 2]; 6]", gamma(9, BN254_P, 4), doc)
 
 
 if __name__ == "__main__":

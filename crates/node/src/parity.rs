@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use chain::{Transaction, rewards};
+use chain::{BlockChange, Changes, Transaction, rewards};
 use evm::{Effects, TRACE_SIZE, TracedCall};
 use evm::{Hash, REVERTED, Step, Trace, TraceOptions, TracedAccount, TracedAccounts};
 use json::{Json, to_hex, write};
@@ -19,7 +19,8 @@ use crate::calls::{read_with, refusal};
 use crate::node::Node;
 use crate::show::{data, object, quantity, text, wide};
 use crate::trace::{number, too_large, trace_block};
-use crate::users::{need_block, no_state, read_block};
+use crate::users::{no_state, read_block, stopped};
+use crate::visit::{Chain, Stops, Visit};
 
 /// How many blocks one filter can go through.
 const MOST_BLOCKS: u64 = 1000;
@@ -93,32 +94,6 @@ pub fn answer_traces(node: &mut Node, method: &str, parameters: &[Json]) -> Answ
             })
         }
         "trace_filter" => filter(node, first),
-        "trace_call" => {
-            let wanted = Wanted::read(parameter(parameters, 1, "the types of the traces")?)?;
-            let block = past_block(node, parameters.get(2))?;
-            let mut shown = try_calls(node, &[(first, wanted)], &block)?;
-            Ok(shown.pop().unwrap_or(Json::Null))
-        }
-        "trace_callMany" => {
-            let list = match first {
-                Json::List(list) if list.len() <= MOST_CALLS => list,
-                _ => return Err(wrong("the calls")),
-            };
-            let mut calls = Vec::with_capacity(list.len());
-            for pair in list {
-                match pair.items() {
-                    [call, types] => calls.push((call, Wanted::read(types)?)),
-                    _ => return Err(wrong("the calls")),
-                }
-            }
-            let block = past_block(node, parameters.get(1))?;
-            Ok(Json::List(try_calls(node, &calls, &block)?))
-        }
-        "trace_rawTransaction" => {
-            let raw = to_bytes(first, "the transaction")?;
-            let wanted = Wanted::read(parameter(parameters, 1, "the types of the traces")?)?;
-            try_raw(node, &raw, wanted)
-        }
         "trace_replayTransaction" => {
             let hash = to_hash(first)?;
             let wanted = Wanted::read(parameter(parameters, 1, "the types of the traces")?)?;
@@ -141,11 +116,11 @@ pub fn answer_traces(node: &mut Node, method: &str, parameters: &[Json]) -> Answ
 // Running transactions again.
 
 /// A block that is there already, which the pending one isn't.
-fn past_block(node: &Node, value: Option<&Json>) -> Result<Hash, Failure> {
+fn past_block(chain: &impl Chain, value: Option<&Json>) -> Result<Hash, Failure> {
     if value.and_then(Json::text) == Some("pending") {
         return Err(wrong("the pending block has no traces"));
     }
-    need_block(node, value)
+    chain.need(value)
 }
 
 /// The traces of a block's transactions, or of one of them, with their hashes.
@@ -183,7 +158,7 @@ fn replay(
 ) -> Result<Vec<Json>, Failure> {
     let mut out = Vec::new();
     for (hash, trace) in run_again(node, block, only, wanted)? {
-        out.push(show(wanted, &trace, Some(&hash)));
+        out.push(show(node, wanted, &trace, Some(&hash))?);
     }
     Ok(out)
 }
@@ -231,7 +206,7 @@ fn calls_of_block(
         .enumerate()
     {
         place.transaction = Some((hash, first + i));
-        out.append(&mut show_calls(&trace, Some(&place)));
+        out.append(&mut show_calls(node, &trace, Some(&place))?);
     }
     if only.is_some() || *block == node.first {
         return Ok(out);
@@ -294,55 +269,100 @@ fn find_place(calls: Vec<Json>, place: &Json) -> Json {
     Json::Null
 }
 
-/// Tries calls that nobody has signed, each after the one before it.
-fn try_calls(
-    node: &mut Node,
-    calls: &[(&Json, Wanted)],
-    block: &Hash,
-) -> Result<Vec<Json>, Failure> {
-    let mut transactions = Vec::with_capacity(calls.len());
-    let mut unchanged = None;
-    for (call, wanted) in calls {
-        let (call, changes, _) = read_with(node, call, block, Vec::new(), Default::default())?;
-        transactions.push((call.transaction, wanted.options()));
-        unchanged = Some(changes);
-    }
-    let changes = match unchanged {
-        Some(changes) => changes,
-        None => return Ok(Vec::new()),
-    };
-    let traces = match node.trace_attempts(block, &changes, &transactions) {
-        Some(Ok(traces)) => traces,
-        Some(Err(error)) => return Err(refusal(error)),
-        None => return Err(no_state()),
-    };
-    let mut out = Vec::with_capacity(traces.len());
-    for ((_, wanted), trace) in calls.iter().zip(traces) {
-        if trace.is_full {
-            return Err(too_large());
-        }
-        out.push(show(*wanted, &trace, None));
-    }
-    Ok(out)
+/// Transactions that aren't in a block, each after the one before it.
+pub struct Tries {
+    all: Vec<(Transaction, TraceOptions)>,
+    wanted: Vec<Wanted>,
+    changes: Changes,
+    /// Whether the answer is a list.
+    are_many: bool,
 }
 
-/// Tries a signed transaction on the newest state, without sending it to anybody.
-fn try_raw(node: &mut Node, raw: &[u8], wanted: Wanted) -> Answer {
-    let head = node.head;
-    let fork = match node.block(&head) {
-        Some(known) => known.fork,
-        None => return Err(no_state()),
+/// Reads such a question, and after which block that is.
+pub fn read_tries(
+    chain: &impl Chain,
+    method: &str,
+    parameters: &[Json],
+) -> Result<(Tries, Hash), Failure> {
+    let first = parameter(parameters, 0, "the first one")?;
+    if method == "trace_callMany" {
+        let list = match first {
+            Json::List(list) if list.len() <= MOST_CALLS => list,
+            _ => return Err(wrong("the calls")),
+        };
+        let mut calls = Vec::with_capacity(list.len());
+        for pair in list {
+            match pair.items() {
+                [call, types] => calls.push((call, Wanted::read(types)?)),
+                _ => return Err(wrong("the calls")),
+            }
+        }
+        let block = past_block(chain, parameters.get(1))?;
+        return Ok((read_calls(chain, &calls, &block, true)?, block));
+    }
+    if method == "trace_call" {
+        let wanted = Wanted::read(parameter(parameters, 1, "the types of the traces")?)?;
+        let block = past_block(chain, parameters.get(2))?;
+        return Ok((read_calls(chain, &[(first, wanted)], &block, false)?, block));
+    }
+    // A signed transaction on the newest state, which nobody sends to others.
+    let raw = to_bytes(first, "the transaction")?;
+    let wanted = Wanted::read(parameter(parameters, 1, "the types of the traces")?)?;
+    let block = chain.need(None)?;
+    let header = chain.header(&block).ok_or(no_state())?;
+    let fork = match BlockChange::default().rules(chain.config(), &header) {
+        Some(rules) => rules.fork,
+        None => return Err(fail(-32000, "no fork is known for this block")),
     };
-    let transaction = Transaction::decode(raw, fork)
+    let transaction = Transaction::decode(&raw, fork)
         .map_err(|error| fail(-32000, &format!("the transaction isn't valid: {error:?}")))?;
-    let calls = [(transaction, wanted.options())];
-    match node.trace_attempts(&head, &Default::default(), &calls) {
-        Some(Ok(traces)) => match traces.into_iter().next() {
-            Some(trace) if !trace.is_full => Ok(show(wanted, &trace, None)),
-            _ => Err(too_large()),
-        },
-        Some(Err(error)) => Err(refusal(error)),
-        None => Err(no_state()),
+    let tries = Tries {
+        all: vec![(transaction, wanted.options())],
+        wanted: vec![wanted],
+        changes: Changes::default(),
+        are_many: false,
+    };
+    Ok((tries, block))
+}
+
+/// Reads calls that nobody has signed.
+fn read_calls(
+    chain: &impl Chain,
+    calls: &[(&Json, Wanted)],
+    block: &Hash,
+    are_many: bool,
+) -> Result<Tries, Failure> {
+    let mut tries = Tries {
+        all: Vec::with_capacity(calls.len()),
+        wanted: Vec::with_capacity(calls.len()),
+        changes: Changes::default(),
+        are_many,
+    };
+    for (call, wanted) in calls {
+        let (call, changes, _) = read_with(chain, call, block, Vec::new(), Default::default())?;
+        tries.all.push((call.transaction, wanted.options()));
+        tries.wanted.push(*wanted);
+        tries.changes = changes;
+    }
+    Ok(tries)
+}
+
+impl Tries {
+    pub fn answer(self, visit: &mut Visit) -> Answer {
+        let traces = visit
+            .trace_attempts(&self.changes, &self.all)
+            .map_err(refusal)?;
+        let mut out = Vec::with_capacity(traces.len());
+        for (wanted, trace) in self.wanted.iter().zip(traces) {
+            if trace.is_full {
+                return Err(too_large());
+            }
+            out.push(show(visit, *wanted, &trace, None)?);
+        }
+        match self.are_many {
+            true => Ok(Json::List(out)),
+            false => out.pop().ok_or(too_large()),
+        }
     }
 }
 
@@ -486,10 +506,11 @@ fn filter(node: &mut Node, value: &Json) -> Answer {
 
 // Showing it.
 
-fn show(wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Json {
+/// This can take longer than the transaction, so it stops like that.
+fn show(own: &mut impl Stops, wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Answer {
     let output = trace.calls.first().map_or(&[][..], |call| &call.output);
     let calls = if wanted.calls {
-        show_calls(trace, None)
+        show_calls(own, trace, None)?
     } else {
         Vec::new()
     };
@@ -507,7 +528,7 @@ fn show(wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Json {
         (
             "vmTrace",
             if wanted.steps {
-                show_steps(trace)
+                show_steps(own, trace)?
             } else {
                 Json::Null
             },
@@ -516,7 +537,7 @@ fn show(wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Json {
     if let Some(hash) = hash {
         members.push(("transactionHash", data(hash)));
     }
-    object(members)
+    Ok(object(members))
 }
 
 /// Calls of precompiled contracts are left out, unless they bring ether or are the
@@ -576,10 +597,17 @@ fn show_way(way: &[u64]) -> Json {
 }
 
 /// The calls in the order in which they started, each with its way from the first one.
-fn show_calls(trace: &Trace, place: Option<&Place>) -> Vec<Json> {
+fn show_calls(
+    own: &mut impl Stops,
+    trace: &Trace,
+    place: Option<&Place>,
+) -> Result<Vec<Json>, Failure> {
     let tree = Tree::new(&trace.calls, is_shown);
     let mut out = Vec::with_capacity(trace.calls.len());
     for (i, call) in trace.calls.iter().enumerate() {
+        if own.must_stop() {
+            return Err(stopped());
+        }
         if !is_shown(call) {
             continue;
         }
@@ -595,7 +623,7 @@ fn show_calls(trace: &Trace, place: Option<&Place>) -> Vec<Json> {
         }
         out.push(object(members));
     }
-    out
+    Ok(out)
 }
 
 /// One call without those that it makes. `result` is there if it has come to an end, which a
@@ -788,7 +816,7 @@ fn word(value: &U256) -> String {
 
 /// The code of a call and its instructions, where each one that calls has the same of that
 /// call in it. One tree for all of them would take much more memory than their text.
-fn show_steps(trace: &Trace) -> Json {
+fn show_steps(own: &mut impl Stops, trace: &Trace) -> Answer {
     let mut makers: BTreeMap<usize, &TracedCall> = BTreeMap::new();
     for call in trace.calls.iter().skip(1) {
         if let Some(step) = call.step {
@@ -806,6 +834,9 @@ fn show_steps(trace: &Trace) -> Json {
     let mut open = vec![(own_code.len(), false)];
     start_code(&mut out, own_code);
     for (i, step) in trace.steps.iter().enumerate() {
+        if own.must_stop() {
+            return Err(stopped());
+        }
         while open.len() > step.depth && open.len() > 1 {
             open.pop();
             out.push_str("]}}");
@@ -850,7 +881,7 @@ fn show_steps(trace: &Trace) -> Json {
         out.push_str("]}}");
     }
     out.push_str("]}");
-    Json::Written(Arc::new(out))
+    Ok(Json::Written(Arc::new(out)))
 }
 
 fn start_code(out: &mut String, code: &[u8]) {

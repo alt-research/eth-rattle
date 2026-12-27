@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use hashes::keccak256;
 use node::{Healer, Missing, Part, Parts, has_all};
@@ -53,6 +53,10 @@ const TOO_LARGE: usize = 2 << 20;
 const FAST: u64 = 2_000;
 /// An answer that is smaller than this doesn't show how fast a node is.
 const LEAST_SHOWN: usize = 32 << 10;
+/// About how many microseconds a node needs for a KiB that has given nothing, at first and at
+/// most.
+const FAIL_COST: u64 = 2_000;
+const MOST_COST: u64 = 1_000_000;
 const STORAGES_AT_ONCE: usize = 512;
 const CODES_AT_ONCE: usize = 64;
 const NODES_AT_ONCE: usize = 384;
@@ -117,6 +121,46 @@ struct Pace {
     cost: u64,
 }
 
+impl Pace {
+    fn new() -> Pace {
+        Pace {
+            size: FIRST_SIZE,
+            asked: 0,
+            cost: 0,
+        }
+    }
+
+    /// Notes how long an answer with so many bytes has taken. `ahead` is how many requests the
+    /// node had then, with this one.
+    fn note(&mut self, size: usize, time: Duration, ahead: u64) {
+        if size >= LEAST_SHOWN || self.cost == 0 {
+            let size = std::cmp::max(size, LEAST_SHOWN) as u64 >> 10;
+            let cost = time.as_micros() as u64 / (ahead * size) + 1;
+            self.cost = if self.cost == 0 {
+                cost
+            } else {
+                (3 * self.cost + cost) / 4
+            };
+        }
+        if (time.as_millis() as u64) < FAST {
+            self.size = std::cmp::min(2 * self.size, MOST_SIZE);
+        }
+    }
+
+    /// Notes that a node has given nothing, or only a little of what it has. There can be any
+    /// number of those.
+    fn slow_down(&mut self) {
+        self.size = std::cmp::max(self.size / 2, FIRST_SIZE);
+        self.cost = (2 * self.cost).clamp(FAIL_COST, MOST_COST);
+    }
+}
+
+/// Whether an answer that leaves something out has so few bytes that a node which only gives
+/// such ones would hold everything up. Others go on until it has about `most`.
+fn is_stingy(size: usize, most: u64) -> bool {
+    (size as u64) < most / 4
+}
+
 struct Task<'a> {
     network: &'a Network,
     shared: &'a Shared,
@@ -172,9 +216,10 @@ fn shares_from(note: &[u8]) -> Vec<Share> {
 }
 
 /// Waits until a file is on the disk, so that less is left for whoever holds the node.
-pub fn sync_file(path: &str) {
-    // If this doesn't work, the next step finds that too.
-    let _ = std::fs::File::open(path).and_then(|file| file.sync_all());
+/// If this doesn't work, nobody else finds that out: the system says it only once.
+pub fn sync_file(path: &str) -> Result<(), String> {
+    let result = std::fs::File::open(path).and_then(|file| file.sync_all());
+    result.map_err(|error| format!("{path}: {error}"))
 }
 
 /// The hash after this one, or the last one.
@@ -381,8 +426,10 @@ impl<'a> Task<'a> {
             let (asked, cost) = paces
                 .get(&peer.key)
                 .map_or((0, 0), |pace| (pace.asked, pace.cost));
-            // A new one has to show first how fast it is.
-            if asked >= MOST_ASKED || (cost == 0 && asked > 0) {
+            // A new one has to show first how fast it is, and the worst ones that they are
+            // better by now.
+            let is_tried = cost == 0 || cost == MOST_COST;
+            if asked >= MOST_ASKED || (is_tried && asked > 0) {
                 continue;
             }
             let time = (asked as u64 + 1) * cost;
@@ -391,11 +438,7 @@ impl<'a> Task<'a> {
             }
         }
         if let Some((_, peer)) = best {
-            let pace = paces.entry(peer.key).or_insert(Pace {
-                size: FIRST_SIZE,
-                asked: 0,
-                cost: 0,
-            });
+            let pace = paces.entry(peer.key).or_insert(Pace::new());
             pace.asked += 1;
             return Some((peer, pace.size as u64));
         }
@@ -424,23 +467,11 @@ impl<'a> Task<'a> {
         pace.asked -= 1;
         match answer {
             Some(answer) if answer.len() <= TOO_LARGE => {
-                if answer.len() >= LEAST_SHOWN || pace.cost == 0 {
-                    let size = std::cmp::max(answer.len(), LEAST_SHOWN) as u64 >> 10;
-                    let cost = time.as_micros() as u64 / (ahead * size) + 1;
-                    pace.cost = if pace.cost == 0 {
-                        cost
-                    } else {
-                        (3 * pace.cost + cost) / 4
-                    };
-                }
-                if (time.as_millis() as u64) < FAST {
-                    pace.size = std::cmp::min(2 * pace.size, MOST_SIZE);
-                }
+                pace.note(answer.len(), time, ahead);
                 Some(answer)
             }
             _ => {
-                pace.size = std::cmp::max(pace.size / 2, FIRST_SIZE);
-                pace.cost = 2 * std::cmp::max(pace.cost, 1_000);
+                pace.slow_down();
                 drop(paces);
                 peer.blame();
                 None
@@ -455,10 +486,16 @@ impl<'a> Task<'a> {
         Some((peer, answer))
     }
 
-    /// Notes that an answer was right and had something.
-    fn praise(&self, peer: &Peer) {
+    /// Notes that an answer was right and had something. If it was stingy, others are asked
+    /// first from now on.
+    fn praise(&self, peer: &Peer, is_stingy: bool) {
         peer.praise();
         *lock(&self.last) = Instant::now();
+        if is_stingy {
+            if let Some(pace) = lock(&self.paces).get_mut(&peer.key) {
+                pace.slow_down();
+            }
+        }
     }
 
     /// Notes that a node doesn't have the state with this root. It may well have the one
@@ -482,7 +519,7 @@ impl<'a> Task<'a> {
         }
         let path = self.shared.node_after_others().end_parts();
         let result = path.and_then(|path| {
-            sync_file(&path);
+            sync_file(&path)?;
             self.shared.node_after_others().save_parts(&note)
         });
         if let Err(problem) = result {
@@ -578,7 +615,13 @@ impl<'a> Task<'a> {
                 return None;
             }
         };
-        self.praise(&peer);
+        let last = entries.last().map(|(key, _)| hash_of(key));
+        let has_more = checked.has_more && last.is_some_and(|last| last < *end);
+        let mut size = 0;
+        for (key, account) in &entries {
+            size += key.len() + account.len();
+        }
+        self.praise(&peer, has_more && is_stingy(size, most));
         let lacking = self.shared.node_after_others().lacking(&entries);
         let lacking = match lacking {
             Ok(lacking) => lacking,
@@ -592,14 +635,10 @@ impl<'a> Task<'a> {
         self.put(&checked.whole, &Vec::new())?;
         self.keep(checked.partial);
         self.accounts.fetch_add(entries.len(), Ordering::SeqCst);
-        let last = match entries.last() {
-            Some((key, _)) => hash_of(key),
-            None => return Some(None),
-        };
-        if !checked.has_more || last >= *end {
-            return Some(None);
+        match last {
+            Some(last) if has_more => Some(Some(after(&last))),
+            _ => Some(None),
         }
-        Some(Some(after(&last)))
     }
 
     fn get_codes(&self, root: &Hash, hashes: Vec<Hash>) -> Option<()> {
@@ -630,9 +669,9 @@ impl<'a> Task<'a> {
         let asked = self.choose().and_then(|(peer, most)| {
             let ask = |id| snap::ask_by_hash(id, hashes, most);
             let answer = self.ask(&peer, snap::GET_CODES, ask)?;
-            Some((peer, answer))
+            Some((peer, answer, most))
         });
-        let (peer, answer) = match asked {
+        let (peer, answer, most) = match asked {
             Some(asked) => asked,
             None => return if self.is_over() { None } else { Some(found) },
         };
@@ -644,9 +683,10 @@ impl<'a> Task<'a> {
             }
         };
         let is_empty = codes.is_empty();
-        let mut is_right = true;
+        let (mut is_right, mut size) = (true, 0);
         for code in codes {
             let hash = keccak256(&code);
+            size += code.len();
             if left.remove(&hash) {
                 found.push((hash, code));
             } else {
@@ -658,7 +698,8 @@ impl<'a> Task<'a> {
         } else if is_empty {
             self.let_rest(&peer, root);
         } else {
-            self.praise(&peer);
+            let is_cut = found.len() < hashes.len();
+            self.praise(&peer, is_cut && is_stingy(size, most));
         }
         Some(found)
     }
@@ -749,8 +790,10 @@ impl<'a> Task<'a> {
         };
         let answer = self.ask(&peer, snap::GET_SLOTS, |id| request.encode(id))?;
         match read_slots(accounts, start, &answer) {
-            Answer::Right((all, count)) => {
-                self.praise(&peer);
+            Answer::Right((all, count, size)) => {
+                let is_cut = all.len() < accounts.len()
+                    || all.last().is_some_and(|slots| slots.checked.has_more);
+                self.praise(&peer, is_cut && is_stingy(size, most));
                 self.slots.fetch_add(count, Ordering::SeqCst);
                 Some(all)
             }
@@ -854,8 +897,8 @@ impl<'a> Task<'a> {
                 answers = self.ask_for_nodes(&wanted, root);
             }
             let mut healer = lock(shared);
-            for (peer, answer) in answers {
-                self.take(&mut healer, &mut wanted, root, &peer, &answer);
+            for (peer, answer, asked) in answers {
+                self.take(&mut healer, &mut wanted, root, &peer, &answer, asked);
             }
             for (_, one) in wanted {
                 healer.give_back(one);
@@ -873,12 +916,13 @@ impl<'a> Task<'a> {
         }
     }
 
-    /// Asks for nodes by the ways to them, and for codes.
+    /// Asks for nodes by the ways to them, and for codes. Returns each answer with how many of
+    /// them were asked for.
     fn ask_for_nodes(
         &self,
         wanted: &BTreeMap<Hash, Missing>,
         root: &Hash,
-    ) -> Vec<(Arc<Peer>, Vec<u8>)> {
+    ) -> Vec<(Arc<Peer>, Vec<u8>, usize)> {
         let mut answers = Vec::new();
         let mut groups = Vec::new();
         let mut storages: BTreeMap<Hash, Vec<Vec<u8>>> = BTreeMap::new();
@@ -899,24 +943,29 @@ impl<'a> Task<'a> {
         for (_, group) in storages {
             groups.push(group);
         }
+        let count = wanted.len() - codes.len();
         if !groups.is_empty() {
             let request = NodeRequest {
                 root: *root,
                 groups,
                 most: MOST_SIZE as u64,
             };
-            answers.extend(self.ask_one(snap::GET_NODES, |id| request.encode(id)));
+            if let Some((peer, answer)) = self.ask_one(snap::GET_NODES, |id| request.encode(id)) {
+                answers.push((peer, answer, count));
+            }
         }
         if !codes.is_empty() {
             codes.truncate(CODES_AT_ONCE);
             let most = MOST_SIZE as u64;
             let ask = |id| snap::ask_by_hash(id, &codes, most);
-            answers.extend(self.ask_one(snap::GET_CODES, ask));
+            if let Some((peer, answer)) = self.ask_one(snap::GET_CODES, ask) {
+                answers.push((peer, answer, codes.len()));
+            }
         }
         answers
     }
 
-    /// Takes what is wanted out of an answer.
+    /// Takes what is wanted out of an answer to a request for so many nodes or codes.
     fn take(
         &self,
         healer: &mut Healer,
@@ -924,14 +973,16 @@ impl<'a> Task<'a> {
         root: &Hash,
         peer: &Peer,
         answer: &[u8],
+        asked: usize,
     ) {
         let pieces = snap::read_answer_strings(answer).unwrap_or(vec![vec![0]]);
-        let (mut count, mut is_right) = (0, true);
+        let (mut count, mut size, mut is_right) = (0, 0, true);
         for raw in pieces {
             // It says that it doesn't have this one.
             if raw.is_empty() {
                 continue;
             }
+            size += raw.len();
             match wanted.remove(&keccak256(&raw)) {
                 Some(one) => {
                     self.add(healer, one, raw);
@@ -946,7 +997,9 @@ impl<'a> Task<'a> {
         } else if count == 0 {
             self.let_rest(peer, root);
         } else {
-            self.praise(peer);
+            // It may lack some of them.
+            let is_cut = count < asked / 4;
+            self.praise(peer, is_cut && is_stingy(size, MOST_SIZE as u64));
         }
     }
 }
@@ -989,13 +1042,13 @@ fn read_accounts(request: &AccountRequest, answer: &[u8]) -> Answer<(Pairs, Chec
     }
 }
 
-/// The slots in an answer and how many there are, if they are right: those of the first
-/// of these accounts, which come with their storage roots.
+/// The slots in an answer, how many there are and how many bytes they have, if they are
+/// right: those of the first of these accounts, which come with their storage roots.
 fn read_slots(
     accounts: &[(Hash, Hash)],
     start: &Hash,
     answer: &[u8],
-) -> Answer<(Vec<Slots>, usize)> {
+) -> Answer<(Vec<Slots>, usize, usize)> {
     let (mut all, proof) = match snap::read_slots(answer) {
         Ok(found) => found,
         Err(_) => return Answer::Wrong,
@@ -1012,13 +1065,14 @@ fn read_slots(
     }
     let last = all.len() - 1;
     let mut out = Vec::with_capacity(all.len());
-    let mut count = 0;
+    let (mut count, mut size) = (0, 0);
     for (i, slots) in all.into_iter().enumerate() {
         // Only the last one has a proof, if some of its slots are missing.
         let proof = if i == last { &proof[..] } else { &[] };
         let start = if i == 0 { *start } else { [0; 32] };
         let mut entries: Pairs = Vec::with_capacity(slots.len());
         for (hash, value) in slots {
+            size += hash.len() + value.len();
             entries.push((hash.to_vec(), value));
         }
         count += entries.len();
@@ -1030,5 +1084,145 @@ fn read_slots(
             Err(_) => return Answer::Wrong,
         }
     }
-    Answer::Right((out, count))
+    Answer::Right((out, count, size))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Numbers that look random, and are the same each time.
+    struct Changes(u64);
+
+    impl Changes {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % limit
+        }
+
+        /// Leaves something out of a list, says it twice, or exchanges two things.
+        fn change<T: Clone>(&mut self, list: &mut Vec<T>) {
+            if list.is_empty() {
+                return;
+            }
+            let (one, other) = (self.below(list.len()), self.below(list.len()));
+            match self.below(4) {
+                0 => {
+                    list.remove(one);
+                }
+                1 => list.insert(one, list[other].clone()),
+                2 => list.swap(one, other),
+                _ => list.truncate(one),
+            }
+        }
+    }
+
+    /// Whatever somebody makes of an answer, only one that has all entries of a range is right.
+    #[test]
+    fn no_lie_is_right() {
+        let mut changes = Changes(0x1234_5678_9abc_def1);
+        let mut nodes = trie::Nodes::new();
+        let mut all: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
+        for number in 0..80u64 {
+            let mut key = keccak256(&number.to_be_bytes());
+            if number % 4 > 0 {
+                // Some have the same start.
+                key[..number as usize % 7].fill(0x11);
+            }
+            all.insert(key, vec![number as u8 % 100 + 1; number as usize % 40 + 1]);
+        }
+        let mut entries = Vec::new();
+        for (key, value) in &all {
+            entries.push((key.to_vec(), value.clone()));
+        }
+        let root = nodes.update(&trie::EMPTY_ROOT, entries).unwrap();
+        let sorted: Vec<(Hash, Vec<u8>)> = all.into_iter().collect();
+        let accounts = [([7; 32], root)];
+
+        let (mut right, mut wrong) = (0, 0);
+        for round in 0..10_000 {
+            let first = changes.below(sorted.len());
+            let last = first + changes.below(sorted.len() - first);
+            let mut start = sorted[first].0;
+            if first > 0 && round % 3 == 0 {
+                // It can lie between two of them.
+                start = after(&sorted[first - 1].0);
+            }
+            let mut sent = sorted[first..=last].to_vec();
+            let mut proof = nodes.proof(&root, &start).unwrap();
+            proof.extend(nodes.proof(&root, &sorted[last].0).unwrap());
+            for _ in 0..changes.below(3) {
+                match changes.below(8) {
+                    0..=2 => changes.change(&mut sent),
+                    3 | 4 => changes.change(&mut proof),
+                    5 => {
+                        let other = changes.below(sorted.len());
+                        proof.extend(nodes.proof(&root, &sorted[other].0).unwrap());
+                    }
+                    6 if !sent.is_empty() => {
+                        let one = changes.below(sent.len());
+                        let bit = 1 << changes.below(8);
+                        match changes.below(2) {
+                            0 => sent[one].0[changes.below(32)] ^= bit,
+                            _ => sent[one].1[0] ^= bit,
+                        }
+                    }
+                    _ => start[changes.below(32)] ^= 1 << changes.below(8),
+                }
+            }
+            let mut answer = snap::answer_slots(1, &[sent], &proof);
+            if round % 5 == 0 {
+                let at = changes.below(answer.len());
+                answer[at] ^= 1 << changes.below(8);
+            }
+            let Answer::Right((slots, count, _)) = read_slots(&accounts, &start, &answer) else {
+                wrong += 1;
+                continue;
+            };
+            right += 1;
+            let (sent, _) = snap::read_slots(&answer).unwrap();
+            let sent = sent.into_iter().next().unwrap_or_default();
+            let begin = sorted.partition_point(|(key, _)| *key < start);
+            assert_eq!(count, sent.len());
+            assert!(sent == sorted[begin..begin + count]);
+            // It also has to be known whether there are more.
+            let has_more = begin + count < sorted.len();
+            assert_eq!(slots[0].checked.has_more, has_more);
+            for (hash, raw) in &slots[0].checked.whole {
+                assert_eq!(keccak256(raw), *hash);
+            }
+        }
+        assert!(right > 1_000 && wrong > 1_000, "{right} {wrong}");
+    }
+
+    /// A node can fail for as long as a sync takes, and leave and come again between.
+    #[test]
+    fn any_number_of_failures() {
+        let mut pace = Pace::new();
+        for _ in 0..200 {
+            pace.slow_down();
+        }
+        assert_eq!((pace.size, pace.cost), (FIRST_SIZE, MOST_COST));
+        // It can still show that it has become better.
+        for _ in 0..40 {
+            pace.note(MOST_SIZE, Duration::from_millis(50), 1);
+        }
+        assert!(pace.cost < FAIL_COST);
+        assert_eq!(pace.size, MOST_SIZE);
+    }
+
+    /// Whoever answers at once but only with crumbs isn't the best one to ask.
+    #[test]
+    fn crumbs_are_not_fast() {
+        let (mut good, mut bad) = (Pace::new(), Pace::new());
+        for _ in 0..3 {
+            good.note(MOST_SIZE, Duration::from_millis(1000), 1);
+            bad.note(4_000, Duration::from_millis(1), 1);
+            assert!(is_stingy(100, bad.size as u64));
+            bad.slow_down();
+        }
+        assert!(bad.cost > good.cost);
+    }
 }

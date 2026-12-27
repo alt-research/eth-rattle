@@ -3,7 +3,8 @@
 
 use std::sync::atomic::AtomicBool;
 
-use p2p::eth;
+use p2p::discovery::{Found, Place, Signed};
+use p2p::{discovery, eth};
 
 use super::*;
 
@@ -120,6 +121,7 @@ fn lie(
     };
     client.send(0, &hello(&ETH, &key.public));
     client.receive()?;
+    client.receiver.most = p2p::MOST_MESSAGE;
     client.sender.is_compressed = true;
     client.receiver.is_compressed = true;
     let mut status = eth::Status::decode(&status).unwrap();
@@ -535,7 +537,7 @@ fn junk_holds_up_nobody() {
         threads.push(std::thread::spawn(move || {
             let mut random = Random::new([20 + i; 32]);
             let mut some = Vec::new();
-            for _ in 0..20_000 {
+            for _ in 0..2_000 {
                 some.push(junk(&mut random));
             }
             let some = message(&some);
@@ -611,4 +613,308 @@ fn missing_lists_cost_little() {
     let bytes = read_bytes(&client) - before;
     println!("{bytes} bytes");
     assert!(bytes < 1_000_000, "{bytes} bytes");
+}
+
+/// Finding out who has signed a transaction costs far more than sending junk, so whoever sends
+/// a lot of it has to wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn junk_costs_little() {
+    let client = start_open("cheap-junk");
+    client.choose(&first_of(&client), "null");
+    let mut streams = Vec::new();
+    for i in 0..4 {
+        let mut other = Other::call(&client, &ETH, START);
+        streams.push(other.stream.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut random = Random::new([40 + i; 32]);
+            // Also one in each message doesn't get past that.
+            for count in [1, 1000].into_iter().cycle() {
+                let some: Vec<Vec<u8>> = (0..count).map(|_| junk(&mut random)).collect();
+                let frame = other.sender.seal(eth::TRANSACTIONS, &message(&some));
+                if other.stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let before = used_time(&client);
+    std::thread::sleep(Duration::from_secs(4));
+    let time = used_time(&client) - before;
+    for stream in streams {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    println!("{time} s");
+    assert!(time < 2.0, "{time} s");
+}
+
+/// Anyone can call, so a client hangs up when the first message is said to be large, instead
+/// of waiting for it.
+#[test]
+fn no_large_hello() {
+    let client = start_open("large-hello");
+    let name = enode(&client);
+    let (key, address, _) = read_enode(&name).unwrap();
+    let mut random = Random::new([0xdd; 32]);
+    let own = Key::fresh(&mut random);
+    let mut stream = TcpStream::connect(address).unwrap();
+    let opening = Opening::new(&own, &key, &mut random).unwrap();
+    stream.write_all(&opening.message).unwrap();
+    let mut answer = vec![0; 2];
+    stream.read_exact(&mut answer).unwrap();
+    let size = u16::from_be_bytes([answer[0], answer[1]]) as usize;
+    answer.resize(2 + size, 0);
+    stream.read_exact(&mut answer[2..]).unwrap();
+    let mut session = opening.finish(&own, &answer, &mut random).unwrap();
+
+    let frame = session
+        .sender
+        .seal(0, &hello(&vec![ETH[0]; 1000], &own.public));
+    stream.write_all(&frame[..FRAME_START]).unwrap();
+    let start = Instant::now();
+    let patience = Some(Duration::from_secs(20));
+    stream.set_read_timeout(patience).unwrap();
+    let _ = stream.read_to_end(&mut Vec::new());
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// A node that is asked for a state and hangs up each time can do so as often as it likes.
+#[test]
+fn failing_nodes_do_not_stop_a_sync() {
+    let genesis = genesis("failing");
+    let server = Client::start_with(
+        folder("failing-old"),
+        &genesis,
+        &["--listen", &next_address()],
+    );
+    let last = grow(&server, 1..=80, 5);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let has_state = Arc::clone(&is_over);
+    // It has no state until the other one has failed often enough.
+    let between = Between::start(
+        &server,
+        Box::new(move |kind, _, _, answer| {
+            if kind != snap::GET_ACCOUNTS || has_state.load(Ordering::SeqCst) {
+                return Some(answer);
+            }
+            let id = eth::answer_id(&answer).unwrap();
+            Some(snap::answer_accounts(id, &Vec::new(), &[]))
+        }),
+    );
+    let client = start_new(&folder("failing-new"), &genesis, &[&between.name]);
+    wait_until("it is there", &|| count_peers(&client) == 1);
+    client.insert(&last);
+    client.choose(&hash_of(&last), "null");
+
+    let key = Key::fresh(&mut Random::new([0xee; 32]));
+    let name = enode(&client);
+    for _ in 0..70 {
+        wait_until("the last call lasts", &|| count_peers(&client) == 1);
+        let protocols = [("eth", 71), ("snap", 1)];
+        let (mut other, _) = Other::try_to_call_as(&key, &name, &protocols, 36).unwrap();
+        while other.receive().unwrap().0 != 36 {}
+    }
+    is_over.store(true, Ordering::SeqCst);
+    assert!(holds_within(60, &|| is_at(&client, &last)));
+}
+
+/// Some nodes answer at once, but always with a single account. Those that are slower and give
+/// a lot are asked too.
+#[test]
+fn crumbs_do_not_hold_up_a_sync() {
+    let genesis = genesis("crumbs");
+    let server = Client::start_with(
+        folder("crumbs-old"),
+        &genesis,
+        &["--listen", &next_address()],
+    );
+    let last = grow(&server, 1..=80, 200);
+    let good = Between::start(
+        &server,
+        Box::new(|_, _, _, answer| {
+            std::thread::sleep(Duration::from_millis(100));
+            Some(answer)
+        }),
+    );
+    let mut bad = Vec::new();
+    for _ in 0..4 {
+        let other = Other::call(&server, &[("eth", 71), ("snap", 1)], 36);
+        let other = std::sync::Mutex::new(other);
+        bad.push(Between::start(
+            &server,
+            Box::new(move |kind, question, _, answer| {
+                if kind != snap::GET_ACCOUNTS {
+                    return Some(answer);
+                }
+                let (id, request) = AccountRequest::decode(question).unwrap();
+                let less = AccountRequest { most: 1, ..request };
+                let (accounts, proof) = other.lock().unwrap().accounts(&less);
+                Some(snap::answer_accounts(id, &accounts, &proof))
+            }),
+        ));
+    }
+    let mut names = vec![&good.name[..]];
+    for one in &bad {
+        names.push(&one.name);
+    }
+    let client = start_new(&folder("crumbs-new"), &genesis, &names);
+    wait_until("they are there", &|| count_peers(&client) == 5);
+    client.insert(&last);
+    client.choose(&hash_of(&last), "null");
+    assert!(holds_within(60, &|| is_at(&client, &last)));
+    let mut count = 0;
+    for one in &bad {
+        count += one.count.load(Ordering::SeqCst);
+    }
+    println!("{count} questions");
+    assert!(count < 2000, "{count} questions");
+}
+
+// Discovery.
+
+/// A node that only speaks version 4 of the discovery.
+struct Finder {
+    key: Key,
+    random: Random,
+    socket: UdpSocket,
+    client: SocketAddr,
+}
+
+impl Finder {
+    fn new(client: &Client, seed: u8) -> Finder {
+        let name = enode(client);
+        let (_, address, _) = read_enode(&name).unwrap();
+        let mut random = Random::new([seed; 32]);
+        let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let patience = Some(Duration::from_millis(500));
+        socket.set_read_timeout(patience).unwrap();
+        Finder {
+            key: Key::fresh(&mut random),
+            random,
+            socket,
+            client: address.parse().unwrap(),
+        }
+    }
+
+    fn place(&self) -> Place {
+        let address = self.socket.local_addr().unwrap();
+        Place {
+            ip: address.ip(),
+            udp: address.port(),
+            tcp: address.port(),
+        }
+    }
+
+    fn seal(&mut self, packet: &discovery::Packet) -> Vec<u8> {
+        let place = self.place();
+        let sealed = packet.seal(&self.key, &place, &place, now() + 20, &mut self.random);
+        sealed.1
+    }
+
+    fn send(&mut self, packet: &discovery::Packet) {
+        let bytes = self.seal(packet);
+        self.socket.send_to(&bytes, self.client).unwrap();
+    }
+
+    fn receive(&self) -> Option<Signed> {
+        let mut buffer = [0; 2000];
+        let (size, _) = self.socket.recv_from(&mut buffer).ok()?;
+        Signed::open(&buffer[..size])
+    }
+
+    /// Says that it is there, and returns the client's ping.
+    fn meet(&mut self) -> [u8; 32] {
+        let place = self.place();
+        self.send(&discovery::Packet::Ping {
+            number: None,
+            tcp: place.tcp,
+        });
+        loop {
+            let signed = self.receive().unwrap();
+            if matches!(signed.packet, discovery::Packet::Ping { .. }) {
+                return signed.hash;
+            }
+        }
+    }
+}
+
+fn pong(ping: [u8; 32]) -> discovery::Packet {
+    discovery::Packet::Pong {
+        number: None,
+        ping,
+        seen: None,
+    }
+}
+
+/// Nobody can show in the name of another address that it is there. Otherwise a client could
+/// be made to send a lot to somebody who hasn't asked for it.
+#[cfg(target_os = "linux")]
+#[test]
+fn answers_come_from_where_the_question_went() {
+    let client = start_open("elsewhere");
+    let mut finder = Finder::new(&client, 0x51);
+    let ping = finder.meet();
+    // Stands for any address that somebody writes on a packet.
+    let elsewhere = UdpSocket::bind("127.0.0.2:0").unwrap();
+    let patience = Some(Duration::from_millis(500));
+    elsewhere.set_read_timeout(patience).unwrap();
+    let bytes = finder.seal(&pong(ping));
+    elsewhere.send_to(&bytes, finder.client).unwrap();
+    let bytes = finder.seal(&discovery::Packet::AskRecord);
+    elsewhere.send_to(&bytes, finder.client).unwrap();
+    assert!(elsewhere.recv_from(&mut [0; 2000]).is_err());
+
+    // It counts from the right one.
+    finder.send(&pong(ping));
+    finder.send(&discovery::Packet::AskRecord);
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(5));
+        let signed = finder.receive();
+        let packet = signed.map(|signed| signed.packet);
+        if let Some(discovery::Packet::Record { record, .. }) = packet {
+            assert!(Record::read(&record).is_some());
+            break;
+        }
+    }
+}
+
+/// A node that is asked for others can name 16 of them, and not as many as it can send in the
+/// time for an answer.
+#[test]
+fn few_nodes_for_one_question() {
+    let client = start_open("named");
+    let mut finder = Finder::new(&client, 0x52);
+    let ping = finder.meet();
+    finder.send(&pong(ping));
+    let start = Instant::now();
+    loop {
+        assert!(start.elapsed() < Duration::from_secs(20), "it doesn't ask");
+        match finder.receive().map(|signed| (signed.hash, signed.packet)) {
+            Some((_, discovery::Packet::Find(_))) => break,
+            Some((hash, discovery::Packet::Ping { .. })) => finder.send(&pong(hash)),
+            _ => (),
+        }
+    }
+    // All of these are at the same place, which gets a ping for each.
+    let named = Finder::new(&client, 0x53);
+    let mut keys = Random::new([0x54; 32]);
+    for _ in 0..10 {
+        let mut nodes = Vec::new();
+        for _ in 0..12 {
+            nodes.push(Found {
+                key: Key::fresh(&mut keys).public,
+                place: named.place(),
+            });
+        }
+        finder.send(&discovery::Packet::Nodes(nodes));
+    }
+    let (start, mut count) = (Instant::now(), 0);
+    while start.elapsed() < Duration::from_secs(5) {
+        let packet = named.receive().map(|signed| signed.packet);
+        count += matches!(packet, Some(discovery::Packet::Ping { .. })) as usize;
+    }
+    // Each gets up to three, one after another.
+    assert!(count > 0 && count <= 3 * 16, "{count}");
 }

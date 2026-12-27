@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 use p2p::Random;
 use p2p::lists::{Answer, Entry, ListName, MOST_ANSWER, Root, ask, read_answer};
 
+use crate::discovery::is_plausible;
 use crate::network::Network;
 use crate::tell;
 
@@ -22,6 +23,8 @@ const TRIES: usize = 3;
 /// How many texts are read of one list, and how many other lists it can lead to.
 const MOST_TEXTS: usize = 2000;
 const MOST_LISTS: usize = 8;
+/// How many names of texts wait to be read. A text can have thousands.
+const MOST_NAMES: usize = 10_000;
 
 /// Who answers questions about names, as the system says.
 fn servers() -> Vec<SocketAddr> {
@@ -152,7 +155,10 @@ impl Finder {
             let text = self.text(&format!("{name}.{}", list.domain));
             texts += 1;
             match text.and_then(|text| Entry::read(&text, &name)) {
-                Some(Entry::Branch(more)) => names.extend(more),
+                Some(Entry::Branch(more)) => {
+                    names.extend(more);
+                    names.truncate(MOST_NAMES);
+                }
                 Some(Entry::List(other)) => {
                     let is_known = lists.iter().any(|known| known.domain == other.domain);
                     if !is_known && lists.len() < MOST_LISTS {
@@ -161,7 +167,8 @@ impl Finder {
                 }
                 Some(Entry::Node(record)) => {
                     count += 1;
-                    if let Some(ip) = record.ip {
+                    // A list can be for a private network.
+                    if let Some(ip) = record.ip.filter(|ip| is_plausible(ip, ip)) {
                         self.network.add_record(&record, &ip);
                     }
                 }

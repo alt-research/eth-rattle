@@ -29,6 +29,7 @@
 mod announced;
 mod discovery;
 mod discovery5;
+mod door;
 mod http;
 mod lists;
 mod network;
@@ -38,7 +39,7 @@ mod sync;
 mod token;
 
 use std::io::{Read, Write};
-use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
@@ -46,6 +47,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chain::Config;
 use discovery::Discovery;
+use door::{Door, Guest, Outbox};
 use engine::{Readers, Underway};
 use http::Connection;
 use json::{Json, to_hex};
@@ -61,8 +63,6 @@ use p2p::{Key, Random};
 use socket::{Look, Socket};
 use threads::Bell;
 
-/// At one address. Those of users don't take any from the consensus layer.
-const MOST_CONNECTIONS: usize = 128;
 /// For how many milliseconds `eth_sendRawTransactionSync` waits if nothing else is wanted,
 /// and at most.
 const SENDING_TIME: u64 = 20_000;
@@ -80,6 +80,9 @@ const BUILD_TIME: u64 = 800;
 const TIDY_AGAIN: u64 = 60;
 /// The longest body of a request: of the consensus layer, and of users.
 const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
+/// How many values of JSON there can be in a request of a user, which is twice as many as the
+/// changes to the state that a call can have.
+const MOST_VALUES: usize = 200_000;
 /// How long the answers to a list of requests can get before there are no more.
 const MOST_ANSWERED: usize = 256_000_000;
 /// How long blocks wait for requests, in milliseconds.
@@ -148,6 +151,9 @@ struct Shared {
     writers: Vec<Mutex<()>>,
     /// How many have waited for one.
     waited: AtomicUsize,
+    /// Whoever makes an answer that can take hundreds of megabytes. There is only one at a time.
+    large: Mutex<()>,
+    outbox: Outbox,
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
     readers: Readers,
@@ -194,6 +200,10 @@ impl Shared {
         if let Some(answer) = self.quick.answer(request) {
             return answer;
         }
+        let _alone = match node::is_large(request) {
+            true => self.large.lock().ok(),
+            false => None,
+        };
         // A call has the state from its start on, so it waits for a place before that. Some are
         // left for answers that never take long.
         let place = match node::is_call(request) {
@@ -304,33 +314,10 @@ fn tell(lines: &[String]) {
     }
 }
 
-/// One of the connections at an address, which makes room for another when it ends.
-struct Seat {
-    taken: Arc<AtomicUsize>,
-}
-
-impl Seat {
-    fn take(taken: &Arc<AtomicUsize>) -> Option<Seat> {
-        let seat = Seat {
-            taken: Arc::clone(taken),
-        };
-        if taken.fetch_add(1, Ordering::SeqCst) < MOST_CONNECTIONS {
-            Some(seat)
-        } else {
-            None
-        }
-    }
-}
-
-impl Drop for Seat {
-    fn drop(&mut self) {
-        self.taken.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 /// Answers the requests on a connection until it ends.
-fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result<()> {
+fn serve(shared: &Shared, guest: &Guest, is_engine: bool) -> std::io::Result<()> {
     let patience = Some(Duration::from_secs(PATIENCE));
+    let stream = &guest.stream;
     // Whoever has no token shouldn't keep the consensus client's places.
     let mut is_trusted = !is_engine;
     stream.set_read_timeout(match is_trusted {
@@ -339,8 +326,7 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
     })?;
     stream.set_write_timeout(patience)?;
     stream.set_nodelay(true)?;
-    let settings = stream.try_clone()?;
-    let mut connection = Connection::new(stream);
+    let mut connection = Connection::new(Arc::clone(stream));
     while let Some(head) = connection.head()? {
         // Nobody can send a long body without the token.
         if is_engine {
@@ -353,7 +339,9 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             }
             if !is_trusted {
                 is_trusted = true;
-                settings.set_read_timeout(patience)?;
+                stream.set_read_timeout(patience)?;
+                // Nobody else can take this place from now on.
+                guest.stay();
             }
         }
         if let (Some(host), false) = (&head.host, is_engine) {
@@ -367,6 +355,7 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             if head.is_from_page {
                 return connection.answer("403 Forbidden", "text/plain", b"", false);
             }
+            guest.stay();
             let (stream, buffer) = connection.into_parts();
             return talk(shared, Socket::start(stream, buffer, key)?);
         }
@@ -376,10 +365,13 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             let text = node::metrics(&shared.node());
             drop(turn);
             let kind = "text/plain; version=0.0.4";
-            connection.answer("200 OK", kind, text.as_bytes(), head.keeps)?;
-            if !head.keeps {
+            // Nobody reads its body, which isn't the next request.
+            let keeps = head.keeps && !head.has_body();
+            connection.answer("200 OK", kind, text.as_bytes(), keeps)?;
+            if !keeps {
                 break;
             }
+            guest.wait();
             continue;
         }
         if !head.is_post {
@@ -390,14 +382,14 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
             let status = "415 Unsupported Media Type";
             return connection.answer(status, "text/plain", b"", false);
         }
-        let most = if is_engine {
-            MOST_BYTES[0]
-        } else {
-            MOST_BYTES[1]
+        let (most, most_values) = match is_engine {
+            true => (MOST_BYTES[0], usize::MAX),
+            false => (MOST_BYTES[1], MOST_VALUES),
         };
         let body = connection.body(&head, most)?;
+        guest.stay();
         let mut news = Vec::new();
-        let answer = match json::parse(&body) {
+        let answer = match json::parse_short(&body, most_values) {
             Ok(request) => {
                 let request = Arc::new(request);
                 let payload = match is_engine {
@@ -406,13 +398,24 @@ fn serve(shared: &Shared, stream: TcpStream, is_engine: bool) -> std::io::Result
                 };
                 respond(shared, &request, is_engine, payload, None, &mut news)
             }
-            Err(_) => problem("-32700", "not valid JSON"),
+            Err(_) => problem("-32700", "not valid JSON, or too many values"),
         };
+        drop(body);
         tell(&news);
-        let text = json::write(&answer);
+        let (text, held) = match is_engine {
+            true => (json::write(&answer), None),
+            false => {
+                let (text, held) = shared.outbox.write(answer);
+                (text, Some(held))
+            }
+        };
         connection.answer("200 OK", "application/json", text.as_bytes(), head.keeps)?;
+        drop(held);
         if !head.keeps {
             break;
+        }
+        if !is_engine {
+            guest.wait();
         }
     }
     Ok(())
@@ -427,21 +430,23 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
             Look::End => return Ok(()),
             Look::Nothing => (),
             Look::Message(message) => {
-                let answer = match json::parse(&message) {
+                let answer = match json::parse_short(&message, MOST_VALUES) {
                     Ok(request) => {
                         let mut news = Vec::new();
                         let subscriptions = Some(&mut subscriptions);
                         respond(shared, &request, false, None, subscriptions, &mut news)
                     }
-                    Err(_) => problem("-32700", "not valid JSON"),
+                    Err(_) => problem("-32700", "not valid JSON, or too many values"),
                 };
-                socket.send(&json::write(&answer))?;
+                let (text, _held) = shared.outbox.write(answer);
+                socket.send(&text)?;
             }
         }
         if subscriptions.is_empty() {
             continue;
         }
         let turn = shared.turn();
+        shared.wait_for_urgent();
         let news = subscriptions.news(&mut shared.node());
         drop(turn);
         match news {
@@ -583,25 +588,31 @@ fn problem(code: &str, message: &str) -> Json {
 
 /// Takes connections for ever, each on its own thread.
 fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
-    let connections = Arc::new(AtomicUsize::new(0));
+    let door = Arc::new(Door::new());
+    let pause = Duration::from_millis(50);
     loop {
         let stream = match listener.accept() {
             Ok((stream, _)) => stream,
             Err(_) => {
-                thread::sleep(Duration::from_millis(50));
+                thread::sleep(pause);
                 continue;
             }
         };
-        let seat = match Seat::take(&connections) {
-            Some(seat) => seat,
+        let guest = match door.enter(stream) {
+            Some(guest) => guest,
             None => continue,
         };
-        let shared = Arc::clone(&shared);
-        thread::spawn(move || {
+        let (shared, own_door, own) = (Arc::clone(&shared), Arc::clone(&door), Arc::clone(&guest));
+        let started = thread::Builder::new().spawn(move || {
             // A client that leaves in the middle is no problem of the node.
-            let _ = serve(&shared, stream, is_engine);
-            drop(seat);
+            let _ = serve(&shared, &own, is_engine);
+            own_door.leave(&own);
         });
+        // The system may have no more threads for a while.
+        if started.is_err() {
+            door.leave(&guest);
+            thread::sleep(pause);
+        }
     }
 }
 
@@ -754,7 +765,7 @@ fn make_flat(filler: Filler, views: Vec<DiskView>) {
 }
 
 /// Makes a flat state if there should be one and isn't, and writes to it now and then what has
-/// changed. Neither holds the node. Says too if a flat state is off.
+/// changed. Neither holds the node.
 fn fill(shared: &Shared) {
     let mut last: Option<Arc<Flat>> = None;
     loop {
@@ -763,9 +774,6 @@ fn fill(shared: &Shared) {
             let mut node = shared.node_after_others();
             (node.flat(), node.take_filler(FILL_THREADS))
         };
-        if let Some(reason) = last.as_ref().and_then(|last| last.reason()) {
-            tell(&[format!("doesn't use the flat state any more: {reason}")]);
-        }
         let is_other = match (&flat, &last) {
             (Some(flat), Some(last)) => !Arc::ptr_eq(flat, last),
             (flat, _) => flat.is_some(),
@@ -1217,22 +1225,24 @@ fn run(options: &Options) -> Result<(), String> {
             .map(|_| Mutex::new(()))
             .collect(),
         waited: AtomicUsize::new(0),
+        large: Mutex::new(()),
+        outbox: Outbox::default(),
         secret,
         names,
     });
     // First, so that whoever asks gets the name of this node.
     connect(options, &shared)?;
     let other = Arc::clone(&shared);
-    thread::spawn(move || listen(other, engine, true));
+    needed(thread::spawn(move || listen(other, engine, true)));
     let other = Arc::clone(&shared);
-    thread::spawn(move || listen(other, rpc, false));
+    needed(thread::spawn(move || listen(other, rpc, false)));
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || tidy(&other)));
     shared.node().saves_apart = true;
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || save(&other)));
     let other = Arc::clone(&shared);
-    thread::spawn(move || make_blocks(&other));
+    needed(thread::spawn(move || make_blocks(&other)));
     let other = Arc::clone(&shared);
     thread::spawn(move || rehearse(&other));
     let other = Arc::clone(&shared);

@@ -1,11 +1,14 @@
 // As much of WebSocket (RFC 6455) as users need to subscribe to news. Both sides send
 // whole messages of JSON.
 
-use std::io::{Error, ErrorKind, Read, Result, Write};
+use std::io::{Error, ErrorKind, Read, Result};
 use std::net::TcpStream;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use hashes::sha1;
+
+use crate::http;
 
 /// How many milliseconds one look for new bytes takes. So often the connection can
 /// look for other things too.
@@ -32,9 +35,10 @@ struct Frame {
 }
 
 pub struct Socket {
-    stream: TcpStream,
-    /// What has been read and not used yet.
+    stream: Arc<TcpStream>,
+    /// What has been read. Only what comes after `at` hasn't been used yet.
     buffer: Vec<u8>,
+    at: usize,
     /// The frames of a message that isn't complete, if there is one.
     message: Option<Vec<u8>>,
     /// When something last came, and when the other side was last asked.
@@ -155,18 +159,19 @@ fn frame(kind: u8, data: &[u8]) -> Vec<u8> {
 impl Socket {
     /// Goes on with a connection over which a client has asked for a WebSocket with
     /// this key. `buffer` has what came after that.
-    pub fn start(mut stream: TcpStream, buffer: Vec<u8>, key: &str) -> Result<Socket> {
+    pub fn start(stream: Arc<TcpStream>, buffer: Vec<u8>, key: &str) -> Result<Socket> {
         let head = format!(
             "HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: Upgrade\r\n\
              sec-websocket-accept: {}\r\n\r\n",
             answer_to(key)
         );
-        stream.write_all(head.as_bytes())?;
+        http::send(&stream, head.as_bytes())?;
         stream.set_read_timeout(Some(Duration::from_millis(TURN)))?;
         let now = Instant::now();
         Ok(Socket {
             stream,
             buffer,
+            at: 0,
             message: None,
             heard: now,
             asked: now,
@@ -174,20 +179,22 @@ impl Socket {
     }
 
     pub fn send(&mut self, text: &str) -> Result<()> {
-        self.stream.write_all(&frame(TEXT, text.as_bytes()))
+        http::send(&self.stream, &frame(TEXT, text.as_bytes()))
     }
 
     /// Looks for a message with at most so many bytes, for a short time.
     pub fn look(&mut self, most: usize) -> Result<Look> {
-        while let Some((frame, size)) = read_frame(&self.buffer, most)? {
-            let rest = self.buffer.split_off(size);
-            self.buffer = rest;
+        while let Some((frame, size)) = read_frame(&self.buffer[self.at..], most)? {
+            self.at += size;
             if let Some(found) = self.take(frame, most)? {
                 return Ok(found);
             }
         }
+        // Only here does the rest move, so that many short frames don't move it again and again.
+        self.buffer.drain(..self.at);
+        self.at = 0;
         let mut chunk = vec![0; CHUNK];
-        match self.stream.read(&mut chunk) {
+        match (&*self.stream).read(&mut chunk) {
             Ok(0) => return Ok(Look::End),
             Ok(count) => {
                 self.buffer.extend_from_slice(&chunk[..count]);
@@ -203,7 +210,7 @@ impl Socket {
                     && self.asked.elapsed().as_secs() >= QUIET
                 {
                     self.asked = Instant::now();
-                    self.stream.write_all(&frame(PING, &[]))?;
+                    http::send(&self.stream, &frame(PING, &[]))?;
                 }
             }
             Err(error) if error.kind() == ErrorKind::Interrupted => (),
@@ -215,12 +222,12 @@ impl Socket {
     /// Uses a frame. Returns what it ends, if it does.
     fn take(&mut self, next: Frame, most: usize) -> Result<Option<Look>> {
         match next.kind {
-            PING => self.stream.write_all(&frame(PONG, &next.data))?,
+            PING => http::send(&self.stream, &frame(PONG, &next.data))?,
             PONG => (),
             CLOSE => {
                 // The reason goes back, which is its first two bytes.
                 let size = if next.data.len() < 2 { 0 } else { 2 };
-                self.stream.write_all(&frame(CLOSE, &next.data[..size]))?;
+                http::send(&self.stream, &frame(CLOSE, &next.data[..size]))?;
                 return Ok(Some(Look::End));
             }
             MORE | TEXT | BYTES => {

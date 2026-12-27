@@ -164,10 +164,12 @@ impl Other {
         let (kind, payload) = other.receive().unwrap();
         assert_eq!(kind, 0);
         let hello = Hello::decode(&payload).unwrap();
-        for protocol in [("eth", 71), ("snap", 1), ("snap", 2)] {
+        // One that looks for a state only has the first version of `snap`.
+        for protocol in [("eth", 71), ("snap", 1)] {
             let is_there = |(name, version): &(String, u64)| (&name[..], *version) == protocol;
             assert!(hello.protocols.iter().any(is_there), "{protocol:?}");
         }
+        other.receiver.most = p2p::MOST_MESSAGE;
         other.sender.is_compressed = true;
         other.receiver.is_compressed = true;
         // It has the same status, but for the version.
@@ -619,6 +621,7 @@ fn pass_on(
     // A client that looks for a state says that it needs the first version.
     let theirs = Hello::decode(&theirs).unwrap();
     assert!(!theirs.protocols.contains(&(String::from("snap"), 2)));
+    client.receiver.most = p2p::MOST_MESSAGE;
     client.sender.is_compressed = true;
     client.receiver.is_compressed = true;
     client.send(16, &status);
@@ -1118,7 +1121,8 @@ fn gets_rid_of_old_states() {
             compare(&one, &other, blocks, 20);
         }
     }
-    // The last copy has only one state.
+    // The last copy has only the saved states from which the chain may still change. With one of
+    // them, it is about 40% of the old files, and with two about 50%.
     let sizes = (size(&one, "pieces-0"), size(&other, "pieces-4"));
-    assert!(sizes.1 < sizes.0 / 2, "{sizes:?}");
+    assert!(sizes.1 < sizes.0 * 3 / 5, "{sizes:?}");
 }

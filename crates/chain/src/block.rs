@@ -447,10 +447,17 @@ impl Head {
         extras: Extras<'_>,
     ) -> Result<Traces, Error> {
         let Some(flat) = self.state.flat() else {
-            return self.advance_once(config, bytes, extras);
+            let result = self.advance_once(config, bytes, extras, false);
+            if self.state.has_disk() || !matches!(result, Err(Error::Unknown(_))) {
+                return result;
+            }
+            // A witness lacks a code that the block's own transactions bring, even if some account
+            // had it already. If nobody has it any more after its transaction, those that ran
+            // ahead don't say so. One after another, each knows all that came before.
+            return self.advance_once(config, bytes, extras, true);
         };
         self.state.lead_flat();
-        let error = match self.advance_once(config, bytes, extras) {
+        let error = match self.advance_once(config, bytes, extras, false) {
             Ok(traces) => {
                 self.state.publish();
                 return Ok(traces);
@@ -459,7 +466,7 @@ impl Head {
         };
         // Only the tries say for sure that a block isn't valid.
         self.state.set_flat(None);
-        let result = self.advance_once(config, bytes, extras);
+        let result = self.advance_once(config, bytes, extras, false);
         if result.is_ok() {
             flat.turn_off(&format!("only with it, a block had an error: {error:?}"));
         } else {
@@ -468,16 +475,18 @@ impl Head {
         result
     }
 
+    /// With `is_alone`, no other thread runs any of the transactions.
     fn advance_once(
         &mut self,
         config: &Config,
         bytes: &[u8],
         extras: Extras<'_>,
+        is_alone: bool,
     ) -> Result<Traces, Error> {
         if self.next.helpers.is_some() {
             self.settle();
         }
-        let result = run_block(config, self, bytes, extras);
+        let result = run_block(config, self, bytes, extras, is_alone);
         self.expect_nothing();
         // If the state isn't known well enough, the block is neither valid nor
         // not.
@@ -532,7 +541,7 @@ impl Head {
     pub fn witness(&mut self, config: &Config, bytes: &[u8]) -> Result<Witness, Error> {
         self.state.start_trial();
         self.state.start_witness();
-        let result = run_block(config, self, bytes, Extras::default());
+        let result = run_block(config, self, bytes, Extras::default(), false);
         self.settle();
         let problem = self.state.problem();
         let witness = self.state.take_witness();
@@ -684,6 +693,7 @@ fn run_block(
     head: &mut Head,
     bytes: &[u8],
     extras: Extras<'_>,
+    is_alone: bool,
 ) -> Result<(Header, Vec<Ommer>, Traces), Error> {
     let Head {
         header: parent,
@@ -726,7 +736,8 @@ fn run_block(
             .access_list_hash
             .unwrap_or_else(|| keccak256(extras.access_list))
             == header.access_list_hash;
-    let goes_by_plan = is_known && (threads > 1 || state.has_disk()) && state.takes_plan();
+    let goes_by_plan =
+        is_known && !is_alone && (threads > 1 || state.has_disk()) && state.takes_plan();
     let (fork, most_gas) = (rules.fork, header.gas_limit);
     let transactions = made
         .transactions
@@ -736,7 +747,9 @@ fn run_block(
     // Without a list, other threads run transactions ahead. What they do counts only if it
     // turns out that nothing before them matters to them.
     if !goes_by_plan {
-        warm = warmers(state, rules.fork, raw.len());
+        if !is_alone {
+            warm = warmers(state, rules.fork, raw.len());
+        }
         if warm.is_empty() {
             transactions.prepare_all();
         }
@@ -1060,8 +1073,11 @@ impl Run {
     /// Ends a transaction that has run.
     pub fn keep(&mut self, state: &mut State, mut receipt: Receipt) {
         if self.rules.fork < Fork::Byzantium {
-            // If this fails, the state remembers the problem.
-            receipt.state_root = state.commit().ok();
+            // Without all that this needs of the state, there is no receipt to compare.
+            match state.commit() {
+                Ok(root) => receipt.state_root = Some(root),
+                Err(problem) => state.note(problem),
+            }
         }
         let prepared = receipt.prepare();
         self.keep_receipt(receipt, &prepared);
@@ -1431,9 +1447,10 @@ pub fn encode_block(
     if let Some(withdrawals) = withdrawals {
         put_list(&mut rest, &withdrawals.concat());
     }
-    // A list goes in as it is, even if it isn't one whole transaction. Then the
-    // block has others than the header's root stands for, and gets refused.
-    let is_list = |transaction: &[u8]| !transaction.is_empty() && transaction[0] >= 0xc0;
+    // A list goes in as it is, but only if it is one whole list. Two of them, or a part of one,
+    // would come out as other transactions than those that the header's root stands for. In a
+    // string, they are refused.
+    let is_list = |transaction: &[u8]| Reader::of_list(transaction).is_ok();
     let mut size = 0;
     for transaction in transactions {
         let transaction = transaction.as_ref();

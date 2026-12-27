@@ -247,7 +247,17 @@ fn digit(byte: u8) -> Option<u8> {
 
 /// Reads a whole text.
 pub fn parse(text: &[u8]) -> Result<Json, JsonError> {
-    let mut parser = Parser { text, at: 0 };
+    parse_short(text, usize::MAX)
+}
+
+/// The same for a text with at most so many values. Each takes up to a hundred bytes of memory,
+/// although it can be a single digit in the text.
+pub fn parse_short(text: &[u8], most: usize) -> Result<Json, JsonError> {
+    let mut parser = Parser {
+        text,
+        at: 0,
+        left: most,
+    };
     let value = parser.value(0)?;
     parser.space();
     if parser.at != text.len() {
@@ -289,6 +299,8 @@ fn plain(text: &[u8]) -> usize {
 struct Parser<'a> {
     text: &'a [u8],
     at: usize,
+    /// How many more values there may be.
+    left: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -326,9 +338,10 @@ impl<'a> Parser<'a> {
 
     fn value(&mut self, depth: usize) -> Result<Json, JsonError> {
         self.space();
-        if depth > DEPTH_LIMIT {
+        if depth > DEPTH_LIMIT || self.left == 0 {
             return self.fail();
         }
+        self.left -= 1;
         match self.peek() {
             b'{' => self.object(depth),
             b'[' => self.list(depth),
@@ -658,6 +671,15 @@ mod tests {
             assert_eq!(text(bad), None, "{bad:?}");
         }
         assert!(parse(b"\"\xff\"").is_err());
+    }
+
+    #[test]
+    fn counts_values() {
+        // The object, its list, the three values there and the other member.
+        let text = br#"{"a":[1,"b",null],"c":true}"#;
+        assert_eq!(parse_short(text, 6), parse(text));
+        assert_eq!(parse_short(text, 5), Err(JsonError(22)));
+        assert!(parse_short(b"1", 0).is_err());
     }
 
     #[test]

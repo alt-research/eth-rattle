@@ -770,4 +770,19 @@ fn passes_blobs_on() {
     for size in [1, 2, 5, 300, 131_500, sent.len() - 1] {
         assert!(tester.node.add_transaction(sent[..size].to_vec()).is_err());
     }
+    // Nor is anything else a reason to stop. The blobs are between the first bytes and the last.
+    let mut state = 1u64;
+    for _ in 0..1000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let number = (state >> 33) as usize;
+        let at = match number % 3 {
+            0 => sent.len() - 1 - number / 8 % 12_000,
+            _ => number / 8 % 250,
+        };
+        let mut changed = sent.clone();
+        changed[at] = [0, 0x7f, 0x80, 0xb8, 0xc0, 0xff, 1, (number >> 16) as u8][number % 8];
+        let _ = tester.node.offer_transaction(&changed, false);
+    }
 }

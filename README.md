@@ -428,9 +428,10 @@ none of these, so the tests look for them.
 **The client.** Don't put its ports for the consensus client and for users on a public address, and never use it for a validator with
 real money. [SOUNDNESS.md](SOUNDNESS.md#what-the-client-takes-on-trust) says what it trusts.
 
-**Side channels.** Nothing here runs in constant time. That is fine for checking blocks,
-which are public. The only secrets are the key that names the node to others and the one for
-the consensus client. Never sign transactions with this code.
+**Side channels.** The curves don't run in constant time. That is fine for checking blocks, which
+are public. AES, GCM and the comparison of codes do, and secret scalars are split with a fresh random
+number for each use. That is meant for the key that names the node to others, and for no other. Never
+sign transactions with this code.
 
 **Reporting.** Please report security problems in private, as
 [SECURITY.md](SECURITY.md) says.
