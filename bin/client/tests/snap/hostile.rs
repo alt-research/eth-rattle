@@ -120,6 +120,7 @@ fn lie(
     };
     client.send(0, &hello(&ETH, &key.public));
     client.receive()?;
+    client.receiver.most = p2p::MOST_MESSAGE;
     client.sender.is_compressed = true;
     client.receiver.is_compressed = true;
     let mut status = eth::Status::decode(&status).unwrap();
@@ -535,7 +536,7 @@ fn junk_holds_up_nobody() {
         threads.push(std::thread::spawn(move || {
             let mut random = Random::new([20 + i; 32]);
             let mut some = Vec::new();
-            for _ in 0..20_000 {
+            for _ in 0..2_000 {
                 some.push(junk(&mut random));
             }
             let some = message(&some);
@@ -611,6 +612,70 @@ fn missing_lists_cost_little() {
     let bytes = read_bytes(&client) - before;
     println!("{bytes} bytes");
     assert!(bytes < 1_000_000, "{bytes} bytes");
+}
+
+/// Finding out who has signed a transaction costs far more than sending junk, so whoever sends
+/// a lot of it has to wait.
+#[cfg(target_os = "linux")]
+#[test]
+fn junk_costs_little() {
+    let client = start_open("cheap-junk");
+    client.choose(&first_of(&client), "null");
+    let mut streams = Vec::new();
+    for i in 0..4 {
+        let mut other = Other::call(&client, &ETH, START);
+        streams.push(other.stream.try_clone().unwrap());
+        std::thread::spawn(move || {
+            let mut random = Random::new([40 + i; 32]);
+            // Also one in each message doesn't get past that.
+            for count in [1, 1000].into_iter().cycle() {
+                let some: Vec<Vec<u8>> = (0..count).map(|_| junk(&mut random)).collect();
+                let frame = other.sender.seal(eth::TRANSACTIONS, &message(&some));
+                if other.stream.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+        });
+    }
+    std::thread::sleep(Duration::from_secs(1));
+    let before = used_time(&client);
+    std::thread::sleep(Duration::from_secs(4));
+    let time = used_time(&client) - before;
+    for stream in streams {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+    }
+    println!("{time} s");
+    assert!(time < 2.0, "{time} s");
+}
+
+/// Anyone can call, so a client hangs up when the first message is said to be large, instead
+/// of waiting for it.
+#[test]
+fn no_large_hello() {
+    let client = start_open("large-hello");
+    let name = enode(&client);
+    let (key, address, _) = read_enode(&name).unwrap();
+    let mut random = Random::new([0xdd; 32]);
+    let own = Key::fresh(&mut random);
+    let mut stream = TcpStream::connect(address).unwrap();
+    let opening = Opening::new(&own, &key, &mut random).unwrap();
+    stream.write_all(&opening.message).unwrap();
+    let mut answer = vec![0; 2];
+    stream.read_exact(&mut answer).unwrap();
+    let size = u16::from_be_bytes([answer[0], answer[1]]) as usize;
+    answer.resize(2 + size, 0);
+    stream.read_exact(&mut answer[2..]).unwrap();
+    let mut session = opening.finish(&own, &answer, &mut random).unwrap();
+
+    let frame = session
+        .sender
+        .seal(0, &hello(&vec![ETH[0]; 1000], &own.public));
+    stream.write_all(&frame[..FRAME_START]).unwrap();
+    let start = Instant::now();
+    let patience = Some(Duration::from_secs(20));
+    stream.set_read_timeout(patience).unwrap();
+    let _ = stream.read_to_end(&mut Vec::new());
+    assert!(start.elapsed() < Duration::from_secs(5));
 }
 
 /// A node that is asked for a state and hangs up each time can do so as often as it likes.

@@ -169,6 +169,7 @@ impl Other {
             let is_there = |(name, version): &(String, u64)| (&name[..], *version) == protocol;
             assert!(hello.protocols.iter().any(is_there), "{protocol:?}");
         }
+        other.receiver.most = p2p::MOST_MESSAGE;
         other.sender.is_compressed = true;
         other.receiver.is_compressed = true;
         // It has the same status, but for the version.
@@ -620,6 +621,7 @@ fn pass_on(
     // A client that looks for a state says that it needs the first version.
     let theirs = Hello::decode(&theirs).unwrap();
     assert!(!theirs.protocols.contains(&(String::from("snap"), 2)));
+    client.receiver.most = p2p::MOST_MESSAGE;
     client.sender.is_compressed = true;
     client.receiver.is_compressed = true;
     client.send(16, &status);

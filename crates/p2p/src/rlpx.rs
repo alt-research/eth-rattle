@@ -14,6 +14,8 @@ pub type PublicKey = [u8; 64];
 
 /// The longest message, before and after it is compressed.
 pub const MOST_MESSAGE: usize = 16 << 20;
+/// The same for one from a node that hasn't shown yet that it has the same chain, as in geth.
+pub const MOST_FIRST_MESSAGE: usize = 2048;
 /// The longest message of the handshake.
 pub const MOST_HANDSHAKE: usize = 2048;
 const HANDSHAKE_VERSION: u64 = 4;
@@ -285,6 +287,7 @@ impl Secrets {
     /// Takes this node's nonce, and the message that the other has sent.
     fn receiver(&self, nonce: &[u8; 32], message: &[u8]) -> Receiver {
         Receiver {
+            most: MOST_FIRST_MESSAGE,
             stream: Stream::new(&self.cipher, &[0; 16]),
             code: self.code(nonce, message),
             is_compressed: false,
@@ -372,6 +375,8 @@ impl Sender {
 pub struct Receiver {
     stream: Stream,
     code: Code,
+    /// How long a message can be, before and after it is compressed.
+    pub most: usize,
     pub is_compressed: bool,
 }
 
@@ -389,7 +394,8 @@ impl Receiver {
         let mut header = start[..16].to_vec();
         self.stream.apply(&mut header);
         let size = u32::from_be_bytes([0, header[0], header[1], header[2]]) as usize;
-        if size == 0 {
+        // The number of its kind comes on top.
+        if size == 0 || size > self.most.saturating_add(16) {
             return None;
         }
         Some((size, size + padding(size) + MAC_SIZE))
@@ -407,7 +413,7 @@ impl Receiver {
         let kind = reader.u64().ok()?;
         let payload = reader.rest();
         let payload = if self.is_compressed {
-            snappy::expand(payload, MOST_MESSAGE).ok()?
+            snappy::expand(payload, self.most).ok()?
         } else {
             payload.to_vec()
         };
@@ -439,6 +445,8 @@ mod tests {
         assert_eq!(name, one.public);
         assert!(opening.finish(&other, &answer, &mut random).is_none());
         let mut here = opening.finish(&one, &answer, &mut random).unwrap();
+        here.receiver.most = MOST_MESSAGE;
+        there.receiver.most = MOST_MESSAGE;
         for is_compressed in [false, true] {
             here.sender.is_compressed = is_compressed;
             there.receiver.is_compressed = is_compressed;
@@ -453,5 +461,35 @@ mod tests {
         frame[3] ^= 1;
         let start: [u8; FRAME_START] = frame[..FRAME_START].try_into().unwrap();
         assert!(there.receiver.open_start(&start).is_none());
+    }
+
+    /// Anyone can make a key and call, so until they have shown more they can't have this
+    /// node keep much.
+    #[test]
+    fn first_messages_are_short() {
+        let mut random = Random::new([2; 32]);
+        let (one, other) = (Key::fresh(&mut random), Key::fresh(&mut random));
+        for (size, is_compressed, is_right) in [
+            (MOST_FIRST_MESSAGE, false, true),
+            (MOST_FIRST_MESSAGE, true, true),
+            (MOST_FIRST_MESSAGE + 16, false, false),
+            // Few bytes can become many.
+            (MOST_FIRST_MESSAGE + 1, true, false),
+            (MOST_MESSAGE, true, false),
+        ] {
+            let opening = Opening::new(&one, &other.public, &mut random).unwrap();
+            let (_, answer, mut there) = accept(&other, &opening.message, &mut random).unwrap();
+            let mut here = opening.finish(&one, &answer, &mut random).unwrap();
+            here.sender.is_compressed = is_compressed;
+            there.receiver.is_compressed = is_compressed;
+            let frame = here.sender.seal(1, &vec![0; size]);
+            let start: [u8; FRAME_START] = frame[..FRAME_START].try_into().unwrap();
+            let found = there.receiver.open_start(&start);
+            let found = found.and_then(|(size, _)| {
+                let rest = &frame[FRAME_START..];
+                there.receiver.open_rest(size, rest)
+            });
+            assert_eq!(found.is_some(), is_right, "{size}");
+        }
     }
 }

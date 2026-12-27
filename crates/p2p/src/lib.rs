@@ -18,7 +18,7 @@ pub use aes::{Aes, Stream};
 pub use random::Random;
 pub use record::{Record, make_record, record_name};
 pub use rlpx::{
-    FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Receiver, Sender, Session,
-    accept,
+    FRAME_START, Key, MOST_FIRST_MESSAGE, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey,
+    Receiver, Sender, Session, accept,
 };
 pub use snappy::{BadBlock, expand, shrink};
