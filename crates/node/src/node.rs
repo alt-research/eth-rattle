@@ -236,6 +236,8 @@ pub struct Node {
     /// Blocks to run again, since one needs the state after the first of these. The oldest
     /// is the last one here.
     again: Vec<Hash>,
+    /// The last block that needed one of them when all were gone.
+    lost: Hash,
     /// Whether the last choice of a head was one that isn't known.
     pub is_behind: bool,
     /// The last head that the consensus layer has chosen, also if it isn't known.
@@ -490,6 +492,7 @@ impl Node {
             waiting_size: 0,
             ready: Vec::new(),
             again: Vec::new(),
+            lost: NO_BLOCK,
             is_behind: false,
             target: NO_BLOCK,
             postponed: None,
@@ -690,7 +693,7 @@ impl Node {
         let mut at = *hash;
         while again.len() < MOST_AGAIN {
             match self.block(&at) {
-                Some(known) if known.has_state => {
+                Some(known) if known.has_state || self.find_state(&known) => {
                     if !again.is_empty() {
                         self.again = again;
                     }
@@ -700,10 +703,35 @@ impl Node {
                     again.push(at);
                     at = known.header.parent_hash;
                 }
-                _ => return false,
+                _ => break,
             }
         }
+        // Without this, nobody could tell why the node never follows that chain.
+        if !again.is_empty() && self.lost != *hash {
+            self.lost = *hash;
+            let number = self.blocks.number(hash).unwrap_or(0);
+            self.problems.push(format!(
+                "the chain can't go on after block {number}, since the states there are gone"
+            ));
+        }
         false
+    }
+
+    /// Whether the state after a block that has none in memory any more is still on the disk. It
+    /// is there again after this.
+    fn find_state(&mut self, known: &Known) -> bool {
+        let header = &known.header;
+        if header.number > self.saved || !known.was_run() {
+            return false;
+        }
+        if !matches!(self.has_node(&header.state_root), Ok(true)) {
+            return false;
+        }
+        match self.blocks.recent_mut(&header.hash) {
+            Some(known) => known.has_state = true,
+            None => return false,
+        }
+        true
     }
 
     /// Runs the next one of those again.

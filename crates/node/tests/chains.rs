@@ -780,6 +780,23 @@ impl Tester {
     }
 }
 
+/// While nothing is finalized, the chain can change from any block on. States that are older than
+/// those in memory are still on the disk.
+#[test]
+fn the_chain_changes_far_before_the_head() {
+    let mut tester = alone(1001);
+    let ours = tester.grow(0, 5 * KEPT / 2);
+    let start = tester.chain.before(ours, 3 * KEPT / 2);
+    let theirs = tester.grow(start, 3);
+    tester.follow(ours);
+    // The same after a restart, for which the last saved state is much newer.
+    tester.follow(theirs);
+    tester.restart();
+    tester.follow(ours);
+    tester.restart();
+    tester.follow(theirs);
+}
+
 fn from_environment(name: &str, usual: u64) -> u64 {
     let value = std::env::var(name).ok();
     value.map_or(usual, |value| value.parse().unwrap())
