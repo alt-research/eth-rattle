@@ -13,7 +13,9 @@ use std::time::{Duration, Instant};
 use evm::{
     Accesses, Block, Brake, Draft, Drafting, Fork, Guesses, Hash, Known, Lead, Left, Plan, State,
 };
-use evm::{Caller, Calls, Errand, Errands, Guess, Slots, Unknown, Walker, Ways, named_in};
+use evm::{
+    Caller, Calls, Errand, Errands, GUESSES, Guess, Quest, Slots, Unknown, Walker, Ways, named_in,
+};
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
 use u256::U256;
@@ -38,8 +40,9 @@ const TIMES_AHEAD: usize = 8;
 /// How many seconds a transaction may run ahead. That is a whole slot.
 const MOST_AHEAD: u64 = 12;
 
-/// How many scouts there are, and how many threads read what one has found.
-const SCOUTS: usize = 4;
+/// For how many transactions there are scouts at the same time, and how many threads read what
+/// they find.
+const MOST_QUESTS: usize = 4;
 const READERS: usize = 32;
 /// How many threads read what the next root needs, if there is a flat state.
 const WALKERS: usize = 16;
@@ -371,6 +374,8 @@ pub(crate) struct Turns {
     guesses: Arc<Guesses>,
     /// Which transactions need a scout.
     calls: Arc<Calls>,
+    /// What these want to be read.
+    errands: Arc<Errands>,
     /// How often a guess has changed. Threads with nothing to do wait for the next time.
     changes: Mutex<usize>,
     has_changed: Condvar,
@@ -399,6 +404,7 @@ impl Turns {
             next: AtomicUsize::new(0),
             guesses: Arc::new(Guesses::new()),
             calls: Arc::new(Calls::new()),
+            errands: Arc::new(Errands::new()),
             changes: Mutex::new(0),
             has_changed: Condvar::new(),
             is_once: AtomicBool::new(false),
@@ -434,6 +440,12 @@ impl Turns {
         drop(changes);
         self.has_changed.notify_all();
         self.calls.end();
+        self.errands.end();
+    }
+
+    /// Says that nobody has to look at this transaction any more.
+    pub fn end_quest(&self, index: usize) {
+        self.calls.finish(index);
     }
 
     /// Calls a scout if this transaction has to wait for many slots.
@@ -530,6 +542,7 @@ impl Turns {
             self.has_changed.notify_one();
         }
         let finished = work();
+        self.end_quest(index);
         let has_changed = finished.as_ref().is_some_and(|new| new.left.show(old));
         *turn = match finished {
             Some(finished) => Turn::Done(Box::new(finished), times + 1),
@@ -627,8 +640,10 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
 enum Role {
     /// Runs transactions ahead.
     Runner(State),
-    /// Reads what they are going to need.
-    Scout(State),
+    /// Finds out what they are going to need.
+    Scout,
+    /// Reads that.
+    Reader,
     /// Reads what the next root needs.
     Walker(Walker),
     /// Checks proofs.
@@ -647,6 +662,9 @@ pub(crate) struct Helpers {
     roles: Vec<Mutex<Option<Role>>>,
     /// For whoever makes the next tries.
     reader: Mutex<Option<State>>,
+    /// The scouts and those who read for them take theirs from this, once there is something to
+    /// do. Most blocks need only a few of them.
+    base: Option<Mutex<State>>,
     transactions: Arc<Incoming>,
     block: Block,
     rules: Rules,
@@ -662,16 +680,13 @@ impl Helpers {
         rules: &Rules,
         turns: &Arc<Turns>,
     ) -> Helpers {
-        let mut roles = Vec::with_capacity(states.len() + SCOUTS + WALKERS);
+        let mut roles = Vec::new();
         let first = states.first();
         let ways = first.and_then(|first| first.ways.clone());
         let reader = first.map(State::share_on);
         // Those that come from the disk are worth a scout.
-        if let Some(first) = first.filter(|first| first.slots.is_some()) {
-            for _ in 0..SCOUTS {
-                roles.push(Role::Scout(first.share_on()));
-            }
-        }
+        let base = first.filter(|first| first.slots.is_some());
+        let base = base.map(|first| Mutex::new(first.share_on()));
         if let (Some(first), Some(_)) = (first, &ways) {
             for _ in 0..WALKERS {
                 roles.push(Role::Walker(first.walker()));
@@ -682,12 +697,17 @@ impl Helpers {
                 roles.push(Role::Checker(Arc::clone(known)));
             }
         }
+        if base.is_some() {
+            roles.extend((0..MOST_QUESTS * GUESSES).map(|_| Role::Scout));
+            roles.extend((0..READERS).map(|_| Role::Reader));
+        }
         // The runners begin first.
         let mut all: Vec<Role> = states.into_iter().map(Role::Runner).collect();
         all.append(&mut roles);
         Helpers {
             roles: all.into_iter().map(|role| Mutex::new(Some(role))).collect(),
             reader: Mutex::new(reader),
+            base,
             transactions: Arc::clone(transactions),
             block,
             rules: *rules,
@@ -739,32 +759,47 @@ impl Helpers {
         self.turns.run_all(work, draft);
     }
 
-    fn look_ahead(&self, mut base: State) {
-        base.brake = self.brake(Duration::from_secs(MOST_AHEAD), false);
-        while let Some(index) = self.turns.calls.next() {
-            let Ok(transaction) = self.transactions.get(index).as_ref() else {
+    /// A state for a scout, or for somebody who reads for one.
+    fn state(&self) -> Option<State> {
+        let mut state = self.base.as_ref()?.lock().ok()?.share_on();
+        state.brake = self.brake(Duration::from_secs(MOST_AHEAD), false);
+        Some(state)
+    }
+
+    fn look_ahead(&self) {
+        let mut own = None;
+        while let Some((quest, nth)) = self.turns.calls.next() {
+            let Ok(transaction) = self.transactions.get(quest.index).as_ref() else {
                 continue;
             };
-            let is_wanted = || self.turns.is_under_way[index].load(Ordering::Relaxed);
-            scout(
-                &base,
-                &transaction.data,
-                &is_wanted,
-                &|own, guess, errands| {
-                    own.brake = self.brake(Duration::from_millis(MOST_LOOKING), false);
-                    let guesses = Some((Arc::clone(&self.turns.guesses), index));
-                    look(
-                        own,
-                        &self.block,
-                        &self.rules,
-                        transaction,
-                        guesses,
-                        guess,
-                        errands,
-                    )
-                },
-            );
+            if own.is_none() {
+                own = self.state();
+            }
+            let Some(own) = &mut own else {
+                return;
+            };
+            let guesses = Some((Arc::clone(&self.turns.guesses), quest.index));
+            let errands = &self.turns.errands;
+            scout(&quest, nth, &transaction.data, errands, &mut |guess| {
+                let time = Duration::from_millis(MOST_LOOKING);
+                let is_over = Arc::clone(&quest.is_over);
+                own.brake = Some(Box::new(Brake::ahead(is_over, time, false)));
+                own.start_scouting(guess, errands, &quest);
+                let guesses = guesses.clone();
+                let run = run_ahead(own, &self.block, &self.rules, transaction, guesses);
+                (own.end_scouting(), run.is_some())
+            });
         }
+    }
+
+    fn read_for_scouts(&self) {
+        let mut own = None;
+        self.turns.errands.work(&mut |errand, quest| {
+            if own.is_none() {
+                own = self.state();
+            }
+            own.as_mut().is_some_and(|own| read_for(own, errand, quest))
+        });
     }
 }
 
@@ -784,7 +819,8 @@ impl Work for Helpers {
         };
         match (role, &self.ways) {
             (Role::Runner(own), _) => self.run(own),
-            (Role::Scout(base), _) => self.look_ahead(base),
+            (Role::Scout, _) => self.look_ahead(),
+            (Role::Reader, _) => self.read_for_scouts(),
             (Role::Checker(known), _) => known.work(),
             (Role::Walker(walker), Some(ways)) => walker.work(ways),
             (Role::Walker(_), None) => {}
@@ -795,7 +831,7 @@ impl Work for Helpers {
 /// What the scouts of a transaction take unknown slots to hold. With 1, most checks pass. If the
 /// transaction fails, maybe it wants something that isn't there yet, a large number, or what is in
 /// another part of the slot. The same place in a loop mostly reads slots with about the same.
-fn guesses() -> [Guess; 6] {
+fn guesses() -> [Guess; GUESSES] {
     let guess = |answer, goes_by_place, skips_accounts| Guess {
         answer,
         goes_by_place,
@@ -813,85 +849,64 @@ fn guesses() -> [Guess; 6] {
     ]
 }
 
-/// Reads what a transaction will need, much of it at the same time, as long as that is worth it.
-/// Some threads each run it with a guess for what nobody has read yet, and again once that is
-/// known. Others read what these find. `look` says whether a run knew everything, and whether it
-/// has come to its end.
+/// Finds out what a transaction will need, as long as that is worth it: runs it with a guess for
+/// what nobody has read yet, and again once that is known. Others read what this finds. `look`
+/// does a run. It says how far to wait for what wasn't known, and whether it has come to its end.
 fn scout(
-    base: &State,
+    quest: &Arc<Quest>,
+    nth: usize,
     input: &[u8],
-    is_wanted: &(dyn Fn() -> bool + Sync),
-    look: &(dyn Fn(&mut State, Guess, &Arc<Errands>) -> (bool, bool) + Sync),
+    errands: &Errands,
+    look: &mut dyn FnMut(Guess) -> (Option<usize>, bool),
 ) {
-    let errands = &Arc::new(Errands::new());
-    for address in named_in(input) {
-        errands.add(Errand::Account(address));
+    if !quest.has_named.swap(true, Ordering::Relaxed) {
+        for address in named_in(input) {
+            errands.add(Errand::Account(address), quest);
+        }
     }
-    let is_known = &AtomicBool::new(false);
-    let is_over = &|| is_known.load(Ordering::Relaxed) || !is_wanted();
-    // How many microseconds they have run in all, how many reads from the disk they have found,
-    // and how many of them are left.
-    let (spent, slow) = (&AtomicU64::new(0), &AtomicU64::new(0));
-    let is_worth_it = &|| {
-        let most = FREE_LOOKS + WORTH * slow.load(Ordering::Relaxed);
-        spent.load(Ordering::Relaxed) < most
+    let first = Duration::from_micros(LATER * nth as u64);
+    loop {
+        let left = first.saturating_sub(quest.start.elapsed());
+        if left.is_zero() || quest.has_ended() {
+            break;
+        }
+        std::thread::sleep(std::cmp::min(left, Duration::from_micros(LATER)));
+    }
+    let is_worth_it = || {
+        let most = FREE_LOOKS + WORTH * quest.slow.load(Ordering::Relaxed);
+        quest.spent.load(Ordering::Relaxed) < most
     };
-    let guesses = guesses();
-    let left = &AtomicUsize::new(guesses.len());
-    std::thread::scope(|scope| {
-        for _ in 0..READERS {
-            let mut own = base.share_on();
-            scope.spawn(move || {
-                errands.work(&mut |errand| {
-                    if is_wanted() {
-                        let start = Instant::now();
-                        own.fetch(errand);
-                        if start.elapsed().as_micros() >= FROM_DISK {
-                            slow.fetch_add(1, Ordering::Relaxed);
-                        }
-                    }
-                });
-            });
+    while is_worth_it() && !quest.has_ended() {
+        let start = Instant::now();
+        let (missing, has_come_to_end) = look(guesses()[nth]);
+        let spent = start.elapsed().as_micros() as u64;
+        quest.spent.fetch_add(spent, Ordering::Relaxed);
+        match missing {
+            // There were too many errands already.
+            Some(0) => return,
+            Some(end) => errands.wait(end),
+            None => {
+                // The others would find nothing more.
+                if has_come_to_end {
+                    quest.end();
+                }
+                return;
+            }
         }
-        for (nth, guess) in guesses.into_iter().enumerate() {
-            let mut own = base.share_on();
-            scope.spawn(move || {
-                let first = Instant::now() + Duration::from_micros(LATER * nth as u64);
-                while Instant::now() < first && !is_over() {
-                    std::thread::sleep(Duration::from_micros(300));
-                }
-                while is_worth_it() && !is_over() {
-                    let start = Instant::now();
-                    let (has_all, has_ended) = look(&mut own, guess, errands);
-                    spent.fetch_add(start.elapsed().as_micros() as u64, Ordering::Relaxed);
-                    if has_all {
-                        is_known.fetch_or(has_ended, Ordering::Relaxed);
-                        break;
-                    }
-                    errands.wait();
-                }
-                if left.fetch_sub(1, Ordering::AcqRel) == 1 {
-                    errands.end();
-                }
-            });
-        }
-    });
+    }
 }
 
-/// Runs a transaction once with a guess for what isn't known. Says whether everything was, and
-/// whether the run has come to its end.
-fn look(
-    own: &mut State,
-    block: &Block,
-    rules: &Rules,
-    transaction: &Transaction,
-    guesses: Option<(Arc<Guesses>, usize)>,
-    guess: Guess,
-    errands: &Arc<Errands>,
-) -> (bool, bool) {
-    own.start_scouting(guess, errands);
-    let run = run_ahead(own, block, rules, transaction, guesses);
-    (own.end_scouting(), run.is_some())
+/// Reads something for a scout, unless nobody needs it any more.
+fn read_for(own: &mut State, errand: &Errand, quest: &Quest) -> bool {
+    if quest.has_ended() {
+        return false;
+    }
+    let start = Instant::now();
+    own.fetch(errand);
+    if start.elapsed().as_micros() >= FROM_DISK {
+        quest.slow.fetch_add(1, Ordering::Relaxed);
+    }
+    true
 }
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
@@ -929,6 +944,36 @@ mod tests {
 
     use super::*;
 
+    type Look<'a> =
+        &'a (dyn Fn(&mut State, Guess, &Arc<Errands>, &Arc<Quest>) -> (Option<usize>, bool) + Sync);
+
+    /// Scouts for one transaction, with threads that read for them.
+    fn scout_all(base: &State, quest: &Arc<Quest>, look: Look<'_>) {
+        let errands = &Arc::new(Errands::new());
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                let mut own = base.share_on();
+                scope.spawn(move || {
+                    errands.work(&mut |errand, quest| read_for(&mut own, errand, quest));
+                });
+            }
+            let scouts: Vec<_> = (0..GUESSES)
+                .map(|nth| {
+                    let mut own = base.share_on();
+                    scope.spawn(move || {
+                        scout(quest, nth, &[], errands, &mut |guess| {
+                            look(&mut own, guess, errands, quest)
+                        });
+                    })
+                })
+                .collect();
+            for scout in scouts {
+                scout.join().unwrap();
+            }
+            errands.end();
+        });
+    }
+
     /// A list whose length and items are in slots, and each item says where another slot is.
     #[test]
     fn scouts_find_all_slots() {
@@ -963,22 +1008,26 @@ mod tests {
         let slots = Arc::new(Slots::new(state.root()));
         own.slots = Some(Arc::clone(&slots));
         let base = own.share_on();
-        let look = |own: &mut State, guess, errands: &Arc<Errands>| {
-            look(own, &block, &rules, &transaction, None, guess, errands)
-        };
-        // Nobody reads anything if the transaction has ended already.
-        scout(&base, &[], &|| false, &|_, _, _| panic!("it isn't wanted"));
         let runs = AtomicUsize::new(0);
-        scout(&base, &[], &|| true, &|own, guess, errands| {
+        let look = |own: &mut State, guess, errands: &Arc<Errands>, quest: &Arc<Quest>| {
             runs.fetch_add(1, Ordering::Relaxed);
-            look(own, guess, errands)
-        });
-        let runs = runs.load(Ordering::Relaxed);
-        assert!(runs <= 40, "{runs}");
+            own.start_scouting(guess, errands, quest);
+            let run = run_ahead(own, &block, &rules, &transaction, None);
+            (own.end_scouting(), run.is_some())
+        };
+        // Nobody does anything if the transaction has ended already.
+        let quest = Arc::new(Quest::new(0));
+        quest.end();
+        scout_all(&base, &quest, &look);
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
+        scout_all(&base, &Arc::new(Quest::new(0)), &look);
+        let count = runs.load(Ordering::Relaxed);
+        assert!((1..=40).contains(&count), "{count}");
         // Now each guess finds all of them.
         for guess in guesses() {
-            let found = look(&mut own, guess, &Arc::new(Errands::new()));
-            assert_eq!(found, (true, true));
+            let errands = Arc::new(Errands::new());
+            let found = look(&mut own, guess, &errands, &Arc::new(Quest::new(0)));
+            assert_eq!(found, (None, true));
         }
         let (_, root) = state
             .prove_account(&contract)
@@ -1023,28 +1072,22 @@ mod tests {
             let mut own = state.share().unwrap();
             own.slots = Some(Arc::new(Slots::new(root)));
             let errands = Arc::new(Errands::new());
-            let (has_all, _) = look(
-                &mut own,
-                &block,
-                &rules,
-                &transaction,
-                None,
-                guess,
-                &errands,
-            );
-            assert!(!has_all);
+            own.start_scouting(guess, &errands, &Arc::new(Quest::new(0)));
+            run_ahead(&mut own, &block, &rules, &transaction, None);
+            assert_eq!(own.end_scouting(), Some(2));
             let mut keys = Vec::new();
             std::thread::scope(|scope| {
                 let keys = &mut keys;
                 let errands = &errands;
                 scope.spawn(move || {
-                    errands.work(&mut |errand| {
+                    errands.work(&mut |errand, _| {
                         if let Errand::Slot((_, _, key)) = errand {
                             keys.push(*key);
                         }
+                        true
                     });
                 });
-                errands.wait();
+                errands.wait(2);
                 errands.end();
             });
             assert_eq!(keys, [u256::ZERO, U256::from_u64(7)]);
@@ -1390,9 +1433,12 @@ mod tests {
                 let base = own.share_on();
                 for (index, transaction) in transactions.iter().enumerate() {
                     if dice.below(3) == 0 {
-                        scout(&base, &[], &|| true, &|own, guess, errands| {
+                        let quest = Arc::new(Quest::new(index));
+                        scout_all(&base, &quest, &|own, guess, errands, quest| {
                             let guesses = Some((Arc::clone(&turns.guesses), index));
-                            look(own, &block, &rules, transaction, guesses, guess, errands)
+                            own.start_scouting(guess, errands, quest);
+                            let run = run_ahead(own, &block, &rules, transaction, guesses);
+                            (own.end_scouting(), run.is_some())
                         });
                     }
                 }

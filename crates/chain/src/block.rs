@@ -842,6 +842,7 @@ fn run_block(
                             wasted += has_waited as usize;
                             state.caller = state.slots.is_some().then(|| turns.caller(index));
                             run.add(state, transaction).map_err(fail)?;
+                            turns.end_quest(index);
                             if let Some(finished) = finished {
                                 refused += 1;
                                 if refused > taken + MOST_REFUSED {

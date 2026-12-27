@@ -14,9 +14,9 @@
 // storage, which are right whoever has read them. The idea is from ethrex.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use u256::U256;
 
@@ -29,8 +29,10 @@ const PARTS: usize = 64;
 const MOST_SLOTS: usize = 1 << 18;
 /// How many bytes of codes do.
 const MOST_CODE: usize = 1 << 26;
-/// How much the scouts of one transaction can ask for.
-const MOST_ERRANDS: usize = 1 << 15;
+/// How much the scouts of a block can ask for.
+const MOST_ERRANDS: usize = 1 << 16;
+/// How many guesses there are for each transaction.
+pub const GUESSES: usize = 6;
 /// What takes more microseconds than this has come from the disk.
 const FROM_DISK: u128 = 80;
 /// After how many slots from the disk a transaction gets a scout.
@@ -141,9 +143,45 @@ pub enum Errand {
     Account(Address),
 }
 
-/// What the scouts of a transaction have found so far, for the threads that read it. They begin
-/// with each at once instead of when a scout is done, since the transaction may be about to need
-/// it.
+/// A transaction that scouts look at.
+#[derive(Debug)]
+pub struct Quest {
+    pub index: usize,
+    /// When it called them.
+    pub start: Instant,
+    /// Not 0 once nobody needs to know more about it.
+    pub is_over: Arc<AtomicUsize>,
+    /// Whether one of them has asked for the accounts that its input names.
+    pub has_named: AtomicBool,
+    /// How many microseconds they have run it in all, and how many reads from the disk they have
+    /// found.
+    pub spent: AtomicU64,
+    pub slow: AtomicU64,
+}
+
+impl Quest {
+    pub fn new(index: usize) -> Quest {
+        Quest {
+            index,
+            start: Instant::now(),
+            is_over: Arc::new(AtomicUsize::new(0)),
+            has_named: AtomicBool::new(false),
+            spent: AtomicU64::new(0),
+            slow: AtomicU64::new(0),
+        }
+    }
+
+    pub fn has_ended(&self) -> bool {
+        self.is_over.load(Ordering::Relaxed) > 0
+    }
+
+    pub fn end(&self) {
+        self.is_over.store(1, Ordering::Relaxed);
+    }
+}
+
+/// What the scouts of a block have found so far, for the threads that read it. They begin with
+/// each at once instead of when a scout is done, since the transaction may be about to need it.
 #[derive(Debug, Default)]
 pub struct Errands {
     list: Mutex<List>,
@@ -153,13 +191,23 @@ pub struct Errands {
 
 #[derive(Debug, Default)]
 struct List {
-    all: Vec<Errand>,
-    known: BTreeSet<Errand>,
+    all: Vec<(Errand, Arc<Quest>)>,
+    /// Where each is, or was last.
+    places: BTreeMap<Errand, usize>,
     /// How many some thread has begun with, and which of them it is still reading.
     begun: usize,
     under_way: Vec<usize>,
+    /// The ends of what somebody waits for.
+    waiting: Vec<usize>,
     /// Whether there will be no more.
     is_over: bool,
+}
+
+impl List {
+    /// Whether all before this place have been read.
+    fn is_read(&self, end: usize) -> bool {
+        self.begun >= end && self.under_way.iter().all(|index| *index >= end)
+    }
 }
 
 impl Errands {
@@ -167,36 +215,51 @@ impl Errands {
         Errands::default()
     }
 
-    /// Asks for something, unless somebody has before.
-    pub fn add(&self, errand: Errand) {
+    /// Asks for something, unless somebody has before. Says how far one has to `wait` for it.
+    pub fn add(&self, errand: Errand, quest: &Arc<Quest>) -> usize {
         let Ok(mut list) = self.list.lock() else {
-            return;
+            return 0;
         };
-        if list.all.len() < MOST_ERRANDS && list.known.insert(errand) {
-            list.all.push(errand);
-            self.has_more.notify_one();
+        if let Some(place) = list.places.get(&errand) {
+            return place + 1;
         }
+        let place = list.all.len();
+        if place >= MOST_ERRANDS {
+            return 0;
+        }
+        list.places.insert(errand, place);
+        list.all.push((errand, Arc::clone(quest)));
+        drop(list);
+        self.has_more.notify_one();
+        place + 1
     }
 
-    /// Reads what anybody asks for until there will be no more.
-    pub fn work(&self, read: &mut dyn FnMut(&Errand)) {
+    /// Reads what anybody asks for until there will be no more. `read` returns false if it has
+    /// left something out.
+    pub fn work(&self, read: &mut dyn FnMut(&Errand, &Quest) -> bool) {
         let Ok(mut list) = self.list.lock() else {
             return;
         };
         while !list.is_over {
             let index = list.begun;
-            let next = list.all.get(index).copied();
+            let next = list.all.get(index).cloned();
             let again = match next {
-                Some(errand) => {
+                Some((errand, quest)) => {
                     list.begun += 1;
                     list.under_way.push(index);
                     drop(list);
-                    read(&errand);
+                    let has_read = read(&errand, &quest);
                     let mut again = self.list.lock();
                     if let Ok(list) = &mut again {
                         list.under_way.retain(|other| *other != index);
+                        if !has_read {
+                            list.places.remove(&errand);
+                        }
+                        // Waking somebody for nothing holds up all others.
+                        if list.waiting.iter().any(|end| list.is_read(*end)) {
+                            self.has_ended.notify_all();
+                        }
                     }
-                    self.has_ended.notify_all();
                     again
                 }
                 None => self.has_more.wait(list),
@@ -208,18 +271,23 @@ impl Errands {
         }
     }
 
-    /// Waits until everything is known that somebody has asked for until now.
-    pub fn wait(&self) {
+    /// Waits until everything before this place has been read.
+    pub fn wait(&self, end: usize) {
         let Ok(mut list) = self.list.lock() else {
             return;
         };
-        let end = list.all.len();
-        while !list.is_over && (list.begun < end || list.under_way.iter().any(|index| *index < end))
-        {
+        if list.is_over || list.is_read(end) {
+            return;
+        }
+        list.waiting.push(end);
+        while !list.is_over && !list.is_read(end) {
             match self.has_ended.wait(list) {
                 Ok(again) => list = again,
                 Err(_) => return,
             }
+        }
+        if let Some(at) = list.waiting.iter().position(|other| *other == end) {
+            list.waiting.swap_remove(at);
         }
     }
 
@@ -282,10 +350,13 @@ pub(crate) struct Scout {
     /// Whether it has made something up in this run.
     has_guessed: bool,
     errands: Arc<Errands>,
+    quest: Arc<Quest>,
+    /// How far to wait for what it has asked for.
+    end: usize,
 }
 
 impl Scout {
-    pub fn new(guess: Guess, errands: &Arc<Errands>) -> Scout {
+    pub fn new(guess: Guess, errands: &Arc<Errands>, quest: &Arc<Quest>) -> Scout {
         Scout {
             guess,
             place: (0, 0),
@@ -293,7 +364,14 @@ impl Scout {
             is_missing: false,
             has_guessed: false,
             errands: Arc::clone(errands),
+            quest: Arc::clone(quest),
+            end: 0,
         }
+    }
+
+    fn call_for(&mut self, errand: Errand) {
+        self.has_guessed = true;
+        self.end = std::cmp::max(self.end, self.errands.add(errand, &self.quest));
     }
 
     /// Says where the next slot is read.
@@ -312,8 +390,7 @@ impl Scout {
 
     pub fn ask(&mut self, name: SlotName) -> U256 {
         self.is_missing = true;
-        self.has_guessed = true;
-        self.errands.add(Errand::Slot(name));
+        self.call_for(Errand::Slot(name));
         match self.seen.get_mut(&self.place) {
             Some((value, count)) if *count < MOST_REPEATS => {
                 *count += 1;
@@ -326,8 +403,7 @@ impl Scout {
     /// Whether an account that nobody has read isn't there.
     pub fn skips(&mut self, address: &Address) -> bool {
         if self.guess.skips_accounts {
-            self.has_guessed = true;
-            self.errands.add(Errand::Account(*address));
+            self.call_for(Errand::Account(*address));
         }
         self.guess.skips_accounts
     }
@@ -335,9 +411,13 @@ impl Scout {
     pub fn has_guessed(&self) -> bool {
         self.has_guessed
     }
+
+    pub fn end_of_wait(&self) -> usize {
+        self.end
+    }
 }
 
-/// The transactions that need a scout.
+/// The transactions that need scouts.
 #[derive(Debug, Default)]
 pub struct Calls {
     all: Mutex<Waiting>,
@@ -346,9 +426,10 @@ pub struct Calls {
 
 #[derive(Debug, Default)]
 struct Waiting {
-    /// Those that no scout has taken yet, and all that there were.
-    indexes: Vec<usize>,
-    before: BTreeSet<usize>,
+    /// Which guesses for which transactions no scout has begun with yet.
+    left: BTreeMap<(usize, usize), Arc<Quest>>,
+    /// The last quest for each transaction.
+    quests: BTreeMap<usize, Arc<Quest>>,
     is_over: bool,
 }
 
@@ -357,34 +438,54 @@ impl Calls {
         Calls::default()
     }
 
-    fn call(&self, index: usize) {
+    /// Calls scouts, unless some look at this transaction already.
+    pub fn call(&self, index: usize) {
         if let Ok(mut all) = self.all.lock() {
-            if all.before.insert(index) {
-                all.indexes.push(index);
-                self.has_more.notify_one();
+            let quest = all.quests.get(&index);
+            if all.is_over || quest.is_some_and(|quest| !quest.has_ended()) {
+                return;
             }
+            let quest = Arc::new(Quest::new(index));
+            for nth in 0..GUESSES {
+                all.left.insert((index, nth), Arc::clone(&quest));
+            }
+            all.quests.insert(index, quest);
+            drop(all);
+            self.has_more.notify_all();
         }
     }
 
-    /// Waits for the next transaction that needs a scout. The first one in the block comes
-    /// first. Gives nothing once there will be no more.
-    pub fn next(&self) -> Option<usize> {
+    /// Waits for the next work of a scout: a transaction, and which guess to take. The first
+    /// transaction in the block comes first. Gives nothing once there will be no more.
+    pub fn next(&self) -> Option<(Arc<Quest>, usize)> {
         let mut all = self.all.lock().ok()?;
         loop {
             if all.is_over {
                 return None;
             }
-            if let Some(least) = all.indexes.iter().copied().min() {
-                all.indexes.retain(|index| *index != least);
-                return Some(least);
+            match all.left.pop_first() {
+                Some(((_, nth), quest)) if !quest.has_ended() => return Some((quest, nth)),
+                Some(_) => {}
+                None => all = self.has_more.wait(all).ok()?,
             }
-            all = self.has_more.wait(all).ok()?;
+        }
+    }
+
+    /// Says that a transaction has run, so that nobody needs to look at it any more.
+    pub fn finish(&self, index: usize) {
+        if let Ok(all) = self.all.lock() {
+            if let Some(quest) = all.quests.get(&index) {
+                quest.end();
+            }
         }
     }
 
     pub fn end(&self) {
         if let Ok(mut all) = self.all.lock() {
             all.is_over = true;
+            for quest in all.quests.values() {
+                quest.end();
+            }
         }
         self.has_more.notify_all();
     }
@@ -425,20 +526,68 @@ mod tests {
     fn calls_once_for_each_transaction() {
         let calls = Arc::new(Calls::new());
         let long = Duration::from_micros(100);
-        for index in [7, 3, 7] {
+        let call = |index: usize| {
             let mut caller = Caller::new(&calls, index);
             for _ in 0..PATIENCE - 1 {
                 caller.has_waited(long);
                 caller.has_waited(Duration::ZERO);
             }
-            assert!(!calls.all.lock().unwrap().indexes.contains(&index) || index == 7);
+            let before = calls.all.lock().unwrap().quests.contains_key(&index);
             caller.has_waited(long);
             caller.has_waited(long);
+            assert!(calls.all.lock().unwrap().quests.contains_key(&index));
+            before
+        };
+        assert_eq!(
+            [call(7), call(3), call(7), call(5)],
+            [false, false, true, false]
+        );
+        let next = || calls.next().map(|(quest, nth)| (quest.index, nth));
+        for nth in 0..GUESSES {
+            assert_eq!(next(), Some((3, nth)));
         }
-        assert_eq!(calls.next(), Some(3));
-        assert_eq!(calls.next(), Some(7));
+        // Nobody begins with one that has run, but it can call again.
+        calls.finish(5);
+        let (quest, _) = calls.next().unwrap();
+        calls.finish(7);
+        assert!(quest.index == 7 && quest.has_ended());
+        assert!(call(7));
+        assert_eq!(next(), Some((7, 0)));
         calls.end();
-        assert_eq!(calls.next(), None);
+        assert_eq!(calls.next().map(|(quest, _)| quest.index), None);
+    }
+
+    /// A scout waits for what it has asked for itself, and for nothing after that.
+    #[test]
+    fn errands_are_read_once() {
+        let errands = Errands::new();
+        let quests = [0, 1].map(|index| Arc::new(Quest::new(index)));
+        let errand = |number: u8| Errand::Account([number; 20]);
+        assert_eq!(errands.add(errand(1), &quests[0]), 1);
+        assert_eq!(errands.add(errand(2), &quests[1]), 2);
+        assert_eq!(errands.add(errand(1), &quests[1]), 1);
+        let read = Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    errands.work(&mut |errand, quest| {
+                        read.lock().unwrap().push(*errand);
+                        !quest.has_ended()
+                    });
+                });
+            }
+            errands.wait(2);
+            assert_eq!(read.lock().unwrap().len(), 2);
+            // Nobody needs this one, so another transaction can ask for it.
+            quests[1].end();
+            errands.wait(errands.add(errand(3), &quests[1]));
+            assert_eq!(errands.add(errand(3), &quests[0]), 4);
+            errands.wait(4);
+            errands.end();
+        });
+        let mut read = read.into_inner().unwrap();
+        read.sort();
+        assert_eq!(read, [errand(1), errand(2), errand(3), errand(3)]);
     }
 
     #[test]

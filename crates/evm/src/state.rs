@@ -33,7 +33,7 @@ use crate::jumps::destinations;
 use crate::known::Known;
 use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
-use crate::scout::{Caller, Errand, Errands, Guess, Scout, Slots};
+use crate::scout::{Caller, Errand, Errands, Guess, Quest, Scout, Slots};
 use crate::starts::{Found, Starts};
 use crate::steps::{Fast, MOST_CREDIT, WINDOW};
 use crate::trace::{Trace, TracedAccount};
@@ -989,8 +989,8 @@ impl State {
 
     /// From now on, this takes a guess for what nobody has read yet, and notes that. So nothing
     /// that it does counts.
-    pub fn start_scouting(&mut self, guess: Guess, errands: &Arc<Errands>) {
-        self.scout = Some(Scout::new(guess, errands));
+    pub fn start_scouting(&mut self, guess: Guess, errands: &Arc<Errands>, quest: &Arc<Quest>) {
+        self.scout = Some(Scout::new(guess, errands, quest));
     }
 
     pub(crate) fn is_scouting(&self) -> bool {
@@ -1002,9 +1002,10 @@ impl State {
         self.scout.as_ref().is_some_and(Scout::has_guessed)
     }
 
-    /// Says whether everything was known that the scout has read.
-    pub fn end_scouting(&mut self) -> bool {
-        self.scout.take().is_some_and(|scout| !scout.has_guessed())
+    /// Says how far to wait for what the scout has asked for, or nothing if it has known all.
+    pub fn end_scouting(&mut self) -> Option<usize> {
+        let scout = self.scout.take()?;
+        scout.has_guessed().then(|| scout.end_of_wait())
     }
 
     /// Tells a scout which place in a code reads the next slot.

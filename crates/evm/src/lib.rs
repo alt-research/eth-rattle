@@ -47,7 +47,7 @@ pub use guesses::Guesses;
 pub use known::Known;
 pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
-pub use scout::{Caller, Calls, Errand, Errands, Guess, SlotName, Slots, named_in};
+pub use scout::{Caller, Calls, Errand, Errands, GUESSES, Guess, Quest, SlotName, Slots, named_in};
 pub use state::{
     Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Keeping, Lead, Left, Log, Saved, Saving,
     State, Unknown, Uses, Witness,
