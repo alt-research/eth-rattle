@@ -1482,7 +1482,7 @@ more, with more time. And it has run for days, not for months.
 
 | What | Result |
 |---|---|
-| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. | 336,246 of 336,246 |
+| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. Three of these blocks also count as unknown with a whole one, since it can't say which ommers the blocks before them have. | 336,246 of 336,246 |
 | The last 240 of the first 12,366 blocks of hegota-devnet-0, from the client's JSON-RPC to `stateless` | 240 of 240 valid |
 
 ```sh

@@ -43,6 +43,7 @@ dependencies = [
  "json",
  "node",
  "rlp",
+ "trie",
  "u256",
 ]
 
