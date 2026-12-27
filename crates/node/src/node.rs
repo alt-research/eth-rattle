@@ -1,18 +1,14 @@
 // The blocks that a node knows, and what it does with them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Thread;
 use std::time::{Duration, Instant};
 
 use chain::transaction_hash;
-use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt, Transaction};
-use chain::{
-    BLOB_GAS, Changes, Choosing, Extras, Rehearsal, Rehearsed, Seen, Simulated, Simulation,
-    SimulationError,
-};
+use chain::{Attributes, Built, Config, Error, Head, Header, Past, Receipt};
+use chain::{BLOB_GAS, Choosing, Extras, Rehearsal, Rehearsed, Seen};
 use chain::{
     MAX_AGE, NO_OMMERS, Next, TimeLimits, Traces, counts, decode_block, has_enough_headers,
 };
@@ -38,7 +34,7 @@ use crate::pool::Pool;
 use crate::quick::Quick;
 use crate::simulate::BLOCK_TIME;
 use crate::states::FlatPlace;
-use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, starts_of};
+use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, Waiting, starts_of};
 use crate::visit::{Found, Lent, Visit};
 
 /// How many blocks before the newest always keep their states.
@@ -237,6 +233,8 @@ pub struct Node {
     /// Blocks to run again, since one needs the state after the first of these. The oldest
     /// is the last one here.
     again: Vec<Hash>,
+    /// The last block that needed one of them when all were gone.
+    lost: Hash,
     /// Whether the last choice of a head was one that isn't known.
     pub is_behind: bool,
     /// The last head that the consensus layer has chosen, also if it isn't known.
@@ -351,7 +349,7 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
 
 /// What somebody has to do between `Node::start_save` and `Node::end_save`.
 pub struct Save {
-    blocks: [String; 2],
+    blocks: Waiting,
     state: evm::Saving,
     number: u64,
     hash: Hash,
@@ -360,22 +358,14 @@ pub struct Save {
 impl Save {
     /// Writes the state and waits for the disk, without the node.
     pub fn run(self) -> Saved {
+        // After a power cut the state on disk has to be one after a block that is there.
+        let synced = self.blocks.run();
         Saved {
             number: self.number,
             hash: self.hash,
-            state: sync_all(&self.blocks).and_then(|()| self.state.run(&self.hash)),
+            state: synced.and_then(|()| self.state.run(&self.hash)),
         }
     }
-}
-
-/// After a power cut the state on disk has to be one after a block that is there.
-fn sync_all(blocks: &[String]) -> Result<(), String> {
-    for path in blocks {
-        File::open(path)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| format!("{path}: {error}"))?;
-    }
-    Ok(())
 }
 
 /// What `Save` has done.
@@ -461,7 +451,7 @@ impl Node {
             Ok(())
         };
         // Both have much to read.
-        let open = || Store::open(folder, synced, each);
+        let open = || Store::open(folder, synced, &hash, each);
         let (disk, store) = threads::beside(|| Disk::open(&tries), open);
         let (disk, label) = disk.ok_or("the thread that opens the state has died")??;
         let mut store = store?;
@@ -493,6 +483,7 @@ impl Node {
             waiting_size: 0,
             ready: Vec::new(),
             again: Vec::new(),
+            lost: NO_BLOCK,
             is_behind: false,
             target: NO_BLOCK,
             postponed: None,
@@ -649,9 +640,8 @@ impl Node {
 
     /// Runs a block again that is on disk, and makes it the head. Returns whether it could.
     pub fn restore(&mut self, hash: &Hash) -> Result<bool, String> {
-        let could = self.run_again(hash)?;
+        let could = self.run_again(hash)? && self.set_head(*hash);
         if could {
-            self.set_head(*hash);
             self.clean()?;
         }
         Ok(could)
@@ -694,7 +684,7 @@ impl Node {
         let mut at = *hash;
         while again.len() < MOST_AGAIN {
             match self.block(&at) {
-                Some(known) if known.has_state => {
+                Some(known) if known.has_state || self.find_state(&known) => {
                     if !again.is_empty() {
                         self.again = again;
                     }
@@ -704,10 +694,35 @@ impl Node {
                     again.push(at);
                     at = known.header.parent_hash;
                 }
-                _ => return false,
+                _ => break,
             }
         }
+        // Without this, nobody could tell why the node never follows that chain.
+        if !again.is_empty() && self.lost != *hash {
+            self.lost = *hash;
+            let number = self.blocks.number(hash).unwrap_or(0);
+            self.problems.push(format!(
+                "the chain can't go on after block {number}, since the states there are gone"
+            ));
+        }
         false
+    }
+
+    /// Whether the state after a block that has none in memory any more is still on the disk. It
+    /// is there again after this.
+    fn find_state(&mut self, known: &Known) -> bool {
+        let header = &known.header;
+        if header.number > self.saved || !known.was_run() {
+            return false;
+        }
+        if !matches!(self.has_node(&header.state_root), Ok(true)) {
+            return false;
+        }
+        match self.blocks.recent_mut(&header.hash) {
+            Some(known) => known.has_state = true,
+            None => return false,
+        }
+        true
     }
 
     /// Runs the next one of those again.
@@ -991,6 +1006,16 @@ impl Node {
         self.pool.content(&mut self.runner.state)
     }
 
+    /// How many transactions could go into a block after those before them, and how many can't
+    /// yet.
+    pub fn pool_counts(&mut self) -> [usize; 2] {
+        let head = self.head;
+        if !self.go_to(&head) {
+            return [0, 0];
+        }
+        self.pool.counts(&mut self.runner.state)
+    }
+
     /// The fork that the head is in.
     pub fn fork(&self) -> Fork {
         let head = self.block(&self.head);
@@ -1010,20 +1035,6 @@ impl Node {
         oldest
     }
 
-    /// Runs blocks of calls after a block, none of which stays. Returns nothing if
-    /// the state there isn't known.
-    pub fn simulate(
-        &mut self,
-        block: &Hash,
-        wanted: &Simulation,
-    ) -> Option<Result<Vec<Simulated>, SimulationError>> {
-        if self.go_to(block) {
-            Some(self.runner.simulate(&self.config, wanted))
-        } else {
-            None
-        }
-    }
-
     /// What somebody needs to run a block without having the state. Returns nothing if
     /// the state there isn't known.
     pub fn witness(&mut self, parent: &Hash, block: &[u8]) -> Result<Option<Witness>, Error> {
@@ -1041,36 +1052,6 @@ impl Node {
         }
         witness.headers.reverse();
         Ok(Some(witness))
-    }
-
-    /// The same as `attempt`, with a trace of what it does.
-    pub fn trace_attempt(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        transaction: &Transaction,
-        options: &TraceOptions,
-    ) -> Option<Result<Trace, Error>> {
-        if self.go_to(block) {
-            let runner = &mut self.runner;
-            Some(runner.trace_attempt(&self.config, changes, transaction, options))
-        } else {
-            None
-        }
-    }
-
-    /// Tries calls one after the other, and traces them.
-    pub fn trace_attempts(
-        &mut self,
-        block: &Hash,
-        changes: &Changes,
-        calls: &[(Transaction, TraceOptions)],
-    ) -> Option<Result<Vec<Trace>, Error>> {
-        if self.go_to(block) {
-            Some(self.runner.trace_attempts(&self.config, changes, calls))
-        } else {
-            None
-        }
     }
 
     /// Runs an encoded block again after its parent, and returns the traces of its
@@ -1104,13 +1085,6 @@ impl Node {
         match &mut self.runner.state.brake {
             Some(brake) => brake.is_on(),
             None => false,
-        }
-    }
-
-    /// Notes that a part of the question had to stop.
-    pub(crate) fn stop_question(&mut self, stop: Stop) {
-        if let Some(brake) = &mut self.runner.state.brake {
-            brake.stop = Some(stop);
         }
     }
 
@@ -1332,7 +1306,7 @@ impl Node {
             return out;
         }
         let mut size = 0;
-        let time = self.runner.header.timestamp + 1;
+        let time = self.runner.header.timestamp.saturating_add(1);
         for raw in self.best_transactions(time) {
             if counts(&raw) && size + raw.len() <= MOST_LISTED_BYTES {
                 size += raw.len();
@@ -1758,7 +1732,7 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let blocks = self.store.paths()?;
+        let blocks = self.store.start_sync()?;
         self.settle();
         let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
@@ -1836,7 +1810,12 @@ impl Node {
             true => BTreeSet::new(),
             false => self.joining(&choice.head),
         };
-        self.set_head(choice.head);
+        if !self.set_head(choice.head) {
+            // Whoever heard that it is the head would build on it.
+            self.is_behind = true;
+            self.postponed = Some(*choice);
+            return Choice::Unknown;
+        }
         let fork = self.fork();
         self.safe = choice.safe;
         self.finalized = choice.finalized;
@@ -1936,12 +1915,14 @@ impl Node {
         &self.quick
     }
 
-    pub(crate) fn set_head(&mut self, head: Hash) {
+    /// Makes a block the head. Returns false if older ones that this needs are damaged on the
+    /// disk, and then nothing has changed.
+    pub(crate) fn set_head(&mut self, head: Hash) -> bool {
         let (mut added, removed) = match self.blocks.set_head(&head, &self.config) {
             Ok(changes) => changes,
             Err(problem) => {
                 self.problems.push(problem);
-                return;
+                return false;
             }
         };
         self.head = head;
@@ -1958,6 +1939,7 @@ impl Node {
         while let Some(block) = added.pop() {
             self.events.add(Event::Added(block));
         }
+        true
     }
 
     // New blocks.
@@ -2146,14 +2128,14 @@ impl Node {
             return None;
         }
         let gas_left = most_gas - self.tried.gas;
-        let time = parent.timestamp + BLOCK_TIME;
+        let time = parent.timestamp.saturating_add(BLOCK_TIME);
         let wanted = Attributes {
             timestamp: time,
             prev_randao: parent.prev_randao,
             coinbase: parent.coinbase,
             withdrawals: Vec::new(),
             parent_beacon_root: parent.parent_beacon_root,
-            slot_number: parent.slot_number + 1,
+            slot_number: parent.slot_number.saturating_add(1),
             gas_limit: parent.gas_limit,
             listed: Vec::new(),
         };

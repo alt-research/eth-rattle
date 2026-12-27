@@ -942,6 +942,27 @@ impl Nodes {
         self.used = Some(BTreeMap::new());
     }
 
+    /// Notes that a node is read, if anybody wants to know. One that has only come during the trial
+    /// doesn't count. But the state before that can have the same node somewhere else, and whoever
+    /// goes over the tries in another order needs it before it comes.
+    fn note_use(&mut self, hash: &Hash) {
+        let Some(used) = &mut self.used else {
+            return;
+        };
+        let was_there = match used.get(hash) {
+            Some(FirstUse::Read) => return,
+            Some(FirstUse::Added) => match (&self.disk, &self.view) {
+                (Some(disk), _) => disk.has(hash) != Ok(false),
+                (None, Some(view)) => !matches!(view.find(hash), Ok(None)),
+                (None, None) => false,
+            },
+            None => true,
+        };
+        if was_there {
+            used.insert(*hash, FirstUse::Read);
+        }
+    }
+
     /// The encoded nodes that were read since then, without those that have only come
     /// during the trial under way.
     pub fn take_uses(&mut self) -> Result<Vec<Vec<u8>>, TrieError> {
@@ -970,9 +991,10 @@ impl Nodes {
             (None, None) => Ok(None),
         };
         match found {
-            Ok(Some(raw)) => Ok(raw),
+            // The files have no sums of their own. Code can look like a node with places after it.
+            Ok(Some(raw)) if keccak256(plain(&raw)) == *hash || keccak256(&raw) == *hash => Ok(raw),
             Ok(None) => Err(TrieError::Missing(*hash)),
-            Err(_) => Err(TrieError::Disk),
+            _ => Err(TrieError::Disk),
         }
     }
 
@@ -1295,9 +1317,7 @@ impl Nodes {
             Link::Empty => return Ok(None),
             Link::Inline(raw) => decode_node(raw)?,
             Link::Hash(hash, near) => {
-                if let Some(used) = &mut self.used {
-                    used.entry(*hash).or_insert(FirstUse::Read);
-                }
+                self.note_use(hash);
                 let (node, size) = decode_with_size(self.raw(hash, *near)?)?;
                 // A short one belongs inside of the one above it, if there is one.
                 if depth > 0 && size < 32 {
@@ -2280,6 +2300,42 @@ mod tests {
             replay.add(raw);
         }
         assert_eq!(replay.update(&root, remove), Ok(root));
+    }
+
+    /// One trie gets a node that another one has had already. Whoever begins with the other one
+    /// doesn't know it yet.
+    #[test]
+    fn witness_has_a_node_that_comes_again_elsewhere() {
+        let dir = std::env::temp_dir().join(format!("trie-again-{}", std::process::id()));
+        let (mut disk, _) = Disk::open(dir.to_str().unwrap()).unwrap();
+        let mut nodes = Nodes::new();
+        let same = (vec![0x22, 0x12], vec![7; 40]);
+        let gone = (vec![0x12, 0x12], vec![8; 40]);
+        let old = nodes
+            .update(&EMPTY_ROOT, vec![same.clone(), gone.clone()])
+            .unwrap();
+        nodes.write(&mut disk, &old, None).unwrap();
+        disk.commit(b"parent").unwrap();
+        forget_all(&mut nodes);
+        nodes.set_disk(disk);
+
+        let more = vec![same, (vec![0x32, 0x12], vec![9; 40])];
+        let removes = vec![(gone.0, Vec::new())];
+        nodes.start_trial();
+        nodes.start_uses();
+        let new = nodes.update(&EMPTY_ROOT, more).unwrap();
+        let left = nodes.update(&old, removes.clone()).unwrap();
+        let witness = nodes.take_uses().unwrap();
+        nodes.end_trial();
+        assert_ne!(new, left);
+        drop(nodes);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let mut replay = Nodes::new();
+        for raw in witness {
+            replay.add(raw);
+        }
+        assert_eq!(replay.update(&old, removes), Ok(left));
     }
 
     /// A node created first can be rebuilt without a witness, even if later read.

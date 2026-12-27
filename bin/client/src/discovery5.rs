@@ -15,15 +15,16 @@ use p2p::{PublicKey, Random, Record};
 
 use crate::Shared;
 use crate::discovery::{
-    ANSWER_TIME, ASKED_AT_ONCE, BUCKET_SIZE, CHECK_TIME, Common, MOST_FAILURES, MOST_NODES,
-    MOST_TRIED, common_bits, distance, is_past, is_plausible,
+    ANSWER_TIME, ASKED_AT_ONCE, BUCKET_SIZE, CHECK_TIME, Common, LOWEST_PORT, MOST_FAILURES,
+    MOST_NODES, MOST_TRIED, MOST_TRIED_CALLERS, common_bits, distance, is_past, is_plausible,
 };
 use crate::network::{MOST_BESIDE, is_near, net_of};
 
 /// How long a challenge can be answered, in milliseconds.
 const CHALLENGE_TIME: u64 = 2000;
-/// How many challenges can wait for an answer.
-const MOST_CHALLENGES: usize = 500;
+/// How many challenges can wait for an answer. Anyone can cause one from any address, and
+/// while there are so many, nobody else gets one.
+const MOST_CHALLENGES: usize = 5000;
 /// With how many nodes keys are kept.
 const MOST_SESSIONS: usize = 1000;
 /// How many nodes are pinged at once.
@@ -134,7 +135,7 @@ impl Table {
     /// and forgets those that don't answer.
     pub fn check(&mut self, common: &mut Common) {
         for node in self.first.clone() {
-            self.add(&node.key, &node.place, None);
+            self.add(&node.key, &node.place, None, MOST_TRIED);
         }
         let mut at = 0;
         while at < self.requests.len() {
@@ -414,7 +415,7 @@ impl Table {
         };
         self.keep(&login.from, from, session);
         if let Some(record) = record {
-            self.learn(common, record, &from.ip());
+            self.learn(common, record, &from.ip(), MOST_TRIED_CALLERS);
         }
         self.handle(common, shared, &text, &login.from, from);
     }
@@ -466,8 +467,8 @@ impl Table {
                 if let Some(at) = found {
                     if matches!(self.requests[at].question, Question::Ping) {
                         self.requests.swap_remove(at);
-                        self.prove(common, id);
-                        common.learn_place(shared, &seen);
+                        self.prove(common, id, from);
+                        common.learn_place(shared, &from.ip(), &seen);
                         self.want_record(common, id, number);
                     }
                 }
@@ -501,7 +502,8 @@ impl Table {
             },
             None => false,
         };
-        if is_old {
+        // Whoever pings all the time doesn't get as many questions.
+        if is_old && !self.is_asked(id) {
             self.ask(common, id, Question::Find(vec![0]));
         }
     }
@@ -562,19 +564,22 @@ impl Table {
         if request.packets >= total || request.records >= MOST_NODES {
             self.requests.swap_remove(at);
         }
-        self.prove(common, id);
+        self.prove(common, id, from);
         for bytes in records.iter().take(left) {
             if let Some(record) = Record::read(bytes) {
                 if distances.contains(&steps(&keccak256(&record.key), id)) {
-                    self.learn(common, record, &from.ip());
+                    self.learn(common, record, &from.ip(), MOST_TRIED);
                 }
             }
         }
     }
 
-    /// A node has answered, so it is where it should be.
-    fn prove(&mut self, common: &Common, id: &Id) {
-        if let Some(entry) = self.nodes.get_mut(id) {
+    /// A node has answered from this address, so it is where it should be, unless its record
+    /// has another address by now.
+    fn prove(&mut self, common: &Common, id: &Id, from: &SocketAddr) {
+        let is_there =
+            |entry: &&mut Entry| SocketAddr::new(entry.place.ip, entry.place.udp) == *from;
+        if let Some(entry) = self.nodes.get_mut(id).filter(is_there) {
             entry.answered = Some(Instant::now());
             entry.failures = 0;
             if let Some(record) = &entry.record {
@@ -583,8 +588,8 @@ impl Table {
         }
     }
 
-    /// Takes a record that came from `from`.
-    fn learn(&mut self, common: &Common, record: Record, from: &IpAddr) {
+    /// Takes a record that came from `from`. For `most_tried` see `add`.
+    fn learn(&mut self, common: &Common, record: Record, from: &IpAddr, most_tried: usize) {
         let id = keccak256(&record.key);
         let place = match record.place() {
             Some(place) if is_plausible(&place.ip, from) => Some(place),
@@ -595,6 +600,7 @@ impl Table {
         if let (Some(place), true) = (&place, id != self.own_id) {
             common.add_contact(&record, &place.ip);
         }
+        let place = place.filter(|place| place.udp > LOWEST_PORT);
         if let Some(entry) = self.nodes.get_mut(&id) {
             let known = entry.record.as_ref().map_or(0, |record| record.number);
             if entry.record.is_some() && record.number <= known {
@@ -609,12 +615,13 @@ impl Table {
             entry.record = Some(record);
         } else if let Some(place) = place {
             let key = record.key;
-            self.add(&key, &place, Some(record));
+            self.add(&key, &place, Some(record), most_tried);
         }
     }
 
-    /// Takes a node into the table if there is room for it.
-    fn add(&mut self, key: &PublicKey, place: &Place, record: Option<Record>) {
+    /// Takes a node into the table if there is room for it and fewer than `most_tried` haven't
+    /// answered yet.
+    fn add(&mut self, key: &PublicKey, place: &Place, record: Option<Record>, most_tried: usize) {
         let id = keccak256(key);
         if id == self.own_id || place.udp == 0 || self.nodes.contains_key(&id) {
             return;
@@ -632,7 +639,7 @@ impl Table {
         if in_net >= MOST_BESIDE && !is_near(&place.ip) {
             return;
         }
-        if beside >= BUCKET_SIZE || tried >= MOST_TRIED {
+        if beside >= BUCKET_SIZE || tried >= most_tried {
             return;
         }
         self.nodes.insert(
@@ -670,7 +677,7 @@ mod tests {
                     udp: 30303,
                     tcp: 30303,
                 };
-                table.add(&[number; 64], &place, None);
+                table.add(&[number; 64], &place, None, MOST_TRIED);
             }
             assert_eq!(table.len() - before, most, "{net}");
         }

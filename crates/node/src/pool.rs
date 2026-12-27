@@ -5,8 +5,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Seen, Transaction};
-use chain::{check_alone, next_base_fee, transaction_hash};
-use evm::{Address, Fork, Hash, State};
+use chain::{check_alone, most_frame_gas, next_base_fee, transaction_hash};
+use evm::{
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, EMPTY_CODE_HASH, Fork,
+    FrameTransaction, Hash, SENDER, State, VERIFY, delegated_to, run_frames,
+};
 use threads::Bell;
 use u256::U256;
 
@@ -16,7 +19,8 @@ use crate::offer::Offer;
 const MOST_TRANSACTIONS: usize = 4096;
 /// How long all of them may be together, without blobs.
 const MOST_IN_ALL: usize = 128 << 20;
-/// Nobody here checks who pays for frames, so they can't have all the room.
+/// Whether somebody still pays for frames can change with any block, for less than with
+/// others. So they can't have all the room.
 const MOST_WITH_FRAMES: usize = 1024;
 /// When there is no room for a better one, so many of the worst go at once. To find them
 /// takes a look at all.
@@ -28,18 +32,33 @@ const MOST_WAIT: u64 = 3 * 3600;
 const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
 pub(crate) const MOST_BYTES: usize = 128 * 1024;
-/// The gas of the signatures that are checked before a transaction with frames may
-/// wait here. EIP-8141 lets nodes pass on no transaction with more.
+/// The gas of everything that runs before a transaction with frames may wait here, until
+/// somebody has agreed to pay, and the state gas. EIP-8141 lets nodes pass on no transaction
+/// with more.
 const MOST_VERIFY_GAS: u64 = 100_000;
+const MOST_VERIFY_STATE_GAS: u64 = 500_000;
 
 const NEW_RULES: &str = "the rules have just changed";
 const TOO_EARLY: &str = "nonce too high";
 const TOO_POOR: &str = "insufficient funds for gas * price + value";
+const ONE_AT_A_TIME: &str = "an account that delegates can have only one transaction waiting";
+const IS_RESERVED: &str = "it delegates an account that has several transactions waiting";
+const ONE_WITH_FRAMES: &str = "an account can have only one transaction with frames waiting";
+const NO_PAYER: &str = "nobody agrees to pay for the frames";
 
 /// Whether a transaction that was refused for this reason may be taken a moment later.
 pub fn may_pass(reason: &str) -> bool {
-    [NEW_RULES, TOO_EARLY, TOO_POOR].contains(&reason)
+    [
+        NEW_RULES,
+        TOO_EARLY,
+        TOO_POOR,
+        ONE_AT_A_TIME,
+        IS_RESERVED,
+        ONE_WITH_FRAMES,
+    ]
+    .contains(&reason)
 }
+
 /// How many transactions with blobs an account may have here.
 const MOST_WITH_BLOBS: usize = 16;
 /// For how many blocks the blobs of a transaction stay after it has been in one,
@@ -61,6 +80,10 @@ struct Waiting {
     has_frames: bool,
     /// The most that its sender can have to pay.
     cost: U256,
+    /// Somebody else who pays for its frames, and how much that can be.
+    payer: Option<(Address, U256)>,
+    /// The accounts that it delegates, with the nonces that they have to have for that.
+    authorities: Vec<(Address, u64)>,
     /// The time of the head when it came.
     since: u64,
     /// How many came before it.
@@ -205,6 +228,75 @@ pub(crate) fn has_right_signatures(transaction: &mut Transaction, fork: Fork) ->
     true
 }
 
+/// A transaction with frames of which nothing can run any more after somebody has agreed to
+/// pay, since a block can have it from then on. Nothing if it doesn't have the form that
+/// EIP-8141 wants from those that nodes pass on.
+fn until_payment(frames: &FrameTransaction) -> Option<FrameTransaction> {
+    let mut out = frames.clone();
+    let (mut gas, mut state_gas) = (0u64, 0u64);
+    let mut is_paid = false;
+    for frame in &mut out.frames {
+        if is_paid {
+            if frame.mode == VERIFY {
+                return None;
+            }
+            frame.gas = 0;
+            frame.state_gas = 0;
+            continue;
+        }
+        if frame.mode == SENDER || frame.flags & ATOMIC_BATCH != 0 {
+            return None;
+        }
+        gas = gas.saturating_add(frame.gas);
+        state_gas = state_gas.saturating_add(frame.state_gas);
+        let approves = frame.flags & APPROVE_SCOPE;
+        is_paid = frame.mode == VERIFY && approves & !APPROVE_EXECUTION != 0;
+    }
+    if is_paid && gas <= MOST_VERIFY_GAS && state_gas <= MOST_VERIFY_STATE_GAS {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Finds out who would pay for frames in the next block. Anybody can write any sender into
+/// such a transaction, and only its frames tell whether that account wants it.
+fn find_payer(
+    config: &Config,
+    head: &Header,
+    fork: Fork,
+    prices: &Prices,
+    state: &mut State,
+    transaction: &Transaction,
+) -> Option<Address> {
+    let frames = until_payment(transaction.frames.as_ref()?)?;
+    let block = Block {
+        chain_id: config.chain_id,
+        number: head.number.saturating_add(1),
+        timestamp: head.timestamp.saturating_add(1),
+        coinbase: head.coinbase,
+        gas_limit: head.gas_limit,
+        base_fee: prices.gas,
+        prev_randao: head.prev_randao,
+        blob_base_fee: prices.blob_gas,
+        slot_number: head.slot_number.saturating_add(1),
+        hashes: Vec::new(),
+        has_all_hashes: true,
+    };
+    let common = evm::Transaction {
+        origin: transaction.sender,
+        gas_price: prices.gas,
+        blob_hashes: transaction.blob_hashes.clone(),
+    };
+    let result = run_frames(state, &block, fork, &frames, &common, frames.max_fee);
+    let payer = state.approval().payer;
+    state.drop_transaction();
+    match result {
+        Ok(_) => payer,
+        Err(_) => None,
+    }
+}
+
 /// Where the blobs of a new transaction are.
 enum Place {
     /// In the pool, with the right proofs.
@@ -219,8 +311,9 @@ pub struct Pool {
     /// How long these are together, and how many of them have frames.
     size: usize,
     with_frames: usize,
-    /// When one found no room last, the lowest rank of those that had it.
-    least: Option<Rank>,
+    /// When one found no room last, the lowest rank of those that had it. The second is the
+    /// same for those with frames.
+    least: [Option<Rank>; 2],
     /// How many transactions it has ever taken.
     pub taken: u64,
     /// Rings when there is a new one, and when there is something else to run them for.
@@ -230,6 +323,10 @@ pub struct Pool {
     /// Where each one is, by its hash, and by what other nodes call it.
     places: BTreeMap<Hash, (Address, u64)>,
     names: BTreeMap<Hash, (Address, u64)>,
+    /// How much accounts can have to pay for the frames of others.
+    payers: BTreeMap<Address, U256>,
+    /// How many of them would delegate an account that has this nonce.
+    authorities: BTreeMap<(Address, u64), usize>,
     /// The nonces and balances of senders in the state with this root.
     senders: BTreeMap<Address, (u64, U256)>,
     senders_at: Option<Hash>,
@@ -243,12 +340,14 @@ impl Pool {
             waiting: BTreeMap::new(),
             size: 0,
             with_frames: 0,
-            least: None,
+            least: [None, None],
             taken: 0,
             bell: Arc::default(),
             blobs: Blobs::default(),
             places: BTreeMap::new(),
             names: BTreeMap::new(),
+            payers: BTreeMap::new(),
+            authorities: BTreeMap::new(),
             senders: BTreeMap::new(),
             senders_at: None,
             seen,
@@ -323,8 +422,8 @@ impl Pool {
 
     /// Takes a transaction, or says why not. `state` is the one after `head`. One
     /// with blobs has to come together with them, unless they are still here. If only
-    /// a check of their proofs is missing, this returns nothing: that takes long, and
-    /// doesn't need the pool.
+    /// a check of their proofs is missing, or who has signed its authorizations, this returns
+    /// nothing: that takes long, and doesn't need the pool.
     pub fn add(
         &mut self,
         config: &Config,
@@ -377,23 +476,23 @@ impl Pool {
                 return Err(String::from(TOO_EARLY));
             }
         }
-        // Somebody else may pay for frames.
+        self.check_code(&key, nonce, transaction, rules.fork, state)?;
         let cost = match &transaction.frames {
-            Some(_) => Some(u256::ZERO),
-            None => most_cost(transaction),
-        };
-        // The account has to have enough for all of them.
-        let cost = match (cost, self.cost_of_others(&key)) {
-            (Some(cost), Some(others)) => match cost.checked_add(&others) {
-                Some(all) if all <= state.balance(&transaction.sender) => cost,
-                _ => return Err(String::from(TOO_POOR)),
+            // Somebody else may pay for them, which shows below.
+            Some(_) => u256::ZERO,
+            None => match most_cost(transaction) {
+                Some(cost) => cost,
+                None => return Err(String::from(TOO_POOR)),
             },
-            _ => return Err(String::from(TOO_POOR)),
         };
-        // The fee of frames has a limit only for all of their gas. Whether it is
-        // enough shows when a block is made.
+        self.check_funds(&key, &transaction.sender, &cost, state)?;
         let (tip, max_fee, max_blob_fee) = match &transaction.frames {
-            Some(frames) => (frames.max_priority_fee, u256::MAX, frames.max_fee),
+            // Their fee is for all of their gas, and for blobs.
+            Some(frames) => {
+                let gas = most_frame_gas(rules.fork, transaction).unwrap_or(1);
+                let max_fee = frames.max_fee.div(&U256::from_u64(gas));
+                (frames.max_priority_fee, max_fee, frames.max_fee)
+            }
             None => (
                 transaction.max_priority_fee,
                 transaction.max_fee,
@@ -403,9 +502,11 @@ impl Pool {
         if tip.is_zero() {
             return Err(String::from("transaction underpriced: it offers no tip"));
         }
-        let new = Waiting {
+        let mut new = Waiting {
             has_frames: transaction.frames.is_some(),
             cost,
+            payer: None,
+            authorities: Vec::new(),
             since: head.timestamp,
             order: self.taken,
             hash,
@@ -421,12 +522,6 @@ impl Pool {
             Some(old) if !new.is_worth_more(old) => {
                 return Err(String::from("replacement transaction underpriced"));
             }
-            Some(old) if new.has_frames && old.has_frames => (),
-            _ if new.has_frames && self.with_frames >= MOST_WITH_FRAMES => {
-                return Err(String::from(
-                    "too many transactions with frames are waiting",
-                ));
-            }
             _ => (),
         }
         if !offer.has_right_signatures {
@@ -434,8 +529,26 @@ impl Pool {
                 "not a valid transaction: a signature is wrong",
             ));
         }
-        // Nothing else goes for it before all checks are done.
         let prices = Prices::after(head, &rules);
+        if let Some(frames) = &transaction.frames {
+            let payer = match find_payer(config, head, rules.fork, &prices, state, transaction) {
+                Some(payer) => payer,
+                None => return Err(String::from(NO_PAYER)),
+            };
+            self.check_funds(&key, &payer, &frames.max_fee, state)?;
+            if payer == transaction.sender {
+                new.cost = frames.max_fee;
+            } else {
+                new.payer = Some((payer, frames.max_fee));
+            }
+        }
+        if transaction.kind == 4 {
+            if !offer.has_signers && !are_checked {
+                return Ok(None);
+            }
+            new.authorities = self.check_authorities(&key, transaction, config, state)?;
+        }
+        // Nothing else goes for it before all checks are done.
         let mut bundle = None;
         if has_blobs {
             let rank = self.rank_of(&key, &new, &prices, state);
@@ -467,6 +580,14 @@ impl Pool {
         self.drop_one(&key);
         self.size += new.raw.len();
         self.with_frames += new.has_frames as usize;
+        if let Some((payer, cost)) = &new.payer {
+            let all = self.payers.entry(*payer).or_insert(u256::ZERO);
+            // They can't be more than what the account has.
+            *all = all.wrapping_add(cost);
+        }
+        for authority in &new.authorities {
+            *self.authorities.entry(*authority).or_insert(0) += 1;
+        }
         self.places.insert(hash, key);
         self.names.insert(new.payload_hash, key);
         self.seen.add(new.whole, offer.fork, transaction);
@@ -481,18 +602,120 @@ impl Pool {
         self.places.remove(&old.hash);
         self.names.remove(&old.payload_hash);
         self.seen.remove(&old.whole);
+        if let Some((payer, cost)) = &old.payer {
+            if let Some(all) = self.payers.get_mut(payer) {
+                *all = all.wrapping_sub(cost);
+                if all.is_zero() {
+                    self.payers.remove(payer);
+                }
+            }
+        }
+        for authority in &old.authorities {
+            if let Some(count) = self.authorities.get_mut(authority) {
+                *count -= 1;
+                if *count == 0 {
+                    self.authorities.remove(authority);
+                }
+            }
+        }
         Some(old)
     }
 
-    /// What the account's other transactions can cost it.
-    fn cost_of_others(&self, key: &(Address, u64)) -> Option<U256> {
-        let mut all = u256::ZERO;
-        for (other, waiting) in self.waiting.range((key.0, 0)..=(key.0, u64::MAX)) {
-            if other != key {
-                all = all.checked_add(&waiting.cost)?;
+    /// The transactions of an account, but for the one with this key.
+    fn others<'a>(
+        &'a self,
+        account: &Address,
+        key: &'a (Address, u64),
+    ) -> impl Iterator<Item = &'a Waiting> {
+        self.waiting
+            .range((*account, 0)..=(*account, u64::MAX))
+            .filter(move |(other, _)| *other != key)
+            .map(|(_, waiting)| waiting)
+    }
+
+    /// Whether the account has enough for one that costs it so much, together with all that
+    /// it pays for already. `key` is where the new one goes, so what is there doesn't count.
+    fn check_funds(
+        &self,
+        key: &(Address, u64),
+        payer: &Address,
+        cost: &U256,
+        state: &mut State,
+    ) -> Result<(), String> {
+        let poor = || String::from(TOO_POOR);
+        let mut all = *cost;
+        for waiting in self.others(payer, key) {
+            all = all.checked_add(&waiting.cost).ok_or_else(poor)?;
+        }
+        if let Some(others) = self.payers.get(payer) {
+            all = all.checked_add(others).ok_or_else(poor)?;
+            if let Some((old_payer, cost)) = self.waiting.get(key).and_then(|old| old.payer) {
+                if old_payer == *payer {
+                    all = all.wrapping_sub(&cost);
+                }
             }
         }
-        Some(all)
+        if all > state.balance(payer) {
+            return Err(poor());
+        }
+        Ok(())
+    }
+
+    /// The code of an account can take away its money or change its nonce at any time, and then
+    /// all that wait for that were for nothing. So one with code can have only one, as in Geth
+    /// and Reth, and so can one that is about to get some. `nonce` is the account's.
+    fn check_code(
+        &self,
+        key: &(Address, u64),
+        nonce: u64,
+        transaction: &Transaction,
+        fork: Fork,
+        state: &mut State,
+    ) -> Result<(), String> {
+        let has_code = state.code_hash(&key.0) != EMPTY_CODE_HASH;
+        if has_code && transaction.frames.is_none() {
+            let place = state.code_of(&key.0);
+            let code = &state.code(place).bytes;
+            if delegated_to(fork, code).is_none() || code[2] != 0 {
+                return Err(String::from("the sender's own key can't send any"));
+            }
+        }
+        let mut later = self.authorities.range((key.0, nonce)..=(key.0, u64::MAX));
+        if has_code || later.next().is_some() {
+            if key.1 != nonce || self.others(&key.0, key).next().is_some() {
+                return Err(String::from(ONE_AT_A_TIME));
+            }
+        }
+        // EIP-8141 has the same for them, whatever the account is.
+        if transaction.frames.is_some() && self.others(&key.0, key).any(|other| other.has_frames) {
+            return Err(String::from(ONE_WITH_FRAMES));
+        }
+        Ok(())
+    }
+
+    /// The other side of that: which accounts a transaction delegates, unless one of them has
+    /// several here. An old authorization, which anybody can copy, does nothing.
+    fn check_authorities(
+        &self,
+        key: &(Address, u64),
+        transaction: &Transaction,
+        config: &Config,
+        state: &mut State,
+    ) -> Result<Vec<(Address, u64)>, String> {
+        let mut out = Vec::with_capacity(transaction.authorizations.len());
+        for one in &transaction.authorizations {
+            if !one.chain_id.is_zero() && one.chain_id != U256::from_u64(config.chain_id) {
+                continue;
+            }
+            if let Some(account) = one.signer() {
+                let has_several = self.others(&account, key).nth(1).is_some();
+                if has_several && one.nonce >= state.nonce(&account) {
+                    return Err(String::from(IS_RESERVED));
+                }
+                out.push((account, one.nonce));
+            }
+        }
+        Ok(out)
     }
 
     /// Finds out what all senders have. A block changes only a few accounts, so the others
@@ -617,7 +840,7 @@ impl Pool {
     }
 
     /// If the pool is full, drops the worst that others have sent, as long as they are worse
-    /// than the new one.
+    /// than the new one. If there is only no room for more frames, some of those have to go.
     fn make_room(
         &mut self,
         key: &(Address, u64),
@@ -625,26 +848,37 @@ impl Pool {
         prices: &Prices,
         state: &mut State,
     ) -> Result<(), String> {
-        if self.waiting.contains_key(key) || !self.is_full(new.raw.len()) {
+        let old = self.waiting.get(key);
+        let is_full = old.is_none() && self.is_full(new.raw.len());
+        let more_frames = new.has_frames && !old.is_some_and(|old| old.has_frames);
+        let only_frames = !is_full && more_frames && self.with_frames >= MOST_WITH_FRAMES;
+        if !is_full && !only_frames {
             return Ok(());
         }
         let full = String::from("too many transactions are waiting that offer more");
         let rank = self.rank_of(key, new, prices, state);
-        if self.least.is_some_and(|least| rank <= least) {
+        if self.least[only_frames as usize].is_some_and(|least| rank <= least) {
             return Err(full);
         }
-        let worse = self.worse(key, rank, prices, state);
+        let mut worse = self.worse(key, rank, prices, state);
+        if only_frames {
+            worse.retain(|(_, old)| self.waiting[old].has_frames);
+        }
+        let has_room = |pool: &Pool| match only_frames {
+            true => pool.with_frames < MOST_WITH_FRAMES,
+            false => !pool.is_full(new.raw.len()),
+        };
         for (count, (_, old)) in worse.iter().enumerate() {
-            if count >= DROPPED_AT_ONCE && !self.is_full(new.raw.len()) {
+            if count >= DROPPED_AT_ONCE && has_room(self) {
                 break;
             }
             self.drop_one(old);
         }
-        if self.is_full(new.raw.len()) {
-            self.least = Some(rank);
+        if !has_room(self) {
+            self.least[only_frames as usize] = Some(rank);
             return Err(full);
         }
-        self.least = None;
+        self.least = [None, None];
         Ok(())
     }
 
@@ -712,6 +946,22 @@ impl Pool {
     /// is missing.
     pub fn content(&self, state: &mut State) -> Vec<(Address, u64, bool, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.waiting.len());
+        self.for_each(state, &mut |key, is_blocked, waiting| {
+            out.push((key.0, key.1, is_blocked, waiting.raw.clone()));
+        });
+        out
+    }
+
+    /// How many could go into a block after those before them, and how many can't yet.
+    pub fn counts(&self, state: &mut State) -> [usize; 2] {
+        let mut counts = [0, 0];
+        self.for_each(state, &mut |_, is_blocked, _| {
+            counts[is_blocked as usize] += 1
+        });
+        counts
+    }
+
+    fn for_each(&self, state: &mut State, each: &mut dyn FnMut(&(Address, u64), bool, &Waiting)) {
         let mut sender = None;
         let mut next = 0;
         for (key, waiting) in &self.waiting {
@@ -723,9 +973,8 @@ impl Pool {
             if is_next {
                 next += 1;
             }
-            out.push((key.0, key.1, !is_next, waiting.raw.clone()));
+            each(key, !is_next, waiting);
         }
-        out
     }
 
     /// Drops the transactions whose nonces have been used, those whose blobs have proofs
@@ -736,12 +985,13 @@ impl Pool {
         if let Some(rules) = config.rules_at(head.timestamp) {
             for (rank, key) in self.ranks(&Prices::after(head, &rules), state) {
                 let is_old = head.timestamp > self.waiting[&key].since.saturating_add(MOST_WAIT);
-                if rank == Rank::Stuck && is_old {
+                // Whether a block could still have frames shows only when they run.
+                if is_old && (rank == Rank::Stuck || self.waiting[&key].has_frames) {
                     old.push(key);
                 }
             }
         }
-        self.least = None;
+        self.least = [None, None];
         self.look_up_senders(state);
         for (key, waiting) in &self.waiting {
             let is_usable = match self.blobs.of(&waiting.hash) {

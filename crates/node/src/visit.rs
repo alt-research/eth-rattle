@@ -13,15 +13,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chain::{Changes, Config, Error, Head, Header, Limits, Transaction, Trial};
-use evm::{Address, Brake, Code, Fork, Hash, State, Stop, Uses};
+use chain::{Simulated, Simulation, SimulationError};
+use evm::{Address, Brake, Code, Fork, Hash, State, Stop, Trace, TraceOptions, Uses};
 use json::Json;
 use u256::U256;
 
 use crate::answer::{Answer, Failure, broken, fail, parameter, to_address, to_wide, wrong};
 use crate::calls::{Call, create_access_list, estimate, failure, read_request, refusal};
 use crate::node::Node;
+use crate::parity::{Tries, read_tries};
 use crate::show;
 use crate::show::{data, object, quantity, text, wide};
+use crate::simulate::{Simulating, read_simulation};
+use crate::trace::{Tracing, read_trace};
 use crate::users::{need_block, no_state};
 
 const MOST_PROOFS: usize = 1024;
@@ -49,6 +53,27 @@ impl Chain for Node {
 
     fn header(&self, hash: &Hash) -> Option<Arc<Header>> {
         self.block(hash).map(|known| known.header)
+    }
+}
+
+/// Something long that stops when the consensus layer waits.
+pub trait Stops {
+    /// Whether to give up on it.
+    fn must_stop(&mut self) -> bool;
+}
+
+impl Stops for Node {
+    fn must_stop(&mut self) -> bool {
+        Node::must_stop(self)
+    }
+}
+
+impl Stops for Visit {
+    fn must_stop(&mut self) -> bool {
+        match &mut self.head.state.brake {
+            Some(brake) => brake.is_on(),
+            None => false,
+        }
     }
 }
 
@@ -135,6 +160,35 @@ impl Visit {
             .find_uses(&self.config, changes, transaction, uses)
     }
 
+    /// The same as `attempt`, with a trace of what it does.
+    pub fn trace_attempt(
+        &mut self,
+        changes: &Changes,
+        transaction: &Transaction,
+        options: &TraceOptions,
+    ) -> Result<Trace, Error> {
+        self.head
+            .trace_attempt(&self.config, changes, transaction, options)
+    }
+
+    /// Tries calls one after the other, and traces them.
+    pub fn trace_attempts(
+        &mut self,
+        changes: &Changes,
+        calls: &[(Transaction, TraceOptions)],
+    ) -> Result<Vec<Trace>, Error> {
+        self.head.trace_attempts(&self.config, changes, calls)
+    }
+
+    /// Runs blocks of calls after the block, none of which stays.
+    pub fn simulate(&mut self, wanted: &Simulation) -> Result<Vec<Simulated>, SimulationError> {
+        self.head.simulate(&self.config, wanted)
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.config
+    }
+
     /// Gives back what others can use. If this says why the question was stopped, its answer is
     /// wrong.
     fn end(mut self) -> Option<Stop> {
@@ -161,6 +215,9 @@ enum Wish {
     Call(Call, Changes),
     Estimate(Call, Changes, Fork),
     AccessList(Call, Changes, Fork),
+    Simulation(Box<Simulating>),
+    Trace(Box<Tracing>),
+    Tries(Box<Tries>),
 }
 
 /// A question that needs the node no more.
@@ -174,6 +231,19 @@ pub fn is_call(method: &str) -> bool {
     matches!(
         method,
         "eth_call" | "eth_estimateGas" | "eth_createAccessList"
+    ) || is_large(method)
+}
+
+/// Whether it can also take much memory: a trace up to `TRACE_SIZE`, and what 10,000 calls
+/// return.
+pub fn is_large(method: &str) -> bool {
+    matches!(method, "eth_simulateV1" | "debug_traceCall") || is_try(method)
+}
+
+fn is_try(method: &str) -> bool {
+    matches!(
+        method,
+        "trace_call" | "trace_callMany" | "trace_rawTransaction"
     )
 }
 
@@ -183,7 +253,9 @@ fn place_of_block(method: &str) -> Option<usize> {
         "eth_getBalance" | "eth_getTransactionCount" | "eth_getCode" | "eth_getStorageValues" => {
             Some(1)
         }
-        "eth_getStorageAt" | "eth_getProof" => Some(2),
+        "eth_getStorageAt" | "eth_getProof" | "trace_call" => Some(2),
+        // It is always about the newest one.
+        "trace_rawTransaction" => Some(usize::MAX),
         _ => is_call(method).then_some(1),
     }
 }
@@ -240,6 +312,13 @@ fn read_wish(
         }
         "eth_getStorageValues" => read_values(chain, parameters),
         "eth_getProof" => read_proof(chain, parameters),
+        "eth_simulateV1" => read_simulation(chain, parameters)
+            .map(|(simulation, at)| (Wish::Simulation(Box::new(simulation)), at)),
+        "debug_traceCall" => {
+            read_trace(chain, parameters).map(|(trace, at)| (Wish::Trace(Box::new(trace)), at))
+        }
+        _ if is_try(method) => read_tries(chain, method, parameters)
+            .map(|(tries, at)| (Wish::Tries(Box::new(tries)), at)),
         _ if is_call(method) => read_request(chain, parameters).map(|(call, at, changes, fork)| {
             let wish = match method {
                 "eth_call" => Wish::Call(call, changes),
@@ -337,6 +416,9 @@ impl Question {
             Wish::AccessList(call, changes, fork) => {
                 create_access_list(&mut visit, call, &changes, fork)
             }
+            Wish::Simulation(simulation) => simulation.answer(&mut visit),
+            Wish::Trace(trace) => trace.answer(&mut visit),
+            Wish::Tries(tries) => tries.answer(&mut visit),
         };
         match visit.end() {
             Some(stop) => Err(stop),

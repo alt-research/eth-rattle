@@ -8,13 +8,12 @@ use std::time::Duration;
 
 use disk::View;
 use flat::{Filling, Flat};
-use rlp::Reader;
 use threads::AtEnd;
 use trie::{EMPTY_ROOT, Nodes, TrieError, Walk};
 
 use crate::Hash;
 use crate::flats::{encode_account, encode_slot};
-use crate::state::decode_account;
+use crate::state::{decode_account, decode_slot};
 
 /// After how many values a thread looks whether others have nothing to do.
 const AT_ONCE: usize = 1024;
@@ -167,8 +166,7 @@ impl Filler {
             };
             let hash = to_hash(&key);
             if let Some(account) = account {
-                let value = Reader::new(&value).u256();
-                let value = value.map_err(|error| damaged(error.into()))?;
+                let value = decode_slot(&value).map_err(damaged)?;
                 if let Some(value) = encode_slot(&value) {
                     self.filling.add(&self.flat.slot(&account, &hash), &value)?;
                 }

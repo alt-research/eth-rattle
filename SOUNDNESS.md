@@ -69,7 +69,9 @@ one by fuzzing (a parent header with more blob gas than can exist).
 rules. It can't know whether the parent is in the real chain. A made-up block on a
 made-up parent can be valid too, so compare the block's hash with a source that you
 trust. If the witness lacks something that the block needs, the result is *can't be
-checked*, and never *valid* or *isn't valid*.
+checked*, and never *valid* or *isn't valid*. The same goes for a witness whose first header isn't
+the block's parent, for a block from before Byzantium whose receipts need a part of the state that
+isn't there, and for one with ommers if nobody can say which ommers the blocks before it had.
 
 The rules for mainnet end with Amsterdam. It starts there on 26 January 2027, at time
 1800974423, which is from the configuration in the
@@ -92,8 +94,10 @@ the consensus client, as for any execution client.
 
 - **Whoever has the secret** in its file `jwt.hex` can tell it which chain to follow.
   Nothing proves that it refuses everyone else. Tests check it.
-- **Its own files.** The state is there, and the client takes what it reads from them as it
-  is, without checking a hash. Someone who can write to its folder can change the state.
+- **Its own files.** The state is there. The client compares each node of the tries with its hash, and
+  each page of the flat state with its sum, so a byte that the disk has changed leads to an error and
+  not to a wrong value. That isn't meant against people: someone who can write to its folder can
+  change the state.
   After a restart it runs the blocks since the last saved state again.
 - **Other nodes** aren't trusted. It asks them for blocks by the hash that the consensus
   client has named, checks every header and body against its hash, and then runs the block.

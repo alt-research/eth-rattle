@@ -4,7 +4,7 @@
 
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
-use crate::eth::{ask_for, list};
+use crate::eth::{MOST_LISTED, ask_for, list};
 
 type Hash = [u8; 32];
 
@@ -210,7 +210,15 @@ impl NodeRequest {
 }
 
 // Answers. Those with codes and nodes are lists of strings, and those with access lists
-// are the same as in `eth`.
+// are the same as in `eth`. None has more than `MOST_LISTED` parts of a kind, as each takes
+// more memory here than in the message.
+
+fn check_count(count: usize) -> Result<(), RlpError> {
+    if count >= MOST_LISTED {
+        return Err(RlpError::WrongLength);
+    }
+    Ok(())
+}
 
 fn put_strings(out: &mut Vec<u8>, strings: &[Vec<u8>]) {
     let mut items = Vec::new();
@@ -223,6 +231,7 @@ fn put_strings(out: &mut Vec<u8>, strings: &[Vec<u8>]) {
 fn read_strings(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
     let mut out = Vec::new();
     while !items.is_empty() {
+        check_count(out.len())?;
         out.push(items.bytes()?.to_vec());
     }
     Ok(out)
@@ -263,6 +272,7 @@ pub fn read_accounts(payload: &[u8]) -> Result<(Entries, Vec<Vec<u8>>), RlpError
     let mut items = fields.list()?;
     let mut accounts = Vec::new();
     while !items.is_empty() {
+        check_count(accounts.len())?;
         let mut one = items.list()?;
         accounts.push((one.hash()?, one.raw()?.to_vec()));
     }
@@ -295,10 +305,14 @@ pub fn read_slots(payload: &[u8]) -> Result<(Vec<Entries>, Vec<Vec<u8>>), RlpErr
     fields.u64()?;
     let mut items = fields.list()?;
     let mut all = Vec::new();
+    let mut count = 0;
     while !items.is_empty() {
+        check_count(all.len())?;
         let mut inner = items.list()?;
         let mut slots = Vec::new();
         while !inner.is_empty() {
+            check_count(count)?;
+            count += 1;
             let mut one = inner.list()?;
             slots.push((one.hash()?, one.bytes()?.to_vec()));
         }
@@ -357,6 +371,41 @@ mod tests {
         let read = read_slots(&answer_slots(1, &all, &proof));
         assert_eq!(read, Ok((all, proof.clone())));
         assert_eq!(read_answer_strings(&answer_strings(4, &proof)), Ok(proof));
+    }
+
+    /// A small message can't fill the memory with a lot of nothing.
+    #[test]
+    fn few_parts_in_an_answer() {
+        let answer = |parts: &[u8], proof: &[u8]| {
+            let mut fields = Vec::new();
+            put_u64(&mut fields, 1);
+            put_list(&mut fields, parts);
+            put_list(&mut fields, proof);
+            list(&fields)
+        };
+        for (count, is_right) in [(MOST_LISTED, true), (MOST_LISTED + 1, false)] {
+            let strings = vec![0x80; count];
+            let lists = vec![0xc0; count];
+            assert_eq!(
+                read_answer_strings(&answer(&strings, &[])).is_ok(),
+                is_right
+            );
+            assert_eq!(read_slots(&answer(&lists, &[])).is_ok(), is_right);
+            assert_eq!(read_slots(&answer(&[], &strings)).is_ok(), is_right);
+            assert_eq!(read_accounts(&answer(&[], &strings)).is_ok(), is_right);
+            let mut slot = Vec::new();
+            put_bytes(&mut slot, &[1; 32]);
+            slot.push(5);
+            let mut one = Vec::new();
+            put_list(&mut one, &slot);
+            let mut slots = Vec::new();
+            put_list(&mut slots, &one.repeat(count));
+            assert_eq!(read_slots(&answer(&slots, &[])).is_ok(), is_right);
+            assert_eq!(
+                read_accounts(&answer(&one.repeat(count), &[])).is_ok(),
+                is_right
+            );
+        }
     }
 
     /// Others leave out the ends of a range of slots if they want all.

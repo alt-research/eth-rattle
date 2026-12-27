@@ -115,27 +115,65 @@ fn check_witness(
     if let Some(expected) = expected {
         compare_witness(&witness, expected)?;
     }
-    let run = |nodes: &[Vec<u8>]| {
-        let codes = witness.codes.clone();
-        match Head::from_witness(headers.clone(), nodes.to_vec(), codes) {
-            Some(parent) => execute_block(config, &parent, block),
-            None => Err(Error::ParentHash),
-        }
+    let run = |nodes: &[Vec<u8>], codes: &[Vec<u8>], headers: &[Header]| match Head::from_witness(
+        headers.to_vec(),
+        nodes.to_vec(),
+        codes.to_vec(),
+    ) {
+        Some(parent) => execute_block(config, &parent, block),
+        None => Err(Error::ParentHash),
     };
-    match run(&witness.nodes) {
+    let (nodes, codes) = (&witness.nodes, &witness.codes);
+    match run(nodes, codes, &headers) {
         Ok(head) if head.header.hash == wanted.header.hash => (),
         Ok(_) => return Err("it gives another block".to_string()),
         Err(error) => return Err(format!("{error:?}")),
     }
-    if witness.nodes.is_empty() {
-        // An empty block may need nothing of the state.
-        return Ok(());
+    // With too little, nobody can say that the block isn't valid. It may still be, if nobody
+    // needs what is missing, or if the block makes that anew itself.
+    let mut missing = Vec::new();
+    for index in spread(nodes.len()) {
+        let nodes = [&nodes[..index], &nodes[index + 1..]].concat();
+        missing.push((format!("node {index}"), run(&nodes, codes, &headers)));
     }
-    // With too little, nobody can say that the block is valid, or that it isn't.
-    match run(&witness.nodes[..witness.nodes.len() / 2]) {
-        Err(Error::Unknown(_)) => Ok(()),
-        other => Err(format!("half of it gives {:?}", other.err())),
+    for index in spread(codes.len()) {
+        let codes = [&codes[..index], &codes[index + 1..]].concat();
+        missing.push((format!("code {index}"), run(nodes, &codes, &headers)));
     }
+    // The last one is the parent.
+    for from in 1..headers.len() {
+        missing.push((
+            format!("{from} headers"),
+            run(nodes, codes, &headers[from..]),
+        ));
+    }
+    if !nodes.is_empty() {
+        let half = run(&nodes[..nodes.len() / 2], codes, &headers);
+        if half.is_ok() {
+            return Err("half of it is enough".to_string());
+        }
+        missing.push(("half of the nodes".to_string(), half));
+    }
+    for (what, found) in missing {
+        match found {
+            Ok(head) if head.header.hash == wanted.header.hash => (),
+            Err(Error::Unknown(_)) => (),
+            other => return Err(format!("without {what} it gives {:?}", other.err())),
+        }
+    }
+    Ok(())
+}
+
+/// At most this many parts of each kind are left out of a witness, one at a time.
+const MOST_LEFT_OUT: usize = 24;
+
+/// Some of the numbers below `count`, from all over.
+fn spread(count: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for i in 0..count.min(MOST_LEFT_OUT) {
+        out.push(i * count / count.min(MOST_LEFT_OUT));
+    }
+    out
 }
 
 /// With fewer bytes than this, a block has room for all transactions of the one that it

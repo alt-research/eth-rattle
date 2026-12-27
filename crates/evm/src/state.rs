@@ -212,10 +212,21 @@ pub(crate) fn read_slot(
         return Ok(value);
     }
     let value = match nodes.get(storage, &hash)? {
-        Some(raw) => Reader::new(&raw).u256()?,
+        Some(raw) => decode_slot(&raw)?,
         None => u256::ZERO,
     };
     nodes.compare(found.map(|found| found == value));
+    Ok(value)
+}
+
+/// What a leaf of an account's storage holds. No trie has one for zero, and nothing may follow.
+pub(crate) fn decode_slot(raw: &[u8]) -> Result<U256, TrieError> {
+    let mut reader = Reader::new(raw);
+    let value = reader.u256()?;
+    reader.finish()?;
+    if value.is_zero() {
+        return Err(TrieError::Node);
+    }
     Ok(value)
 }
 
@@ -3081,5 +3092,20 @@ impl State {
     /// Returns the whole list, and stops to remember what happens.
     pub fn take_accesses(&mut self) -> Accesses {
         self.accesses.take().unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Another encoding of the same value would be another trie.
+    #[test]
+    fn slots_have_one_encoding() {
+        assert_eq!(decode_slot(&[5]), Ok(U256::from_u64(5)));
+        assert_eq!(decode_slot(&[0x81, 0x80]), Ok(U256::from_u64(128)));
+        for wrong in [&[][..], &[0x80], &[0], &[5, 0], &[0x81, 5], &[0x82, 0, 5]] {
+            assert_eq!(decode_slot(wrong), Err(TrieError::Node), "{wrong:?}");
+        }
     }
 }

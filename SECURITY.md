@@ -31,7 +31,7 @@ or stop another client, please tell the Ethereum Foundation's
 
 ## What doesn't count
 
-- Side channels. Nothing here runs in constant time, as the
+- Side channels of the curves, which don't run in constant time, as the
   [README](README.md#security) says.
 - What is listed as [not in the core](README.md#what-is-in-the-core).
 - Input that only the person who runs the program can choose, such as a genesis file.
