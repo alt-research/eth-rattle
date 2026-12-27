@@ -797,6 +797,37 @@ fn the_chain_changes_far_before_the_head() {
     tester.follow(theirs);
 }
 
+/// Old blocks come from the index again when one of them becomes the head. If they can't, nobody
+/// may hear that it is the head.
+#[test]
+fn says_that_an_old_block_isnt_the_head() {
+    let mut tester = alone(1005);
+    let last = tester.grow(0, 1400);
+    let block = &tester.chain.blocks[20];
+    let header = block.header.encode(Fork::Shanghai);
+    let path = format!("{}/0/blocks/index", tester.folder);
+    let good = std::fs::read(&path).unwrap();
+    let place = good.windows(header.len()).position(|part| part == header);
+    let mut bad = good.clone();
+    bad[place.unwrap() + 100] ^= 1;
+    std::fs::write(&path, &bad).unwrap();
+    let hash = |index: usize| tester.chain.hash(index);
+    let choice = |index: usize| Forkchoice {
+        head: hash(index),
+        safe: NO_BLOCK,
+        finalized: hash(index),
+    };
+    let (old, new) = (choice(10), choice(last));
+    let node = tester.node.as_mut().unwrap();
+    assert_eq!(node.choose(&old), Choice::Unknown);
+    assert_eq!((node.head, node.finalized), (new.head, NO_BLOCK));
+    assert_eq!(node.take_problems().len(), 1);
+    std::fs::write(&path, &good).unwrap();
+    assert_eq!(node.choose(&old), Choice::Taken);
+    assert_eq!((node.head, node.finalized), (old.head, old.head));
+    assert_eq!(node.choose(&new), Choice::Taken);
+}
+
 fn from_environment(name: &str, usual: u64) -> u64 {
     let value = std::env::var(name).ok();
     value.map_or(usual, |value| value.parse().unwrap())

@@ -648,9 +648,8 @@ impl Node {
 
     /// Runs a block again that is on disk, and makes it the head. Returns whether it could.
     pub fn restore(&mut self, hash: &Hash) -> Result<bool, String> {
-        let could = self.run_again(hash)?;
+        let could = self.run_again(hash)? && self.set_head(*hash);
         if could {
-            self.set_head(*hash);
             self.clean()?;
         }
         Ok(could)
@@ -1859,7 +1858,12 @@ impl Node {
             true => BTreeSet::new(),
             false => self.joining(&choice.head),
         };
-        self.set_head(choice.head);
+        if !self.set_head(choice.head) {
+            // Whoever heard that it is the head would build on it.
+            self.is_behind = true;
+            self.postponed = Some(*choice);
+            return Choice::Unknown;
+        }
         let fork = self.fork();
         self.safe = choice.safe;
         self.finalized = choice.finalized;
@@ -1959,12 +1963,14 @@ impl Node {
         &self.quick
     }
 
-    pub(crate) fn set_head(&mut self, head: Hash) {
+    /// Makes a block the head. Returns false if older ones that this needs are damaged on the
+    /// disk, and then nothing has changed.
+    pub(crate) fn set_head(&mut self, head: Hash) -> bool {
         let (mut added, removed) = match self.blocks.set_head(&head, &self.config) {
             Ok(changes) => changes,
             Err(problem) => {
                 self.problems.push(problem);
-                return;
+                return false;
             }
         };
         self.head = head;
@@ -1981,6 +1987,7 @@ impl Node {
         while let Some(block) = added.pop() {
             self.events.add(Event::Added(block));
         }
+        true
     }
 
     // New blocks.
