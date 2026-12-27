@@ -2837,6 +2837,24 @@ impl State {
         }
     }
 
+    /// Lets the sender have as much as its transaction needs. Somebody else in the block may give
+    /// it that first, and only then can the block take what this leaves.
+    pub fn fund(&mut self, sender: &Address, nonce: u64, needs: &U256) {
+        let (mut account, code) = match self.find(sender) {
+            Some(account) if account.balance >= *needs => return,
+            Some(account) => (account.clone(), account.code),
+            None if needs.is_zero() => return,
+            None => (Account::new(), EMPTY_CODE),
+        };
+        account.nonce = nonce;
+        account.balance = *needs;
+        let encoded = account.encoded(self.codes[code].code.hash);
+        self.accounts.insert(*sender, Some(account));
+        if let Some(starts) = &mut self.starts {
+            starts.fund(sender, encoded);
+        }
+    }
+
     /// What the transaction that has just ended leaves, if a block could take that.
     pub fn end_ahead(&mut self) -> Option<Left> {
         let starts = self.starts.take()?;

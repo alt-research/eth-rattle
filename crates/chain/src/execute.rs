@@ -315,7 +315,7 @@ fn most_fees(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
 }
 
 /// The same together with what it sends.
-fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
+pub(crate) fn most_cost(transaction: &Transaction, blob_gas: u64) -> Option<U256> {
     most_fees(transaction, blob_gas)?.checked_add(&transaction.value)
 }
 

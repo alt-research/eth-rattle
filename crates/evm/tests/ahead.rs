@@ -174,6 +174,67 @@ fn balances() {
     assert!(takes(has(0), add));
 }
 
+/// The sender only gets what it needs from an earlier transaction.
+#[test]
+fn a_sender_that_gets_its_funds_first() {
+    let send = |state: &mut State, sender: &Address, nonce: u64| {
+        assert!(state.can_pay(sender, &number(100)));
+        state.pay(sender, &number(90));
+        state.set_nonce(sender, nonce + 1);
+        assert!(state.transfer(sender, &CONTRACT, &number(10)));
+        state.add_balance(sender, &number(30));
+        state.finish_transaction(Fork::Osaka);
+    };
+    // Somebody new, and somebody with 7 of ether.
+    for (sender, has) in [(NOBODY, 0), (PLAIN, 7)] {
+        for nonce in [0, 2] {
+            for (gets, is_enough) in [
+                (0, false),
+                (99 - has, false),
+                (100 - has, true),
+                (500, true),
+            ] {
+                let mut state = start();
+                let mut own = state.share().unwrap();
+                own.start_ahead(&sender, nonce, None);
+                own.fund(&sender, nonce, &number(100));
+                send(&mut own, &sender, nonce);
+                let left = own.end_ahead().unwrap();
+                // Nobody has given it anything.
+                assert!(!state.could_take(&left));
+                let give = |state: &mut State| {
+                    state.add_balance(&sender, &number(gets));
+                    state.set_nonce(&sender, nonce);
+                    state.finish_transaction(Fork::Osaka);
+                };
+                give(&mut state);
+                assert_eq!(state.could_take(&left), is_enough, "{has} {nonce} {gets}");
+                if is_enough {
+                    state.take_left(left);
+                    let mut expected = start();
+                    give(&mut expected);
+                    send(&mut expected, &sender, nonce);
+                    assert_eq!(state.commit().unwrap(), expected.commit().unwrap());
+                }
+            }
+        }
+    }
+    // Whoever has enough keeps what it has, and nobody who looks at the rest can use it.
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    own.start_ahead(&SENDER, 1, None);
+    own.fund(&SENDER, 1, &number(1000));
+    assert_eq!(own.balance(&SENDER), number(1000));
+    own.start_ahead(&PLAIN, 0, None);
+    own.fund(&PLAIN, 0, &number(100));
+    assert_eq!(own.balance(&PLAIN), number(100));
+    own.finish_transaction(Fork::Osaka);
+    let left = own.end_ahead().unwrap();
+    state.add_balance(&PLAIN, &number(94));
+    state.finish_transaction(Fork::Osaka);
+    assert!(!state.could_take(&left));
+}
+
 #[test]
 fn accounts_that_go() {
     let add = |state: &mut State| state.add_balance(&PLAIN, &number(1));

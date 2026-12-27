@@ -29,9 +29,12 @@ pub(crate) struct Found {
 #[derive(Clone, Debug)]
 pub(crate) struct Start {
     pub account: Option<Encoded>,
-    /// Whether its nonce isn't that of the state before the block, since the sender has
-    /// other transactions first.
+    /// Whether it isn't as in the state before the block, since the sender has other transactions
+    /// first, or gets something first.
     pub is_later: bool,
+    /// Whether this is the transaction's sender. It can't be empty, since its nonce goes up before
+    /// anything asks.
+    pub is_sender: bool,
     /// Whether anything has seen or changed the nonce.
     pub has_nonce: bool,
     /// Whether anything has seen the balance itself.
@@ -49,6 +52,7 @@ impl Start {
         Start {
             account,
             is_later: false,
+            is_sender: false,
             has_nonce: false,
             is_exact: false,
             spare: None,
@@ -76,7 +80,7 @@ impl Start {
         match &self.spare {
             None => has_more || (!before.balance.is_zero() && !now.is_zero()),
             Some(spare) => {
-                has_more
+                (has_more || self.is_sender)
                     && match before.balance.checked_sub(now) {
                         Some(missing) => missing <= *spare,
                         None => true,
@@ -158,6 +162,15 @@ impl Starts {
             }
         }
         false
+    }
+
+    /// Lets the transaction find its sender like this, whatever the state has.
+    pub fn fund(&mut self, address: &Address, account: Encoded) {
+        if let Some(start) = self.accounts.get_mut(address) {
+            start.is_later = true;
+            start.is_sender = true;
+            start.account = Some(account);
+        }
     }
 
     /// Lets the transaction find another nonce than the state has.

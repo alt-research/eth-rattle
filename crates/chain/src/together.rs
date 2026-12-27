@@ -22,9 +22,9 @@ use u256::U256;
 
 use crate::ahead::{Incoming, threads_to_decode};
 use crate::block::Run;
-use crate::config::Rules;
+use crate::config::{BLOB_GAS, Rules};
 use crate::error::{Error, TransactionError};
-use crate::execute::{Usage, check_block_room, execute_transaction};
+use crate::execute::{Usage, check_block_room, execute_transaction, most_cost};
 use crate::expected::{Expected, follow, let_go};
 use crate::receipt::{Prepared, Receipt};
 use crate::transaction::Transaction;
@@ -929,7 +929,15 @@ pub(crate) fn run_ahead(
     guesses: Option<(Arc<Guesses>, usize)>,
 ) -> Option<Finished> {
     let mut used = Usage::default();
+    let is_in_block = guesses.is_some();
     state.start_ahead(&transaction.sender, transaction.nonce, guesses);
+    // With frames, somebody else may pay.
+    if is_in_block && transaction.frames.is_none() {
+        let blob_gas = BLOB_GAS.saturating_mul(transaction.blob_hashes.len() as u64);
+        if let Some(needs) = most_cost(transaction, blob_gas) {
+            state.fund(&transaction.sender, transaction.nonce, &needs);
+        }
+    }
     let result = execute_transaction(state, block, rules, transaction, &mut used);
     let left = state.end_ahead();
     let receipt = result.ok()?;
