@@ -460,7 +460,7 @@ impl Node {
             Ok(())
         };
         // Both have much to read.
-        let open = || Store::open(folder, synced, each);
+        let open = || Store::open(folder, synced, &hash, each);
         let (disk, store) = threads::beside(|| Disk::open(&tries), open);
         let (disk, label) = disk.ok_or("the thread that opens the state has died")??;
         let mut store = store?;

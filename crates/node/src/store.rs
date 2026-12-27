@@ -80,8 +80,11 @@ impl Place {
 
     /// How many bytes there are in all, before packing.
     fn size(&self) -> u64 {
+        // A damaged line can say anything.
         let receipts = self.receipts_size.unwrap_or(0) as u64;
-        self.block_size as u64 + self.access_list_size as u64 + receipts
+        (self.block_size as u64)
+            .saturating_add(self.access_list_size as u64)
+            .saturating_add(receipts)
     }
 }
 
@@ -487,6 +490,29 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     })
 }
 
+/// Whether the block with this hash has one of the lines up to a place.
+fn has_line(index: &File, end: u64, hash: &Hash) -> std::io::Result<bool> {
+    let (mut bytes, mut used, mut at) = (Vec::new(), 0, 0);
+    while at < end {
+        let mut reader = Reader::new(&bytes[used..]);
+        if let Ok(record) = record(&mut reader, at) {
+            if keccak256(&record.header) == *hash {
+                return Ok(true);
+            }
+            let line = bytes.len() - used - reader.rest().len();
+            at += line as u64;
+            used += line;
+            continue;
+        }
+        bytes.drain(..used);
+        used = 0;
+        if more(index, at + bytes.len() as u64, &mut bytes)? == 0 {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 /// How many bytes the files in a folder have, without those in folders below.
 fn size_of_files(folder: &str) -> u64 {
     let mut size = 0;
@@ -527,8 +553,13 @@ impl Store {
 
     /// Opens the files in a folder, which it makes if there is none, and gives away what the
     /// index has, many lines at once. After a `sync` came the state on disk, which is the one
-    /// after the block with this hash.
-    pub fn open<F>(folder: &str, synced: Option<&Hash>, mut each: F) -> Result<Store, String>
+    /// after the block with this hash. If nothing is left, the caller adds the first block again.
+    pub fn open<F>(
+        folder: &str,
+        synced: Option<&Hash>,
+        first: &Hash,
+        mut each: F,
+    ) -> Result<Store, String>
     where
         F: FnMut(Vec<Record>) -> Result<(), String>,
     {
@@ -576,6 +607,20 @@ impl Store {
         }
         let count = last.len().saturating_sub(CHECKED);
         each(last.drain(..count).collect())?;
+        let is_synced = |record: &Record| Some(&keccak256(&record.header)) == synced;
+        let synced_at = last.iter().rposition(is_synced);
+        // The block of the state on disk was safe before the state was, so without it the files
+        // are damaged. All blocks after that place may still be good, and the state is of no use
+        // without them.
+        let is_cut = index.metadata().map_err(fail)?.len() > good || size > end;
+        if let (Some(hash), None, true) = (synced, synced_at, is_cut) {
+            if hash != first && !has_line(&index, good, hash).map_err(fail)? {
+                return Err(format!(
+                    "{}: damaged from byte {good} on, before the block of the state on disk",
+                    index_in(folder)
+                ));
+            }
+        }
         let mut files = Files {
             folder: String::from(folder),
             blocks,
@@ -587,11 +632,7 @@ impl Store {
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
-        let is_synced = |record: &Record| Some(&keccak256(&record.header)) == synced;
-        let safe = last
-            .iter()
-            .rposition(is_synced)
-            .map_or(0, |index| index + 1);
+        let safe = synced_at.map_or(0, |index| index + 1);
         let check = |_: &mut (), index: usize| files.is_whole(&last[safe + index]);
         let count = threads::processors();
         let checks = threads::share_out(last.len() - safe, count, || (), check);
@@ -1062,7 +1103,7 @@ mod tests {
     /// Opens a folder, and returns all that its index has too.
     fn open(folder: &str) -> (Store, Vec<Record>) {
         let mut records = Vec::new();
-        let store = Store::open(folder, None, |some| {
+        let store = Store::open(folder, None, &[0; 32], |some| {
             records.extend(some);
             Ok(())
         });
@@ -1259,7 +1300,7 @@ mod tests {
                 count += some.len();
                 Ok(())
             };
-            Store::open(folder, synced.as_ref(), add).unwrap();
+            Store::open(folder, synced.as_ref(), &[0; 32], add).unwrap();
             count
         };
         assert_eq!(count(Some(keccak256(&records[4].header))), 5);
@@ -1268,6 +1309,80 @@ mod tests {
         assert_eq!(count(Some([7; 32])), 1);
         assert_eq!(count(None), 1);
         std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// If a line before the block of the state on disk is damaged, nothing is cut off.
+    #[test]
+    fn keeps_blocks_after_a_damaged_line() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-line-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=5 {
+            add(&mut store, number);
+        }
+        drop(store);
+        let records = open(folder).1;
+        let read = || [blocks_in, index_in].map(|path| std::fs::read(path(folder)).unwrap());
+        let whole = read();
+        let first = keccak256(&records[0].header);
+        let try_open = |synced: usize| {
+            let mut count = 0;
+            let add = |some: Vec<Record>| {
+                count += some.len();
+                Ok(())
+            };
+            let hash = keccak256(&records[synced].header);
+            Store::open(folder, Some(&hash), &first, add).map(|_| count)
+        };
+        let line = records[2].place.line as usize;
+        // The kind of the line, how long it is, and where its block starts.
+        for (at, byte) in [(0, 0x01), (1, 0xff), (4, 0x7f)] {
+            let mut index = whole[1].clone();
+            index[line + at] = byte;
+            std::fs::write(index_in(folder), &index).unwrap();
+            let problem = try_open(3).err().unwrap();
+            assert!(
+                problem.contains(&format!("from byte {line} on")),
+                "{problem}"
+            );
+            assert_eq!(read(), [whole[0].clone(), index]);
+            // Those that come after the state are there again soon.
+            assert_eq!(try_open(1), Ok(2));
+            std::fs::write(blocks_in(folder), &whole[0]).unwrap();
+            std::fs::write(index_in(folder), &whole[1]).unwrap();
+        }
+        // The same if the blocks themselves are gone.
+        std::fs::write(
+            blocks_in(folder),
+            &whole[0][..records[3].place.start as usize],
+        )
+        .unwrap();
+        assert!(try_open(3).is_err());
+        assert_eq!(read()[1], whole[1]);
+        // `clear` was interrupted, or the power has failed after it. The state is still the one
+        // after the first block.
+        for index in [vec![], vec![0; 20]] {
+            std::fs::write(blocks_in(folder), &whole[0]).unwrap();
+            std::fs::write(index_in(folder), index).unwrap();
+            assert_eq!(try_open(0), Ok(0));
+            assert_eq!(read(), [vec![], vec![]]);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// A line can say that its parts have any size.
+    #[test]
+    fn refuses_impossible_sizes() {
+        let mut fields = vec![0xc0];
+        for number in [0, u64::MAX, u64::MAX, u64::MAX] {
+            put_u64(&mut fields, number);
+        }
+        put_bytes(&mut fields, &[]);
+        let mut line = Vec::new();
+        put_list(&mut line, &fields);
+        let found = record(&mut Reader::new(&line), 0).ok().unwrap();
+        assert_eq!(found.size, u64::MAX);
     }
 
     /// When a disk is full, the last line may be there only in part. What comes once there
