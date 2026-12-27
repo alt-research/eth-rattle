@@ -164,8 +164,9 @@ A consensus client has to say which blocks are in the chain, as for every execut
 
 The established clients have these, and this one doesn't:
 
-- **Speed on mainnet.** It follows mainnet, but [some blocks took it 8 to 13
-  seconds](docs/TESTS.md#mainnet), and a slot has 12.
+- **A long time on mainnet.** It has followed mainnet [for three days](docs/TESTS.md#mainnet), when some
+  blocks took it 8 to 13 seconds, and a slot has 12. It is [much faster
+  now](docs/TESTS.md#beside-ethrex-on-mainnet), but this version hasn't run there for days yet.
 - **Old states.** It removes old states while it runs, so it is no archive: a call or a proof
   for a block from long ago can't be answered.
 - **Old blocks as files.** It gets old blocks from other nodes, and can't read or write the
@@ -366,10 +367,10 @@ the next one, ethrex, in 7.0 ms. [The table](docs/TESTS.md#on-hegota-devnet-0) a
 time, memory, files and answers to users. eth-rattle is first on 15 of 17 counts, but Nimbus needs
 4% less processor time, and Erigon 4% less memory. These blocks and this state are small.
 
-**On mainnet, ethrex is still faster.** The same 300 new blocks took ethrex 52 ms on average and
-eth-rattle [64 ms](docs/TESTS.md#beside-ethrex-on-mainnet), with the state on a network disk. eth-rattle
-needs two thirds of ethrex's processor time there, and a sixth of its memory. No other client was
-measured on mainnet.
+**On mainnet**, the same 600 new blocks took eth-rattle [42 ms](docs/TESTS.md#beside-ethrex-on-mainnet) on
+average and ethrex 62 ms, with the state on a network disk. The middle one took them 38 and 43 ms. eth-rattle needs a
+bit more than half of ethrex's processor time there, and a seventh of its memory. But it reads more from the disk, and uses
+more processor time until its answer. No other client was measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
@@ -442,8 +443,8 @@ sign transactions with this code.
 
 No, not for anything that has real money on it. It follows Hoodi beside Lighthouse, and it was
 tried with [full disks, sudden ends and hostile nodes](docs/TESTS.md#when-something-goes-wrong).
-But nobody outside has audited it, some blocks of mainnet took it as long as a slot, it has run for
-days and not for months, and its results are tested and not proved. For that, use one of the
+But nobody outside has audited it, it has run for days and not for months, and its results are tested and not
+proved. For that, use one of the
 [established clients](https://ethereum.org/en/developers/docs/nodes-and-clients/).
 To run it on a test network, see [OPERATING.md](docs/OPERATING.md).
 
