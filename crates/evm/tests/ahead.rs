@@ -262,3 +262,32 @@ fn others_see_all_code() {
     assert_eq!(code_in(&mut third, &PLAIN), []);
     state.drop_code(place);
 }
+
+/// A transaction finds what an earlier one may leave in a slot of a contract that isn't there
+/// before the block. If that one then does something else in the block, there is no contract, and
+/// a new one at the same address begins with nothing in its slots.
+#[test]
+fn guesses_about_accounts_that_nobody_makes() {
+    let guesses = Arc::new(Guesses::new());
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    let mut create = |index: usize| {
+        own.start_ahead(&SENDER, 1, Some((Arc::clone(&guesses), index)));
+        assert!(own.is_free(Fork::Osaka, &NOBODY));
+        own.mark_created(&NOBODY);
+        own.set_nonce(&NOBODY, 1);
+        let found = own.slot(&NOBODY, &number(1));
+        own.set_slot(&NOBODY, number(1), found.wrapping_add(&number(7)));
+        own.finish_transaction(Fork::Osaka);
+        own.end_ahead().unwrap()
+    };
+    create(1).show(None);
+    let second = create(2);
+    // In the block, the first one only looks at the account.
+    assert!(!state.is_alive(&NOBODY));
+    state.finish_transaction(Fork::Osaka);
+    if state.could_take(&second) {
+        state.take_left(second);
+        assert_eq!(state.slot(&NOBODY, &number(1)), number(7));
+    }
+}

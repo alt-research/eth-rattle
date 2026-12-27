@@ -524,7 +524,7 @@ impl<'a> Evm<'a> {
             Some(known) => known,
             None => return run_precompile(self.fork, address, input, gas),
         };
-        if let Some((cost, output)) = known.get(address, input) {
+        if let Some((cost, output)) = known.get(address, input, gas) {
             let left = gas.checked_sub(cost).ok_or(Halt)?;
             return Ok((left, output));
         }
