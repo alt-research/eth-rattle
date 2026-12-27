@@ -1,6 +1,6 @@
 // Points of short Weierstrass curves, y^2 = x^3 + a x + b, over any field.
 
-use crate::field::{Arithmetic, Field, Short};
+use crate::field::{AnyField, Arithmetic, Short};
 
 /// A point in affine coordinates, or `None` at infinity.
 pub type Affine<E> = Option<(E, E)>;
@@ -92,7 +92,11 @@ pub(crate) fn digits(value: &Short, is_negative: bool, width: usize) -> Digits {
 }
 
 /// The same for a number modulo the order of a group. The negative of a large one is shorter.
-pub(crate) fn digits_modulo(scalars: &Field<4>, scalar: &Short, width: usize) -> Digits {
+pub(crate) fn digits_modulo<const IS_FULL: bool>(
+    scalars: &AnyField<4, IS_FULL>,
+    scalar: &Short,
+    width: usize,
+) -> Digits {
     let is_negative = scalars.is_large(scalar);
     let shorter = if is_negative {
         scalars.neg(scalar)
@@ -162,12 +166,11 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
             f.mul(&f.sub(&p.x, &zz), &f.add(&p.x, &zz))
         };
         let yy = f.square(&p.y);
-        let yyyy = f.square(&yy);
         let s = f.mul(&p.x, &yy);
         // The slope and z are half of what they usually are, which takes fewer additions.
         let m = f.half(&f.add(&f.add(&third, &third), &third));
         let x = f.sub(&f.square(&m), &f.add(&s, &s));
-        let y = f.sub(&f.mul(&m, &f.sub(&s, &x)), &yyyy);
+        let y = f.mul_and_sub(&m, &f.sub(&s, &x), &yy, &yy);
         Jacobian {
             x,
             y,
@@ -201,7 +204,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         let hhh = f.mul(&h, &hh);
         let v = f.mul(&u1, &hh);
         let x = f.sub(&f.sub(&f.square(&r), &hhh), &f.add(&v, &v));
-        let y = f.sub(&f.mul(&r, &f.sub(&v, &x)), &f.mul(&s1, &hhh));
+        let y = f.mul_and_sub(&r, &f.sub(&v, &x), &s1, &hhh);
         Jacobian {
             x,
             y,
@@ -280,7 +283,7 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         let hhh = f.mul(&h, &hh);
         let v = f.mul(&p.x, &hh);
         let x = f.sub(&f.sub(&f.square(&r), &hhh), &f.add(&v, &v));
-        let y = f.sub(&f.mul(&r, &f.sub(&v, &x)), &f.mul(&p.y, &hhh));
+        let y = f.mul_and_sub(&r, &f.sub(&v, &x), &p.y, &hhh);
         Jacobian {
             x,
             y,

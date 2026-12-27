@@ -4,12 +4,12 @@
 use std::sync::OnceLock;
 
 use crate::base::{Base, Element};
-use crate::field::{Arithmetic, Field, SHORT_ZERO, Short, from_be_bytes};
+use crate::field::{Arithmetic, FullField, SHORT_ZERO, Short, from_be_bytes};
 use crate::point::{Curve, Jacobian, digits, digits_modulo};
 use crate::split::Split;
 
 /// The numbers modulo the group's order.
-pub(crate) const SCALARS: Field<4> = Field {
+pub(crate) const SCALARS: FullField = FullField {
     modulus: [
         0xbfd25e8cd0364141,
         0xbaaedce6af48a03b,
@@ -29,6 +29,7 @@ pub(crate) const SCALARS: Field<4> = Field {
         0xe697f5e45bcd07c6,
         0x9d671cd581c69bc5,
     ],
+    top_inverse: 256,
 };
 /// The generator.
 const G: (Element, Element) = (
@@ -202,7 +203,7 @@ fn find_g_multiples() -> [Vec<(Element, Element)>; 2] {
 
 /// The generator times the sum of `of_g`, and `point` times the sum of `of_point`.
 fn add_multiples(
-    scalars: &Field<4>,
+    scalars: &FullField,
     of_g: &[Short],
     point: &(Element, Element),
     of_point: &[Short],
@@ -267,18 +268,18 @@ fn add_multiples(
 
 /// Splits a secret number in two random parts, so that the time to multiply by them says
 /// nothing about it.
-fn hide(scalars: &Field<4>, secret: &Short, random: &[u8; 32]) -> [Short; 2] {
+fn hide(scalars: &FullField, secret: &Short, random: &[u8; 32]) -> [Short; 2] {
     let one = scalars.reduced(&from_be_bytes(random));
     [one, scalars.sub(secret, &one)]
 }
 
 /// A secret number times the generator.
-fn multiply_g(scalars: &Field<4>, secret: &Short, random: &[u8; 32]) -> Jacobian<Element> {
+fn multiply_g(scalars: &FullField, secret: &Short, random: &[u8; 32]) -> Jacobian<Element> {
     add_multiples(scalars, &hide(scalars, secret, random), &G, &[])
 }
 
 /// Reads a secret key, which is a number from 1 to the group's order.
-fn read_secret(scalars: &Field<4>, secret: &[u8; 32]) -> Option<Short> {
+fn read_secret(scalars: &FullField, secret: &[u8; 32]) -> Option<Short> {
     let secret = scalars.read(secret)?;
     if secret == SHORT_ZERO {
         None

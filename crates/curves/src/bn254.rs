@@ -29,6 +29,7 @@ pub(crate) const FIELD: Field<4> = Field {
         0x47ab1eff0a417ff6,
         0x06d89f71cab8351f,
     ],
+    top_inverse: 1337,
 };
 /// The numbers modulo the group's order.
 pub(crate) const SCALARS: Field<4> = Field {
@@ -51,6 +52,7 @@ pub(crate) const SCALARS: Field<4> = Field {
         0x8c49833d53bb8085,
         0x0216d0b17f4e44a5,
     ],
+    top_inverse: 1337,
 };
 
 /// The endomorphism that multiplies the x of a point by BETA.

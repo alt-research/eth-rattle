@@ -2,7 +2,7 @@
 // times a point is easy to find: for these curves, it is the point with its x times a cube root
 // of one. Then `a` times a point and `b` times that other point need half as many doublings.
 
-use crate::field::{Arithmetic, Field, SHORT_ZERO, Short};
+use crate::field::{AnyField, Arithmetic, SHORT_ZERO, Short};
 
 /// What it takes to find `a + lambda b` for a number.
 ///
@@ -37,7 +37,11 @@ fn share(a: &Short, b: &Short) -> Short {
 
 impl Split {
     /// The numbers `a` and `b`. Either they or their negatives have at most 128 bits.
-    pub fn apply(&self, scalars: &Field<4>, scalar: &Short) -> [Short; 2] {
+    pub fn apply<const IS_FULL: bool>(
+        &self,
+        scalars: &AnyField<4, IS_FULL>,
+        scalar: &Short,
+    ) -> [Short; 2] {
         let value = scalars.value(scalar);
         let mut second = SHORT_ZERO;
         for (part, factor) in self.shares.iter().zip(&self.seconds) {

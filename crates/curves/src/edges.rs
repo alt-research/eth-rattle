@@ -2,7 +2,7 @@
 // reduced yet, sums of many, and factors as large as the modulus or larger. Each is compared
 // with plain numbers, at the largest inputs that it allows and at others.
 
-use crate::field::{Arithmetic, Extension, Field, Pair, Wide, is_at_least};
+use crate::field::{AnyField, Arithmetic, Extension, Field, Pair, Wide, is_at_least};
 use crate::{bls12381, bn254, secp256k1, secp256r1};
 
 /// A number of 1024 bits, from its lowest limb.
@@ -106,7 +106,11 @@ impl Random {
 }
 
 /// Whether `found` is the number `right` divided by 2^(64 N), and reduced.
-fn check<const N: usize>(field: &Field<N>, found: &[u64; N], right: &Long) {
+fn check<const N: usize, const IS_FULL: bool>(
+    field: &AnyField<N, IS_FULL>,
+    found: &[u64; N],
+    right: &Long,
+) {
     assert!(!is_at_least(found, &field.modulus), "{found:x?}");
     let mut shifted = [0; 16];
     shifted[N..2 * N].copy_from_slice(found);
@@ -114,7 +118,10 @@ fn check<const N: usize>(field: &Field<N>, found: &[u64; N], right: &Long) {
     assert_eq!(rest(&shifted, p), rest(right, p), "{found:x?} {right:x?}");
 }
 
-fn check_sums<const N: usize, const T: usize>(field: &Field<N>, random: &mut Random) {
+fn check_sums<const N: usize, const T: usize, const IS_FULL: bool>(
+    field: &AnyField<N, IS_FULL>,
+    random: &mut Random,
+) {
     for round in 0..400 {
         let mut a = [[0; N]; T];
         let mut b = [[0; N]; T];
@@ -135,7 +142,10 @@ fn check_sums<const N: usize, const T: usize>(field: &Field<N>, random: &mut Ran
 }
 
 /// `has_multiples` is for the fields of which small multiples are needed.
-fn check_field<const N: usize>(field: &Field<N>, has_multiples: bool) {
+fn check_field<const N: usize, const IS_FULL: bool>(
+    field: &AnyField<N, IS_FULL>,
+    has_multiples: bool,
+) {
     let random = &mut Random(3);
     let p = &field.modulus;
     let any = [u64::MAX; N];
@@ -145,11 +155,11 @@ fn check_field<const N: usize>(field: &Field<N>, has_multiples: bool) {
     limit[N..2 * N].copy_from_slice(p);
     let mut old: Option<(Wide<N>, Long)> = None;
     for round in 0..1000 {
-        // One factor of a product may be any number.
+        // One factor of a product may be any number, for `mul` the second.
         let a = if round < 2 { any } else { random.up_to(&any) };
         let b = if round < 2 { less } else { random.up_to(&less) };
         let right = product(&a, &b);
-        check(field, &field.mul(&a, &b), &right);
+        check(field, &field.mul(&b, &a), &right);
         let wide = field.mul_wide(&a, &b);
         check(field, &field.shrink(&wide), &right);
         if !is_at_least(&a, p) {
@@ -197,7 +207,7 @@ fn check_field<const N: usize>(field: &Field<N>, has_multiples: bool) {
 }
 
 /// Sums and small multiples of elements, or of the modulus in place of zero.
-fn check_multiples<const N: usize>(field: &Field<N>) {
+fn check_multiples<const N: usize, const IS_FULL: bool>(field: &AnyField<N, IS_FULL>) {
     let random = &mut Random(7);
     let p = &field.modulus;
     for round in 0..8000 {
@@ -212,12 +222,12 @@ fn check_multiples<const N: usize>(field: &Field<N>) {
         let found = field.times_and_add(&a, times, &b);
         assert_eq!(found, rest(&sum, p), "{a:x?} {times} {b:x?}");
     }
-    check_sums::<N, 1>(field, random);
-    check_sums::<N, 2>(field, random);
-    check_sums::<N, 3>(field, random);
-    check_sums::<N, 4>(field, random);
-    check_sums::<N, 6>(field, random);
-    check_sums::<N, 8>(field, random);
+    check_sums::<N, 1, IS_FULL>(field, random);
+    check_sums::<N, 2, IS_FULL>(field, random);
+    check_sums::<N, 3, IS_FULL>(field, random);
+    check_sums::<N, 4, IS_FULL>(field, random);
+    check_sums::<N, 6, IS_FULL>(field, random);
+    check_sums::<N, 8, IS_FULL>(field, random);
 }
 
 /// A number below 16 times the limit, less the limit as often as it fits.
@@ -294,7 +304,6 @@ fn multiples_are_right() {
 /// What `reduce_small` leaves can be above 2^256 for these, as their moduli are just below that,
 /// and the bit above is lost. Only the pairings' fields need it so far.
 #[test]
-#[ignore = "sums of products are wrong for moduli next to 2^256, which nothing uses"]
 fn multiples_are_right_next_to_the_highest_modulus() {
     check_multiples(&secp256k1::SCALARS);
     check_multiples(&secp256r1::FIELD);
