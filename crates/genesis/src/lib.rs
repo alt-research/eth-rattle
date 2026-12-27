@@ -204,7 +204,7 @@ fn config(fields: &Json) -> Result<Config, String> {
             continue;
         }
         let rules = match forks.last() {
-            Some((_, rules)) if rules.fork >= Fork::Osaka => rules.clone(),
+            Some((_, rules)) if rules.fork >= Fork::Osaka => *rules,
             _ => return Err(format!("{time} without osakaTime isn't supported")),
         };
         // Nobody has settled these numbers yet, so a file has to say them.

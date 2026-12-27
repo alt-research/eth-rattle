@@ -4,7 +4,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use chain::{Head, Header};
-use disk::{Disk, Merge, View};
+use disk::{Disk, Leftover, Merge, View};
 use engine::Payload;
 use evm::{
     Copier, EMPTY_CODE_HASH, Filler, Flat, Hash, Prepared, State, has_code, parts_of, storage_of,
@@ -263,7 +263,12 @@ impl Node {
         }
     }
 
-    pub fn end_merge(&mut self, merge: Merge, result: Result<(), String>) -> Result<(), String> {
+    /// What comes back should be dropped by somebody who doesn't hold the node.
+    pub fn end_merge(
+        &mut self,
+        merge: Merge,
+        result: Result<(), String>,
+    ) -> Result<Leftover, String> {
         self.disk()?.end_merge(merge, result)
     }
 

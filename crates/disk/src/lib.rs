@@ -682,6 +682,38 @@ impl View {
     }
 }
 
+/// What nobody needs after `end_merge`. The files go away when this is dropped. The system then
+/// frees all of their content that it has in memory, which takes about 45 ms for each GB, and so
+/// nobody should hold a lock that others wait for.
+pub struct Leftover {
+    paths: Vec<String>,
+    /// The last table, unless there are other files now.
+    table: Option<Table>,
+    _runs: Vec<Run>,
+    /// This has many places in memory.
+    _merge: Merge,
+}
+
+impl Leftover {
+    /// Whether a view still reads the last table. If so, the one that drops the last such view
+    /// would have to wait instead.
+    pub fn is_in_use(&self) -> bool {
+        match &self.table {
+            Some(table) => Arc::strong_count(&table.file) > 1,
+            None => false,
+        }
+    }
+}
+
+impl Drop for Leftover {
+    fn drop(&mut self) {
+        for path in &self.paths {
+            // If this fails, the file is only in the way.
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 /// Makes a table that has more places than the last one.
 pub struct Merge {
     folder: String,
@@ -1402,16 +1434,24 @@ impl Disk {
         }
     }
 
-    /// Goes over to the new table, if it has worked.
-    pub fn end_merge(&mut self, merge: Merge, result: Result<(), String>) -> Result<(), String> {
+    /// Goes over to the new table, if it has worked. What comes back should be dropped later.
+    pub fn end_merge(
+        &mut self,
+        merge: Merge,
+        result: Result<(), String>,
+    ) -> Result<Leftover, String> {
         let is_mine = match &self.merging {
             Some((entries, _)) => Arc::ptr_eq(entries, &merge.entries),
             None => false,
         };
         if !is_mine {
             // There are other files now.
-            let _ = std::fs::remove_file(table_path(&merge.folder, merge.new.0));
-            return Ok(());
+            return Ok(Leftover {
+                paths: vec![table_path(&merge.folder, merge.new.0)],
+                table: None,
+                _runs: Vec::new(),
+                _merge: merge,
+            });
         }
         let result = match result {
             Ok(()) if self.is_saving => Err(format!("{}: somebody saves something", self.folder)),
@@ -1419,13 +1459,27 @@ impl Disk {
             Err(problem) => Err(problem),
         };
         self.merging = None;
-        if result.is_err() {
-            self.recent.add(merge.entries.to_vec());
+        match result {
+            Ok(table) => {
+                let runs = std::mem::take(&mut self.runs);
+                let mut paths = vec![table_path(&self.folder, merge.old.0)];
+                paths.extend(runs.iter().map(|run| run.path.clone()));
+                Ok(Leftover {
+                    paths,
+                    table: Some(table),
+                    _runs: runs,
+                    _merge: merge,
+                })
+            }
+            Err(problem) => {
+                self.recent.add(merge.entries.to_vec());
+                Err(problem)
+            }
         }
-        result
     }
 
-    fn use_table(&mut self, merge: &Merge) -> Result<(), Error> {
+    /// Returns the last table.
+    fn use_table(&mut self, merge: &Merge) -> Result<Table, Error> {
         let (number, buckets) = merge.new;
         let table = Table::open(&table_path(&self.folder, number), buckets)?;
         let mut next = self.summary.clone();
@@ -1437,11 +1491,7 @@ impl Disk {
             write_head(&self.folder, &next, &self.label)?;
         }
         self.summary = next;
-        self.table = table;
-        // If this fails, the files are only in the way.
-        let _ = std::fs::remove_file(table_path(&self.folder, merge.old.0));
-        self.remove_runs();
-        Ok(())
+        Ok(std::mem::replace(&mut self.table, table))
     }
 
     fn remove_runs(&mut self) {
@@ -1454,7 +1504,7 @@ impl Disk {
     fn settle(&mut self) -> Result<(), String> {
         let merge = self.merge();
         let result = merge.run();
-        self.end_merge(merge, result)
+        self.end_merge(merge, result).map(drop)
     }
 
     // Copies.
@@ -1996,6 +2046,57 @@ mod tests {
         }
         assert!(fetched.count.load(Ordering::Relaxed) > count_read + REGIONS_KEPT);
         assert_eq!(view.find_near(&hash(count), 0).unwrap(), None);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// Large files that nobody needs any more don't go while somebody holds the disk.
+    #[test]
+    fn an_old_table_goes_after_the_merge() {
+        let folder = folder("disk-leftover");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        disk.least_merged = 1000;
+        for number in 0..1000 {
+            disk.add(&hash(number), &piece(number)).unwrap();
+        }
+        disk.commit(b"").unwrap();
+        let old = table_path(&folder, disk.summary.table);
+        let view = disk.view();
+        let merge = disk.start_merge().unwrap();
+        let result = merge.run();
+        let leftover = disk.end_merge(merge, result).unwrap();
+        let new = table_path(&folder, disk.summary.table);
+        assert_ne!(old, new);
+        let is_there = |path: &str| std::path::Path::new(path).exists();
+        assert!(is_there(&old) && is_there(&new));
+        assert!(leftover.is_in_use());
+        check(&view.disk, 0, 1000);
+        check(&disk, 0, 1000);
+        drop(view);
+        assert!(!leftover.is_in_use());
+        drop(leftover);
+        assert!(!is_there(&old) && is_there(&new));
+        check(&disk, 0, 1000);
+
+        // If there are other files by then, the new table goes.
+        for number in 1000..2000 {
+            disk.add(&hash(number), &piece(number)).unwrap();
+        }
+        disk.commit(b"").unwrap();
+        let merge = disk.start_merge().unwrap();
+        let result = merge.run();
+        disk.merging = None;
+        let leftover = disk.end_merge(merge, result).unwrap();
+        let unused = table_path(&folder, disk.summary.table + 1);
+        assert!(is_there(&unused) && !leftover.is_in_use());
+        drop(leftover);
+        assert!(!is_there(&unused) && is_there(&new));
+
+        // If the client ends before the old one has gone, the next start removes it.
+        std::fs::write(&old, b"old").unwrap();
+        drop(disk);
+        let (disk, _) = Disk::open(&folder).unwrap();
+        assert!(!is_there(&old) && is_there(&new));
+        check(&disk, 0, 2000);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
