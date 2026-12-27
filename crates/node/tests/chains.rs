@@ -797,6 +797,32 @@ fn the_chain_changes_far_before_the_head() {
     tester.follow(theirs);
 }
 
+/// Nothing says more of the time and the slot of a block than that they come after the last ones.
+#[test]
+fn time_can_end() {
+    let mut tester = Tester::new(1004, true);
+    let last = u64::MAX;
+    let first = tester
+        .chain
+        .add_at(0, last - 1, last - 1, &mut tester.random);
+    let second = tester.chain.add_at(first, last, last, &mut tester.random);
+    for block in [first, second] {
+        tester.follow(block);
+        let nonce = {
+            let hash = tester.chain.hash(block);
+            tester.node().state(&hash).unwrap().nonce(&sender(1))
+        };
+        let raw = sign(1, nonce, &[0xbb; 20], 1, &[]);
+        let _ = tester.node().add_transaction(raw);
+        assert_eq!(tester.node().pooled(), 1);
+        tester.node().list();
+        if let Some(rehearsal) = tester.node().start_rehearsal() {
+            let rehearsed = rehearsal.run();
+            tester.node().end_rehearsal(rehearsed);
+        }
+    }
+}
+
 /// Old blocks come from the index again when one of them becomes the head. If they can't, nobody
 /// may hear that it is the head.
 #[test]

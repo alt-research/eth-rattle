@@ -1355,7 +1355,7 @@ impl Node {
             return out;
         }
         let mut size = 0;
-        let time = self.runner.header.timestamp + 1;
+        let time = self.runner.header.timestamp.saturating_add(1);
         for raw in self.best_transactions(time) {
             if counts(&raw) && size + raw.len() <= MOST_LISTED_BYTES {
                 size += raw.len();
@@ -2176,14 +2176,14 @@ impl Node {
             return None;
         }
         let gas_left = most_gas - self.tried.gas;
-        let time = parent.timestamp + BLOCK_TIME;
+        let time = parent.timestamp.saturating_add(BLOCK_TIME);
         let wanted = Attributes {
             timestamp: time,
             prev_randao: parent.prev_randao,
             coinbase: parent.coinbase,
             withdrawals: Vec::new(),
             parent_beacon_root: parent.parent_beacon_root,
-            slot_number: parent.slot_number + 1,
+            slot_number: parent.slot_number.saturating_add(1),
             gas_limit: parent.gas_limit,
             listed: Vec::new(),
         };
