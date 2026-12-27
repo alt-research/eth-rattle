@@ -1,7 +1,6 @@
 // The blocks that a node knows, and what it does with them.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::File;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::Thread;
@@ -37,7 +36,7 @@ use crate::pool::Pool;
 use crate::quick::Quick;
 use crate::simulate::BLOCK_TIME;
 use crate::states::FlatPlace;
-use crate::store::{Lines, Mark, Place, Ran, Record, Shelf, Store, Stored, starts_of};
+use crate::store::{Lines, Place, Ran, Record, Shelf, Store, Stored, Waiting, starts_of};
 use crate::visit::{Found, Lent, Visit};
 
 /// How many blocks before the newest always keep their states.
@@ -350,9 +349,7 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
 
 /// What somebody has to do between `Node::start_save` and `Node::end_save`.
 pub struct Save {
-    blocks: [String; 2],
-    /// How far they are.
-    mark: Mark,
+    blocks: Waiting,
     state: evm::Saving,
     number: u64,
     hash: Hash,
@@ -361,34 +358,20 @@ pub struct Save {
 impl Save {
     /// Writes the state and waits for the disk, without the node.
     pub fn run(self) -> Saved {
-        let synced = sync_all(&self.blocks);
+        // After a power cut the state on disk has to be one after a block that is there.
+        let synced = self.blocks.run();
         Saved {
             number: self.number,
             hash: self.hash,
-            mark: self.mark,
-            are_safe: synced.is_ok(),
             state: synced.and_then(|()| self.state.run(&self.hash)),
         }
     }
-}
-
-/// After a power cut the state on disk has to be one after a block that is there.
-fn sync_all(blocks: &[String]) -> Result<(), String> {
-    for path in blocks {
-        File::open(path)
-            .and_then(|file| file.sync_all())
-            .map_err(|error| format!("{path}: {error}"))?;
-    }
-    Ok(())
 }
 
 /// What `Save` has done.
 pub struct Saved {
     number: u64,
     hash: Hash,
-    mark: Mark,
-    /// Whether all blocks up to there are on the disk.
-    are_safe: bool,
     state: Result<evm::Saved, String>,
 }
 
@@ -1788,14 +1771,13 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let (blocks, mark) = self.store.start_sync()?;
+        let blocks = self.store.start_sync()?;
         self.settle();
         let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
         Ok(Some(Save {
             blocks,
-            mark,
             state,
             number: header.number,
             hash: header.hash,
@@ -1818,7 +1800,6 @@ impl Node {
     fn end_write(&mut self, saved: Saved) -> Result<Vec<Hash>, String> {
         self.is_saving = false;
         self.settle();
-        self.store.end_sync(saved.mark, saved.are_safe);
         let written = self.runner.state.end_save(saved.state)?;
         self.saved = saved.number;
         self.saves.push((saved.number, saved.hash));

@@ -208,11 +208,42 @@ fn sizes_of(head: &[u8; HEAD_SIZE]) -> [usize; PARTS] {
 
 /// How far both files are at some time.
 #[derive(Clone, Copy, Default)]
-pub struct Mark {
+struct Mark {
     end: u64,
     index_end: u64,
     /// How many blocks have come since the start.
     written: u64,
+}
+
+/// The blocks that a state on disk needs, for somebody who waits for them without the store.
+pub struct Waiting {
+    files: Arc<Mutex<Files>>,
+    paths: [String; 2],
+    mark: Mark,
+}
+
+impl Waiting {
+    /// Whoever writes blocks may wait for the disk too, and the system says only once that it
+    /// couldn't write something. So each has to tell the other.
+    pub fn run(&self) -> Result<(), String> {
+        let sync = |path: &String| {
+            File::open(path)
+                .and_then(|file| file.sync_all())
+                .map_err(|error| format!("{path}: {error}"))
+        };
+        let synced = sync(&self.paths[0]).and_then(|()| sync(&self.paths[1]));
+        let mut files = lock(&self.files)?;
+        if synced.is_err() {
+            // Another wait may have ended well since then.
+            files.safe = files.safe_before;
+            files.is_unsure = true;
+        } else if files.is_unsure {
+            return Err(format!("{}: not all is on the disk", files.folder));
+        } else if self.mark.written >= files.safe.written {
+            files.safe = self.mark;
+        }
+        synced
+    }
 }
 
 /// The open files.
@@ -779,28 +810,17 @@ impl Store {
         result.map_err(|error| format!("{}: {error}", self.folder))
     }
 
-    /// The files that `sync` waits for, and what to give to `end_sync` after that. Somebody can
-    /// do it without the store.
-    pub fn start_sync(&mut self) -> Result<([String; 2], Mark), String> {
+    /// What `sync` does, for somebody who has no store.
+    pub fn start_sync(&mut self) -> Result<Waiting, String> {
         self.settle()?;
         let mut files = lock(&self.files)?;
         files.write_again()?;
         files.safe_before = files.safe;
-        let paths = [blocks_in(&self.folder), index_in(&self.folder)];
-        Ok((paths, files.mark()))
-    }
-
-    /// Somebody has waited for those files, or couldn't.
-    pub fn end_sync(&mut self, mark: Mark, are_safe: bool) {
-        if let Ok(mut files) = lock(&self.files) {
-            if !are_safe {
-                // Another wait may have ended well since then, but it hears nothing of this.
-                files.safe = files.safe_before;
-                files.is_unsure = true;
-            } else if mark.written >= files.safe.written {
-                files.safe = mark;
-            }
-        }
+        Ok(Waiting {
+            files: Arc::clone(&self.files),
+            paths: [blocks_in(&self.folder), index_in(&self.folder)],
+            mark: files.mark(),
+        })
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
@@ -1551,9 +1571,9 @@ mod tests {
             add(&mut store, number as u8 & 0x7f);
             assert!(left(&store) <= CHECKED as u64 / 2);
         }
-        let (_, mark) = store.start_sync().unwrap();
+        let waiting = store.start_sync().unwrap();
         add(&mut store, 1);
-        store.end_sync(mark, true);
+        waiting.run().unwrap();
         assert_eq!(left(&store), 1);
         add(&mut store, 2);
         drop(store);
@@ -1576,10 +1596,12 @@ mod tests {
         store.sync().unwrap();
         let safe = lock(&store.files).unwrap().mark();
         add(&mut store, 2);
-        let (_, mark) = store.start_sync().unwrap();
+        let mut waiting = store.start_sync().unwrap();
         add(&mut store, 3);
+        // The system says only to one of them that something is lost.
         store.sync().unwrap();
-        store.end_sync(mark, false);
+        waiting.paths[1].push('?');
+        assert!(waiting.run().is_err());
         let read = || [blocks_in, index_in].map(|path| std::fs::read(path(folder)).unwrap());
         let whole = read();
         // What was safe isn't touched, so that this shows what is written.
@@ -1591,11 +1613,16 @@ mod tests {
         zero(index_in, safe.index_end);
         let zeroed = read();
         let again = |store: &Store| lock(&store.files).unwrap().again;
-        let (_, mark) = store.start_sync().unwrap();
+        let waiting = store.start_sync().unwrap();
         assert_eq!((again(&store), read()), (2, zeroed));
-        store.end_sync(mark, true);
-        store.start_sync().unwrap();
+        waiting.run().unwrap();
+        let waiting = store.start_sync().unwrap();
         assert_eq!(again(&store), 2);
+        // The same the other way round.
+        lock(&store.files).unwrap().is_unsure = true;
+        assert!(waiting.run().is_err());
+        store.sync().unwrap();
+        waiting.run().unwrap();
 
         // Nor does the next start know what the system has said.
         drop(store);
@@ -1613,8 +1640,10 @@ mod tests {
             for (at, bytes) in [blocks_in, index_in].iter().zip(&whole) {
                 std::fs::write(at(folder), bytes).unwrap();
             }
-            lock(&store.files).unwrap().safe_before = safe;
-            store.end_sync(safe, false);
+            {
+                let mut files = lock(&store.files).unwrap();
+                (files.safe, files.is_unsure) = (safe, true);
+            }
             let size = std::fs::metadata(path(folder)).unwrap().len();
             zero(path, size);
             assert!(store.start_sync().err().unwrap().contains("are lost"));
