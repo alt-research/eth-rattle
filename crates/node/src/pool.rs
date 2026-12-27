@@ -334,6 +334,9 @@ pub struct Pool {
     seen: Arc<Seen>,
 }
 
+/// Gets a transaction's place, whether it waits for another one, and the transaction.
+type Each<'a> = dyn FnMut(&(Address, u64), bool, &Waiting) + 'a;
+
 impl Pool {
     pub fn new(seen: Arc<Seen>) -> Pool {
         Pool {
@@ -961,7 +964,7 @@ impl Pool {
         counts
     }
 
-    fn for_each(&self, state: &mut State, each: &mut dyn FnMut(&(Address, u64), bool, &Waiting)) {
+    fn for_each(&self, state: &mut State, each: &mut Each<'_>) {
         let mut sender = None;
         let mut next = 0;
         for (key, waiting) in &self.waiting {
