@@ -20,6 +20,7 @@ use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random, Record};
 
 use crate::announced::{Announced, Source};
+use crate::serve::Turns;
 use crate::{Shared, serve, sync, tell};
 
 type Hash = [u8; 32];
@@ -2089,14 +2090,19 @@ fn refused(payload: &[u8]) -> std::io::Error {
 // Answers to other nodes.
 
 fn headers_for(shared: &Shared, request: &HeaderRequest) -> Vec<u8> {
-    let node = shared.node();
+    // Old ones come from the disk, so others get their turn in between.
+    let mut turns = Turns::new(shared);
     let mut out = Vec::new();
     let mut at = match &request.start {
         Start::Hash(hash) => Some(*hash),
-        Start::Number(number) => node.at_number(*number),
+        Start::Number(number) => turns.node().at_number(*number),
     };
     let mut left = std::cmp::min(request.count, MOST_HEADERS);
-    while let Some(known) = at.and_then(|hash| node.block(&hash)) {
+    while let Some(hash) = at {
+        let node = turns.node();
+        let Some(known) = node.block(&hash) else {
+            break;
+        };
         if left == 0 || out.len() > MOST_ANSWER {
             break;
         }
