@@ -3,6 +3,7 @@
 use std::thread::sleep;
 use std::time::Duration;
 
+use chain::Transaction;
 use engine::Forkchoice;
 use evm::{Fork, Hash};
 use genesis::read;
@@ -46,17 +47,146 @@ impl Account {
         put_u64(&mut fields, 1);
         put_bytes(&mut fields, &[]);
         put_list(&mut fields, &[]);
-        let mut message = vec![2];
-        put_list(&mut message, &fields);
-        let made = self.key.sign(&keccak256(&message), random);
-        put_u64(&mut fields, made.odd as u64);
-        for part in [made.r, made.s] {
-            let start = part.iter().position(|byte| *byte != 0).unwrap();
-            put_bytes(&mut fields, &part[start..]);
-        }
+        self.sign(2, &mut fields, random);
         let mut out = vec![2];
         put_list(&mut out, &fields);
         out
+    }
+
+    /// Signs the fields of a transaction of this type, or of an authorization, and adds that.
+    fn sign(&self, kind: u8, fields: &mut Vec<u8>, random: &mut Random) {
+        let mut message = vec![kind];
+        put_list(&mut message, fields);
+        let made = self.key.sign(&keccak256(&message), random);
+        put_u64(fields, made.odd as u64);
+        for part in [made.r, made.s] {
+            let start = part.iter().position(|byte| *byte != 0).unwrap();
+            put_bytes(fields, &part[start..]);
+        }
+    }
+
+    /// A transaction with these authorizations, which have been signed already.
+    fn delegate(&self, nonce: u64, tip: u64, signed: &[Vec<u8>], random: &mut Random) -> Vec<u8> {
+        let mut fields = Vec::new();
+        for number in [1337, nonce, tip, 10 * GWEI, 1_000_000] {
+            put_u64(&mut fields, number);
+        }
+        put_bytes(&mut fields, &[0xaa; 20]);
+        put_u64(&mut fields, 0);
+        put_bytes(&mut fields, &[]);
+        put_list(&mut fields, &[]);
+        put_list(&mut fields, &signed.concat());
+        self.sign(4, &mut fields, random);
+        let mut out = vec![4];
+        put_list(&mut out, &fields);
+        out
+    }
+
+    /// An authorization for a transaction of somebody.
+    fn authorize(&self, chain_id: u64, nonce: u64, random: &mut Random) -> Vec<u8> {
+        let mut fields = Vec::new();
+        put_u64(&mut fields, chain_id);
+        put_bytes(&mut fields, &[0xbb; 20]);
+        put_u64(&mut fields, nonce);
+        self.sign(5, &mut fields, random);
+        let mut out = Vec::new();
+        put_list(&mut out, &fields);
+        out
+    }
+}
+
+/// A transaction with frames, as anybody can write it.
+struct Framed {
+    /// The one that it names.
+    sender: Vec<u8>,
+    nonce: u64,
+    tip: u64,
+    /// In gwei, for everything.
+    max_fee: u64,
+    /// For the frame in which the sender agrees.
+    gas: u64,
+    /// Who pays if it isn't the sender.
+    payer: Option<Vec<u8>>,
+}
+
+impl Framed {
+    fn new(sender: &Account, nonce: u64, tip: u64) -> Framed {
+        Framed {
+            sender: sender.address(),
+            nonce,
+            tip,
+            max_fee: 20_000_000,
+            gas: 50_000,
+            payer: None,
+        }
+    }
+
+    /// Its bytes, with a proof that this account has signed it.
+    fn signed(&self, signer: Option<&Account>, random: &mut Random) -> Vec<u8> {
+        let Some(signer) = signer else {
+            return self.encode(None);
+        };
+        // The claim: 32 bytes each for the key, and for zeros that stand for the hash.
+        let mut data = vec![32, 32];
+        data.resize(14, 0);
+        data.extend_from_slice(&signer.address());
+        data.resize(66 + 65, 0);
+        let raw = self.encode(Some(&data));
+        let frames = Transaction::decode(&raw, Fork::Bogota1).unwrap().frames;
+        let mut hash = [0; 32];
+        hash.copy_from_slice(&frames.unwrap().signature_hash[..32]);
+        let made = signer.key.sign(&hash, random);
+        data.truncate(66);
+        data.push(made.odd as u8);
+        data.extend_from_slice(&made.r);
+        data.extend_from_slice(&made.s);
+        self.encode(Some(&data))
+    }
+
+    fn encode(&self, proof: Option<&[u8]>) -> Vec<u8> {
+        let mut verifier = vec![0; 18];
+        verifier.extend_from_slice(&[0x81, 0xa1]);
+        let mut wanted = Vec::new();
+        if let Some(proof) = proof {
+            wanted.push((3, 0, verifier, 3100, proof));
+        }
+        match &self.payer {
+            None => wanted.push((1, 3, Vec::new(), self.gas, &[][..])),
+            Some(payer) => {
+                wanted.push((1, 2, Vec::new(), self.gas, &[]));
+                wanted.push((1, 1, payer.clone(), 40_000, &[]));
+            }
+        }
+        // What it is for. It has far more gas than nodes would spend on it.
+        wanted.push((2, 0, vec![0xaa; 20], 1_000_000, &[]));
+        let mut frames = Vec::new();
+        for (mode, flags, to, gas, data) in wanted {
+            let mut fields = Vec::new();
+            put_u64(&mut fields, mode);
+            put_u64(&mut fields, flags);
+            put_bytes(&mut fields, &to);
+            let mut limits = Vec::new();
+            put_u64(&mut limits, gas);
+            put_u64(&mut limits, 0);
+            put_list(&mut fields, &limits);
+            put_u64(&mut fields, 0);
+            put_bytes(&mut fields, data);
+            put_list(&mut frames, &fields);
+        }
+        let mut fees = Vec::new();
+        put_u64(&mut fees, self.max_fee * GWEI);
+        put_u64(&mut fees, self.tip);
+        let mut fields = Vec::new();
+        put_u64(&mut fields, 1337);
+        put_list(&mut fields, &[]);
+        put_u64(&mut fields, self.nonce);
+        put_bytes(&mut fields, &self.sender);
+        put_list(&mut fields, &frames);
+        put_list(&mut fields, &fees);
+        put_list(&mut fields, &[]);
+        let mut raw = vec![6];
+        put_list(&mut raw, &fields);
+        raw
     }
 }
 
@@ -82,13 +212,34 @@ impl Tester {
 
     /// The same, but the account that gets all transfers has this code.
     fn start_with(name: &str, count: u64, balance: u64, code: Option<&str>) -> Tester {
+        let mut codes = Vec::new();
+        if let Some(code) = code {
+            codes.push(([0xaa; 20], 1, code));
+        }
+        Tester::start_among(name, count, balance, &[], &codes)
+    }
+
+    /// The same with codes for some of its accounts, and with others that have so many wei
+    /// and some code.
+    fn start_among(
+        name: &str,
+        count: u64,
+        balance: u64,
+        own_codes: &[(u64, &str)],
+        others: &[([u8; 20], u64, &str)],
+    ) -> Tester {
         let mut random = Random::new([5; 32]);
         let mut accounts = Vec::new();
         let mut genesis = parse(GENESIS.as_bytes()).unwrap();
         for number in 0..count {
             let account = Account::new(number, &mut random);
             let balance = balance as u128 * GWEI as u128;
-            let funds = vec![(String::from("balance"), Json::Text(format!("{balance:#x}")))];
+            let mut funds = vec![(String::from("balance"), Json::Text(format!("{balance:#x}")))];
+            for (owner, code) in own_codes {
+                if *owner == number {
+                    funds.push((String::from("code"), Json::Text(String::from(*code))));
+                }
+            }
             if let Json::Object(members) = &mut genesis {
                 for (name, value) in members.iter_mut() {
                     if let ("alloc", Json::Object(alloc)) = (name.as_str(), value) {
@@ -99,13 +250,17 @@ impl Tester {
             }
             accounts.push(account);
         }
-        if let (Some(code), Json::Object(members)) = (code, &mut genesis) {
+        if let Json::Object(members) = &mut genesis {
             for (name, value) in members.iter_mut() {
                 if let ("alloc", Json::Object(alloc)) = (name.as_str(), value) {
-                    let members = [("balance", "0x1"), ("code", code)];
-                    let members = members
-                        .map(|(name, value)| (String::from(name), Json::Text(String::from(value))));
-                    alloc.push((json::to_hex(&[0xaa; 20]), Json::Object(members.to_vec())));
+                    for (address, balance, code) in others {
+                        let balance = format!("{balance:#x}");
+                        let members = [("balance", balance.as_str()), ("code", code)];
+                        let members = members.map(|(name, value)| {
+                            (String::from(name), Json::Text(String::from(value)))
+                        });
+                        alloc.push((json::to_hex(address), Json::Object(members.to_vec())));
+                    }
                 }
             }
         }
@@ -715,4 +870,209 @@ fn gives_no_more_logs_than_there_is_room_for() {
     for (from, to) in [(2, 2), (1, 2)] {
         assert!(ask(from, to).contains("more than 10000 logs"));
     }
+}
+
+/// The code of an account that has agreed to run another one's.
+const DELEGATION: &str = "0xef0100bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+const ONE_AT_A_TIME: &str = "only one transaction waiting";
+
+/// Whoever calls an account with code can take its money, and all that wait for that would have
+/// been for nothing.
+#[test]
+fn one_at_a_time_with_code() {
+    let codes = [(0, DELEGATION), (1, "0x00")];
+    let mut tester = Tester::start_among("code", 3, 1_000_000_000, &codes, &[]);
+    let result = tester.send(0, 1, GWEI);
+    tester.refuses(result, ONE_AT_A_TIME);
+    tester.send(0, 0, GWEI).unwrap();
+    for nonce in [1, 2] {
+        let result = tester.send(0, nonce, GWEI);
+        tester.refuses(result, ONE_AT_A_TIME);
+    }
+    assert!(node::may_pass(&tester.send(0, 1, GWEI).unwrap_err()));
+    // Another one can come in its place.
+    tester.send_with(0, 0, 2 * GWEI, 20 * GWEI, 21_000).unwrap();
+    // No block could have one of a contract.
+    let result = tester.send(1, 0, GWEI);
+    tester.refuses(result, "own key");
+    for nonce in 0..3 {
+        tester.send(2, nonce, GWEI).unwrap();
+    }
+    assert_eq!(tester.add_block(12), 4);
+    tester.send(0, 1, GWEI).unwrap();
+}
+
+/// The same for those that would get code from a transaction that waits.
+#[test]
+fn one_at_a_time_with_authorizations() {
+    let mut tester = Tester::start("authorities", 6, 1_000_000_000);
+    let authorize = |tester: &mut Tester, account: usize, chain_id, nonce| {
+        tester.accounts[account].authorize(chain_id, nonce, &mut tester.random)
+    };
+    let delegate = |tester: &mut Tester, account: usize, nonce, signed: &[Vec<u8>]| {
+        let account = &tester.accounts[account];
+        account.delegate(nonce, GWEI, signed, &mut tester.random)
+    };
+    for nonce in 0..2 {
+        tester.send(0, nonce, GWEI).unwrap();
+        tester.send(5, nonce, GWEI).unwrap();
+    }
+    tester.send(1, 0, GWEI).unwrap();
+
+    // The first account has two already.
+    let mut signed = vec![
+        authorize(&mut tester, 1, 1337, 1),
+        authorize(&mut tester, 0, 1337, 1),
+    ];
+    let raw = delegate(&mut tester, 2, 0, &signed);
+    let result = tester.node.add_transaction(raw).map(|_| ());
+    tester.refuses(result, "several transactions waiting");
+    // This one does nothing here.
+    signed[1] = authorize(&mut tester, 0, 5, 1);
+    signed.push(authorize(&mut tester, 3, 0, 0));
+    let raw = delegate(&mut tester, 2, 0, &signed);
+    // To find out who has signed them needs no node.
+    assert_eq!(tester.node.offer_transaction(&raw, false), Ok(None));
+    assert!(tester.node.offer_transaction(&raw, true).unwrap().is_some());
+    tester.send(0, 2, GWEI).unwrap();
+    let result = tester.send(1, 1, GWEI);
+    tester.refuses(result, ONE_AT_A_TIME);
+    tester.send(3, 0, GWEI).unwrap();
+    let result = tester.send(3, 1, GWEI);
+    tester.refuses(result, ONE_AT_A_TIME);
+    assert_eq!(tester.node.pooled(), 8);
+
+    // This is what the limit is about: the one of that account can't be in the block after its
+    // authorization.
+    assert_eq!(tester.add_block(12), 7);
+    assert_eq!(tester.node.pooled(), 0);
+    // Everybody can copy an authorization that has been used, or whose time has gone.
+    let signed = [
+        authorize(&mut tester, 0, 1337, 1),
+        authorize(&mut tester, 5, 1337, 0),
+    ];
+    for nonce in 3..5 {
+        tester.send(0, nonce, GWEI).unwrap();
+    }
+    let raw = delegate(&mut tester, 4, 0, &signed);
+    tester.node.add_transaction(raw).unwrap();
+    for nonce in 2..5 {
+        tester.send(5, nonce, GWEI).unwrap();
+    }
+}
+
+/// Code that agrees to pay for everybody.
+const PAYS: &str = "0x60015f5faa";
+const PAYER: [u8; 20] = [0xcc; 20];
+const NO_PAYER: &str = "nobody agrees to pay";
+
+/// Anybody can name any account as the sender of frames. That must not push out what the account
+/// has sent itself, and must not wait here for free.
+#[test]
+fn frames_need_somebody_who_pays() {
+    // The other account pays for two of them, but not for three.
+    let others = [(PAYER, 50_000_000 * GWEI, PAYS)];
+    let mut tester = Tester::start_among("payer", 6, 1_000_000_000, &[], &others);
+    assert_eq!(tester.add_block(36), 0);
+    let add = |tester: &mut Tester, framed: &Framed, signer: Option<usize>| {
+        let signer = signer.map(|signer| &tester.accounts[signer]);
+        let raw = framed.signed(signer, &mut tester.random);
+        tester.node.add_transaction(raw).map(|_| ())
+    };
+    tester.send(0, 0, GWEI).unwrap();
+    let waiting = tester.node.pool_content();
+    let mut framed = Framed::new(&tester.accounts[0], 0, 9 * GWEI);
+    for signer in [None, Some(1)] {
+        let result = add(&mut tester, &framed, signer);
+        tester.refuses(result, NO_PAYER);
+    }
+    // Nor does it help to name somebody who pays for others.
+    framed.payer = Some(PAYER.to_vec());
+    let result = add(&mut tester, &framed, Some(1));
+    tester.refuses(result, NO_PAYER);
+    assert!(tester.node.pool_content() == waiting);
+
+    // The account itself can do that.
+    framed.payer = None;
+    add(&mut tester, &framed, Some(0)).unwrap();
+    framed.nonce = 1;
+    let result = add(&mut tester, &framed, Some(0));
+    tester.refuses(result, "only one transaction with frames");
+    // This takes more gas than nodes spend before somebody pays.
+    let mut long = Framed::new(&tester.accounts[1], 0, GWEI);
+    long.gas = 97_000;
+    let result = add(&mut tester, &long, Some(1));
+    tester.refuses(result, NO_PAYER);
+    // It has to have the money for everything that it sends.
+    let mut rich = Framed::new(&tester.accounts[1], 0, GWEI);
+    rich.max_fee = 1_000_001_000;
+    let result = add(&mut tester, &rich, Some(1));
+    tester.refuses(result, NO_PAYER);
+    rich.max_fee = 999_999_000;
+    add(&mut tester, &rich, Some(1)).unwrap();
+    let result = tester.send(1, 1, GWEI);
+    tester.refuses(result, "insufficient funds");
+
+    for account in [2, 3, 4] {
+        let mut framed = Framed::new(&tester.accounts[account], 0, GWEI);
+        framed.payer = Some(PAYER.to_vec());
+        let result = add(&mut tester, &framed, Some(account));
+        if account < 4 {
+            result.unwrap();
+        } else {
+            tester.refuses(result, "insufficient funds");
+        }
+    }
+    // A better one in the place of another doesn't count twice.
+    let mut better = Framed::new(&tester.accounts[3], 0, 2 * GWEI);
+    better.payer = Some(PAYER.to_vec());
+    better.max_fee = 24_000_000;
+    add(&mut tester, &better, Some(3)).unwrap();
+    assert_eq!(tester.node.pooled(), 4);
+    assert_eq!(tester.add_block(48), 4);
+    assert_eq!(tester.node.pooled(), 0);
+}
+
+/// Those that offer less than a block wants go some time.
+#[test]
+fn forgets_frames() {
+    let mut tester = Tester::start("old-frames", 2, 1_000_000_000);
+    tester.add_block(36);
+    let mut framed = Framed::new(&tester.accounts[0], 0, 1);
+    framed.max_fee = 1;
+    let raw = framed.signed(Some(&tester.accounts[0]), &mut tester.random);
+    tester.node.add_transaction(raw).unwrap();
+    assert_eq!(tester.add_block(48), 0);
+    assert_eq!(tester.nonces(0), [0]);
+    assert_eq!(tester.add_block(48 + 3 * 3600), 0);
+    assert!(tester.nonces(0).is_empty());
+}
+
+/// Not all places can go to frames, but cheap ones don't keep out better ones.
+#[test]
+fn makes_room_for_better_frames() {
+    const MOST_WITH_FRAMES: usize = 1024;
+    let count = MOST_WITH_FRAMES + 2;
+    let mut tester = Tester::start("many-frames", count as u64, 1_000_000_000);
+    tester.add_block(36);
+    let add = |tester: &mut Tester, account: usize, tip| {
+        let signer = &tester.accounts[account];
+        let raw = Framed::new(signer, 0, tip).signed(Some(signer), &mut tester.random);
+        tester.node.add_transaction(raw).map(|_| ())
+    };
+    for account in 0..MOST_WITH_FRAMES {
+        add(&mut tester, account, 1000 + account as u64).unwrap();
+    }
+    for tip in [1, 1000] {
+        let result = add(&mut tester, MOST_WITH_FRAMES, tip);
+        tester.refuses(result, "offer more");
+    }
+    assert_eq!(tester.node.pooled(), MOST_WITH_FRAMES);
+    // Others have their own room.
+    tester.send(MOST_WITH_FRAMES, 0, 1).unwrap();
+    add(&mut tester, MOST_WITH_FRAMES + 1, GWEI).unwrap();
+    assert!(tester.nonces(0).is_empty());
+    assert_eq!(tester.nonces(MOST_WITH_FRAMES), [0]);
+    assert_eq!(tester.nonces(MOST_WITH_FRAMES + 1), [0]);
+    assert_eq!(tester.node.pooled(), MOST_WITH_FRAMES + 2 - 64);
 }

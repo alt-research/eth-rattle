@@ -1127,7 +1127,7 @@ impl Network {
             // Finding out who has signed it takes most of the time, and needs no node.
             checked.wait();
             checked.all += 1;
-            let offer = match Offer::read(&raw, fork) {
+            let mut offer = match Offer::read(&raw, fork) {
                 Ok(offer) => offer,
                 Err(_) => {
                     checked.refused += 1;
@@ -1154,6 +1154,7 @@ impl Network {
                     if !has_right_proofs(&raw) {
                         return Err("it has sent blobs with wrong proofs");
                     }
+                    offer.find_signers();
                     shared.node_after_others().take_offer(&offer, true)
                 }
                 offered => offered,

@@ -21,6 +21,8 @@ pub struct Offer {
     /// The hash of all its bytes.
     pub(crate) whole: Hash,
     pub(crate) has_right_signatures: bool,
+    /// Whether it is known who has signed its authorizations.
+    pub(crate) has_signers: bool,
 }
 
 impl Offer {
@@ -37,6 +39,15 @@ impl Offer {
             Some(blobs) => blobs.hashes() != self.transaction.blob_hashes,
             None => true,
         }
+    }
+
+    /// Finds out who has signed its authorizations. There can be more than a thousand, so
+    /// this is only for those that the pool would take.
+    pub fn find_signers(&mut self) {
+        for one in &self.transaction.authorizations {
+            one.signer();
+        }
+        self.has_signers = true;
     }
 
     /// Reads a transaction by the rules of the head's fork.
@@ -59,6 +70,7 @@ impl Offer {
             payload_hash,
             whole,
             has_right_signatures: has_right_signatures(&mut transaction, fork),
+            has_signers: transaction.authorizations.is_empty(),
             raw,
             transaction,
             blobs,
