@@ -329,7 +329,7 @@ impl<'a> Evm<'a> {
             pc: 0,
             unpaid: 0,
             gas: call.gas,
-            stack: Vec::new(),
+            stack: self.state.take_stack(),
             memory: Vec::new(),
             input: std::mem::take(&mut call.input),
             returned: Vec::new(),
@@ -368,7 +368,7 @@ impl<'a> Evm<'a> {
             pc: 0,
             unpaid: 0,
             gas: create.gas,
-            stack: Vec::new(),
+            stack: self.state.take_stack(),
             memory: Vec::new(),
             input: Input::default(),
             returned: Vec::new(),
@@ -383,6 +383,12 @@ impl<'a> Evm<'a> {
 
     /// Ends a frame, and undoes what it did if it failed.
     fn finish(&mut self, mut frame: Frame, how: Action) -> Outcome {
+        let outcome = self.end_frame(&mut frame, how);
+        self.state.keep_stack(frame.stack);
+        outcome
+    }
+
+    fn end_frame(&mut self, frame: &mut Frame, how: Action) -> Outcome {
         if let Purpose::Create { .. } = frame.purpose {
             self.state.drop_code(frame.code);
         }
@@ -400,7 +406,7 @@ impl<'a> Evm<'a> {
                 }
                 Purpose::Create { .. } => {
                     let reason = refused_code(self.fork, &returned);
-                    if self.deposit(&mut frame, returned).is_ok() {
+                    if self.deposit(frame, returned).is_ok() {
                         return Outcome {
                             success: true,
                             gas: frame.gas,

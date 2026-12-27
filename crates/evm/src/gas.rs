@@ -8,7 +8,8 @@ pub const LOW: u64 = 5;
 pub const MID: u64 = 8;
 pub const HIGH: u64 = 10;
 pub const JUMPDEST: u64 = 1;
-const EXP_BYTE: u64 = 50;
+/// Since Spurious Dragon.
+pub const EXP_BYTE: u64 = 50;
 pub const KECCAK: u64 = 30;
 pub const KECCAK_WORD: u64 = 6;
 pub const COPY_WORD: u64 = 3;

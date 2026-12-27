@@ -1,5 +1,7 @@
 // One call in progress: its stack, its memory and its gas.
 
+use std::ops::{Deref, DerefMut};
+
 use u256::U256;
 
 use crate::gas::Meter;
@@ -7,6 +9,55 @@ use crate::state::Snapshot;
 use crate::{Address, Halt, gas};
 
 pub const STACK_LIMIT: usize = 1024;
+
+/// A frame's stack. It has all of its room from the start, and later frames use it again.
+#[derive(Clone, Debug)]
+pub struct Stack {
+    /// What is above `size` is of no meaning.
+    pub(crate) values: Box<[U256; STACK_LIMIT]>,
+    pub(crate) size: usize,
+}
+
+impl Stack {
+    pub fn new() -> Stack {
+        Stack {
+            values: Box::new([u256::ZERO; STACK_LIMIT]),
+            size: 0,
+        }
+    }
+
+    /// There has to be room, as there is below `STACK_LIMIT`.
+    pub fn push(&mut self, value: U256) {
+        self.values[self.size] = value;
+        self.size += 1;
+    }
+
+    pub fn pop(&mut self) -> Option<U256> {
+        if self.size == 0 {
+            return None;
+        }
+        self.size -= 1;
+        Some(self.values[self.size])
+    }
+
+    pub fn truncate(&mut self, size: usize) {
+        self.size = self.size.min(size);
+    }
+}
+
+impl Deref for Stack {
+    type Target = [U256];
+
+    fn deref(&self) -> &[U256] {
+        &self.values[..self.size]
+    }
+}
+
+impl DerefMut for Stack {
+    fn deref_mut(&mut self) -> &mut [U256] {
+        &mut self.values[..self.size]
+    }
+}
 
 /// Memory past this size would cost more gas than any block has, and any
 /// smaller size leaves room in 64 bits for its cost.
@@ -58,7 +109,7 @@ pub struct Frame {
     pub gas: Meter,
     /// What it couldn't pay for, if that has ended it.
     pub unpaid: u64,
-    pub stack: Vec<U256>,
+    pub stack: Stack,
     pub memory: Vec<u8>,
     pub input: Input,
     /// What the last call from here returned.

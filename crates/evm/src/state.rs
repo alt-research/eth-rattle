@@ -8,7 +8,6 @@
 // by walking back over it.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -27,6 +26,7 @@ use crate::fill::Filler;
 use crate::flats::{
     Step, encode_account, encode_slot, find_account, find_slot, flat_of, lose_storage, use_flat,
 };
+use crate::frame::Stack;
 use crate::guesses::{Changed, Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
@@ -34,7 +34,7 @@ use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::scout::{Caller, Guess, Missing, Scout, SlotName, Slots};
 use crate::starts::{Found, Starts};
-use crate::steps::Fast;
+use crate::steps::{Fast, WINDOW};
 use crate::trace::{Trace, TracedAccount};
 use crate::ways::{Walker, Ways};
 use crate::{Address, Fork, Halt, Hash};
@@ -218,27 +218,18 @@ pub(crate) fn read_slot(
     Ok(value)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct Code {
     pub bytes: Vec<u8>,
     pub hash: Hash,
     /// One bit for each byte, set at the valid destinations of a jump.
     destinations: Vec<u64>,
+    /// How far from the start of each window of the faster form its first instruction is.
+    firsts: Vec<u8>,
     /// Whether there are just no bytes because they aren't known.
     is_missing: bool,
-    /// The form that loops run faster in, once some run has made it.
+    /// The form that runs faster, once some run has come here.
     fast: OnceLock<Fast>,
-    runs: Runs,
-}
-
-/// How often some code has begun or gone on to run without its faster form, on all threads.
-#[derive(Debug, Default)]
-struct Runs(AtomicU64);
-
-impl Clone for Runs {
-    fn clone(&self) -> Runs {
-        Runs(AtomicU64::new(self.0.load(Ordering::Relaxed)))
-    }
 }
 
 /// Codes by their hashes.
@@ -262,24 +253,15 @@ impl Held {
 
 impl Code {
     pub(crate) fn new(bytes: Vec<u8>, hash: Hash) -> Code {
+        let (destinations, firsts) = destinations(&bytes);
         Code {
-            destinations: destinations(&bytes),
+            destinations,
+            firsts,
             bytes,
             hash,
             is_missing: false,
             fast: OnceLock::new(),
-            runs: Runs::default(),
         }
-    }
-
-    /// The form that loops run faster in, if a run has made it.
-    pub(crate) fn made_fast(&self) -> Option<&Fast> {
-        self.fast.get()
-    }
-
-    /// Counts a run without that form, and says how many there were before.
-    pub(crate) fn count_run(&self) -> u64 {
-        self.runs.0.fetch_add(1, Ordering::Relaxed)
     }
 
     /// How many bytes of memory it takes.
@@ -287,9 +269,14 @@ impl Code {
         self.bytes.len() + self.fast.get().map_or(0, Fast::size)
     }
 
-    /// The same, made now if nothing has.
+    /// The form that runs faster, of which each window is made once it is worth it.
     pub(crate) fn fast(&self) -> &Fast {
-        self.fast.get_or_init(|| Fast::new(&self.bytes))
+        self.fast.get_or_init(|| Fast::new(self.bytes.len()))
+    }
+
+    /// Where the first instruction of a window of that form starts.
+    pub(crate) fn first_in_window(&self, start: usize) -> usize {
+        start + self.firsts[start / WINDOW] as usize
     }
 
     fn missing(hash: Hash) -> Code {
@@ -303,9 +290,11 @@ impl Code {
     }
 }
 
-/// After how many jumps code is worth the faster form, for each 64 bytes of it. Making
-/// that form takes about as long as so many jumps.
-const HOT_AFTER: u64 = 32;
+/// How often runs come to a window of some code before it is worth the faster form.
+const HOT_AFTER: u64 = 8;
+
+/// How many stacks of 32 KB each thread keeps for later frames.
+const MOST_STACKS: usize = 32;
 
 /// How many bytes of code stay in memory when all of it is on disk.
 const MOST_CODE: usize = 256 << 20;
@@ -582,10 +571,11 @@ pub struct State {
     pub trace: Option<Box<Trace>>,
     /// What can stop calls, if they aren't part of a block.
     pub brake: Option<Box<Brake>>,
-    /// After how many jumps, for each 64 bytes of its code and for the first, a run of
-    /// some code changes to the form that loops run faster in. With 0 that is at the
-    /// first jump, and with `u64::MAX` never. Both give the same.
+    /// How often runs come to a window of some code before it gets its faster form. With 0
+    /// that is at the first time, and with `u64::MAX` never. Both give the same.
     pub hot_after: u64,
+    /// Those that no frame uses now.
+    stacks: Vec<Stack>,
 
     /// How much of `codes` belongs to accounts in the tries.
     kept_codes: usize,
@@ -802,6 +792,7 @@ impl State {
             trace: None,
             brake: None,
             hot_after: HOT_AFTER,
+            stacks: Vec::new(),
             kept_codes: 1,
             codes_before: None,
             moved: BTreeMap::new(),
@@ -1732,6 +1723,19 @@ impl State {
         match self.nodes.read(hash) {
             Ok(bytes) if !trie::is_node(&bytes) => Some(bytes),
             _ => self.nodes.read(&other_name(hash)).ok(),
+        }
+    }
+
+    /// An empty stack for a new frame.
+    pub(crate) fn take_stack(&mut self) -> Stack {
+        self.stacks.pop().unwrap_or_else(Stack::new)
+    }
+
+    /// Takes back the stack of a frame that has ended.
+    pub(crate) fn keep_stack(&mut self, mut stack: Stack) {
+        if self.stacks.len() < MOST_STACKS {
+            stack.size = 0;
+            self.stacks.push(stack);
         }
     }
 
