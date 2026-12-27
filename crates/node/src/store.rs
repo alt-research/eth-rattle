@@ -5,7 +5,8 @@
 //   with Snappy's format if that makes them smaller. How long all four parts are then comes
 //   before them. To find a sender again would take longer than all the rest of an answer to a
 //   user, so Reth and Erigon keep them too. Who looks for logs needs the hashes, but nothing
-//   else of the transactions. Older versions didn't keep them.
+//   else of the transactions. Older versions didn't keep them. An EIP-8288 proof follows
+//   the four parts, outside Snappy, and is covered by the same checksum.
 // - `blocks/index` has, for each of them in the same order, the header, where the block
 //   is, how the hashes of its transactions start, and a sum of what is there for it.
 //   Older versions had a file `blocks` and a file `index`. They would cut both at the first
@@ -23,7 +24,7 @@ use std::os::unix::fs::FileExt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use chain::{decode_block, transaction_hash};
+use chain::{MOST_PROOF_SIZE, NO_BYTES, decode_block, transaction_hash};
 use engine::Payload;
 use evm::{Fork, Hash};
 use hashes::{Keccak, keccak256};
@@ -62,6 +63,7 @@ pub struct Place {
     /// Nothing for a block that this node hasn't run, or that an older version has
     /// written, which didn't keep the receipts.
     receipts_size: Option<usize>,
+    proof_size: usize,
     /// An older version wrote the bytes as they are. These sizes are always those before
     /// packing.
     is_packed: bool,
@@ -85,6 +87,7 @@ impl Place {
         (self.block_size as u64)
             .saturating_add(self.access_list_size as u64)
             .saturating_add(receipts)
+            .saturating_add(self.proof_size as u64)
     }
 }
 
@@ -483,6 +486,28 @@ fn open(path: &str) -> Result<File, String> {
         .map_err(|error| format!("{path}: {error}"))
 }
 
+/// Before packing, EIP-8288 used a trailing integer for the proof size. Main used
+/// the same field for the packed size. Only a 25-field header committing to a
+/// nonempty proof could have the old proof size.
+fn had_proof(header: &[u8]) -> bool {
+    // Avoid parsing older headers on the common path. The two hashes end the list.
+    let Some(tail) = header.last_chunk::<66>() else {
+        return false;
+    };
+    if tail[0] != 0xa0 || tail[33] != 0xa0 || tail[1..33] == NO_BYTES {
+        return false;
+    }
+    let Ok(mut fields) = Reader::of_list(header) else {
+        return false;
+    };
+    for _ in 0..23 {
+        if fields.raw().is_err() {
+            return false;
+        }
+    }
+    fields.rest() == tail
+}
+
 fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     let mut fields = reader.list()?;
     let header = fields.raw()?.to_vec();
@@ -491,6 +516,7 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         block_size: fields.u64()? as usize,
         access_list_size: fields.u64()? as usize,
         receipts_size: None,
+        proof_size: 0,
         is_packed: false,
         line,
     };
@@ -504,10 +530,29 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     if let Some(last) = rest.last() {
         // Neither hashes nor a sum have such a size.
         let mut last = Reader::new(last);
-        if (1..SUM_SIZE).contains(&last.bytes()?.len()) {
-            size = Some(Reader::new(rest[rest.len() - 1]).u64()?);
+        if last.next_is_list() {
+            let mut lengths = last.list()?;
+            let total = lengths.u64()?;
+            let proof = lengths.u64()?;
+            lengths.finish()?;
+            if proof == 0 || proof > MOST_PROOF_SIZE as u64 || total < proof + HEAD_SIZE as u64 {
+                return Err(RlpError::WrongLength);
+            }
+            size = Some(total);
+            place.proof_size = proof as usize;
             place.is_packed = true;
             rest.pop();
+        } else if (1..SUM_SIZE).contains(&last.bytes()?.len()) {
+            let value = Reader::new(rest.pop().unwrap()).u64()?;
+            if had_proof(&header) {
+                if value > MOST_PROOF_SIZE as u64 {
+                    return Err(RlpError::WrongLength);
+                }
+                place.proof_size = value as usize;
+            } else {
+                size = Some(value);
+                place.is_packed = true;
+            }
         }
     }
     let mut sum = None;
@@ -858,13 +903,8 @@ impl Store {
                 start: self.end,
                 block_size: block.len(),
                 access_list_size: ran.map_or(0, |ran| ran.access_list.len()),
-                receipts_size: ran.map(|ran| {
-                    let mut size = size_of(&ran.receipts);
-                    if !ran.combined_proof.is_empty() {
-                        size += rlp::size_of_list(size_of_bytes(&ran.combined_proof));
-                    }
-                    size
-                }),
+                receipts_size: ran.map(|ran| size_of(&ran.receipts)),
+                proof_size: ran.map_or(0, |ran| ran.combined_proof.len()),
                 is_packed: true,
                 line: self.line,
             },
@@ -972,15 +1012,27 @@ impl Store {
     }
 
     pub fn combined_proof(&mut self, place: &Place) -> Result<Vec<u8>, String> {
-        if !place.has_receipts() {
+        if place.proof_size == 0 {
             return Ok(Vec::new());
         }
-        let [_, _, bytes, _] = self
-            .shelf(place)?
-            .parts(place, [false, false, true, false])?;
-        read_proof(&mut Reader::new(&bytes))
-            .map(|proof| proof.to_vec())
-            .map_err(|error| format!("damaged EIP-8288 proof: {error:?}"))
+        let shelf = self.shelf(place)?;
+        let mut start = place.start;
+        if place.is_packed {
+            let mut head = [0; HEAD_SIZE];
+            shelf
+                .blocks
+                .read_exact_at(&mut head, start)
+                .map_err(|_| shelf.damaged())?;
+            start += HEAD_SIZE as u64 + sizes_of(&head).iter().sum::<usize>() as u64;
+        } else {
+            start += place.size() - place.proof_size as u64;
+        }
+        let mut bytes = vec![0; place.proof_size];
+        shelf
+            .blocks
+            .read_exact_at(&mut bytes, start)
+            .map_err(|_| shelf.damaged())?;
+        Ok(bytes)
     }
 
     pub fn receipts(&mut self, place: &Place) -> Result<Option<Vec<Vec<u8>>>, String> {
@@ -1093,23 +1145,12 @@ impl Shelf {
         let [_, _, bytes, _] = self.parts(place, [false, false, true, false])?;
         let damaged = |error: RlpError| format!("{}: receipts are damaged: {error:?}", self.folder);
         let mut reader = Reader::new(&bytes);
-        read_proof(&mut reader).map_err(damaged)?;
         let mut out = Vec::new();
         while !reader.is_empty() {
             out.push(reader.bytes().map_err(damaged)?.to_vec());
         }
         Ok(Some(out))
     }
-}
-
-fn read_proof<'a>(reader: &mut Reader<'a>) -> Result<&'a [u8], RlpError> {
-    if !reader.next_is_list() {
-        return Ok(&[]);
-    }
-    let mut fields = reader.list()?;
-    let proof = fields.bytes()?;
-    fields.finish()?;
-    Ok(proof)
 }
 
 /// Whether the line of a block has the same header as the block, of which these are the bytes in
@@ -1227,13 +1268,6 @@ impl Files {
         let starts = starts_in(&names);
         let list = &entry.ran.access_list;
         let extras = [&entry.ran.senders[..], &names].concat();
-        // Receipts are RLP strings. A leading list can carry the EIP-8288 proof
-        // without changing the encodings or offsets of blocks with no proof.
-        if !entry.ran.combined_proof.is_empty() {
-            let mut fields = Vec::new();
-            put_bytes(&mut fields, &entry.ran.combined_proof);
-            put_list(&mut receipts, &fields);
-        }
         for receipt in entry.ran.receipts.iter() {
             put_bytes(&mut receipts, receipt);
         }
@@ -1266,13 +1300,27 @@ impl Files {
         for part in &parts[1..] {
             sum.update(part);
         }
+        let proof = &entry.ran.combined_proof;
+        sum.update(proof);
         sum.update(&head);
         put_bytes(&mut fields, &sum.hash()[..SUM_SIZE]);
-        put_u64(&mut fields, size as u64);
+        if proof.is_empty() {
+            put_u64(&mut fields, size as u64);
+        } else {
+            // An explicit pair distinguishes packed blocks with a proof from both
+            // older formats, which ended the index entry with a single integer.
+            let mut lengths = Vec::new();
+            put_u64(&mut lengths, (size + proof.len()) as u64);
+            put_u64(&mut lengths, proof.len() as u64);
+            put_list(&mut fields, &lengths);
+        }
         let mut line = Vec::new();
         put_list(&mut line, &fields);
-        self.append(&[&head, parts[0], parts[1], parts[2], parts[3]], &line)
-            .map_err(|error| format!("{}: {error}", self.folder))?;
+        self.append(
+            &[&head, parts[0], parts[1], parts[2], parts[3], proof],
+            &line,
+        )
+        .map_err(|error| format!("{}: {error}", self.folder))?;
         Ok(starts)
     }
 
@@ -1325,6 +1373,58 @@ mod tests {
             combined_proof: Arc::default(),
             senders: Arc::new(senders.concat()),
         }
+    }
+
+    #[test]
+    fn proofs_before_and_after_packing() {
+        let folder = std::env::temp_dir().join(format!("proof-store-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let proof = vec![9; 70_000];
+        let mut fields = vec![0x80; 23];
+        put_bytes(&mut fields, &keccak256(&proof));
+        put_bytes(&mut fields, &[1; 32]);
+        let mut header = Vec::new();
+        put_list(&mut header, &fields);
+        let txs = [vec![2, 0xc1, 1]];
+        let block = chain::encode_block(&header, &txs, None);
+        let name = transaction_hash(&txs[0], Fork::Bogota8288);
+        let receipts = [vec![7; 90]];
+        let mut encoded = Vec::new();
+        put_bytes(&mut encoded, &receipts[0]);
+        // The uncompressed layout written by the earlier EIP-8288 client.
+        let bytes = [&block[..], &encoded, &proof].concat();
+        let mut fields = header.clone();
+        for length in [0, block.len(), 0, encoded.len()] {
+            put_u64(&mut fields, length as u64);
+        }
+        put_bytes(&mut fields, &name);
+        put_bytes(&mut fields, &keccak256(&bytes)[..SUM_SIZE]);
+        put_u64(&mut fields, proof.len() as u64);
+        let mut line = Vec::new();
+        put_list(&mut line, &fields);
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(format!("{folder}/blocks"), &bytes).unwrap();
+        std::fs::write(format!("{folder}/index"), line).unwrap();
+        let (mut store, old) = open(folder);
+        assert_eq!(old.len(), 1);
+        assert!(!old[0].place.is_packed);
+        let mut ran = ran(&[], &receipts, &[[2; 20]]);
+        ran.combined_proof = Arc::new(proof.clone());
+        store
+            .add(&header, Fork::Bogota8288, &block, Some(&ran))
+            .unwrap();
+        drop(store);
+        let (mut store, records) = open(folder);
+        assert_eq!(records.len(), 2);
+        assert!(records[1].place.is_packed);
+        assert_eq!(records[0].starts, records[1].starts);
+        for record in records {
+            assert_eq!(store.read(&record.place).unwrap().block, block);
+            assert_eq!(store.receipts(&record.place).unwrap().unwrap(), receipts);
+            assert_eq!(store.combined_proof(&record.place).unwrap(), proof);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Blocks with and without receipts, and one as an older version has written it, are

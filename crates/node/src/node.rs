@@ -816,9 +816,9 @@ impl Node {
     /// The proof for the signatures that a block leaves out, or nothing if it isn't here or
     /// the block's fork has none. It is empty if the block leaves out nothing.
     pub fn combined_proof(&mut self, hash: &Hash) -> Result<Option<Vec<u8>>, String> {
-        let (place, needs_one) = match self.block(hash) {
+        let (place, expected) = match self.block(hash) {
             Some(known) if known.fork >= Fork::Bogota8288 => {
-                (known.place, known.header.combined_proof_hash != NO_BYTES)
+                (known.place, known.header.combined_proof_hash)
             }
             _ => return Ok(None),
         };
@@ -826,7 +826,15 @@ impl Node {
             Some(place) => self.store.combined_proof(&place)?,
             None => Vec::new(),
         };
-        Ok((!needs_one || !proof.is_empty()).then_some(proof))
+        if proof.is_empty() && expected != NO_BYTES {
+            return Ok(None);
+        }
+        if keccak256(&proof) != expected {
+            return Err(String::from(
+                "the EIP-8288 proof on disk does not match the header",
+            ));
+        }
+        Ok(Some(proof))
     }
 
     /// The access list of a block, without the rest of it. One that has none gives nothing.
