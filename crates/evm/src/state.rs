@@ -2855,7 +2855,9 @@ impl State {
                 None => continue,
             };
             let (now, before) = match (now, &start.account) {
-                (None, None) => continue,
+                // A new contract has nothing in its slots, whatever an earlier transaction may
+                // have left there.
+                (None, None) if start.slots.iter().all(|slot| slot.value.is_zero()) => continue,
                 (Some(now), Some(before)) => (now, before),
                 _ => return false,
             };

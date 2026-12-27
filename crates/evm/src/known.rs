@@ -18,6 +18,9 @@ const MOST_BYTES: usize = 32 << 20;
 const MOST_CHECKS: usize = 1024;
 const MOST_INPUT: usize = 16 << 10;
 
+/// How many bytes an input can have that the contract's price doesn't depend on.
+const MOST_UNPAID: usize = 4096;
+
 /// Uses up some gas, and gives this output.
 pub(crate) type Given = (u64, Vec<u8>);
 
@@ -75,11 +78,17 @@ fn key(address: &Address, input: &[u8]) -> Vec<u8> {
     key
 }
 
-/// Whether it takes longer than to look it up. The hashes of a few bytes don't.
-fn is_worth_it(address: &Address) -> bool {
-    let number = address[19];
-    // The last one is at 0x100.
-    number == 0 || number == 1 || number >= 5
+/// Whether it takes longer than to look it up. The hashes of a few bytes don't, and neither
+/// does a contract that refuses its input. To look it up copies all of the input, so somebody
+/// has to pay for each byte.
+fn is_worth_it(address: &Address, input: &[u8], gas: u64) -> bool {
+    match address[19] {
+        // Sums and pairings cost at least 38 for each byte.
+        8 | 0x0c | 0x0e | 0x0f => input.len() as u64 <= gas / 32,
+        // The last one is at 0x100.
+        0 | 1 | 5.. => input.len() <= MOST_UNPAID,
+        _ => false,
+    }
 }
 
 impl Known {
@@ -87,8 +96,9 @@ impl Known {
         Known::default()
     }
 
-    pub(crate) fn get(&self, address: &Address, input: &[u8]) -> Option<Given> {
-        if !is_worth_it(address) {
+    /// What the contract gives, if that is known. `gas` is what it can use up.
+    pub(crate) fn get(&self, address: &Address, input: &[u8], gas: u64) -> Option<Given> {
+        if !is_worth_it(address, input, gas) {
             return None;
         }
         let key = key(address, input);
@@ -97,7 +107,7 @@ impl Known {
 
     pub(crate) fn add(&self, address: &Address, input: &[u8], gas: u64, output: &[u8]) {
         let size = input.len() + output.len();
-        if !is_worth_it(address) || size > MOST_BYTES {
+        if !is_worth_it(address, input, gas) || size > MOST_BYTES {
             return;
         }
         let key = key(address, input);
@@ -230,28 +240,48 @@ impl Known {
 mod tests {
     use super::*;
 
+    fn contract(number: u8) -> Address {
+        let mut address = [0; 20];
+        address[19] = number;
+        address
+    }
+
     #[test]
     fn tells_contracts_apart() {
         let known = Known::new();
-        let (mut first, mut second) = ([0; 20], [0; 20]);
-        first[19] = 6;
-        second[19] = 7;
+        let (first, second) = (contract(6), contract(7));
         known.add(&first, &[1, 2], 150, &[3]);
-        assert_eq!(known.get(&first, &[1, 2]), Some((150, vec![3])));
-        assert_eq!(known.get(&second, &[1, 2]), None);
-        assert_eq!(known.get(&first, &[1]), None);
+        assert_eq!(known.get(&first, &[1, 2], 0), Some((150, vec![3])));
+        assert_eq!(known.get(&second, &[1, 2], 0), None);
+        assert_eq!(known.get(&first, &[1], 0), None);
     }
 
     #[test]
     fn keeps_only_so_much() {
         let known = Known::new();
-        let address = [5; 20];
+        let (pairing, gas) = (contract(8), 1 << 30);
         let large = vec![0; MOST_BYTES];
-        known.add(&address, &large, 1, &[1]);
-        assert_eq!(known.get(&address, &large), None);
-        known.add(&address, &large[2..], 1, &[1]);
-        assert!(known.get(&address, &large[2..]).is_some());
-        known.add(&address, &[9], 1, &[1]);
-        assert_eq!(known.get(&address, &[9]), None);
+        known.add(&pairing, &large, gas, &[1]);
+        assert_eq!(known.get(&pairing, &large, gas), None);
+        known.add(&pairing, &large[2..], gas, &[1]);
+        assert!(known.get(&pairing, &large[2..], gas).is_some());
+        known.add(&pairing, &[9], gas, &[1]);
+        assert_eq!(known.get(&pairing, &[9], gas), None);
+    }
+
+    /// An addition looks at 128 bytes, whatever the size of its input. With the memory of its
+    /// caller for that, a block of such calls would copy hundreds of gigabytes.
+    #[test]
+    fn copies_nothing_that_nobody_has_paid_for() {
+        let known = Known::new();
+        let input = vec![0; 2 << 20];
+        for number in [0, 1, 5, 6, 7, 9, 0x0a, 0x0b, 0x0d, 0x10, 0x11] {
+            known.add(&contract(number), &input, 150, &[1]);
+            assert_eq!(known.get(&contract(number), &input, 30_000_000), None);
+        }
+        // Two pairs of points, with enough gas for them and with less.
+        known.add(&contract(8), &input[..384], 113_000, &[1]);
+        assert!(known.get(&contract(8), &input[..384], 113_000).is_some());
+        assert_eq!(known.get(&contract(8), &input[..384], 100), None);
     }
 }
