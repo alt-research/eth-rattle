@@ -2017,7 +2017,10 @@ fn write_in_time(stream: &mut TcpStream, bytes: &[u8], end: Instant) -> std::io:
     let mut done = 0;
     while done < bytes.len() {
         stream.set_write_timeout(Some(time_until(end)?))?;
-        match stream.write(&bytes[done..]) {
+        // On macOS the socket timeout can start again as the peer drains the
+        // buffer. Recheck the message deadline between bounded writes.
+        let part = &bytes[done..];
+        match stream.write(&part[..part.len().min(32 * 1024)]) {
             Ok(0) => return Err(broken("it has hung up")),
             Ok(count) => done += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => (),
