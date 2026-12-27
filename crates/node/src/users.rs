@@ -260,15 +260,15 @@ fn node_info(node: &Node) -> Json {
 }
 
 /// The last blocks that this node found invalid, the newest first.
-fn bad_blocks(node: &Node) -> Answer {
+pub fn show_bad_blocks(blocks: &[Vec<u8>], config: &Config) -> Answer {
     let mut out = Vec::new();
-    for bytes in node.bad_blocks.iter().rev() {
+    for bytes in blocks.iter().rev() {
         let body = match decode_block(bytes) {
             Ok(body) => body,
             Err(_) => continue,
         };
         // One with a header that can't be read has nothing to show.
-        if let Ok((header, rules)) = Header::decode(&body.header, &node.config) {
+        if let Ok((header, rules)) = Header::decode(&body.header, config) {
             let block = show::block(View::of(&header, &rules), &body, bytes.len(), true);
             out.push(object(vec![
                 ("block", block),
@@ -777,38 +777,85 @@ fn plan_fees(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
 
 // Transactions that wait.
 
-/// The waiting transactions of one account or of all, in two groups: those that
-/// can go into a block, and those that miss one before them. As in other clients,
-/// those of type 3 aren't shown, since they have a pool of their own there.
-fn pool_content(node: &mut Node, only: Option<Address>) -> Answer {
-    let fork = rules(node, node.head_header())?.fork;
-    // By the sender, with the transactions by their nonces.
-    let mut groups = [Vec::new(), Vec::new()];
-    for (sender, nonce, is_blocked, raw) in node.pool_content() {
-        if only.is_some_and(|only| only != sender) || raw[0] == 3 {
-            continue;
-        }
-        let shown = show::transaction(&raw, fork, None).unwrap_or(Json::Null);
-        let member = (format!("{nonce}"), shown);
-        let group: &mut Vec<(Address, Vec<(String, Json)>)> = &mut groups[is_blocked as usize];
-        match group.last_mut() {
-            Some((last, members)) if *last == sender => members.push(member),
-            _ => group.push((sender, vec![member])),
-        }
-    }
-    let mut out = Vec::with_capacity(2);
-    for (name, group) in ["pending", "queued"].into_iter().zip(groups) {
-        let mut members = Vec::with_capacity(group.len());
-        for (sender, transactions) in group {
-            if only.is_some() {
-                members = transactions;
-            } else {
-                members.push((show::address(&sender), Json::Object(transactions)));
+/// A copy of what waits in the pool. To show it is most of the work, and needs no node.
+pub struct Waiting {
+    /// With their senders and nonces, and whether one before them is missing.
+    all: Vec<(Address, u64, bool, Vec<u8>)>,
+    fork: Fork,
+    /// Whether to show only what a single account has sent.
+    only: Option<Address>,
+    /// Whether somebody wants short lines for people.
+    is_short: bool,
+}
+
+fn plan_pool(node: &mut Node, only: Option<Address>, is_short: bool) -> Result<Plan, Failure> {
+    Ok(Plan::Waiting(Box::new(Waiting {
+        fork: rules(node, node.head_header())?.fork,
+        all: node.pool_content(),
+        only,
+        is_short,
+    })))
+}
+
+impl Waiting {
+    /// The transactions of one account or of all, in two groups: those that can go into a block,
+    /// and those that miss one before them. As in other clients, those of type 3 aren't shown,
+    /// since they have a pool of their own there.
+    pub fn show(&self) -> Answer {
+        // By the sender, with the transactions by their nonces.
+        let mut groups = [Vec::new(), Vec::new()];
+        for (sender, nonce, is_blocked, raw) in &self.all {
+            if self.only.is_some_and(|only| only != *sender) || raw[0] == 3 {
+                continue;
+            }
+            let hash = transaction_hash(raw, self.fork);
+            let shown = show::known_transaction(raw, self.fork, Some(*sender), &hash, None);
+            let shown = match shown {
+                Some(shown) if self.is_short => Json::Text(short_line(&shown)?),
+                Some(shown) => shown,
+                None => Json::Null,
+            };
+            let member = (format!("{nonce}"), shown);
+            let group: &mut Vec<(Address, Vec<(String, Json)>)> = &mut groups[*is_blocked as usize];
+            match group.last_mut() {
+                Some((last, members)) if last == sender => members.push(member),
+                _ => group.push((*sender, vec![member])),
             }
         }
-        out.push((name, Json::Object(members)));
+        let mut out = Vec::with_capacity(2);
+        for (name, group) in ["pending", "queued"].into_iter().zip(groups) {
+            let mut members = Vec::with_capacity(group.len());
+            for (sender, transactions) in group {
+                if self.only.is_some() {
+                    members = transactions;
+                } else {
+                    members.push((show::address(&sender), Json::Object(transactions)));
+                }
+            }
+            out.push((name, Json::Object(members)));
+        }
+        Ok(object(out))
     }
-    Ok(object(out))
+}
+
+/// What a transaction wants, for people.
+fn short_line(shown: &Json) -> Result<String, Failure> {
+    let number = |name: &str| -> Result<U256, Failure> {
+        match shown.get(name) {
+            Some(value) => to_wide(value, name),
+            None => Ok(u256::ZERO),
+        }
+    };
+    let to = match shown.get("to").and_then(Json::text) {
+        Some(to) => show::address(&to_address(&text(to))?),
+        None => String::from("contract creation"),
+    };
+    Ok(format!(
+        "{to}: {} wei + {} gas × {} wei",
+        decimal(number("value")?),
+        decimal(number("gas")?),
+        decimal(number("gasPrice")?),
+    ))
 }
 
 /// A number in base 10.
@@ -824,40 +871,6 @@ fn decimal(mut value: U256) -> String {
         }
     }
     digits.iter().rev().map(|digit| *digit as char).collect()
-}
-
-/// The waiting transactions of all accounts as short lines for people.
-fn inspect_pool(node: &mut Node) -> Answer {
-    let content = pool_content(node, None)?;
-    let mut out = Vec::new();
-    for (name, group) in content.members() {
-        let mut accounts = Vec::new();
-        for (sender, transactions) in group.members() {
-            let mut lines = Vec::new();
-            for (nonce, shown) in transactions.members() {
-                let number = |name: &str| -> Result<U256, Failure> {
-                    match shown.get(name) {
-                        Some(value) => to_wide(value, name),
-                        None => Ok(u256::ZERO),
-                    }
-                };
-                let line = format!(
-                    "{}: {} wei + {} gas × {} wei",
-                    match shown.get("to").and_then(Json::text) {
-                        Some(to) => show::address(&to_address(&text(to))?),
-                        None => String::from("contract creation"),
-                    },
-                    decimal(number("value")?),
-                    decimal(number("gas")?),
-                    decimal(number("gasPrice")?),
-                );
-                lines.push((nonce.clone(), Json::Text(line)));
-            }
-            accounts.push((sender.clone(), Json::Object(lines)));
-        }
-        out.push((name.clone(), Json::Object(accounts)));
-    }
-    Ok(Json::Object(out))
 }
 
 fn pool_status(node: &mut Node) -> Answer {
@@ -1004,6 +1017,18 @@ pub fn plan(node: &mut Node, method: &str, parameters: &[Json]) -> Option<Result
             plan_price(node, base_fee)
         }
         "eth_maxPriorityFeePerGas" => plan_price(node, u256::ZERO),
+        "txpool_content" => plan_pool(node, None, false),
+        "txpool_inspect" => plan_pool(node, None, true),
+        "txpool_contentFrom" => {
+            match parameter(parameters, 0, "the address").and_then(to_address) {
+                Ok(sender) => plan_pool(node, Some(sender), false),
+                Err(failure) => Err(failure),
+            }
+        }
+        "debug_getBadBlocks" => Ok(Plan::BadBlocks {
+            blocks: node.bad_blocks.iter().cloned().collect(),
+            config: Box::new(node.config.clone()),
+        }),
         _ => {
             let asked = ask(node, method, parameters)?;
             asked.map(|question| Plan::Question(Box::new(question)))
@@ -1181,7 +1206,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             let list = access_list_of(node, &hash)?.ok_or(no_access_list())?;
             Ok(data(&list))
         }
-        "debug_getBadBlocks" => bad_blocks(node),
         "debug_executionWitness" => {
             let hash = need_block(node, Some(parameter(parameters, 0, "the block")?))?;
             witness(node, &hash)
@@ -1198,12 +1222,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         "eth_config" => show_config(node),
         "eth_capabilities" => capabilities(node),
         "txpool_status" => pool_status(node),
-        "txpool_inspect" => inspect_pool(node),
-        "txpool_content" => pool_content(node, None),
-        "txpool_contentFrom" => {
-            let sender = to_address(parameter(parameters, 0, "the address")?)?;
-            pool_content(node, Some(sender))
-        }
         "testing_buildBlockV1" | "testing_commitBlockV1" if node.is_for_tests => {
             for_tests(node, method, parameters)
         }

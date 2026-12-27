@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use chain::{Body, Header, Receipt, decode_block, transaction_hash};
+use chain::{Body, Config, Header, Receipt, decode_block, transaction_hash};
 use evm::{Address, Fork, Hash, Log, Stop};
 use json::{Json, write};
 use threads::{Crew, Work, processors};
@@ -23,7 +23,7 @@ use crate::node::Node;
 use crate::show;
 use crate::show::{LogPlace, Prices, View, wide};
 use crate::store::{Extras, Place, Shelf};
-use crate::users::{Filled, LogFilter, no_receipts, rewards, rules};
+use crate::users::{Filled, LogFilter, Waiting, no_receipts, rewards, rules, show_bad_blocks};
 use crate::visit::{Question, stopped};
 
 /// How many bytes of answers stay. A whole block takes about 250 kB as text, so this is more
@@ -699,6 +699,12 @@ pub enum Plan {
     /// Something about the state.
     Question(Box<Question>),
     Filled(Box<Filled>),
+    /// What waits in the pool.
+    Waiting(Box<Waiting>),
+    BadBlocks {
+        blocks: Vec<Vec<u8>>,
+        config: Box<Config>,
+    },
     /// The price that is good for a new transaction: this and a good tip.
     Price {
         base_fee: U256,
@@ -739,6 +745,8 @@ impl Plan {
             Plan::Ready(answer) => Ok(answer),
             Plan::Question(question) => question.answer().unwrap_or_else(|stop| Err(stopped(stop))),
             Plan::Filled(filled) => filled.answer().unwrap_or_else(|stop| Err(stopped(stop))),
+            Plan::Waiting(waiting) => waiting.show(),
+            Plan::BadBlocks { blocks, config } => show_bad_blocks(&blocks, &config),
             Plan::Block { page, is_whole } => Ok(Json::Written(page.block(is_whole)?)),
             Plan::Receipts(page) => Ok(Json::Written(page.all_receipts()?)),
             Plan::Transaction { page, index } => {

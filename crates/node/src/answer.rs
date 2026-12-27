@@ -153,8 +153,13 @@ pub fn is_call(request: &Json) -> bool {
 
 /// Whether the answer can also take much memory, so that there shouldn't be many at once.
 pub fn is_large(request: &Json) -> bool {
-    let method = request.get("method").and_then(Json::text);
-    method.is_some_and(visit::is_large)
+    match request.get("method").and_then(Json::text) {
+        // Each has a copy of the pool.
+        Some("txpool_content" | "txpool_contentFrom" | "txpool_inspect") => true,
+        Some("debug_getBadBlocks") => true,
+        Some(method) => visit::is_large(method),
+        None => false,
+    }
 }
 
 /// Answers a parsed request. Only who is trusted can use the methods for the

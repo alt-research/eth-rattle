@@ -885,6 +885,85 @@ fn refuses_transactions_with_other_borders() {
     }
 }
 
+/// To show the whole pool or whole invalid blocks takes long, so nobody holds the node for that.
+#[test]
+fn shows_the_pool_without_the_node() {
+    let mut tester = Tester::start("shown");
+    let mut names = Vec::new();
+    for (sender, nonce) in [(1, 0), (1, 1), (2, 0), (2, 2)] {
+        names.push(tester.send(sender, nonce, 100_000, &[0xaa; 20]));
+    }
+    let head = tester.head();
+    let id = tester.ask(&head, 1);
+    let made = tester.call("engine_getPayloadV6", &format!("[{}]", write(&id)));
+    let (good, count) = tester.fetch(&id);
+    assert_eq!(count, 3);
+    let header = tester.call("debug_getRawHeader", &format!("[\"{good}\"]"));
+    let config = tester.node.config.clone();
+    let parameters = changed(&config, &header.bytes().unwrap(), &made, |header, put| {
+        header.gas_used += 1;
+        put("gasUsed", Json::Text(format!("{:#x}", header.gas_used)));
+    });
+    let answer = tester.call("engine_newPayloadV5", &parameters);
+    assert_eq!(text(answer.get("status").unwrap()), "INVALID");
+    let mut shown = Vec::new();
+    for name in &names {
+        shown.push(tester.call("eth_getTransactionByHash", &format!("[\"{name}\"]")));
+    }
+
+    let mut replies = Vec::new();
+    for (method, parameters) in [
+        ("txpool_content", String::from("[]")),
+        ("txpool_contentFrom", format!("[\"{}\"]", SENDERS[1])),
+        ("txpool_inspect", String::from("[]")),
+        ("debug_getBadBlocks", String::from("[]")),
+    ] {
+        let request = format!("{{\"method\":\"{method}\",\"params\":{parameters}}}");
+        let request = parse(request.as_bytes()).unwrap();
+        assert!(node::is_large(&request));
+        replies.push(begin(&mut tester.node, &request, None));
+    }
+    // What happens after that changes nothing.
+    tester.choose(&good);
+    let empty = tester.call("txpool_status", "[]");
+    assert_eq!(text(empty.get("pending").unwrap()), "0x0");
+    let mut answers = Vec::new();
+    for reply in replies {
+        assert!(matches!(reply, Reply::Planned(..)));
+        answers.push(reply.finish().unwrap().get("result").unwrap().clone());
+    }
+
+    let (pending, queued) = (
+        answers[0].get("pending").unwrap(),
+        answers[0].get("queued").unwrap(),
+    );
+    // The names of the accounts have capital letters.
+    let of = |group: &Json, sender: &str| -> Json {
+        let mut all = group.members().iter();
+        let found = all.find(|(name, _)| name.to_lowercase() == sender);
+        found.unwrap().1.clone()
+    };
+    let first = of(pending, SENDERS[0]);
+    assert_eq!(first.get("0"), Some(&shown[0]));
+    assert_eq!(first.get("1"), Some(&shown[1]));
+    let second = of(pending, SENDERS[1]);
+    assert_eq!(second.members(), [(String::from("0"), shown[2].clone())]);
+    let blocked = of(queued, SENDERS[1]);
+    assert_eq!(blocked.members(), [(String::from("2"), shown[3].clone())]);
+    assert_eq!(queued.members().len(), 1);
+    assert_eq!(answers[1].get("pending"), Some(&second));
+    assert_eq!(answers[1].get("queued"), Some(&blocked));
+    let lines = of(answers[2].get("pending").unwrap(), SENDERS[0]);
+    let line = text(lines.get("0").unwrap()).to_lowercase();
+    let to = "aa".repeat(20);
+    let wanted = format!("0x{to}: 0 wei + 100000 gas × 50000000000 wei");
+    assert_eq!(line, wanted);
+    let bad = answers[3].items();
+    assert_eq!(bad.len(), 1);
+    let block = bad[0].get("block").unwrap();
+    assert_eq!(block.get("transactions").unwrap().items().len(), 3);
+}
+
 /// The first block of many private networks looks like one from before the merge, and the
 /// consensus layer wants zeros in its place.
 #[test]
