@@ -72,6 +72,11 @@ impl Slots {
         }
     }
 
+    /// Whether these are slots of the state with this root.
+    pub fn is_of(&self, root: &Hash) -> bool {
+        self.root == *root
+    }
+
     pub(crate) fn account(&self, root: &Hash, address: &Address) -> Option<Option<Encoded>> {
         if *root != self.root {
             return None;

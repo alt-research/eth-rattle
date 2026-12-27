@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use evm::{
     Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses,
 };
-use evm::{Brake, Errand, Stop};
+use evm::{Brake, Stop};
 use evm::{Unknown, Witness};
 use rlp::{Reader, RlpError, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
 use threads::{AtEnd, Crew, beside, processors};
@@ -28,6 +28,7 @@ use crate::expected::{Expected, Next};
 use crate::header::Header;
 use crate::listed::{has_room, missing, read_listed, shortest};
 use crate::ommers::{MAX_AGE, Ommer, Past, check_ommers, pay_miners};
+use crate::ready::{Ready, own_reads};
 use crate::receipt::{Prepared, Receipt};
 use crate::requests::{add_deposits, requests_hash};
 use crate::seen::Seen;
@@ -63,25 +64,25 @@ const SYSTEM_ADDRESS: Address = [
     0xff, 0xff, 0xff, 0xfe,
 ];
 /// EIP-4788.
-const BEACON_ROOTS: Address = [
+pub(crate) const BEACON_ROOTS: Address = [
     0x00, 0x0f, 0x3d, 0xf6, 0xd7, 0x32, 0x80, 0x7e, 0xf1, 0x31, 0x9f, 0xb7, 0xb8, 0xbb, 0x85, 0x22,
     0xd0, 0xbe, 0xac, 0x02,
 ];
 /// EIP-2935.
-const HISTORY: Address = [
+pub(crate) const HISTORY: Address = [
     0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53,
     0x20, 0x00, 0x29, 0x35,
 ];
 /// How many slots the last two have for the blocks before.
-const BEACON_ROOTS_KEPT: u64 = 8191;
-const HASHES_KEPT: u64 = 8191;
+pub(crate) const BEACON_ROOTS_KEPT: u64 = 8191;
+pub(crate) const HASHES_KEPT: u64 = 8191;
 /// EIP-7002.
-const WITHDRAWAL_REQUESTS: Address = [
+pub(crate) const WITHDRAWAL_REQUESTS: Address = [
     0x00, 0x00, 0x09, 0x61, 0xef, 0x48, 0x0e, 0xb5, 0x5e, 0x80, 0xd1, 0x9a, 0xd8, 0x35, 0x79, 0xa6,
     0x4c, 0x00, 0x70, 0x02,
 ];
 /// EIP-7251.
-const CONSOLIDATION_REQUESTS: Address = [
+pub(crate) const CONSOLIDATION_REQUESTS: Address = [
     0x00, 0x00, 0xbb, 0xdd, 0xc7, 0xce, 0x48, 0x86, 0x42, 0xfb, 0x57, 0x9f, 0x8b, 0x00, 0xf3, 0xa5,
     0x90, 0x00, 0x72, 0x51,
 ];
@@ -322,33 +323,8 @@ fn system_call(
     }
 }
 
-/// Pays out a withdrawal from the consensus layer.
-/// What a block reads that isn't for one of its transactions, as far as that is easy to say. The
-/// idea is from Nethermind.
-fn own_reads(header: &Header, rules: &Rules, withdrawals: Option<&[&[u8]]>) -> Vec<Errand> {
-    let mut out = Vec::new();
-    if rules.fork >= Fork::Cancun {
-        let place = header.timestamp % BEACON_ROOTS_KEPT;
-        for place in [place, place + BEACON_ROOTS_KEPT] {
-            out.push(Errand::SlotOf(BEACON_ROOTS, U256::from_u64(place)));
-        }
-    }
-    if rules.fork >= Fork::Prague {
-        let place = header.number.wrapping_sub(1) % HASHES_KEPT;
-        out.push(Errand::SlotOf(HISTORY, U256::from_u64(place)));
-    }
-    out.push(Errand::Account(header.coinbase));
-    for raw in withdrawals.unwrap_or(&[]) {
-        // Whatever is wrong with one, the block finds out itself.
-        if let Ok((address, _)) = read_withdrawal(raw) {
-            out.push(Errand::Account(address));
-        }
-    }
-    out
-}
-
 /// Who gets how many Gwei. Its index and the validator's don't matter here.
-fn read_withdrawal(raw: &[u8]) -> Result<(Address, u64), RlpError> {
+pub(crate) fn read_withdrawal(raw: &[u8]) -> Result<(Address, u64), RlpError> {
     let mut reader = Reader::of_list(raw)?;
     reader.u64()?;
     reader.u64()?;
@@ -515,7 +491,7 @@ impl Head {
         extras: Extras<'_>,
         is_alone: bool,
     ) -> Result<Traces, Error> {
-        if self.next.helpers.is_some() {
+        if self.next.helpers.is_some() || self.next.ready.is_some() {
             self.settle();
         }
         let result = run_block(config, self, bytes, extras, is_alone);
@@ -537,6 +513,7 @@ impl Head {
         self.hashes.insert(0, (header.number, header.hash));
         self.hashes.truncate(KNOWN_HASHES);
         self.past.add(&header, &ommers);
+        self.next.gap = header.timestamp.wrapping_sub(self.header.timestamp);
         self.header = header;
         Ok(traces)
     }
@@ -558,7 +535,26 @@ impl Head {
         if let Some(helpers) = self.next.helpers.take() {
             helpers.end();
         }
+        if let Some(ready) = &mut self.next.ready {
+            ready.end();
+        }
         self.state.settle();
+    }
+
+    /// Lets the crew read what the next block itself is going to need, unless it has. This is
+    /// for when nobody waits, after `settle`.
+    pub fn prepare(&mut self) {
+        let root = self.header.state_root;
+        let is_ready = self
+            .next
+            .ready
+            .as_ref()
+            .is_some_and(|ready| ready.is_of(&root));
+        if is_ready || !self.state.has_disk() || self.next.expected.is_some() {
+            return;
+        }
+        self.state.go_to(root);
+        self.next.ready = Ready::start(&self.crew, &mut self.state, &self.header, self.next.gap);
     }
 
     /// Ends what `expect` has begun, if no block has come that needs it.
@@ -780,7 +776,9 @@ fn run_block(
     // turns out that nothing before them matters to them.
     if !goes_by_plan {
         if !is_alone {
-            warm = warmers(state, rules.fork, raw.len());
+            let ready = next.ready.take();
+            let slots = ready.and_then(|ready| ready.slots(&state.root()));
+            warm = warmers(state, rules.fork, raw.len(), slots);
         }
         if warm.is_empty() {
             transactions.prepare_all();

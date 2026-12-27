@@ -725,6 +725,7 @@ impl Tester {
             84..87 => self.copy(false),
             87..90 => {
                 self.node().settle();
+                self.node().prepare();
                 if let Some(merge) = self.node().start_merge() {
                     let result = merge.run();
                     if !self.node().is_saving() {

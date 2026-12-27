@@ -669,6 +669,7 @@ fn tidy(shared: &Shared) {
         thread::sleep(Duration::from_secs(1));
         let mut node = shared.node_after_others();
         node.settle();
+        node.prepare();
         let merge = node.start_merge();
         drop(node);
         if let Some(merge) = merge {

@@ -12,6 +12,7 @@ use evm::{Accesses, Hash, Lead, Making, Plan, State};
 use threads::{Begun, Crew, Work, processors};
 use trie::TrieError;
 
+use crate::ready::Ready;
 use crate::together::Helpers;
 
 /// Threads that read from a disk mostly wait for it, so there can be more of them than processors.
@@ -177,6 +178,10 @@ pub struct Next {
     pub(crate) expected: Option<Expected>,
     /// Threads that have helped with a block without a list, and may still have to end.
     pub(crate) helpers: Option<Begun<Helpers>>,
+    /// What the block after it itself is going to read.
+    pub(crate) ready: Option<Ready>,
+    /// How many seconds the head has come after the one before.
+    pub(crate) gap: u64,
 }
 
 impl Clone for Next {

@@ -1253,6 +1253,11 @@ impl Node {
         self.runner.settle();
     }
 
+    /// Reads what the next block is going to need for sure, after `settle`.
+    pub fn prepare(&mut self) {
+        self.runner.prepare();
+    }
+
     /// Whether a valid block has all transactions that the consensus layer has listed for
     /// it last, except for those that couldn't be in there.
     pub fn has_listed(&self, block: &Hash) -> bool {

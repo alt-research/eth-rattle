@@ -70,7 +70,7 @@ const MOST_DRAFTERS: usize = 8;
 const DRAFTER_SLEEPS: u64 = 200;
 /// How many transactions a block needs for that, and how many of them may be under way then.
 const FEWEST_TO_DRAFT: usize = 8;
-const MOST_UNDER_WAY: usize = 3;
+const MOST_UNDER_WAY: usize = 8;
 /// How often they do that for a block. Each time makes the search for a node longer, and blocks of
 /// mainnet need at most 12.
 const MOST_DRAFTS: usize = 24;
@@ -630,8 +630,13 @@ impl Turns {
 
 /// States for the threads that run a block's transactions ahead, if that is worth it. Only a
 /// block without a list needs that. Before Byzantium, each transaction changes the tries,
-/// which these states would share.
-pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec<State> {
+/// which these states would share. `slots` are those that somebody has read already.
+pub(crate) fn warmers(
+    state: &mut State,
+    fork: Fork,
+    transactions: usize,
+    slots: Option<Arc<Slots>>,
+) -> Vec<State> {
     let mut states = Vec::new();
     let is_worth_it = state.has_disk() || (processors() > 1 && state.takes_plan());
     if !is_worth_it || transactions < 2 || fork < Fork::Byzantium {
@@ -640,7 +645,8 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     let known = Arc::new(Known::new());
     state.known = Some(Arc::clone(&known));
     if state.has_disk() {
-        state.slots = Some(Arc::new(Slots::new(state.root())));
+        let slots = slots.unwrap_or_else(|| Arc::new(Slots::new(state.root())));
+        state.slots = Some(slots);
         // Otherwise reading an account or a slot brings the nodes too.
         if state.flat().is_some() {
             state.ways = Some(Arc::new(Ways::new()));

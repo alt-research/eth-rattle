@@ -21,7 +21,7 @@ use crate::{Address, Hash};
 /// How many ways a block gets at most.
 const MOST_WAYS: usize = 1 << 17;
 /// How many may be left when others go on with what has been read.
-const MOST_LEFT: usize = 2;
+const MOST_LEFT: usize = 8;
 
 /// To an account, or to one of its slots.
 pub type Way = (Address, Option<U256>);
