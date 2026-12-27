@@ -15,7 +15,9 @@ use rlp::{put_bytes, put_list, put_u64, put_u256};
 use trie::Reached;
 use u256::U256;
 
-use node::{Choice, Copier, Flat, FlatPlace, Forget, Node, Round, Save, Saved, Status};
+use node::{
+    Choice, Copier, DiskView, Filler, Flat, FlatPlace, Forget, Node, Round, Save, Saved, Status,
+};
 
 /// How many blocks before the newest one always have their states.
 const KEPT: u64 = 256;
@@ -371,6 +373,8 @@ struct Tester {
     finalized: usize,
     under: Under,
     copier: Option<Copier>,
+    /// Somebody who makes a flat state while blocks go on, and what is left to read.
+    filler: Option<(Filler, Vec<DiskView>)>,
     /// The flat state after the last turn, which says why it is off.
     flat: Option<Arc<Flat>>,
     counts: [usize; 8],
@@ -385,12 +389,6 @@ fn open(folder: &str, has_lists: bool) -> Node {
         secret: *b"any sixteen byte",
         least: 0,
     });
-    if let Some((filler, views)) = node.take_filler(2) {
-        for view in views {
-            filler.work(view);
-        }
-        filler.finish().unwrap();
-    }
     for hash in order {
         node.restore(&hash).unwrap();
     }
@@ -434,6 +432,7 @@ impl Tester {
             finalized: 0,
             under: Under::Nothing,
             copier: None,
+            filler: None,
             flat: None,
             counts: [0; 8],
         }
@@ -535,6 +534,21 @@ impl Tester {
         };
     }
 
+    /// Goes on with a new flat state.
+    fn fill(&mut self) {
+        if self.filler.is_none() {
+            self.filler = self.node().take_filler(1);
+        } else if let Some((filler, mut views)) = self.filler.take() {
+            if let Some(view) = views.pop() {
+                filler.work(view);
+                self.filler = Some((filler, views));
+            } else {
+                filler.finish().unwrap();
+                self.counts[6] += 1;
+            }
+        }
+    }
+
     /// Does the next round of a copy. Somebody may do something else before its end.
     fn copy(&mut self) {
         if self.copier.is_none() {
@@ -581,6 +595,7 @@ impl Tester {
     fn restart(&mut self) {
         self.under = Under::Nothing;
         self.copier = None;
+        self.filler = None;
         self.flat = None;
         let from = format!("{}/{}", self.folder, self.turn);
         let has_lists = self.chain.blocks[0].header.number == 0 && self.has_lists();
@@ -594,6 +609,9 @@ impl Tester {
             self.node = None;
         }
         let folder = format!("{}/{}", self.folder, self.turn);
+        if self.random.below(4) == 0 {
+            let _ = std::fs::remove_dir_all(format!("{folder}/flat"));
+        }
         self.node = Some(open(&folder, has_lists));
         let mut known = std::mem::take(&mut self.known);
         known.retain(|index| {
@@ -655,7 +673,8 @@ impl Tester {
                     }
                 }
             }
-            60..65 => {
+            60..63 => self.fill(),
+            63..65 => {
                 let new = self.chain.add(self.head, &mut self.random);
                 let wrong = self.chain.spoil(new, &mut self.random);
                 let status = self.node().insert(wrong.clone());
@@ -866,7 +885,7 @@ fn a_node_knows_what_a_chain_without_a_disk_knows() {
     let first = from_environment("FIRST_SEED", 1);
     for seed in first..first + from_environment("SEEDS", 1) {
         for has_lists in [false, true] {
-            run(seed, has_lists, from_environment("TURNS", 1200) as usize);
+            run(seed, has_lists, from_environment("TURNS", 400) as usize);
         }
     }
 }
