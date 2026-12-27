@@ -2,8 +2,10 @@
 // between the two.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
-use evm::{Address, Fork, Guesses, State};
+use evm::{Address, Block, Brake, Evm, Fork, Guesses, Meter, State, Transaction};
 use u256::U256;
 
 const SENDER: Address = [1; 20];
@@ -231,6 +233,85 @@ fn guesses() {
 }
 
 /// The code of an account, as a state finds it.
+/// The block has come to a transaction that runs ahead. If that has read something outdated, it
+/// ends at once, and otherwise it goes on.
+#[test]
+fn a_run_that_is_out_of_date_ends() {
+    // Reads slot 1, and then counts down from 100,000.
+    let code = [
+        0x60, 1, 0x54, 0x50, 0x62, 0x01, 0x86, 0xa0, 0x5b, 0x60, 1, 0x90, 0x03, 0x80, 0x60, 8,
+        0x57, 0x00,
+    ];
+    let mut state = start();
+    state.set_code(&CONTRACT, code.to_vec());
+    state.finish_transaction(Fork::Osaka);
+    state.commit().unwrap();
+    let block = Block {
+        chain_id: 1,
+        number: 1,
+        timestamp: 1,
+        coinbase: NOBODY,
+        gas_limit: 30_000_000,
+        base_fee: number(0),
+        prev_randao: [0; 32],
+        blob_base_fee: number(0),
+        slot_number: 0,
+        hashes: Vec::new(),
+        has_all_hashes: false,
+    };
+    let transaction = Transaction {
+        origin: SENDER,
+        gas_price: number(0),
+        blob_hashes: Vec::new(),
+    };
+    // The place that the block has come to, what an earlier transaction leaves in the slot, and
+    // whether the run comes to its end.
+    for (next, before, after, ends) in [
+        (3, 5, 6, true),
+        (4, 5, 5, true),
+        (4, 5, 6, false),
+        (4, 6, 6, true),
+    ] {
+        let guesses = Arc::new(Guesses::new());
+        let write = |state: &mut State, value: u64| {
+            let mut earlier = state.share().unwrap();
+            earlier.start_ahead(&PLAIN, 0, Some((Arc::clone(&guesses), 1)));
+            earlier.set_slot(&CONTRACT, number(1), number(value));
+            earlier.finish_transaction(Fork::Osaka);
+            earlier.end_ahead().unwrap()
+        };
+        let first = write(&mut state, before);
+        first.show(None);
+        let mut own = state.share().unwrap();
+        own.start_ahead(&SENDER, 1, Some((Arc::clone(&guesses), 3)));
+        assert_eq!(own.slot(&CONTRACT, &number(1)), number(before));
+        write(&mut state, after).show(Some(&first));
+        let (over, place) = (AtomicUsize::new(0), AtomicUsize::new(0));
+        let place = Arc::new(place);
+        let brake = Brake::ahead(Arc::new(over), Duration::from_secs(60), false);
+        own.brake = Some(Box::new(brake.with_turn(Arc::clone(&place), 3)));
+        place.store(next, Ordering::Relaxed);
+        let outcome = Evm {
+            state: &mut own,
+            block: &block,
+            transaction: &transaction,
+            fork: Fork::Osaka,
+            frames: None,
+        }
+        .call(
+            SENDER,
+            CONTRACT,
+            number(0),
+            Vec::new(),
+            Meter::new(10_000_000, 0),
+            false,
+        );
+        assert_eq!(outcome.is_ok_and(|outcome| outcome.success), ends);
+        own.finish_transaction(Fork::Osaka);
+        assert_eq!(own.end_ahead().is_some(), ends, "{next} {before} {after}");
+    }
+}
+
 fn code_in(state: &mut State, address: &Address) -> Vec<u8> {
     let place = state.code_of(address);
     state.code(place).bytes.clone()

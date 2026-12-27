@@ -39,6 +39,8 @@ pub struct Brake {
     /// Whether that may take proofs to be right that others still check, and which it has.
     trusts: bool,
     assumed: Vec<Arc<Check>>,
+    /// The next transaction of the block, and which one this is, until the block has come to it.
+    turn: Option<(Arc<AtomicUsize>, usize)>,
     /// Whether one of them is wrong. Then all calls fail, and what they did doesn't count.
     pub was_wrong: bool,
     /// Once this is set, all calls fail.
@@ -56,6 +58,7 @@ impl Brake {
             is_ahead: false,
             trusts: false,
             assumed: Vec::new(),
+            turn: None,
             was_wrong: false,
             stop: None,
         }
@@ -79,6 +82,28 @@ impl Brake {
             trusts,
             ..Brake::new(is_over, most)
         }
+    }
+
+    /// The same for the transaction at a place in its block. `next` says to which one the block
+    /// comes next.
+    pub fn with_turn(self, next: Arc<AtomicUsize>, index: usize) -> Brake {
+        Brake {
+            turn: Some((next, index)),
+            ..self
+        }
+    }
+
+    /// Whether the block has come to this transaction since somebody last asked. Then all those
+    /// before it are done.
+    pub(crate) fn has_come(&mut self) -> bool {
+        let has_come = match &self.turn {
+            Some((next, index)) => next.load(Ordering::Relaxed) > *index,
+            None => false,
+        };
+        if has_come {
+            self.turn = None;
+        }
+        has_come
     }
 
     /// Whether not even the state needs to be read any more. A contract can read a lot of it

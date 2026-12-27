@@ -373,7 +373,7 @@ pub(crate) struct Turns {
     turns: Vec<Mutex<Turn>>,
     is_under_way: Vec<AtomicBool>,
     /// The first one that the block hasn't come to.
-    next: AtomicUsize,
+    next: Arc<AtomicUsize>,
     guesses: Arc<Guesses>,
     /// Which transactions need a scout.
     calls: Arc<Calls>,
@@ -404,7 +404,7 @@ impl Turns {
         Turns {
             turns,
             is_under_way,
-            next: AtomicUsize::new(0),
+            next: Arc::new(AtomicUsize::new(0)),
             guesses: Arc::new(Guesses::new()),
             calls: Arc::new(Calls::new()),
             errands: Arc::new(Errands::new()),
@@ -733,12 +733,10 @@ impl Helpers {
         crew.begin(Arc::new(self), count, count)
     }
 
-    fn brake(&self, time: Duration, trusts: bool) -> Option<Box<Brake>> {
-        Some(Box::new(Brake::ahead(
-            Arc::clone(&self.turns.is_over),
-            time,
-            trusts,
-        )))
+    /// The brake of whoever helps until the block has ended.
+    fn brake(&self, trusts: bool) -> Brake {
+        let time = Duration::from_secs(MOST_AHEAD);
+        Brake::ahead(Arc::clone(&self.turns.is_over), time, trusts)
     }
 
     fn run(&self, mut own: State) {
@@ -746,7 +744,8 @@ impl Helpers {
             let transaction = self.transactions.get(index).as_ref().ok()?;
             self.transactions.find_signers();
             let mut run = |trusts: bool| {
-                own.brake = self.brake(Duration::from_secs(MOST_AHEAD), trusts);
+                let next = Arc::clone(&self.turns.next);
+                own.brake = Some(Box::new(self.brake(trusts).with_turn(next, index)));
                 own.caller = own.slots.is_some().then(|| self.turns.caller(index));
                 let guesses = Some((Arc::clone(&self.turns.guesses), index));
                 let done = run_ahead(&mut own, &self.block, &self.rules, transaction, guesses);
@@ -773,7 +772,7 @@ impl Helpers {
     /// A state for a scout, or for somebody who reads for one.
     fn state(&self) -> Option<State> {
         let mut state = self.base.as_ref()?.lock().ok()?.share_on();
-        state.brake = self.brake(Duration::from_secs(MOST_AHEAD), false);
+        state.brake = Some(Box::new(self.brake(false)));
         Some(state)
     }
 

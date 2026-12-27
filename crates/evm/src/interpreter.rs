@@ -714,10 +714,7 @@ impl<'a> Evm<'a> {
 
     /// Whether a brake ends this call. Nothing runs for long without a jump or a call.
     pub(crate) fn must_stop(&mut self) -> bool {
-        match &mut self.state.brake {
-            Some(brake) => brake.is_on(),
-            None => false,
-        }
+        self.state.must_stop()
     }
 
     fn jump(&mut self, frame: &mut Frame, to: &U256) -> Result<(), Halt> {

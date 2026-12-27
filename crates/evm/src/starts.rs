@@ -141,6 +141,25 @@ impl Starts {
         guesses.get(*index, address, key)
     }
 
+    /// Whether others have since shown that a slot will hold something else than this has found
+    /// there.
+    pub fn is_old(&self) -> bool {
+        let Some((guesses, index)) = &self.guesses else {
+            return false;
+        };
+        for (address, start) in &self.accounts {
+            for slot in &start.slots {
+                if guesses
+                    .get(*index, address, &slot.key)
+                    .is_some_and(|now| now != slot.value)
+                {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Lets the transaction find another nonce than the state has.
     pub fn move_nonce(&mut self, address: &Address, nonce: u64) {
         if let Some(start) = self.accounts.get_mut(address) {

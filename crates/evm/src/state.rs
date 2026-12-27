@@ -19,7 +19,7 @@ use trie::{Changes, EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
-use crate::brake::Brake;
+use crate::brake::{Brake, Stop};
 use crate::calls::DEPTH_LIMIT;
 use crate::draft::{Ahead, Draft};
 use crate::early::{Made, Making};
@@ -695,20 +695,7 @@ impl Left {
     /// Whether others have since shown that a slot will hold something else than this has
     /// found there.
     pub fn is_old(&self) -> bool {
-        let Some((guesses, index)) = &self.starts.guesses else {
-            return false;
-        };
-        for (address, start) in &self.starts.accounts {
-            for slot in &start.slots {
-                if guesses
-                    .get(*index, address, &slot.key)
-                    .is_some_and(|now| now != slot.value)
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        self.starts.is_old()
     }
 }
 
@@ -1105,6 +1092,22 @@ impl State {
                 slots.add(name, value);
             }
         }
+    }
+
+    /// Whether a brake is on. Once the block waits for a transaction that runs ahead, that has to
+    /// go on only if everything that it has read is still so.
+    pub(crate) fn must_stop(&mut self) -> bool {
+        let Some(brake) = &mut self.brake else {
+            return false;
+        };
+        if brake.is_on() {
+            return true;
+        }
+        if brake.has_come() && self.starts.as_ref().is_some_and(Starts::is_old) {
+            brake.stop = Some(Stop::Waiting);
+            return true;
+        }
+        false
     }
 
     /// Whether this is only for a transaction that ran ahead of its block, which is over.
