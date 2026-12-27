@@ -1121,7 +1121,8 @@ fn gets_rid_of_old_states() {
             compare(&one, &other, blocks, 20);
         }
     }
-    // The last copy has only one state.
+    // The last copy has only the saved states from which the chain may still change. With one of
+    // them, it is about 40% of the old files, and with two about 50%.
     let sizes = (size(&one, "pieces-0"), size(&other, "pieces-4"));
-    assert!(sizes.1 < sizes.0 / 2, "{sizes:?}");
+    assert!(sizes.1 < sizes.0 * 3 / 5, "{sizes:?}");
 }
