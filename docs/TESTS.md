@@ -1051,6 +1051,14 @@ for the block in the middle, but nearly half longer for the slowest twentieth. O
 
 [The comparison with ethrex](#beside-ethrex-on-mainnet) has the times before and after.
 
+**A new table in the place of the old one** made one block of mainnet slow about once a day. When version 0.3.0 followed
+the live network, 131 of its first 132 blocks took at most 75 ms, and one took 566 ms. Just then, a [new
+table](#a-smaller-table) was complete, and the old file of 55 GB was removed while the block waited for the
+node. The system frees all of such a file that it has in memory at once, and took 45 ms for each GB. Now
+the files go after the thread has let go of the node, as in RocksDB. With tables of 1.2 to 2.1 GB, the node was
+held for 87 to 148 ms before, and for 3 ms after that. A larger file for the [flat state](#a-flat-state) takes
+the old one's place in the same way. The test is `an_old_table_goes_after_the_merge` in `crates/disk/src/lib.rs`.
+
 | Test | |
 |---|---|
 | Random programs in both forms | `crates/evm/tests/steps.rs` and `crates/evm/tests/ways_to_run.rs` |
