@@ -1,30 +1,54 @@
 //! Makes a first state with accounts of all kinds, and blocks of random transactions on top
 //! of it, for other clients to judge:
 //!
-//!     random_blocks SEED SCENES BLOCKS GENESIS.json FOLDER [without-signed-frames]
+//!     random_blocks SEED SCENES BLOCKS GENESIS.json FOLDER [without-signed-frames | ways]
 //!
 //! The genesis file has to be for a network with Bogota. In the folder there are then
 //! `genesis.json`, with more accounts in it, and `blocks.jsonl`. Each of its lines has one
-//! block that could be the first, and the transactions that had no place in it.
+//! block that could be the first, and the transactions that had no place in it. With `ways`,
+//! each block is also run in the ways below.
+//!
+//!     random_blocks --ways SEED BLOCKS [FORK [FIRST]]
+//!
+//! Runs other random blocks in each way that this client has, and compares.
+//!
+//!     random_blocks --chains SEED CHAINS [FORK [FIRST]]
+//!
+//! The same for chains of up to eight of them, on one state that also goes back and to the disk.
+//!
+//!     random_blocks --tests SEED BLOCKS FILE [FORK [FIRST]]
+//!
+//! Writes such blocks as official tests, with what this client says of them.
+//!
+//!     random_blocks --hostile SEED BLOCKS [FORK [FIRST]]
+//!
+//! Changes such blocks, their access lists, the states before them and messages for the guest.
 
 mod accounts;
+mod chains;
 mod code;
+mod conflicts;
 mod dice;
+mod fixtures;
+mod hostile;
 mod transactions;
+mod ways;
 
 use std::fmt::Write as _;
 use std::fs;
 use std::io::{BufWriter, Write};
 
-use chain::{Attributes, Built, Choosing, Transaction, encode_block, execute_block};
-use evm::Fork;
+use chain::{Attributes, Built, Choosing, Rules, Transaction, encode_block, execute_block};
+use evm::{Address, Fork};
 use json::{Json, to_hex};
 use u256::U256;
 
 use accounts::{ASKING, NEAR, Scene, TRUSTING};
 use code::Start;
+use conflicts::Case;
 use dice::Dice;
 use transactions::Sender;
+use ways::{Counts, Same};
 
 /// EIP-8141's example with a signature of each kind.
 const EXAMPLE: &str = include_str!("../../../crates/chain/tests/both-signatures.txt");
@@ -107,8 +131,22 @@ fn line(built: &Built, candidates: &[Vec<u8>]) -> Json {
 
 fn main() {
     let words: Vec<String> = std::env::args().collect();
+    if words.len() >= 4 && words[1] == "--ways" {
+        return ways::run(&words[2..]);
+    }
+    if words.len() >= 4 && words[1] == "--chains" {
+        return chains::run(&words[2..]);
+    }
+    if words.len() >= 4 && words[1] == "--hostile" {
+        return hostile::run(&words[2..]);
+    }
+    if words.len() >= 5 && words[1] == "--tests" {
+        return fixtures::write(&words[2..]);
+    }
     if words.len() < 6 {
-        eprintln!("random_blocks SEED SCENES BLOCKS GENESIS.json FOLDER [without-signed-frames]");
+        eprintln!(
+            "random_blocks SEED SCENES BLOCKS GENESIS.json FOLDER [without-signed-frames | ways]"
+        );
         std::process::exit(2);
     }
     let number = |i: usize| words[i].parse::<u64>().expect("a number");
@@ -156,6 +194,8 @@ fn main() {
     let mut out = BufWriter::new(out);
     let (mut candidates, mut with_frames, mut others) = (0, 0, 0);
     let (mut frames, mut requests) = (0, 0);
+    let checks_ways = words.get(6).is_some_and(|word| word == "ways");
+    let mut counts = Counts::default();
     for index in 0..number(3) {
         let (scene, starts) = &scenes[dice.below(scenes.len() as u64) as usize];
         let mut sender = Sender {
@@ -164,7 +204,7 @@ fn main() {
             chain_id: config.chain_id,
             nonces: std::array::from_fn(|i| head.state.nonce(&scene.near[i].address)),
             examples: &examples,
-            signs_frames: words.get(6).is_none(),
+            signs_frames: words.get(6).is_none_or(|word| word == "ways"),
         };
         let count = 1 + dice.below(12);
         let all: Vec<_> = (0..count).map(|_| sender.transaction(&mut dice)).collect();
@@ -187,6 +227,24 @@ fn main() {
         let header = built.header.encode(built.fork);
         let block = encode_block(&header, &built.transactions, Some(&built.withdrawals));
         execute_block(&config, &head, &block).expect("a block that this client takes itself");
+        if checks_ways {
+            let case = Case {
+                header: built.header.clone(),
+                transactions: built.transactions.clone(),
+                withdrawals: built.withdrawals.clone(),
+                requests: built.requests.clone(),
+                list: built.access_list.clone(),
+            };
+            let near: Vec<Address> = scene.near.iter().map(|one| one.address).collect();
+            let mut same = Same {
+                config: &config,
+                rules: &Rules::BOGOTA1,
+                head: &head,
+                stored: &mut None,
+                counts: &mut counts,
+            };
+            same.check(&case, &near, &all, &mut dice, &format!("block {index}"));
+        }
         candidates += all.len();
         requests += built.requests.len();
         for raw in &built.transactions {
@@ -208,4 +266,7 @@ fn main() {
          {others} others, {requests} lists of requests",
         words[3],
     );
+    if checks_ways {
+        counts.show();
+    }
 }

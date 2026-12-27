@@ -10,7 +10,6 @@ rattle_binary(
         "//crates/engine",
         "//crates/evm",
         "//crates/genesis",
-        "//crates/hashes",
         "//crates/json",
         "//crates/trie",
         "//crates/u256",

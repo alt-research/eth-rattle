@@ -18,7 +18,6 @@
 use chain::{Config, Error, Head, Header, execute_block};
 use engine::run_guest;
 use evm::{Fork, Unknown};
-use hashes::keccak256;
 use json::Json;
 use trie::TrieError;
 use u256::U256;
@@ -54,13 +53,17 @@ fn small(object: &Json, name: &str) -> Result<u64, String> {
     value.ok_or(format!("{name} is too large"))
 }
 
+fn decode(raw: &[u8], config: &Config) -> Result<Header, String> {
+    match Header::decode(raw, config) {
+        Ok((header, _)) => Ok(header),
+        Err(error) => Err(format!("a header has {error:?}")),
+    }
+}
+
 /// Reads a header in the form of `eth_getBlockByNumber`, or an encoded one.
 fn header(value: &Json, config: &Config) -> Result<Header, String> {
     if let Some(raw) = value.bytes() {
-        return match Header::decode(&raw, config) {
-            Ok((header, _)) => Ok(header),
-            Err(error) => Err(format!("a header has {error:?}")),
-        };
+        return decode(&raw, config);
     }
     let hash = |name: &str| number(value, name).map(|found| found.to_be_bytes());
     let mut header = Header {
@@ -95,8 +98,8 @@ fn header(value: &Json, config: &Config) -> Result<Header, String> {
         header.access_list_hash = hash("blockAccessListHash")?;
         header.slot_number = small(value, "slotNumber")?;
     }
-    header.hash = keccak256(&header.encode(rules.fork));
-    Ok(header)
+    // The hash doesn't cover what this fork's headers don't have, so that must not stay.
+    decode(&header.encode(rules.fork), config)
 }
 
 fn list(witness: &Json, name: &str) -> Result<Vec<Vec<u8>>, String> {
@@ -136,6 +139,10 @@ fn check(config: &Config, path: &str) -> Result<Head, String> {
     match execute_block(config, &parent, &bytes(&file, "block")?) {
         Ok(head) => Ok(head),
         Err(Error::Unknown(unknown)) => Err(format!("can't be checked: {}", missing(unknown))),
+        // Nothing vouches for the witness, so that says nothing about the block.
+        Err(Error::ParentHash) => {
+            Err("can't be checked: the witness is for another parent".to_string())
+        }
         Err(error) => Err(format!("isn't valid: {error:?}")),
     }
 }

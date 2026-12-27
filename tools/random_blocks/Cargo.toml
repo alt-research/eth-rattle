@@ -8,11 +8,14 @@ publish = false
 [dependencies]
 chain = { path = "../../crates/chain" }
 curves = { path = "../../crates/curves" }
+disk = { path = "../../crates/disk" }
+engine = { path = "../../crates/engine" }
 evm = { path = "../../crates/evm" }
 genesis = { path = "../../crates/genesis" }
 hashes = { path = "../../crates/hashes" }
 json = { path = "../../crates/json" }
 rlp = { path = "../../crates/rlp" }
+trie = { path = "../../crates/trie" }
 u256 = { path = "../../crates/u256" }
 
 [profile.release]

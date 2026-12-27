@@ -5,11 +5,12 @@
 
 use evm::{Address, Fork, Hash, State, Unknown};
 use rlp::Reader;
+use trie::TrieError;
 use u256::U256;
 
 use crate::config::{Config, Rules};
 use crate::error::Error;
-use crate::header::Header;
+use crate::header::{Header, NO_OMMERS};
 
 /// How many ommers a block can have.
 const MAX_OMMERS: usize = 2;
@@ -31,8 +32,8 @@ pub struct Past {
     /// The sum of all difficulties so far, unless that isn't known.
     work: Option<U256>,
     /// The last blocks from before the merge, from the newest on, with the hashes
-    /// of their ommers.
-    recent: Vec<(Header, Vec<Hash>)>,
+    /// of their ommers, unless these aren't known.
+    recent: Vec<(Header, Option<Vec<Hash>>)>,
 }
 
 impl Past {
@@ -48,7 +49,11 @@ impl Past {
 
     /// From the sum of all difficulties, and the last blocks, from the newest on,
     /// with the hashes of their ommers.
-    pub fn of(work: U256, recent: Vec<(Header, Vec<Hash>)>) -> Past {
+    pub fn of(work: U256, blocks: Vec<(Header, Vec<Hash>)>) -> Past {
+        let mut recent = Vec::with_capacity(blocks.len());
+        for (header, ommers) in blocks {
+            recent.push((header, Some(ommers)));
+        }
         Past {
             work: Some(work),
             recent,
@@ -68,14 +73,16 @@ impl Past {
         for ommer in ommers {
             hashes.push(ommer.hash);
         }
-        self.recent.insert(0, (header.clone(), hashes));
+        self.recent.insert(0, (header.clone(), Some(hashes)));
         self.recent.truncate(MAX_AGE as usize + 1);
     }
 
-    /// Adds the header of the block before the ones that are known.
+    /// Adds the header of the block before the ones that are known. It says whether the block
+    /// has ommers, but not which.
     pub fn add_older(&mut self, header: &Header) {
         if self.recent.len() <= MAX_AGE as usize && !header.difficulty.is_zero() {
-            self.recent.push((header.clone(), Vec::new()));
+            let ommers = (header.ommers_hash == NO_OMMERS).then(Vec::new);
+            self.recent.push((header.clone(), ommers));
         }
     }
 
@@ -106,11 +113,23 @@ impl Past {
     /// Whether a block with this hash is in the chain, or is an ommer of one.
     fn has(&self, hash: &Hash) -> bool {
         for (header, ommers) in &self.recent {
-            if header.hash == *hash || ommers.contains(hash) {
+            let is_ommer = ommers.as_ref().is_some_and(|ommers| ommers.contains(hash));
+            if header.hash == *hash || is_ommer {
                 return true;
             }
         }
         false
+    }
+
+    /// Fails if a block after one with this number has ommers and nobody knows which.
+    fn check_known(&self, number: u64) -> Result<(), Error> {
+        for (header, ommers) in &self.recent {
+            if ommers.is_none() && header.number > number {
+                let list = TrieError::Missing(header.ommers_hash);
+                return Err(Error::Unknown(Unknown::Trie(list)));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -148,6 +167,10 @@ pub fn check_ommers(
             number: header.number,
             coinbase: header.coinbase,
         });
+    }
+    // Each block may be an ommer of one only.
+    for ommer in &out {
+        past.check_known(ommer.number)?;
     }
     Ok(out)
 }
