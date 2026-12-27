@@ -3,7 +3,7 @@
 // Each of them would otherwise start from the state before the block. These are only
 // guesses: the block still compares all that a transaction has read when its turn comes.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -160,8 +160,13 @@ impl Guesses {
     /// whether that is something else.
     pub(crate) fn replace(&self, index: usize, old: &Writes, new: &Writes) -> bool {
         let mut changed = Vec::new();
+        // Both can have thousands of slots.
+        let mut still = BTreeSet::new();
+        if !old.is_empty() {
+            still.extend(new.iter().map(|(address, key, _)| (*address, *key)));
+        }
         for (address, key, _) in old {
-            if new.iter().any(|(a, k, _)| a == address && k == key) {
+            if still.contains(&(*address, *key)) {
                 continue;
             }
             if let Ok(mut part) = self.part(address, key).lock() {
@@ -256,5 +261,18 @@ mod tests {
         assert!(guesses.replace(0, &old, &new));
         assert_eq!(guesses.get(1, &address, &key), None);
         assert_eq!(guesses.get(1, &address, &other), Some(U256::from_u64(2)));
+        // Only what is in neither list stays.
+        let number = |number: u64| U256::from_u64(number);
+        let writes = |from: u64, to: u64| -> Writes {
+            (from..to)
+                .map(|i| (address, number(i), number(i + 1)))
+                .collect()
+        };
+        assert!(guesses.replace(5, &Vec::new(), &writes(100, 300)));
+        assert!(guesses.replace(5, &writes(100, 300), &writes(200, 400)));
+        for i in 100..400 {
+            let expected = (i >= 200).then(|| number(i + 1));
+            assert_eq!(guesses.get(6, &address, &number(i)), expected);
+        }
     }
 }

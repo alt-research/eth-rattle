@@ -6,7 +6,7 @@
 // Most transactions pay the same account for their gas. So a balance that is only added to
 // or paid from may be another one, as long as each payment would still have worked.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use u256::U256;
@@ -191,12 +191,17 @@ impl Starts {
         if guesses.count_changes() == self.seen {
             return false;
         }
+        // Both the changes and the slots can be thousands.
+        let mut changed: BTreeMap<Address, BTreeSet<U256>> = BTreeMap::new();
         for (address, key) in guesses.changes_before(*index, &mut self.seen) {
-            let Some(start) = self.accounts.get(&address) else {
-                continue;
-            };
-            let mut slots = start.slots.iter().filter(|slot| slot.key == key);
-            if slots.any(|slot| self.is_outdated(&address, slot)) {
+            if self.accounts.contains_key(&address) {
+                changed.entry(address).or_default().insert(key);
+            }
+        }
+        for (address, keys) in &changed {
+            let slots = self.accounts.get(address).map(|start| &start.slots[..]);
+            let mut slots = slots.unwrap_or(&[]).iter();
+            if slots.any(|slot| keys.contains(&slot.key) && self.is_outdated(address, slot)) {
                 return true;
             }
         }
