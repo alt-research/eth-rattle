@@ -251,7 +251,11 @@ impl FrameTransaction {
                 let verifier = self.target(frame);
                 let gas = verifier_gas(fork, &verifier);
                 if let Some(claim) = self.resolve(fork, &frame.data) {
-                    if gas > 0 && frame.gas >= gas && spend(gas) {
+                    // The PROOF frame pays for warm access before the protocol verifier.
+                    // Reject an underfunded proof even when the precheck budget is spent.
+                    if fork >= Fork::Bogota8288 && gas > 0 && frame.gas < gas::WARM_ACCESS + gas {
+                        self.frames[i].is_proved = Some(false);
+                    } else if gas > 0 && frame.gas >= gas && spend(gas) {
                         let is_proved = holds(fork, &verifier, frame, &claim);
                         self.frames[i].is_proved = Some(is_proved);
                     }

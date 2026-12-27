@@ -11,6 +11,7 @@ use json::Json;
 use node::{Node, respond};
 
 use crate::fixture::{chain_id, config, hash};
+use crate::flat::Watched;
 use crate::payloads::first_head;
 use crate::report::{Report, to_hex};
 
@@ -68,7 +69,8 @@ impl Run {
         let answer = respond(&mut self.node, &request, true, &mut Vec::new());
         // The client runs the blocks that waited for this one after its answer.
         while self.node.step().is_some() {}
-        answer
+        // This is what the consensus client gets.
+        json::parse(json::write(&answer).as_bytes()).unwrap_or(Json::Null)
     }
 
     fn result(&mut self, method: &str, parameters: Vec<Json>) -> Result<Json, String> {
@@ -456,7 +458,8 @@ fn has_peers(steps: &[Json]) -> bool {
 fn run_one(test: &Json, mut config: Config, folder: &str) -> Result<(), String> {
     config.chain_id = chain_id(test)?;
     let first = first_head(test, &config)?;
-    let (node, _) = Node::open(config, first, folder)?;
+    let (mut node, _) = Node::open(config, first, folder)?;
+    let flat = Watched::in_node(&mut node, folder)?;
     let mut blocks = BTreeMap::new();
     for (name, block) in member(test, "blocks")?.members() {
         let payload = member(block, "payload")?;
@@ -470,7 +473,8 @@ fn run_one(test: &Json, mut config: Config, folder: &str) -> Result<(), String> 
         attributes: Json::Null,
         payload_id: Json::Null,
     };
-    run.steps(member(test, "steps")?.items())
+    run.steps(member(test, "steps")?.items())?;
+    flat.end()
 }
 
 pub fn run(contents: &Json, bogota: Rules, report: &mut Report) {

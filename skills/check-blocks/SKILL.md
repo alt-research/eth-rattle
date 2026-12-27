@@ -11,7 +11,7 @@ with the block's header. Everything from the node is checked by hash.
 ## Before you start
 
 - Work in a checkout of eth-rattle. If there is none, ask where to put one, then run
-  `git clone https://github.com/jiayaoqijia/eth-rattle.git`.
+  `git clone https://github.com/alt-research/eth-rattle.git`.
 - You need stable Rust, Python 3, `curl`, and the URL of a node with `debug_getRawBlock` and
   geth's `debug_executionWitness`. Ask the user for it. If they have none, offer to look
   for a public one, and say that its owner sees which blocks they ask for. A URL can hold

@@ -30,7 +30,7 @@ cd hive
 ./hive --client eth-rattle --sim ethereum/engine
 ```
 
-On 20 December 2026, with hive at 28abc34d and the client built with proofs:
+On 26 December 2026, with hive at 28abc34d and the client built with proofs:
 
 | Suite | Passed | What it looks at |
 |---|---|---|
@@ -108,8 +108,8 @@ ethereum_genesis_generator_params:
 
 ### With eth-cl-rattle
 
-[eth-cl-rattle](https://github.com/jiayaoqijia/eth-cl-rattle) is a consensus client in Rattle.
-[Its guide](https://github.com/jiayaoqijia/eth-cl-rattle/blob/main/docs/NETWORKS.md) says how to
+[eth-cl-rattle](https://github.com/alt-research/eth-cl-rattle) is a consensus client in Rattle.
+[Its guide](https://github.com/alt-research/eth-cl-rattle/blob/main/docs/NETWORKS.md) says how to
 make an image of it, with the name `eth-cl-rattle:hegota`. It also has two networks for
 hegota-devnet-1: `hegota.yaml` with only these two clients, and `hegota-clients.yaml`, with others
 beside them. With both repositories in one folder, this starts the second:
@@ -207,6 +207,11 @@ look at the chain's number there, and Nethermind corrects a wrong parity of a si
 difference there only counts if it is also one for a block with that transaction.
 
 [TESTS.md](TESTS.md#hegota-devnet-1) has what came out for hegota-devnet-1.
+
+The same program also looks for contradictions within this client. `--ways` runs each block in all
+the ways that there are, `--chains` does that for chains of blocks on one state, and `--hostile` changes
+bytes of blocks and witnesses. `--tests` writes blocks as official tests, for the `blocktest` of Geth or the
+specs in Python. The [top of its source](../tools/random_blocks/src/main.rs) says what each one takes.
 
 ## Looking for the reason of a failure
 

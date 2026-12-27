@@ -31,6 +31,6 @@ into them.
   [EIP-8288](docs/EIPS.md#an-experiment-eip-8288). It ends up in the programs that you build, and
   is under the
   [GNU General Public License, version 3](https://github.com/jiayaoqijia/leanVM-rattle/blob/b2f385ebb34f43f796b23c2d1138b095499e382c/LICENSE).
-- **Rattle**, with its standard library, which ends up in the programs that you build.
-  It is under the
+- **Rattle**, with its standard library, which ends up in the programs that you build and in
+  those of the releases, whose archives have all these licenses. It is under the
   [Apache License 2.0](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/LICENSE).

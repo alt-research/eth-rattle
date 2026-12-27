@@ -2,7 +2,7 @@
 // much faster than a field of any modulus, and Ethereum needs it for nearly every
 // transaction.
 
-use crate::field::Arithmetic;
+use crate::field::{Arithmetic, raw_add, raw_half, raw_sub};
 use crate::inverse::inverse;
 
 /// Four limbs, least significant first, below the modulus.
@@ -24,15 +24,23 @@ pub struct Base;
 /// The sum modulo 2^256, and whether it was more than that.
 fn add_small(a: &Element, b: u64) -> (Element, bool) {
     let mut out = ZERO;
-    let mut carry = b;
-    let mut i = 0;
-    while i < 4 {
-        let (sum, is_over) = a[i].overflowing_add(carry);
-        out[i] = sum;
-        carry = is_over as u64;
-        i += 1;
-    }
-    (out, carry != 0)
+    let mut is_over;
+    (out[0], is_over) = a[0].carrying_add(b, false);
+    (out[1], is_over) = a[1].carrying_add(0, is_over);
+    (out[2], is_over) = a[2].carrying_add(0, is_over);
+    (out[3], is_over) = a[3].carrying_add(0, is_over);
+    (out, is_over)
+}
+
+/// The difference modulo 2^256, and whether it was below zero.
+fn sub_small(a: &Element, b: u64) -> (Element, bool) {
+    let mut out = ZERO;
+    let mut is_under;
+    (out[0], is_under) = a[0].borrowing_sub(b, false);
+    (out[1], is_under) = a[1].borrowing_sub(0, is_under);
+    (out[2], is_under) = a[2].borrowing_sub(0, is_under);
+    (out[3], is_under) = a[3].borrowing_sub(0, is_under);
+    (out, is_under)
 }
 
 /// Takes the modulus away from a number below twice the modulus, if it isn't below
@@ -43,6 +51,7 @@ fn reduce(a: &Element, is_over: bool) -> Element {
 }
 
 /// A number of 512 bits modulo the modulus. 2^256 is as much as the excess.
+#[inline(always)]
 fn reduce_wide(wide: &[u64; 8]) -> Element {
     let mut out = ZERO;
     let mut carry = 0u64;
@@ -126,45 +135,21 @@ impl Arithmetic for Base {
     }
 
     fn add(&self, a: &Element, b: &Element) -> Element {
-        let mut out = ZERO;
-        let mut carry = false;
-        let mut i = 0;
-        while i < 4 {
-            let (sum, first) = a[i].overflowing_add(b[i]);
-            let (sum, second) = sum.overflowing_add(carry as u64);
-            out[i] = sum;
-            carry = first | second;
-            i += 1;
-        }
-        reduce(&out, carry)
+        let (sum, is_over) = raw_add(a, b);
+        reduce(&sum, is_over)
     }
 
     fn sub(&self, a: &Element, b: &Element) -> Element {
-        let mut out = ZERO;
-        let mut borrow = false;
-        let mut i = 0;
-        while i < 4 {
-            let (rest, first) = a[i].overflowing_sub(b[i]);
-            let (rest, second) = rest.overflowing_sub(borrow as u64);
-            out[i] = rest;
-            borrow = first | second;
-            i += 1;
-        }
-        if !borrow {
-            return out;
-        }
+        let (rest, is_under) = raw_sub(a, b);
         // To add the modulus is to take away what it lacks to 2^256.
-        let mut take = EXCESS;
-        i = 0;
-        while i < 4 {
-            let (rest, is_under) = out[i].overflowing_sub(take);
-            out[i] = rest;
-            take = is_under as u64;
-            i += 1;
+        if is_under {
+            sub_small(&rest, EXCESS).0
+        } else {
+            rest
         }
-        out
     }
 
+    #[inline(always)]
     fn mul(&self, a: &Element, b: &Element) -> Element {
         let mut wide = [0u64; 8];
         let mut i = 0;
@@ -181,6 +166,7 @@ impl Arithmetic for Base {
         reduce_wide(&wide)
     }
 
+    #[inline(always)]
     fn square(&self, a: &Element) -> Element {
         // The products of two different limbs come twice.
         let mut wide = [0u64; 8];
@@ -195,22 +181,33 @@ impl Arithmetic for Base {
             wide[i + 4] = carry;
             i += 1;
         }
-        let mut above = 0u64;
-        let mut carry = false;
-        i = 0;
-        while i < 4 {
-            let (low, high) = (wide[2 * i], wide[2 * i + 1]);
-            let (square_low, square_high) = a[i].carrying_mul(a[i], 0);
-            (wide[2 * i], carry) = (low << 1 | above).carrying_add(square_low, carry);
-            (wide[2 * i + 1], carry) = (high << 1 | low >> 63).carrying_add(square_high, carry);
-            above = high >> 63;
+        // All shifts come before the sum, so that nothing disturbs its carries.
+        let mut twice = [0u64; 8];
+        let mut squares = [0u64; 8];
+        twice[0] = wide[0] << 1;
+        i = 1;
+        while i < 8 {
+            twice[i] = wide[i] << 1 | wide[i - 1] >> 63;
             i += 1;
         }
-        reduce_wide(&wide)
+        i = 0;
+        while i < 4 {
+            (squares[2 * i], squares[2 * i + 1]) = a[i].carrying_mul(a[i], 0);
+            i += 1;
+        }
+        reduce_wide(&raw_add(&twice, &squares).0)
     }
 
     fn neg(&self, a: &Element) -> Element {
         self.sub(&ZERO, a)
+    }
+
+    fn half(&self, a: &Element) -> Element {
+        // The modulus is odd, so either the number or its sum with the modulus is even. To add
+        // the modulus is to add 2^256, and to take away what it lacks to that.
+        let is_odd = a[0] & 1 == 1;
+        let (even, is_under) = sub_small(a, if is_odd { EXCESS } else { 0 });
+        raw_half(&even, is_odd && !is_under)
     }
 
     fn invert(&self, a: &Element) -> Element {
@@ -271,6 +268,8 @@ mod tests {
         for a in &numbers {
             let wide_a = wide(a);
             same(&Base.neg(a), &field.neg(&wide_a));
+            same(&Base.half(a), &field.half(&wide_a));
+            assert_eq!(Base.add(&Base.half(a), &Base.half(a)), *a);
             same(&Base.square(a), &field.mul(&wide_a, &wide_a));
             same(&Base.invert(a), &field.pow(&wide_a, &field.exponent(-2, 0)));
             assert_eq!(MINUS_INVERSE, field.factor);

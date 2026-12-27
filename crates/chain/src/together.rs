@@ -6,46 +6,71 @@
 // the list is made again from what the transactions really did. If it is the same, then
 // each has run as it would have after the others.
 
+use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 use evm::{
-    Accesses, Address, Block, Brake, Code, EMPTY_CODE_HASH, Encoded, Fork, Guesses, Hash, Known,
-    Left, Lookup, Plan, State, Unknown,
+    Accesses, Address, Block, Brake, Draft, Drafting, Fork, Guesses, Hash, Known, Lead, Left, Plan,
+    State,
 };
-use threads::{processors, share_out};
-use trie::{EMPTY_ROOT, TrieError};
+use evm::{Caller, Calls, Guess, Missing, SlotName, Slots, Unknown, Walker, Ways, named_in};
+use threads::{Begun, Crew, Work, processors};
+use trie::{TrieError, ordered_root};
 use u256::U256;
 
-use crate::ahead::{Decoded, decode, threads_to_decode};
+use crate::ahead::{Incoming, threads_to_decode};
 use crate::block::Run;
 use crate::config::Rules;
 use crate::error::{Error, TransactionError};
 use crate::execute::{Usage, check_block_room, execute_transaction};
-use crate::receipt::Receipt;
+use crate::expected::{Expected, follow, let_go};
+use crate::receipt::{Prepared, Receipt};
 use crate::transaction::Transaction;
 
 const MOST_THREADS: usize = 32;
-/// Threads that read from a disk mostly wait for it, so there can be more of them.
-const MOST_READERS: usize = 32;
 /// How much there has to be for each thread, so that starting it is worth it.
 const GAS_PER_THREAD: u64 = 1 << 20;
-const READS_PER_THREAD: usize = 4;
-/// How many slots a thread reads at a time.
-const SLOTS_AT_ONCE: usize = 16;
-/// How many bytes of code are read ahead. A list can name far more than its block can run.
-const MOST_CODE_AHEAD: usize = 16 << 20;
 /// How many threads run transactions ahead. Those that wait for the disk leave room for others.
 const MOST_WARMERS: usize = 16;
 const MOST_ON_DISK: usize = 32;
-/// How often to go over a block's transactions ahead of it.
-const TIMES_AHEAD: usize = 4;
+/// How often a transaction may run ahead.
+const TIMES_AHEAD: usize = 8;
 /// How many seconds a transaction may run ahead. That is a whole slot.
 const MOST_AHEAD: u64 = 12;
-/// How many changes one thread can make to the state while others run the block. For more
-/// than that, it is better to wait and to use them all.
-const MOST_EARLY: usize = 512;
+
+/// How many scouts there are, and how many threads read what one has found.
+const SCOUTS: usize = 4;
+const MOST_READERS: usize = 32;
+/// How many threads read what the next root needs, if there is a flat state.
+const WALKERS: usize = 16;
+/// How many milliseconds a run with a guess may take, and how many microseconds later each guess
+/// begins than the last one, since most transactions that call for a scout are done soon.
+const MOST_LOOKING: u64 = 50;
+const LATER: u64 = 1500;
+/// For how many microseconds a guess may run a transaction, and for how many more after each read
+/// from the disk that it has saved the transaction. Others need the processors too. A read that
+/// takes at least `FROM_DISK` microseconds has come from there.
+const FREE_LOOKS: u64 = 5000;
+const WORTH: u64 = 600;
+const FROM_DISK: u128 = 80;
+
+/// How many threads make the next tries while the last transactions run: one for so many
+/// processors, up to a number.
+const PROCESSORS_PER_DRAFTER: usize = 4;
+const MOST_DRAFTERS: usize = 8;
+/// How many microseconds they sleep if nothing has changed.
+const DRAFTER_SLEEPS: u64 = 200;
+/// How many transactions a block needs for that, and how many of them may be under way then.
+const FEWEST_TO_DRAFT: usize = 8;
+const MOST_UNDER_WAY: usize = 3;
+/// How often they do that for a block. Each time makes the search for a node longer, and blocks of
+/// mainnet need at most 12.
+const MOST_DRAFTS: usize = 24;
+
+/// From how many threads on whoever runs a block leaves its transactions to them.
+const FEWEST_APART: usize = 8;
 
 /// What has come of a transaction.
 enum Outcome {
@@ -61,9 +86,9 @@ enum Outcome {
 /// What a transaction has done.
 struct Done {
     receipt: Receipt,
+    prepared: Prepared,
     used: Usage,
     accesses: Accesses,
-    codes: Vec<Arc<Code>>,
 }
 
 /// How many threads are good for the transactions of a block that takes so much gas.
@@ -73,251 +98,265 @@ pub(crate) fn threads_for(transactions: usize, gas: u64) -> usize {
     std::cmp::min(transactions, std::cmp::min(most as u64, worth) as usize)
 }
 
-/// Runs the transactions by a plan. `run` and `state` are as they would be if they ran one
-/// after another.
+/// A block's transactions, as the threads that share them see them.
+struct Together {
+    plan: Arc<Plan>,
+    transactions: Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    /// Once something is wrong with one, those after it don't matter. The same goes for all
+    /// once they have taken more gas than a block has.
+    last: AtomicUsize,
+    is_over: AtomicBool,
+    gas: AtomicU64,
+    state_gas: AtomicU64,
+    /// What each thread makes its state from, until all are done.
+    lead: Mutex<Option<Arc<Lead>>>,
+}
+
+/// A block's transactions that the crew has begun to run, for `run_together`. After that,
+/// or if there is no need for it, `end` has to come before anything else changes the state.
+pub(crate) struct Started {
+    begun: Begun<Together>,
+    together: Arc<Together>,
+    /// Whether this thread should run some of them too.
+    helps: bool,
+}
+
+impl Started {
+    /// Waits until no helper has anything of the state.
+    pub fn end(self) {
+        self.together.is_over.store(true, Ordering::Relaxed);
+        self.begun.end();
+        let_go(&self.together.lead);
+    }
+}
+
+/// The receipts of a block, for their root.
+struct Listing {
+    receipts: Arc<Vec<Vec<u8>>>,
+}
+
+impl Work for Listing {
+    type Own = ();
+    type Done = Hash;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), _: usize) -> Hash {
+        ordered_root(&self.receipts)
+    }
+}
+
+/// The root of a block's receipts that a helper has begun to make.
+pub(crate) struct Listed {
+    begun: Begun<Listing>,
+}
+
+pub(crate) fn start_listing(crew: &Crew, receipts: &Arc<Vec<Vec<u8>>>) -> Listed {
+    let listing = Listing {
+        receipts: Arc::clone(receipts),
+    };
+    Listed {
+        begun: crew.begin(Arc::new(listing), 1, 1),
+    }
+}
+
+impl Listed {
+    pub fn end(self) -> Option<Hash> {
+        self.begun.finish().pop()
+    }
+}
+
+impl Work for Together {
+    type Own = Result<State, String>;
+    type Done = Outcome;
+
+    fn start(&self) -> Result<State, String> {
+        follow(&self.lead)
+    }
+
+    fn piece(&self, own: &mut Result<State, String>, index: usize) -> Outcome {
+        if self.plan.is_unusual() {
+            return Outcome::Nothing;
+        }
+        if self.is_over.load(Ordering::Relaxed) || index > self.last.load(Ordering::Relaxed) {
+            return Outcome::Nothing;
+        }
+        let stop = |outcome: Outcome| {
+            self.last.fetch_min(index, Ordering::Relaxed);
+            outcome
+        };
+        let transaction = match self.transactions.get(index) {
+            Ok(transaction) => transaction,
+            Err(error) => return stop(Outcome::Invalid(*error)),
+        };
+        self.transactions.find_signers();
+        let own = match own {
+            Ok(own) => own,
+            Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
+        };
+        own.start_part(index as u64 + 1);
+        let mut used = Usage::default();
+        let result = execute_transaction(own, &self.block, &self.rules, transaction, &mut used);
+        own.end_part();
+        if own.is_off_plan() {
+            return stop(Outcome::OffPlan);
+        }
+        let receipt = match (result, own.problem()) {
+            (_, Some(problem)) => return stop(Outcome::Unknown(problem)),
+            (Err(error), None) => return stop(Outcome::Invalid(error)),
+            (Ok(receipt), None) => receipt,
+        };
+        let before = self.gas.fetch_add(used.gas, Ordering::Relaxed);
+        let state_before = self.state_gas.fetch_add(used.state_gas, Ordering::Relaxed);
+        if before.saturating_add(used.gas) > self.block.gas_limit
+            || state_before.saturating_add(used.state_gas) > self.block.gas_limit
+        {
+            self.is_over.store(true, Ordering::Relaxed);
+        }
+        Outcome::Done(Box::new(Done {
+            prepared: receipt.prepare(),
+            receipt,
+            used,
+            accesses: own.take_accesses(),
+        }))
+    }
+}
+
+/// Lets the crew begin to run the transactions by a plan. The plan also has what the block
+/// changes before them, so this thread can do that meanwhile. Others may still read what the block
+/// needs, and what a transaction lacks it reads itself.
+pub(crate) fn start_together(
+    crew: &Crew,
+    expected: &Expected,
+    transactions: &Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    threads: usize,
+) -> Started {
+    let together = Arc::new(Together {
+        plan: Arc::clone(&expected.plan),
+        transactions: Arc::clone(transactions),
+        block,
+        rules,
+        last: AtomicUsize::new(usize::MAX),
+        is_over: AtomicBool::new(false),
+        gas: AtomicU64::new(0),
+        state_gas: AtomicU64::new(0),
+        lead: Mutex::new(Some(Arc::clone(&expected.lead))),
+    });
+    // If they are few, this thread is one of them, but it comes later. Else it takes what each
+    // transaction has done as soon as it can.
+    let helps = threads < FEWEST_APART;
+    let others = threads.saturating_sub(helps as usize);
+    Started {
+        begun: crew.begin(Arc::clone(&together), transactions.len(), others),
+        together,
+        helps,
+    }
+}
+
+/// Does the rest of what `start_together` has begun. `run` and `state` are as they would be if
+/// the transactions ran one after another. Returns whether that has worked. If not, the block
+/// can't go by a plan, and nothing has changed.
 pub(crate) fn run_together(
     run: &mut Run,
     state: &mut State,
-    transactions: &[Result<Transaction, TransactionError>],
-    list: &Accesses,
-    plan: &Arc<Plan>,
-    threads: usize,
-) -> Result<(), Error> {
-    // Once something is wrong with one, those after it don't matter. The same goes for all
-    // once they have taken more gas than a block has.
-    let last = AtomicUsize::new(usize::MAX);
-    let is_over = AtomicBool::new(false);
-    let (gas, state_gas) = (AtomicU64::new(0), AtomicU64::new(0));
-    let (block, rules) = (&run.block, &run.rules);
-    let results = share_out(
-        transactions.len(),
-        threads,
-        || state.follow(plan),
-        |own, index| {
-            if is_over.load(Ordering::Relaxed) || index > last.load(Ordering::Relaxed) {
-                return Outcome::Nothing;
-            }
-            let stop = |outcome: Outcome| {
-                last.fetch_min(index, Ordering::Relaxed);
-                outcome
-            };
-            let transaction = match &transactions[index] {
-                Ok(transaction) => transaction,
-                Err(error) => return stop(Outcome::Invalid(*error)),
-            };
-            let own = match own {
-                Ok(own) => own,
-                Err(_) => return stop(Outcome::Unknown(Unknown::Trie(TrieError::Disk))),
-            };
-            own.start_part(index as u64 + 1);
-            let mut used = Usage::default();
-            let result = execute_transaction(own, block, rules, transaction, &mut used);
-            own.end_part();
-            if own.is_off_plan() {
-                return stop(Outcome::OffPlan);
-            }
-            let receipt = match (result, own.problem()) {
-                (_, Some(problem)) => return stop(Outcome::Unknown(problem)),
-                (Err(error), None) => return stop(Outcome::Invalid(error)),
-                (Ok(receipt), None) => receipt,
-            };
-            let before = gas.fetch_add(used.gas, Ordering::Relaxed);
-            let state_before = state_gas.fetch_add(used.state_gas, Ordering::Relaxed);
-            if before.saturating_add(used.gas) > block.gas_limit
-                || state_before.saturating_add(used.state_gas) > block.gas_limit
-            {
-                is_over.store(true, Ordering::Relaxed);
-            }
-            Outcome::Done(Box::new(Done {
-                receipt,
-                used,
-                accesses: own.take_accesses(),
-                codes: own.take_loaded(),
-            }))
-        },
-    );
-    for (index, (outcome, transaction)) in results.into_iter().zip(transactions).enumerate() {
-        // If the list is right so far, then this one has begun with the right state.
-        let done = match (outcome, transaction) {
-            (Outcome::Nothing, _) => return Err(Error::GasUsed),
-            (_, Err(error)) => Err(Error::Transaction(index, *error)),
-            (outcome, Ok(transaction)) => {
-                let room = check_block_room(&run.block, &run.rules, transaction, &run.used);
-                match (room, outcome) {
-                    (Err(error), _) | (Ok(()), Outcome::Invalid(error)) => {
-                        Err(Error::Transaction(index, error))
-                    }
-                    (Ok(()), Outcome::Done(done)) => Ok(done),
-                    (Ok(()), Outcome::Unknown(problem)) => Err(Error::Unknown(problem)),
-                    (Ok(()), Outcome::OffPlan) if state.agrees_with(list) => {
-                        // The list is wrong, but maybe the transaction is too.
-                        state.change_accounts(plan);
-                        match run.add(state, transaction) {
-                            Ok(()) => Err(Error::AccessListHash),
-                            Err(error) => return Err(Error::Transaction(index, error)),
-                        }
-                    }
-                    (Ok(()), _) => Err(Error::AccessListHash),
-                }
-            }
-        };
-        let done = match done {
-            Ok(done) => done,
-            Err(_) if !state.agrees_with(list) => return Err(Error::AccessListHash),
-            Err(error) => return Err(error),
-        };
-        run.keep_part(done.receipt, &done.used);
-        state.add_part(done.accesses);
-        for code in done.codes {
-            state.keep_loaded(code);
-        }
+    transactions: &Arc<Incoming>,
+    started: &Started,
+    expected: &mut Expected,
+) -> Result<bool, Error> {
+    if let Err(problem) = expected.finish_reading() {
+        return Err(Error::Unknown(Unknown::Trie(problem)));
     }
+    let (list, plan) = (&expected.list, &expected.plan);
+    // Now somebody has read every account in the list.
+    if plan.is_unusual() {
+        return Ok(false);
+    }
+    let mut result = Ok(());
+    let count = transactions.len();
+    started
+        .begun
+        .each(0..count, started.helps, |index, outcome| {
+            let transaction = transactions.get(index).as_ref().map_err(|error| *error);
+            result = keep(run, state, index, transaction, outcome, list, plan);
+            result.is_ok()
+        });
+    result?;
+    keep_codes(state, plan);
     if !state.agrees_with(list) {
         return Err(Error::AccessListHash);
     }
-    state.change_accounts(plan);
+    state.follow(plan);
+    Ok(true)
+}
+
+fn keep_codes(state: &mut State, plan: &Plan) {
+    for code in plan.take_loaded() {
+        state.keep_loaded(code);
+    }
+}
+
+/// Adds what a transaction has done to the block. If the list is right so far, then it has begun
+/// with the right state.
+fn keep(
+    run: &mut Run,
+    state: &mut State,
+    index: usize,
+    transaction: Result<&Transaction, TransactionError>,
+    outcome: Outcome,
+    list: &Accesses,
+    plan: &Arc<Plan>,
+) -> Result<(), Error> {
+    let done = match (outcome, transaction) {
+        (Outcome::Nothing, _) => return Err(Error::GasUsed),
+        (_, Err(error)) => Err(Error::Transaction(index, error)),
+        (outcome, Ok(transaction)) => {
+            let room = check_block_room(&run.block, &run.rules, transaction, &run.used);
+            match (room, outcome) {
+                (Err(error), _) | (Ok(()), Outcome::Invalid(error)) => {
+                    Err(Error::Transaction(index, error))
+                }
+                (Ok(()), Outcome::Done(done)) => Ok(done),
+                (Ok(()), Outcome::Unknown(problem)) => Err(Error::Unknown(problem)),
+                (Ok(()), Outcome::OffPlan) if state.agrees_with(list) => {
+                    // The list is wrong, but maybe the transaction is too.
+                    keep_codes(state, plan);
+                    state.change_accounts(plan);
+                    match run.add(state, transaction) {
+                        Ok(()) => Err(Error::AccessListHash),
+                        Err(error) => return Err(Error::Transaction(index, error)),
+                    }
+                }
+                (Ok(()), _) => Err(Error::AccessListHash),
+            }
+        }
+    };
+    let done = match done {
+        Ok(done) => done,
+        Err(_) if !state.agrees_with(list) => return Err(Error::AccessListHash),
+        Err(error) => return Err(error),
+    };
+    run.keep_part(done.receipt, &done.prepared, &done.used);
+    state.add_part(done.accesses);
     Ok(())
 }
 
-/// A piece of the work before a block.
-enum Piece {
-    Transaction(Box<Decoded>),
-    /// An account, the first of its slots, and its code if that wasn't in memory.
-    Account(
-        Result<(Option<Encoded>, Vec<U256>), TrieError>,
-        Option<Arc<Code>>,
-    ),
-}
-
-/// Reads the transactions of a block, and looks up all that its list names. Returns no plan if
-/// the block can't go by one. It costs some time to start threads, so the same ones do both.
-pub(crate) fn prepare(
-    raw: &[&[u8]],
-    fork: Fork,
-    most_gas: u64,
-    state: &mut State,
-    list: &Accesses,
-) -> Result<(Vec<Decoded>, Option<Plan>), Error> {
-    let unknown = |error: TrieError| Error::Unknown(Unknown::Trie(error));
-    let mut wanted: Vec<(&Address, Vec<U256>)> = Vec::with_capacity(list.accounts.len());
-    let mut count = list.accounts.len();
-    for (address, touched) in &list.accounts {
-        count += touched.slots.len();
-        wanted.push((address, touched.slots.keys().copied().collect()));
-    }
-    let spent = AtomicU64::new(0);
-    let loaded = AtomicUsize::new(0);
-    let known = &*state;
-    // Each transaction has a signature, which takes as long as some reads.
-    let threads = std::cmp::max(readers_for(count), threads_to_decode(raw.len()));
-    let mut found = share_out(
-        raw.len() + wanted.len(),
-        threads,
-        || known.lookup(),
-        |own: &mut Result<Lookup, String>, index| {
-            if index < raw.len() {
-                return Piece::Transaction(Box::new(decode(raw[index], fork, most_gas, &spent)));
-            }
-            let (address, keys) = &wanted[index - raw.len()];
-            let own = match own {
-                Ok(own) => own,
-                Err(_) => return Piece::Account(Err(TrieError::Disk), None),
-            };
-            let found = read(own, address, keys);
-            let mut code = None;
-            if let Ok((Some(account), _)) = &found {
-                let hash = &account.code_hash;
-                if *hash != EMPTY_CODE_HASH
-                    && known.held_code(hash).is_none()
-                    && loaded.load(Ordering::Relaxed) < MOST_CODE_AHEAD
-                {
-                    code = own.code(hash);
-                }
-                if let Some(code) = &code {
-                    loaded.fetch_add(code.bytes.len(), Ordering::Relaxed);
-                }
-            }
-            Piece::Account(found, code)
-        },
-    );
-    let accounts = found.split_off(raw.len());
-    let mut transactions = Vec::with_capacity(raw.len());
-    for piece in found {
-        if let Piece::Transaction(transaction) = piece {
-            transactions.push(*transaction);
-        }
-    }
-
-    let mut plan = Plan::new(list);
-    let mut rest: Vec<(&Address, Hash, &[U256])> = Vec::new();
-    let mut count = 0;
-    for ((address, keys), piece) in wanted.iter().zip(accounts) {
-        let (account, values) = match piece {
-            Piece::Account(found, code) => {
-                if let Some(code) = code {
-                    state.keep_loaded(code);
-                }
-                found.map_err(unknown)?
-            }
-            Piece::Transaction(_) => continue,
-        };
-        let root = match &account {
-            Some(account) => account.storage_root,
-            None => EMPTY_ROOT,
-        };
-        if !plan.add_account(address, account) {
-            return Ok((transactions, None));
-        }
-        let (first, others) = keys.split_at(values.len());
-        plan.add_slots(address, first, values);
-        count += others.len();
-        for some in others.chunks(SLOTS_AT_ONCE) {
-            rest.push((address, root, some));
-        }
-    }
-    let found = share_out(
-        rest.len(),
-        readers_for(count),
-        || state.lookup(),
-        |own: &mut Result<Lookup, String>, index| match own {
-            Ok(own) => own.slots(&rest[index].1, rest[index].2),
-            Err(_) => Err(TrieError::Disk),
-        },
-    );
-    for ((address, _, keys), values) in rest.iter().zip(found) {
-        plan.add_slots(address, keys, values.map_err(unknown)?);
-    }
-    plan.add_codes(state);
-    Ok((transactions, Some(plan)))
-}
-
-/// An account and its first slots.
-fn read(
-    own: &mut Lookup,
-    address: &Address,
-    keys: &[U256],
-) -> Result<(Option<Encoded>, Vec<U256>), TrieError> {
-    let account = own.account(address)?;
-    let root = match &account {
-        Some(account) => account.storage_root,
-        None => EMPTY_ROOT,
-    };
-    let values = own.slots(&root, &keys[..std::cmp::min(keys.len(), SLOTS_AT_ONCE)])?;
-    Ok((account, values))
-}
-
 /// What has come of a transaction that runs ahead.
-#[derive(Default)]
 enum Turn {
-    #[default]
     Waiting,
-    /// The block has come to it, so nobody needs to run it ahead any more.
+    /// Nobody needs to run it ahead any more, since the block has come to it, or that was of
+    /// no use.
     Taken,
-    Done(Box<Finished>),
+    /// Also how often it has run.
+    Done(Box<Finished>, usize),
 }
 
 pub(crate) struct Finished {
     pub receipt: Receipt,
+    pub prepared: Prepared,
     pub used: Usage,
     pub left: Left,
 }
@@ -326,25 +365,127 @@ pub(crate) struct Finished {
 /// that runs one holds its lock.
 pub(crate) struct Turns {
     turns: Vec<Mutex<Turn>>,
+    is_under_way: Vec<AtomicBool>,
+    /// The first one that the block hasn't come to.
+    next: AtomicUsize,
     guesses: Arc<Guesses>,
+    /// Which transactions need a scout.
+    calls: Arc<Calls>,
+    /// How often a guess has changed. Threads with nothing to do wait for the next time.
+    changes: Mutex<usize>,
+    has_changed: Condvar,
+    /// Whether no transaction runs ahead again.
+    is_once: AtomicBool,
+    /// How often one has run ahead.
+    runs: AtomicUsize,
+    /// Whether some thread makes the next tries, or has, and what that has given.
+    has_drafter: AtomicBool,
+    draft: Mutex<Option<Draft>>,
+    /// Not 0 once the block needs no more of them.
+    is_over: Arc<AtomicUsize>,
 }
 
 impl Turns {
     pub fn new(transactions: usize) -> Turns {
         let mut turns = Vec::with_capacity(transactions);
+        let mut is_under_way = Vec::with_capacity(transactions);
         for _ in 0..transactions {
             turns.push(Mutex::new(Turn::Waiting));
+            is_under_way.push(AtomicBool::new(false));
         }
         Turns {
             turns,
+            is_under_way,
+            next: AtomicUsize::new(0),
             guesses: Arc::new(Guesses::new()),
+            calls: Arc::new(Calls::new()),
+            changes: Mutex::new(0),
+            has_changed: Condvar::new(),
+            is_once: AtomicBool::new(false),
+            runs: AtomicUsize::new(0),
+            has_drafter: AtomicBool::new(
+                transactions < FEWEST_TO_DRAFT || processors() < PROCESSORS_PER_DRAFTER,
+            ),
+            draft: Mutex::new(None),
+            is_over: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    /// From now on, no transaction runs ahead a second time. The first time still brings what it
+    /// reads from the disk.
+    pub fn run_once(&self) {
+        self.is_once.store(true, Ordering::Relaxed);
+    }
+
+    /// Says that some guesses have changed. One thread looks for what that makes old, and
+    /// calls another if it finds something.
+    fn tell(&self) {
+        if let Ok(mut changes) = self.changes.lock() {
+            *changes += 1;
+        }
+        self.has_changed.notify_one();
+    }
+
+    /// Ends all threads that run transactions ahead.
+    pub fn end(&self) {
+        // With the lock, no thread is between looking at this and waiting.
+        let changes = self.changes.lock();
+        self.is_over.store(1, Ordering::Relaxed);
+        drop(changes);
+        self.has_changed.notify_all();
+        self.calls.end();
+    }
+
+    /// Calls a scout if this transaction has to wait for many slots.
+    pub fn caller(&self, index: usize) -> Caller {
+        Caller::new(&self.calls, index)
+    }
+
+    fn has_ended(&self) -> bool {
+        self.is_over.load(Ordering::Relaxed) > 0
+    }
+
+    /// Makes the tries as they will be if no transaction leaves anything else any more, and again
+    /// whenever one does, until the block has ended. This begins when nearly all have run.
+    /// `state` is one that only reads.
+    fn make_drafts(&self, state: State, ways: Option<&Ways>) {
+        let threads = (processors() / PROCESSORS_PER_DRAFTER).clamp(1, MOST_DRAFTERS);
+        let is_open = |way: &&AtomicBool| way.load(Ordering::Relaxed);
+        let mut drafting = Drafting::new(state);
+        let is_over = || self.has_ended();
+        let (mut before, mut count) = (0, 0);
+        while count < MOST_DRAFTS && !self.has_ended() {
+            let runs = self.runs.load(Ordering::Acquire);
+            let under_way = self.is_under_way.iter().filter(is_open).count();
+            let is_quiet = ways.is_none_or(Ways::is_quiet);
+            if runs == before || under_way > MOST_UNDER_WAY || !is_quiet {
+                std::thread::sleep(Duration::from_micros(DRAFTER_SLEEPS));
+                continue;
+            }
+            before = runs;
+            count += 1;
+            if let Some(ways) = ways {
+                drafting.learn(ways);
+            }
+            drafting.go_on(&self.guesses, threads, &is_over, &|made| {
+                if let Ok(mut draft) = self.draft.lock() {
+                    *draft = Some(made);
+                }
+            });
+        }
+    }
+
+    /// The last draft of the next tries.
+    pub fn take_draft(&self) -> Option<Draft> {
+        self.draft.lock().ok()?.take()
     }
 
     /// Shows to the others what a transaction has written now that the block itself had to
     /// run it, after what it did ahead was of no use.
     pub fn correct(&self, index: usize, left: &Left, state: &State) {
-        state.correct(left, &self.guesses, index);
+        if state.correct(left, &self.guesses, index) {
+            self.tell();
+        }
     }
 
     /// Takes what a transaction has done. If it is under way and `waits` is set, this waits
@@ -353,32 +494,92 @@ impl Turns {
         let Some(turn) = self.turns.get(index) else {
             return (None, false);
         };
-        let (mut turn, has_waited) = match turn.try_lock() {
-            Ok(turn) => (turn, false),
-            Err(_) if !waits => return (None, false),
-            Err(_) => match turn.lock() {
-                Ok(turn) => (turn, true),
-                Err(_) => return (None, true),
-            },
+        self.next.store(index + 1, Ordering::Relaxed);
+        let has_waited = self.is_under_way[index].load(Ordering::Relaxed);
+        if has_waited && !waits {
+            return (None, false);
+        }
+        let Ok(mut turn) = turn.lock() else {
+            return (None, has_waited);
         };
         match std::mem::replace(&mut *turn, Turn::Taken) {
-            Turn::Done(finished) => (Some(finished), has_waited),
+            Turn::Done(finished, _) => (Some(finished), has_waited),
             _ => (None, has_waited),
         }
     }
 
     /// Runs a transaction ahead, unless the block has come to it. It runs again only if it
-    /// would find something else now.
-    fn run(&self, index: usize, work: impl FnOnce() -> Option<Finished>) {
-        if let Ok(mut turn) = self.turns[index].try_lock() {
-            let old = match &*turn {
-                Turn::Waiting => None,
-                Turn::Done(old) if old.left.is_old() => Some(&old.left),
-                _ => return,
+    /// would find something else now. Says whether it has run.
+    fn run(&self, index: usize, work: impl FnOnce() -> Option<Finished>) -> bool {
+        let Ok(mut turn) = self.turns[index].try_lock() else {
+            return false;
+        };
+        let (old, times) = match &*turn {
+            Turn::Waiting => (None, 0),
+            Turn::Done(old, times)
+                if *times < TIMES_AHEAD
+                    && !self.is_once.load(Ordering::Relaxed)
+                    && old.left.is_old() =>
+            {
+                (Some(&old.left), *times)
+            }
+            _ => return false,
+        };
+        self.is_under_way[index].store(true, Ordering::Relaxed);
+        if old.is_some() {
+            self.has_changed.notify_one();
+        }
+        let finished = work();
+        let has_changed = finished.as_ref().is_some_and(|new| new.left.show(old));
+        *turn = match finished {
+            Some(finished) => Turn::Done(Box::new(finished), times + 1),
+            None => Turn::Taken,
+        };
+        self.is_under_way[index].store(false, Ordering::Relaxed);
+        self.runs.fetch_add(1, Ordering::Release);
+        drop(turn);
+        if has_changed {
+            self.tell();
+        }
+        true
+    }
+
+    /// Runs each transaction ahead once, and again whenever its guesses have changed, until
+    /// the block has ended. The first thread that has nothing to run does `draft`.
+    fn run_all(&self, mut work: impl FnMut(usize) -> Option<Finished>, draft: impl FnOnce()) {
+        let mut draft = Some(draft);
+        loop {
+            let before = match self.changes.lock() {
+                Ok(changes) => *changes,
+                Err(_) => return,
             };
-            if let Some(finished) = work() {
-                finished.left.show(old);
-                *turn = Turn::Done(Box::new(finished));
+            let mut has_run = false;
+            for index in self.next.load(Ordering::Relaxed)..self.turns.len() {
+                if self.has_ended() {
+                    return;
+                }
+                has_run |= self.run(index, || work(index));
+            }
+            if has_run {
+                continue;
+            }
+            if !self.has_drafter.swap(true, Ordering::Relaxed) {
+                if let Some(draft) = draft.take() {
+                    draft();
+                }
+                continue;
+            }
+            let Ok(mut changes) = self.changes.lock() else {
+                return;
+            };
+            while *changes == before && !self.has_ended() {
+                changes = match self.has_changed.wait(changes) {
+                    Ok(changes) => changes,
+                    Err(_) => return,
+                };
+            }
+            if self.has_ended() {
+                return;
             }
         }
     }
@@ -395,6 +596,13 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     }
     let known = Arc::new(Known::new());
     state.known = Some(Arc::clone(&known));
+    if state.has_disk() {
+        state.slots = Some(Arc::new(Slots::new(state.root())));
+        // Otherwise reading an account or a slot brings the nodes too.
+        if state.flat().is_some() {
+            state.ways = Some(Arc::new(Ways::new()));
+        }
+    }
     let most = if state.has_disk() {
         std::cmp::min(2 * processors(), MOST_ON_DISK)
     } else {
@@ -405,6 +613,8 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
         match state.share() {
             Ok(mut own) => {
                 own.known = Some(Arc::clone(&known));
+                own.slots = state.slots.clone();
+                own.ways = state.ways.clone();
                 states.push(own);
             }
             Err(_) => break,
@@ -413,48 +623,262 @@ pub(crate) fn warmers(state: &mut State, fork: Fork, transactions: usize) -> Vec
     states
 }
 
+/// What one of the threads does that help a block without a list.
+enum Role {
+    /// Runs transactions ahead.
+    Runner(State),
+    /// Reads what they are going to need.
+    Scout(State),
+    /// Reads what the next root needs.
+    Walker(Walker),
+}
+
 /// Runs transactions on states of their own while the block runs them one after another, so
 /// that what they read comes from the disk at the same time. If nothing that one has seen is
 /// different when its turn comes, the block takes what it has done. Those that the block has
-/// come to already are left out, and once `is_over` isn't 0, all end.
-pub(crate) fn warm_up(
-    states: Vec<State>,
-    transactions: &[Decoded],
+/// come to already are left out. These threads also read the transactions, each just before
+/// it runs.
+///
+/// The block doesn't wait for them in the end. Each has a state of its own, so what they still
+/// do then changes nothing, and they notice soon.
+pub(crate) struct Helpers {
+    roles: Vec<Mutex<Option<Role>>>,
+    /// For whoever makes the next tries.
+    reader: Mutex<Option<State>>,
+    transactions: Arc<Incoming>,
+    block: Block,
+    rules: Rules,
+    turns: Arc<Turns>,
+    ways: Option<Arc<Ways>>,
+}
+
+impl Helpers {
+    pub fn new(
+        states: Vec<State>,
+        transactions: &Arc<Incoming>,
+        block: Block,
+        rules: &Rules,
+        turns: &Arc<Turns>,
+    ) -> Helpers {
+        let mut roles = Vec::with_capacity(states.len() + SCOUTS + WALKERS);
+        let first = states.first();
+        let ways = first.and_then(|first| first.ways.clone());
+        let reader = first.map(State::share_on);
+        // Those that come from the disk are worth a scout.
+        if let Some(first) = first.filter(|first| first.slots.is_some()) {
+            for _ in 0..SCOUTS {
+                roles.push(Role::Scout(first.share_on()));
+            }
+        }
+        if let (Some(first), Some(_)) = (first, &ways) {
+            for _ in 0..WALKERS {
+                roles.push(Role::Walker(first.walker()));
+            }
+        }
+        // The runners begin first.
+        let mut all: Vec<Role> = states.into_iter().map(Role::Runner).collect();
+        all.append(&mut roles);
+        Helpers {
+            roles: all.into_iter().map(|role| Mutex::new(Some(role))).collect(),
+            reader: Mutex::new(reader),
+            transactions: Arc::clone(transactions),
+            block,
+            rules: *rules,
+            turns: Arc::clone(turns),
+            ways,
+        }
+    }
+
+    /// Lets the crew begin, with a thread for each role.
+    pub fn start(self, crew: &Crew) -> Begun<Helpers> {
+        let count = self.roles.len();
+        crew.begin(Arc::new(self), count, count)
+    }
+
+    fn brake(&self, time: Duration) -> Option<Box<Brake>> {
+        Some(Box::new(Brake::ahead(
+            Arc::clone(&self.turns.is_over),
+            time,
+        )))
+    }
+
+    fn run(&self, mut own: State) {
+        let work = |index: usize| {
+            let transaction = self.transactions.get(index).as_ref().ok()?;
+            self.transactions.find_signers();
+            own.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+            own.caller = own.slots.is_some().then(|| self.turns.caller(index));
+            let guesses = Some((Arc::clone(&self.turns.guesses), index));
+            run_ahead(&mut own, &self.block, &self.rules, transaction, guesses)
+        };
+        let draft = || {
+            let reader = self.reader.lock().ok().and_then(|mut reader| reader.take());
+            if let Some(reader) = reader {
+                self.turns.make_drafts(reader, self.ways.as_deref());
+            }
+        };
+        self.turns.run_all(work, draft);
+    }
+
+    fn look_ahead(&self, mut base: State) {
+        base.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+        while let Some(index) = self.turns.calls.next() {
+            let Ok(transaction) = self.transactions.get(index).as_ref() else {
+                continue;
+            };
+            let is_wanted = || self.turns.is_under_way[index].load(Ordering::Relaxed);
+            scout(&base, &transaction.data, &is_wanted, &|own, guess| {
+                own.brake = self.brake(Duration::from_millis(MOST_LOOKING));
+                let guesses = Some((Arc::clone(&self.turns.guesses), index));
+                look(own, &self.block, &self.rules, transaction, guesses, guess)
+            });
+        }
+    }
+}
+
+impl Work for Helpers {
+    type Own = ();
+    type Done = ();
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) {
+        let Some(role) = self.roles[index]
+            .lock()
+            .ok()
+            .and_then(|mut role| role.take())
+        else {
+            return;
+        };
+        match (role, &self.ways) {
+            (Role::Runner(own), _) => self.run(own),
+            (Role::Scout(base), _) => self.look_ahead(base),
+            (Role::Walker(walker), Some(ways)) => walker.work(ways),
+            (Role::Walker(_), None) => {}
+        }
+    }
+}
+
+/// What the scouts of a transaction take unknown slots to hold. With 1, most checks pass. If the
+/// transaction fails, maybe it wants something that isn't there yet, a large number, or what is in
+/// another part of the slot. The same place in a loop mostly reads slots with about the same.
+fn guesses() -> [Guess; 6] {
+    let guess = |answer, goes_by_place, skips_accounts| Guess {
+        answer,
+        goes_by_place,
+        skips_accounts,
+    };
+    let mut large = [0; 32];
+    large[19] = 1;
+    [
+        guess(u256::ONE, true, false),
+        guess(u256::ONE, false, true),
+        guess(u256::ZERO, true, true),
+        guess(u256::ZERO, false, false),
+        guess(U256::from_be_bytes(&large), true, false),
+        guess(U256::from_be_bytes(&[1; 32]), false, true),
+    ]
+}
+
+/// Reads all that a transaction needs, much of it at the same time. Some threads each run it with
+/// a guess for what nobody has read yet, note that, read it, and begin again, as long as the
+/// transaction needs that and it is worth it. `look` gives what a run has missed, and whether it
+/// has come to its end.
+fn scout(
+    base: &State,
+    input: &[u8],
+    is_wanted: &(dyn Fn() -> bool + Sync),
+    look: &(dyn Fn(&mut State, Guess) -> (Missing, bool) + Sync),
+) {
+    let is_known = &AtomicBool::new(false);
+    let named = Missing {
+        accounts: named_in(input),
+        slots: BTreeSet::new(),
+    };
+    std::thread::scope(|scope| {
+        if !named.accounts.is_empty() && is_wanted() {
+            scope.spawn(|| fetch(base, named, is_wanted));
+        }
+        for (nth, guess) in guesses().into_iter().enumerate() {
+            let mut own = base.share_on();
+            scope.spawn(move || {
+                let is_over = || is_known.load(Ordering::Relaxed) || !is_wanted();
+                let first = Instant::now() + Duration::from_micros(LATER * nth as u64);
+                while Instant::now() < first {
+                    if is_over() {
+                        return;
+                    }
+                    std::thread::sleep(Duration::from_micros(300));
+                }
+                let (mut spent, mut most) = (Duration::ZERO, FREE_LOOKS);
+                while spent < Duration::from_micros(most) && !is_over() {
+                    let start = Instant::now();
+                    let (missing, has_ended) = look(&mut own, guess);
+                    spent += start.elapsed();
+                    if missing.slots.is_empty() && missing.accounts.is_empty() {
+                        is_known.fetch_or(has_ended, Ordering::Relaxed);
+                        return;
+                    }
+                    most += WORTH * fetch(base, missing, is_wanted);
+                }
+            });
+        }
+    });
+}
+
+/// Reads all this for all threads, as long as somebody wants it. Says how much of it has come
+/// from the disk.
+fn fetch(base: &State, missing: Missing, is_wanted: &(dyn Fn() -> bool + Sync)) -> u64 {
+    let slots: Vec<SlotName> = missing.slots.into_iter().collect();
+    let accounts: Vec<Address> = missing.accounts.into_iter().collect();
+    let count = slots.len() + accounts.len();
+    let (next, slow) = (AtomicUsize::new(0), AtomicU64::new(0));
+    let work = |mut own: State| loop {
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        if !is_wanted() {
+            return;
+        }
+        let start = Instant::now();
+        if let Some(name) = slots.get(index) {
+            own.fetch(name);
+        } else if let Some(address) = accounts.get(index - slots.len()) {
+            own.fetch_account(address);
+        } else {
+            return;
+        }
+        if start.elapsed().as_micros() >= FROM_DISK {
+            slow.fetch_add(1, Ordering::Relaxed);
+        }
+    };
+    let work = &work;
+    std::thread::scope(|scope| {
+        for _ in 1..std::cmp::min(MOST_READERS, count) {
+            let own = base.share_on();
+            scope.spawn(move || work(own));
+        }
+        work(base.share_on());
+    });
+    slow.load(Ordering::Relaxed)
+}
+
+/// Runs a transaction with a guess for what nobody has read. Gives that, and whether it has come
+/// to its end.
+fn look(
+    own: &mut State,
     block: &Block,
     rules: &Rules,
-    turns: &Turns,
-    is_over: &Arc<AtomicUsize>,
-) {
-    let count = states.len();
-    let states = Mutex::new(states);
-    // After the first time, only those run whose guesses have changed.
-    share_out(
-        transactions.len() * TIMES_AHEAD,
-        count,
-        || match states.lock() {
-            Ok(mut states) => states.pop(),
-            Err(_) => None,
-        },
-        |own: &mut Option<State>, index| {
-            if is_over.load(Ordering::Relaxed) > 0 {
-                return;
-            }
-            let index = index % transactions.len();
-            if let (Some(own), Ok(transaction)) = (own, &transactions[index]) {
-                turns.run(index, || {
-                    let brake = Brake::ahead(Arc::clone(is_over), Duration::from_secs(MOST_AHEAD));
-                    own.brake = Some(Box::new(brake));
-                    let guesses = Arc::clone(&turns.guesses);
-                    run_ahead(own, block, rules, transaction, Some((guesses, index)))
-                });
-            }
-        },
-    );
+    transaction: &Transaction,
+    guesses: Option<(Arc<Guesses>, usize)>,
+    guess: Guess,
+) -> (Missing, bool) {
+    own.start_scouting(guess);
+    let run = run_ahead(own, block, rules, transaction, guesses);
+    (own.end_scouting(), run.is_some())
 }
 
 /// Runs a transaction as if its sender's earlier ones in the block were done already.
 /// Otherwise its nonce would be wrong, and nothing would run.
-fn run_ahead(
+pub(crate) fn run_ahead(
     state: &mut State,
     block: &Block,
     rules: &Rules,
@@ -465,34 +889,88 @@ fn run_ahead(
     state.start_ahead(&transaction.sender, transaction.nonce, guesses);
     let result = execute_transaction(state, block, rules, transaction, &mut used);
     let left = state.end_ahead();
+    let receipt = result.ok()?;
     Some(Finished {
-        receipt: result.ok()?,
+        prepared: receipt.prepare(),
+        receipt,
         used,
         left: left?,
     })
 }
 
-/// Whether the changes are few enough to make them while the block runs.
-pub(crate) fn is_early(list: &Accesses) -> bool {
-    let mut changes = list.accounts.len();
-    for touched in list.accounts.values() {
-        for slot in touched.slots.values() {
-            if !slot.is_empty() {
-                changes += 1;
-            }
-        }
-    }
-    changes <= MOST_EARLY
-}
-
-fn readers_for(reads: usize) -> usize {
-    let most = std::cmp::min(4 * processors(), MOST_READERS);
-    std::cmp::min(reads / READS_PER_THREAD + 1, most)
+/// How many threads are good for a block that goes by its list, if its transactions need
+/// `threads`. Each one also has a signature.
+pub(crate) fn threads_with_signatures(threads: usize, transactions: usize) -> usize {
+    std::cmp::max(threads, threads_to_decode(transactions))
 }
 
 #[cfg(test)]
 mod tests {
+    use evm::Address;
+    use u256::U256;
+
     use super::*;
+
+    /// A list whose length and items are in slots, and each item says where another slot is.
+    #[test]
+    fn scouts_find_all_slots() {
+        let (sender, contract) = ([1; 20], [2; 20]);
+        let mut state = State::new();
+        state.set_balance(&sender, U256::from_u64(1 << 60));
+        // Reads the slot of slot n for each n from what slot 0 holds down to 1.
+        let code = [
+            0x5f, 0x54, 0x5b, 0x80, 0x15, 0x60, 19, 0x57, 0x80, 0x54, 0x54, 0x50, 0x60, 1, 0x90,
+            0x03, 0x60, 2, 0x56, 0x5b, 0x00,
+        ];
+        state.set_code(&contract, code.to_vec());
+        let number = U256::from_u64;
+        state.set_slot(&contract, u256::ZERO, number(600));
+        for i in 1..=600 {
+            state.set_slot(&contract, number(i), number(i * i + 1000));
+            state.set_slot(&contract, number(i * i + 1000), number(i));
+        }
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap();
+        let block = some_block();
+        let transaction = Transaction {
+            gas: 10_000_000,
+            to: Some(contract),
+            sender,
+            ..some_transaction(&mut Dice(1))
+        };
+        let mut rules = Rules::FRONTIER;
+        rules.fork = Fork::Osaka;
+
+        let mut own = state.share().unwrap();
+        let slots = Arc::new(Slots::new(state.root()));
+        own.slots = Some(Arc::clone(&slots));
+        let base = own.share_on();
+        let look = |own: &mut State, guess| look(own, &block, &rules, &transaction, None, guess);
+        // Nobody reads anything if the transaction has ended already.
+        scout(&base, &[], &|| false, &|_, _| panic!("it isn't wanted"));
+        let runs = AtomicUsize::new(0);
+        scout(&base, &[], &|| true, &|own, guess| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            look(own, guess)
+        });
+        let runs = runs.load(Ordering::Relaxed);
+        assert!(runs <= 40, "{runs}");
+        // Now each guess finds all of them.
+        for guess in guesses() {
+            let (missing, has_ended) = look(&mut own, guess);
+            assert!(missing.slots.is_empty() && missing.accounts.is_empty() && has_ended);
+        }
+        let (_, root) = state
+            .prove_account(&contract)
+            .map(|(root, _)| ((), root))
+            .unwrap();
+        assert_eq!(slots.get(&(contract, root, u256::ZERO)), Some(number(600)));
+        assert_eq!(
+            slots.get(&(contract, root, number(361_000))),
+            Some(number(600))
+        );
+        assert_eq!(slots.get(&(contract, root, number(601))), None);
+    }
 
     /// All transactions of a sender run ahead at the same time, and not only the first.
     #[test]
@@ -504,19 +982,7 @@ mod tests {
         state.set_code(&contract, vec![0x60, 1, 0x54, 0]);
         state.finish_transaction(Fork::Osaka);
         state.commit().unwrap();
-        let block = Block {
-            chain_id: 1,
-            number: 1,
-            timestamp: 1,
-            coinbase: [0; 20],
-            gas_limit: 30_000_000,
-            base_fee: u256::ZERO,
-            prev_randao: [0; 32],
-            blob_base_fee: u256::ZERO,
-            slot_number: 0,
-            hashes: Vec::new(),
-            has_all_hashes: false,
-        };
+        let block = some_block();
         let transaction = Transaction {
             kind: 0,
             chain_id: Some(1),
@@ -541,6 +1007,22 @@ mod tests {
         assert!(alone.is_err());
         assert!(run_ahead(&mut state, &block, &rules, &transaction, None).is_some());
     }
+    fn some_block() -> Block {
+        Block {
+            chain_id: 1,
+            number: 1,
+            timestamp: 1,
+            coinbase: [0; 20],
+            gas_limit: 30_000_000,
+            base_fee: u256::ZERO,
+            prev_randao: [0; 32],
+            blob_base_fee: u256::ZERO,
+            slot_number: 0,
+            hashes: Vec::new(),
+            has_all_hashes: false,
+        }
+    }
+
     /// Numbers that look random, but are the same each time.
     struct Dice(u64);
 
@@ -706,6 +1188,20 @@ mod tests {
 
             let turns = Turns::new(transactions.len());
             let mut own = state.share().unwrap();
+            // Sometimes with values that others have read, and scouts among them.
+            if dice.below(2) == 0 {
+                state.slots = Some(Arc::new(Slots::new(state.root())));
+                own.slots = state.slots.clone();
+                let base = own.share_on();
+                for (index, transaction) in transactions.iter().enumerate() {
+                    if dice.below(3) == 0 {
+                        scout(&base, &[], &|| true, &|own, guess| {
+                            let guesses = Some((Arc::clone(&turns.guesses), index));
+                            look(own, &block, &rules, transaction, guesses, guess)
+                        });
+                    }
+                }
+            }
             let ahead = |own: &mut State, index: usize| {
                 let guesses = Some((Arc::clone(&turns.guesses), index));
                 turns.run(index, || {
@@ -715,7 +1211,11 @@ mod tests {
             for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
                 ahead(&mut own, dice.below(transactions.len() as u64) as usize);
             }
+            let mut drafting = Drafting::new(own.share_on());
             for (index, transaction) in transactions.iter().enumerate() {
+                if dice.below(3) == 0 {
+                    drafting.go_on(&turns.guesses, 4, &|| false, &|_| {});
+                }
                 let finished = turns.take(index, true).0;
                 let (receipt, used) = match finished {
                     Some(finished) if state.could_take(&finished.left) => {
@@ -742,8 +1242,9 @@ mod tests {
                     again += 1;
                 }
             }
-            let roots = (state.commit().unwrap(), alone.commit().unwrap());
-            assert_eq!(roots.0, roots.1, "seed {seed}");
+            let root = alone.commit().unwrap();
+            let draft = Some((drafting.draft().unwrap(), root));
+            assert_eq!(state.commit_from(draft), Ok(root), "seed {seed}");
         }
         assert!(taken > 2000 && refused > 2000 && again > 2000);
     }

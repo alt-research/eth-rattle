@@ -15,7 +15,7 @@ use p2p::eth::ForkId;
 use p2p::{PublicKey, Random, Record, make_record, record_name};
 
 use crate::discovery5::Table;
-use crate::network::{MOST_BESIDE, Network, is_near, net_of};
+use crate::network::{MOST_BESIDE, Network, is_near, is_special, net_of};
 use crate::{Shared, tell};
 
 type Hash = [u8; 32];
@@ -30,8 +30,17 @@ pub const ASKED_AT_ONCE: usize = 3;
 const LIFETIME: u64 = 20;
 /// After so many missing answers in a row, a node is forgotten.
 pub const MOST_FAILURES: u32 = 3;
-/// How many nodes are tried that haven't answered yet.
+/// How many nodes are tried that haven't answered yet, and with how many of them one is still
+/// taken that has only called. Anyone can make up any number of those.
 pub const MOST_TRIED: usize = 500;
+pub const MOST_TRIED_CALLERS: usize = 250;
+/// Nodes that others tell of have higher ports than this, as in geth. At the lower ones are
+/// services that aren't meant.
+pub const LOWEST_PORT: u16 = 1024;
+/// Where this node is: how many others have to say the same, which more than half of the last
+/// ones do, and how many of those count.
+const LEAST_VOTES: usize = 3;
+const MOST_VOTES: usize = 20;
 /// This many known nodes with the same chain are enough.
 const ENOUGH: usize = 100;
 
@@ -62,20 +71,41 @@ struct Entry {
     id: Hash,
     /// The last answer to a ping.
     answered: Option<Instant>,
-    /// The ping that waits for an answer.
-    ping: Option<(Hash, Instant)>,
+    /// The ping that waits for an answer, and where it went.
+    ping: Option<(Hash, Instant, IpAddr)>,
     failures: u32,
     /// The request for its record.
     request: Option<Hash>,
     /// The number of the record that is known, if one is.
     record: Option<u64>,
-    /// When it was last asked for other nodes, and whether an answer may come.
+    /// When it was last asked for other nodes, and how many it may still name.
     asked: Option<Instant>,
+    left: usize,
 }
 
 impl Entry {
     fn is_proved(&self) -> bool {
         self.answered.is_some_and(|time| !is_past(time, PROOF_TIME))
+    }
+}
+
+/// What other nodes say about where this one is. Each network has one vote, the last one.
+#[derive(Default)]
+struct Votes {
+    list: Vec<([u8; 8], IpAddr)>,
+}
+
+impl Votes {
+    /// Takes the vote of a node at `from`. Returns the address if there are enough for it.
+    fn add(&mut self, from: &IpAddr, seen: &IpAddr) -> Option<IpAddr> {
+        let net = net_of(from);
+        self.list.retain(|(other, _)| *other != net);
+        if self.list.len() >= MOST_VOTES {
+            self.list.remove(0);
+        }
+        self.list.push((net, *seen));
+        let same = self.list.iter().filter(|(_, ip)| ip == seen).count();
+        (same >= LEAST_VOTES && 2 * same > self.list.len()).then_some(*seen)
     }
 }
 
@@ -89,7 +119,12 @@ pub struct Common {
     /// What the record says.
     recorded: Option<(ForkId, Place)>,
     own: Place,
+    /// Whether the user has said where this node is.
+    is_told: bool,
+    votes: Votes,
     socket: UdpSocket,
+    /// Whether it is one for both kinds of addresses, where those of IPv4 have a longer form.
+    is_for_both: bool,
 }
 
 pub struct Discovery {
@@ -132,12 +167,17 @@ pub fn distance(a: &Hash, b: &Hash) -> Hash {
 /// Whether a node at `from` can know a node at `ip` that this one could reach too.
 /// So nobody can make it send packets into its own network from outside.
 pub fn is_plausible(ip: &IpAddr, from: &IpAddr) -> bool {
-    !ip.is_unspecified() && !ip.is_multicast() && (!is_near(ip) || is_near(from))
+    !is_special(ip) && (!is_near(ip) || is_near(from))
 }
 
-/// Takes a node into the table of the node with this id, if there is room for it. Returns
-/// whether it is there.
-fn add_node(nodes: &mut BTreeMap<PublicKey, Entry>, own_id: &Hash, node: &Found) -> bool {
+/// Takes a node into the table of the node with this id, if there is room for it and fewer
+/// than `most_tried` haven't answered yet. Returns whether it is there.
+fn add_node(
+    nodes: &mut BTreeMap<PublicKey, Entry>,
+    own_id: &Hash,
+    node: &Found,
+    most_tried: usize,
+) -> bool {
     if nodes.contains_key(&node.key) {
         return true;
     }
@@ -158,7 +198,7 @@ fn add_node(nodes: &mut BTreeMap<PublicKey, Entry>, own_id: &Hash, node: &Found)
     if in_net >= MOST_BESIDE && !is_near(&node.place.ip) {
         return false;
     }
-    if beside >= BUCKET_SIZE || tried >= MOST_TRIED {
+    if beside >= BUCKET_SIZE || tried >= most_tried {
         return false;
     }
     nodes.insert(
@@ -172,6 +212,7 @@ fn add_node(nodes: &mut BTreeMap<PublicKey, Entry>, own_id: &Hash, node: &Found)
             request: None,
             record: None,
             asked: None,
+            left: 0,
         },
     );
     true
@@ -204,19 +245,26 @@ impl Common {
     }
 
     pub fn send(&self, bytes: &[u8], to: &SocketAddr) {
+        let ip = match to.ip() {
+            IpAddr::V4(ip) if self.is_for_both => IpAddr::V6(ip.to_ipv6_mapped()),
+            ip => ip,
+        };
         // It can get lost on its way too.
-        let _ = self.socket.send_to(bytes, to);
+        let _ = self.socket.send_to(bytes, SocketAddr::new(ip, to.port()));
     }
 
-    /// What others see is where this node is, unless it was told another address. If
+    /// What enough others see is where this node is, unless it was told another address. If
     /// they see another port, something on the way changes it for each of them, and
     /// new nodes couldn't reach this one there.
-    pub fn learn_place(&mut self, shared: &Shared, seen: &(IpAddr, u16)) {
+    pub fn learn_place(&mut self, shared: &Shared, from: &IpAddr, seen: &(IpAddr, u16)) {
         let (ip, port) = *seen;
-        if !self.own.ip.is_unspecified() || port != self.own.udp {
+        if self.is_told || port != self.own.udp || is_special(&ip) || is_near(&ip) {
             return;
         }
-        if !ip.is_unspecified() && !is_near(&ip) {
+        if let Some(ip) = self.votes.add(from, &ip) {
+            if ip == self.own.ip {
+                return;
+            }
             self.own.ip = ip;
             let mut node = shared.node();
             let head = place_of_head(&node);
@@ -243,6 +291,7 @@ impl Discovery {
     ) -> Discovery {
         let own_id = keccak256(network.public());
         let newer = Table::new(network.public(), first.clone());
+        let is_for_both = socket.local_addr().is_ok_and(|own| own.is_ipv6());
         let mut common = Common {
             network,
             random: Random::new(seed),
@@ -251,7 +300,10 @@ impl Discovery {
             record_number: now().as_millis() as u64,
             recorded: None,
             own: place,
+            is_told: !place.ip.is_unspecified(),
+            votes: Votes::default(),
             socket,
+            is_for_both,
         };
         common.renew_record((0, 0));
         Discovery {
@@ -290,6 +342,8 @@ impl Discovery {
         let mut told = 0;
         loop {
             if let Ok((size, from)) = self.common.socket.recv_from(&mut buffer) {
+                // Records say the short form.
+                let from = SocketAddr::new(from.ip().to_canonical(), from.port());
                 if size <= MOST_PACKET {
                     let bytes = &buffer[..size];
                     if !self.newer.take(&mut self.common, &shared, bytes, &from) {
@@ -335,12 +389,12 @@ impl Discovery {
     /// don't answer.
     fn check(&mut self) {
         for node in self.first.clone() {
-            self.add(&node);
+            self.add(&node, MOST_TRIED);
         }
         let mut pinged = Vec::new();
         let mut gone = Vec::new();
         for (key, entry) in self.nodes.iter_mut() {
-            if let Some((_, time)) = entry.ping {
+            if let Some((_, time, _)) = entry.ping {
                 if !is_past(time, ANSWER_TIME) {
                     continue;
                 }
@@ -370,14 +424,14 @@ impl Discovery {
         };
         let hash = self.send(&ping, place);
         if let Some(entry) = self.nodes.get_mut(key) {
-            entry.ping = Some((hash, Instant::now()));
+            entry.ping = Some((hash, Instant::now(), place.ip));
         }
     }
 
     /// Takes a node into the table if there is room for it. Returns whether it is
     /// there.
-    fn add(&mut self, node: &Found) -> bool {
-        add_node(&mut self.nodes, &self.own_id, node)
+    fn add(&mut self, node: &Found, most_tried: usize) -> bool {
+        add_node(&mut self.nodes, &self.own_id, node, most_tried)
     }
 
     /// The nodes in the table that are nearest to an id, if they have answered.
@@ -410,6 +464,7 @@ impl Discovery {
             self.send(&Packet::Find(target), &node.place);
             if let Some(entry) = self.nodes.get_mut(&node.key) {
                 entry.asked = Some(Instant::now());
+                entry.left = MOST_NODES;
             }
         }
     }
@@ -430,10 +485,9 @@ impl Discovery {
         };
         // Only a node that has answered a ping is really at its address. Others get
         // nothing that is longer than what they have sent.
-        let is_proved = self
-            .nodes
-            .get(&key)
-            .is_some_and(|entry| entry.is_proved() && entry.place.ip == place.ip);
+        let known = self.nodes.get(&key).filter(|entry| entry.is_proved());
+        let is_known = known.is_some();
+        let is_proved = known.is_some_and(|entry| entry.place.ip == place.ip);
         match signed.packet {
             Packet::Ping { tcp, .. } => {
                 let pong = Packet::Pong {
@@ -443,7 +497,9 @@ impl Discovery {
                 };
                 self.send(&pong, &place);
                 place.tcp = tcp;
-                if !is_proved && self.add(&Found { key, place }) {
+                // One that is known somewhere else stays there for as long as it answers.
+                // Others may have sent the packet again from here.
+                if !is_known && self.add(&Found { key, place }, MOST_TRIED_CALLERS) {
                     let is_waiting = self.nodes.get(&key).is_some_and(|e| e.ping.is_some());
                     if !is_waiting {
                         self.ping(&key, &place);
@@ -462,16 +518,23 @@ impl Discovery {
                 }
             }
             Packet::Nodes(nodes) => {
-                let was_asked = self
-                    .nodes
-                    .get(&key)
-                    .and_then(|entry| entry.asked)
-                    .is_some_and(|time| !is_past(time, 2 * ANSWER_TIME));
-                if is_proved && was_asked {
-                    for node in nodes.iter().take(MOST_NODES) {
-                        if is_plausible(&node.place.ip, &place.ip) {
-                            self.add(node);
-                        }
+                let entry = match self.nodes.get_mut(&key) {
+                    Some(entry) if is_proved => entry,
+                    _ => return,
+                };
+                if entry
+                    .asked
+                    .is_none_or(|time| is_past(time, 2 * ANSWER_TIME))
+                {
+                    return;
+                }
+                // They come in several packets, but not in any number of them.
+                let count = std::cmp::min(nodes.len(), entry.left);
+                entry.left -= count;
+                for node in &nodes[..count] {
+                    let Place { ip, udp, .. } = node.place;
+                    if is_plausible(&ip, &place.ip) && udp > LOWEST_PORT {
+                        self.add(node, MOST_TRIED);
                     }
                 }
             }
@@ -510,8 +573,13 @@ impl Discovery {
         seen: Option<(IpAddr, u16)>,
         number: Option<u64>,
     ) {
+        // Whoever got the ping could send the answer in the name of any other address, which
+        // would then get what this node sends. So it has to come from where the ping went.
+        let is_answer = |sent: (Hash, Instant, IpAddr)| {
+            sent.0 == *ping && sent.2.to_canonical() == place.ip.to_canonical()
+        };
         let entry = match self.nodes.get_mut(key) {
-            Some(entry) if entry.ping.is_some_and(|(hash, _)| hash == *ping) => entry,
+            Some(entry) if entry.ping.is_some_and(is_answer) => entry,
             _ => return,
         };
         entry.ping = None;
@@ -526,7 +594,7 @@ impl Discovery {
             (number, _) => number.is_some(),
         };
         if let Some(seen) = seen {
-            self.common.learn_place(shared, &seen);
+            self.common.learn_place(shared, &place.ip, &seen);
         }
         if is_new {
             let hash = self.send(&Packet::AskRecord, &place);
@@ -560,9 +628,56 @@ mod tests {
                     tcp: 30303,
                 };
                 let key = [number; 64];
-                count += add_node(&mut nodes, &[0; 32], &Found { key, place }) as usize;
+                let node = Found { key, place };
+                count += add_node(&mut nodes, &[0; 32], &node, MOST_TRIED) as usize;
             }
             assert_eq!(count, most, "{net}");
         }
+    }
+
+    /// Nodes that only say that they are there leave room for those that others know.
+    #[test]
+    fn callers_leave_room() {
+        let mut nodes = BTreeMap::new();
+        let mut counts = [0; 2];
+        for (i, most) in [MOST_TRIED_CALLERS, MOST_TRIED].into_iter().enumerate() {
+            for number in 0..1000u32 {
+                let mut key = [i as u8; 64];
+                key[..4].copy_from_slice(&number.to_be_bytes());
+                let place = Place {
+                    ip: "10.0.0.1".parse().unwrap(),
+                    udp: 30303,
+                    tcp: 30303,
+                };
+                counts[i] += add_node(&mut nodes, &[0; 32], &Found { key, place }, most) as usize;
+            }
+        }
+        assert_eq!(
+            counts,
+            [MOST_TRIED_CALLERS, MOST_TRIED - MOST_TRIED_CALLERS]
+        );
+    }
+
+    /// One node, or many in the same network, can't say alone where this one is.
+    #[test]
+    fn the_place_needs_votes() {
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let (own, wrong) = (ip("8.8.8.8"), ip("9.9.9.9"));
+        let mut votes = Votes::default();
+        for i in 0..100 {
+            assert_eq!(votes.add(&ip(&format!("20.0.0.{i}")), &wrong), None);
+        }
+        assert_eq!(votes.add(&ip("20.0.1.1"), &own), None);
+        assert_eq!(votes.add(&ip("20.0.2.1"), &own), None);
+        assert_eq!(votes.add(&ip("20.0.3.1"), &own), Some(own));
+        assert_eq!(votes.add(&ip("20.0.4.1"), &wrong), None);
+        assert_eq!(votes.add(&ip("20.0.5.1"), &wrong), None);
+        // The address can change.
+        let mut found = None;
+        for i in 0..MOST_VOTES {
+            found = found.or(votes.add(&ip(&format!("30.0.{i}.1")), &wrong));
+        }
+        assert_eq!(found, Some(wrong));
+        assert_eq!(votes.list.len(), MOST_VOTES);
     }
 }

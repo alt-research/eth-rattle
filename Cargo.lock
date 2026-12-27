@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "aggregate"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "lean_vm",
 ]
@@ -30,7 +30,7 @@ dependencies = [
 
 [[package]]
 name = "chain"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aggregate",
  "curves",
@@ -53,7 +53,7 @@ dependencies = [
 
 [[package]]
 name = "client"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aggregate",
  "chain",
@@ -70,7 +70,7 @@ dependencies = [
 
 [[package]]
 name = "conformance"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "engine",
@@ -80,42 +80,49 @@ dependencies = [
  "json",
  "node",
  "rlp",
+ "trie",
  "u256",
 ]
 
 [[package]]
 name = "curves"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hashes",
 ]
 
 [[package]]
 name = "disk"
-version = "0.1.0"
+version = "0.2.0"
+dependencies = [
+ "threads",
+]
 
 [[package]]
 name = "engine"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "evm",
  "hashes",
  "json",
  "rlp",
+ "threads",
  "trie",
  "u256",
 ]
 
 [[package]]
 name = "evm"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "curves",
  "disk",
+ "flat",
  "hashes",
  "rlp",
  "sphincs",
+ "threads",
  "trie",
  "u256",
 ]
@@ -132,8 +139,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "flat"
+version = "0.2.0"
+dependencies = [
+ "threads",
+]
+
+[[package]]
 name = "genesis"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "evm",
@@ -146,11 +160,11 @@ dependencies = [
 
 [[package]]
 name = "hashes"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "import"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "genesis",
@@ -168,7 +182,7 @@ dependencies = [
 
 [[package]]
 name = "json"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "keccak256"
@@ -253,7 +267,7 @@ dependencies = [
 
 [[package]]
 name = "node"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aggregate",
  "chain",
@@ -267,13 +281,14 @@ dependencies = [
  "lean_vm",
  "p2p",
  "rlp",
+ "threads",
  "trie",
  "u256",
 ]
 
 [[package]]
 name = "p2p"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "curves",
  "hashes",
@@ -308,21 +323,21 @@ dependencies = [
 
 [[package]]
 name = "rlp"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "u256",
 ]
 
 [[package]]
 name = "sphincs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "hashes",
 ]
 
 [[package]]
 name = "stateless"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "chain",
  "engine",
@@ -336,13 +351,14 @@ dependencies = [
 
 [[package]]
 name = "threads"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "trie"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "disk",
+ "flat",
  "hashes",
  "rlp",
  "threads",
@@ -350,7 +366,7 @@ dependencies = [
 
 [[package]]
 name = "u256"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "verifier"

@@ -26,14 +26,14 @@ const MOST_TIME: u64 = 4_000;
 const MOST_HELD: u64 = 10;
 
 /// The node for one answer, which takes it many times.
-struct Turns<'a> {
+pub struct Turns<'a> {
     shared: &'a Shared,
     /// When this turn has begun.
     since: Instant,
 }
 
 impl<'a> Turns<'a> {
-    fn new(shared: &'a Shared) -> Turns<'a> {
+    pub fn new(shared: &'a Shared) -> Turns<'a> {
         Turns {
             shared,
             since: Instant::now(),
@@ -44,7 +44,7 @@ impl<'a> Turns<'a> {
         self.since.elapsed().as_millis() as u64 >= MOST_HELD
     }
 
-    fn node(&mut self) -> MutexGuard<'a, Node> {
+    pub fn node(&mut self) -> MutexGuard<'a, Node> {
         if !self.is_over() {
             return self.shared.node_after_others();
         }

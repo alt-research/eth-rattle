@@ -12,13 +12,13 @@ private networks and the random blocks in [NETWORKS.md](NETWORKS.md).
 
 ```sh
 find crates bin tests -name '*.rs' | LC_ALL=C sort | xargs sha256sum | sha256sum
-# 4ffdbf54a5c40c2630964f97c3d9a805bac201df87be83e141f4526de2bce205
+# 9bf50a251c787dec0777709f33c4c0f7febffa7e5d7d78adabbbfa42de655faa
 sha256sum bazel-bin/{bin/stateless/stateless,bin/import/import,tests/conformance/conformance}
-# c3aaceb16d9485c0cca5584ae3b24760c8e948bdbcffc3203f2a045b4e593678
-# dbd7ad30064519f452e697f6db3d8be608c77f789fdb0ad750510952d09e0e83
-# a9a745744c544026419478be9ff0c3bc6ab30adc30f765b24d3824648828a987
+# 97375aeb40ac15ca75af82747b8f07d86121b77cc0158ceb3cb1c6a2bdd478df
+# 1e0977171215cbdb822c89599a816e730edf73d87f7ae125b7aaca760f8572c0
+# d70584d39b925c6be647bf28b5dfbcb1297149d7b42f46cd339f43e53494aa06
 sha256sum bazel-bin/bin/client/client
-# 3177ef9d15c88c02e429026d041902c126cd9508dca7d03a1486c421bf74fc81
+# cad54430ee63ed637b2ca5364265e388e856f94546f4ba88971917d404420bfe
 ```
 
 With [the experiment with EIP-8288](#an-experiment-with-eip-8288), there are other sources and
@@ -196,9 +196,10 @@ The operations on BLS12-381 and the pairings were 2 to 7 times slower before the
 shorter ways that are usual: numbers split by a map of the curve, tables shared among the points
 of a sum, one loop for all pairs of a pairing, and a last power with fewer steps. The fields are
 still plain code without assembly, which a proof couldn't cover, so clients with hand-written
-fields are faster at these.
+fields are faster at these. Pairings have become faster since: see [the longest
+transactions](#the-longest-transactions).
 
-Loops are another such thing. Code that has jumped often runs in a second form from then on
+Loops are another such thing. Code that has jumped often, or that many transactions have run, takes a second form
 ([steps.rs](../crates/evm/src/steps.rs)): it is cut at its jumps, with one check of the gas and
 the stack for each part, and a PUSH is joined to the instruction after it. Whatever this form
 doesn't have, and every part whose check fails, runs byte by byte as before, so both ways give
@@ -453,6 +454,18 @@ proofs on the live network. Both started from nothing, Lighthouse from a checkpo
 | Other nodes that it was connected to at the end | 16: geth, Reth, Erigon, Nimbus and ethrex |
 | Time for a question of a user during all that, asked again and again | 1 ms in the middle, 0.13 s for 99%, 0.19 s at most, of 5,434 |
 
+On 23 December 2026, the newest version ran the same way, also built with proofs, beside the same
+Lighthouse. The network had grown by then.
+
+| What | Result |
+|---|---|
+| Blocks from other nodes | 64,562 in 1,066 s, with 0 invalid |
+| After that | Lighthouse reports the head as verified for 70 minutes. Of the last 300 new blocks, the one in the middle took 7 ms, and the slowest 20 ms. |
+| Other nodes that it was connected to | 22 |
+
+Lighthouse's only errors came from its own backfill: other consensus clients sent it no old blocks
+for one epoch.
+
 Earlier runs found two faults that the tests above didn't:
 
 - The thread that runs old blocks left the consensus client waiting for over 2 seconds, and
@@ -474,7 +487,7 @@ about a quarter of its state. On 19 December 2026, the client joined it with
 |---|---|
 | The state after block 4,246,507, from nodes of Geth and Nethermind | 47,921,727 accounts and 246,085,577 slots in 54 minutes, with three newer states on the way. The client was stopped once in the middle, replaced by a faster one, and went on. |
 | What was missing at the end, since the state had changed meanwhile | 5,761 nodes of tries, in under a minute |
-| Files | 64 GB of data and 17 GB for finding it |
+| Files | 64 GB of data and 17 GB for finding it, or 9 GB in the form of [a newer version](#a-smaller-table) |
 | Memory | 0.6 to 1.3 GB |
 | The 117 blocks after that, up to the newest one | All valid, in 37 seconds |
 | After that | Lighthouse reports the head as verified, and no block was called invalid |
@@ -498,7 +511,7 @@ network disk.
 |---|---|
 | The state from other nodes | 439,383,126 accounts and 1,685,764,631 slots in 3.1 hours |
 | What was missing at the end, since the state had changed meanwhile | An earlier version looked for it for 5.5 hours without an end. Then the threads that look for it no longer waited for each other, and the rest took 10 minutes. |
-| Files | 513 GB |
+| Files | 513 GB, of which 137 GB for finding the data, or 59 GB in the form of [a newer version](#a-smaller-table) |
 | Memory | 1.0 to 1.6 GB, besides what the system keeps files in |
 | Blocks that it ran while it followed the chain | 1,763, all valid. Cargo built the programs for a part of them. |
 
@@ -520,6 +533,274 @@ nothing ahead or only the first transaction of each sender, 41 of 481 blocks too
 over 8, and the slowest 13. The eight slowest are full of large transactions to one contract. In the
 six of them that were looked at more closely, one account sends several of these. The client now
 runs all of them ahead, but no such block came while that was measured.
+
+### A smaller table
+
+The table that says where each node of the state is on the disk only grew to twice its size. With
+mainnet's state it had 137 GB and was a third full, so most of it wasn't in memory, and finding a
+node took one more read from the disk. Since version 3 of the files, a table can have any size and
+is up to four fifths full.
+
+| What, on 24 December 2026 | Old form | New form |
+|---|---|---|
+| Mainnet's table, after block 26,699,499 | 137.4 GB, made anew in 14 minutes | 58.7 GB, made from the old files in 17 minutes |
+| Hoodi's table, after block 4,250,790 | 17.2 GB | 9.1 GB, made from the old files in 101 seconds |
+
+A newer version reads the files of an older one, and makes its next table in the new form. On a copy
+of Hoodi's files with each form, the older version and the newer one gave the same answers to
+`eth_getProof` for all 207 accounts that sent or got something in the last 64 blocks: 165 with a
+balance, 46 with code, 1,677 nodes of proofs and 61 slots with a value. On 23 December, the newer
+version also followed Hoodi on the files of an older one, and `admin_prune` copied 385 million
+pieces in 34 minutes, where the older one took 42. No block was called invalid.
+
+Then three programs took turns, twice each, on the same 2,100 new blocks of mainnet, 26,699,500 to
+26,701,599, on the network disk: one of 21 December, from before [transactions ran
+ahead](#transactions-ahead-of-their-block); one of 23 December; and the same with the smaller table.
+Each started again from a linked copy of the state after block 26,699,499, with no files in memory,
+ran 1,800 blocks without a pause and then 300 one a second. The times are those of
+`engine_newPayload`, and the reads are those from the disk during all 2,100 blocks.
+
+| Program | First 1,800 blocks | The 300 after | In the middle | Slowest | Reads |
+|---|---|---|---|---|---|
+| Of 21 December | 543 and 543 ms | 344 and 350 ms | 263 and 262 ms | 5.4 and 5.9 s | 5.31 million |
+| Of 23 December | 473 and 487 ms | 300 and 306 ms | 214 and 220 ms | 5.6 and 5.5 s | 5.30 million |
+| The same with the smaller table | 464 and 468 ms | 282 and 287 ms | 203 and 203 ms | 5.0 and 5.1 s | 4.97 million |
+
+So the smaller table makes blocks about 6% faster, with 6% fewer reads. Most of the time still goes
+to reads of the nodes of the tries, one after another.
+
+### One read for each node
+
+The files find a node by its hash. That took one read of the table and another one of the node itself,
+and only then is it known which node comes next. In blocks of mainnet, the longest row of reads that
+wait for each other had 9.8 on average, and would have 5.3 without those of the table. Since version 4
+of the files, a node says after its encoding where on the disk the nodes below it are, and an account's
+leaf where its storage starts.
+So one read is enough for each. If a node isn't there any more, for example since the state was
+copied, its hash shows that, and the table still has it. Nobody outside sees these numbers: hashes,
+proofs, witnesses and what other nodes get are as before.
+
+Hoodi's state after block 4,250,790 with such numbers took 65.1 GB, and 61.7 without. The same program
+ran the same 211 blocks from both, twice each, one block a second, with no files in memory at the start
+and with tables of the same size:
+
+| State, on 25 December 2026 | Reads during all blocks | Average | 95 of 100 blocks |
+|---|---|---|---|
+| Without places | 104,572 and 104,679 | 13.3 and 13.3 ms | 31.5 and 32.7 ms |
+| With places | 53,338 and 53,440 | 9.9 and 9.8 ms | 16.9 and 16.3 ms |
+
+Another program used the disk at the same time, so the times are less certain than the counts.
+
+A small state gains less. The 2,001 blocks 70,000 to 72,000 of
+hegota-devnet-0, three rounds in turns, each from a new copy of the state that wasn't in memory yet,
+where the state takes 488 instead of 423 MB:
+
+| State | Average | In the middle | 95 of 100 blocks |
+|---|---|---|---|
+| Without places | 3.53, 3.48, 3.53 ms | 3.02, 2.95, 2.96 ms | 6.1, 6.1, 6.4 ms |
+| With places | 3.21, 3.14, 3.20 ms | 2.72, 2.74, 2.73 ms | 4.9, 4.9, 5.0 ms |
+
+### Nodes next to those below them
+
+A disk reads whole pages, and 16 kB take it about as long as 4. So it matters what is beside a node. A
+copy of the state used to write the nodes of a trie level by level, a few thousand at a time. Then those below a
+node were mostly 16 to 128 MB away. Now a node comes right after the last one below it, and for 97% of all
+nodes, the others below it are less than 64 kB away. If the copy has 16 GB or more, a read of a node also gets
+what is before it, 16 kB in all. The next node on the way down is often there. For ways from the root of Hoodi's
+state to 1,500 random accounts, these are the reads that wait for each other after the first four nodes,
+which are in memory anyway:
+
+| Each read gets | Reads on the way |
+|---|---|
+| Only the node | 1.97 |
+| Its pages | 1.69 |
+| 16 kB up to its end | 1.12 |
+
+The same program ran 211 blocks of Hoodi from copies of the same state, one block a second, with no files
+in memory at the start, on 25 December 2026:
+
+| State | Average | The slowest |
+|---|---|---|
+| In the old order | 9.9 ms | 43 ms |
+| In the new order | 9.4 ms | 30 ms |
+
+Whoever goes through the whole state gains more. Making a flat state of Hoodi took 18 minutes from the old
+order, and 4 from the new one with 40 threads.
+
+A state from other nodes comes in this order too, since each range of accounts and slots is written as its
+part of the trie. For a state from an older version, `admin_prune` makes the copy.
+
+### A flat state
+
+With places, each node takes one read. But an account of mainnet is still below seven or more of them,
+and each has to be there before anybody knows where the next one is. A slot's value often says which slot
+comes next, and then no thread can look ahead. With [`--flat auto`](OPERATING.md#a-flat-state), values are in
+a file of their own too. Its pages have 4 kB each, and a keyed hash of the address and the slot says which
+one to read. Others work in a similar way: Geth calls it snapshots, and ethrex FlatKeyValue.
+
+62 of 100 slots that mainnet's transactions had to wait for were empty. So a second file, with about one
+byte for each value, says of 98 to 99 of 100 such slots that nothing is there, and then nobody
+reads their page. It never says that of a slot that has a value. ethrex does the same with a
+[Ribbon filter](https://arxiv.org/abs/2103.02515), and here it is a
+[Bloom filter](https://dl.acm.org/doi/10.1145/362686.362692), whose bits for one page of values are next to each
+other. For mainnet it has 2.6 GB, which the system keeps in memory.
+
+The new state root still needs the nodes above whatever has changed. While a block runs, 16 threads
+walk down to each account and slot as soon as something is written there for the first time.
+
+What has changed since the file was made stays in memory, and in a log that is on the disk before the
+tries' own files name the new state. After a million changes they go to the file. Readers may always
+hear that nothing is known, and then they use the tries.
+
+| Test | |
+|---|---|
+| Random chains with branches, saves that fail, and crashes, against maps with every state | `crates/flat/tests/random.rs` |
+| A crash at any moment while pages change, with any part of what isn't safe yet on the disk | `a_crash_does_no_harm` in `crates/flat/src/base.rs` |
+| Older tries, such as those of a backup, beside a file that was changing when the client ended | `a_changing_base_knows_no_older_state` in `crates/flat/src/lib.rs` |
+| Twenty ways to break the rules for this on purpose | Each made one of these tests fail |
+| All changes of random transactions have their nodes in memory at the end of a block | `knows_the_ways_to_all_changes` in `crates/evm/tests/disk.rs` |
+| 395 blocks with and without a flat state, with four crashes in between | `keeps_a_flat_state` in `bin/client/tests/engine.rs` |
+| The official tests with a flat state of each first block, where every answer is compared with the tries: 1,775,280 runs | None failed, and all of 47,453,329 answers were right |
+| The same runs with the flat state's answers alone | None failed |
+
+```sh
+conformance blockchain --compare-flat FILES
+conformance blockchain --flat FILES
+```
+
+Hoodi's 341 million accounts and slots took 18 minutes and less than 0.7 GB of memory. The file has
+14.1 GB, beside tries of 65.1 GB. The same program ran the same 211 blocks twice each with and without
+it, in turns, with no files in memory at the start:
+
+| Hoodi, on 25 December 2026 | Reads during all blocks | Average | 95 of 100 blocks | The slowest |
+|---|---|---|---|---|
+| Without a flat state | 53,300 and 53,350 | 9.8 and 9.8 ms | 17.3 and 17.1 ms | 45 and 45 ms |
+| With a flat state | 27,167 and 27,113 | 9.4 and 9.4 ms | 13.9 and 15.1 ms | 21 and 21 ms |
+
+Another program used the disk at the same time, so the times are less certain than the counts.
+
+Mainnet's took 1 hour and 25 minutes with 16 threads, after all nodes had been written in the new order. The
+file has 87 GB, beside tries of 444 GB. These are the same 300 blocks each, one a second, with one turn for each
+line:
+
+| Mainnet, on 26 December 2026 | Average | Middle | 95 of 100 blocks | The slowest |
+|---|---|---|---|---|
+| After 1,900 blocks, without a flat state | 62.6 ms | 43.9 ms | 139 ms | 625 ms |
+| With one | 55.4 ms | 39.7 ms | 134 ms | 525 ms |
+| After 4,000 blocks, an older version without a flat state | 69.8 ms | 51.3 ms | 125 ms | 1,065 ms |
+| With one | 63.5 ms | 43.9 ms | 110 ms | 1,093 ms |
+
+The first of these had begun with one. But this test had shared the file with an earlier turn, which had
+changed it. The client noticed that at its start, went on without the flat state, and called every block valid.
+
+A state that is in memory doesn't gain anything. On hegota-devnet-0, whose tries have 42 MB, 1,201
+blocks took 2.19 and 2.29 ms on average with a flat state, and 2.09 and 2.10 ms without one. So `--flat auto`
+makes none below 16 GB.
+
+### Packed blocks
+
+Blocks, their access lists and their receipts are packed with Snappy's format before they go to the
+disk, each by itself, if that makes them smaller. The index keeps 8 bytes of each transaction's hash
+instead of 32, since the transaction itself says whether it is the right one. And only the newest
+blocks stay in memory. Others are read when somebody asks for them. Who sent each transaction is kept
+beside the block, with 20 bytes each. Working that out again took most of the time of an answer with
+transactions or receipts. Reth and Erigon keep senders too.
+
+| After the first 75,283 blocks of hegota-devnet-0, on 25 December 2026 | Before | Now |
+|---|---|---|
+| All files | 8,548 MB | 7,583 MB |
+| Memory of its own after the start | 323 MB | 138 MB |
+| The same after 2,000 more blocks | 469 MB | 202 to 293 MB |
+
+The same 2,001 blocks, two rounds in turns, took 2.63 and 2.61 ms on average before, and 2.44 and
+2.42 ms with packing, so that costs no time.
+
+Older versions had two files, `blocks` and `index`, and would cut both at the first line that they
+don't know. So the files are now in a folder with the name `blocks`, which an older version can't
+open. Tests move the files of an older version, also after a stop in the middle of that.
+
+### Slots that a transaction will read
+
+A block without an access list doesn't say what its transactions read. Some read hundreds of slots, one
+after another, and each one that isn't in memory is a wait for the disk. Once a transaction has waited
+for 8 of them, scouts run it too, with guesses for what nobody has read yet. They note what that was,
+have up to 32 threads read it at the same time, and begin again with the real values, until nothing
+new comes or the transaction is done.
+
+One guess for all unknown slots isn't enough, since code goes other ways with other values. So there are six
+scouts: such a slot holds 1, 0, a large number, or what the last known slot held that the same place
+in the code has read. An account that nobody has read is either read at once, or taken for one that
+isn't there. The next scout begins 1.5 ms after the last one, and only if the transaction still runs. Each
+one that finds little stops soon, because the transactions need the processors too. ethrex had these
+ideas first, and tries its guesses one after another. What is kept are values by the root of their
+storage, so they are right for any state, and what the scouts' runs gave is thrown away.
+
+A transaction can also name what it needs. Some ask over a hundred contracts one after another, and
+the addresses of all are in the input. So a scout first reads every account that the input names.
+
+### The next tries ahead
+
+The root after a block needs all changes, so it used to come after the last transaction. But most blocks
+wait for one or two long transactions in the end, when all others have run and the processors have little to do.
+What those have left is known then, so a thread makes the next tries from that, with up to 8 threads, and
+again whenever a transaction leaves something else. When the block has ended, only what is different
+still has to change. A block gets at most 24 rounds of this, and those of mainnet took 12 or fewer.
+
+300 blocks of mainnet took 98.9 and 99.6 ms on average with this, and 114.6 and 116.1 ms without it, in
+turns on 26 December 2026. That was without a flat state, and with a build from Cargo, which is slower
+than one with proofs.
+
+Nothing of this has to be right. The root says all that is in a trie, whatever the way there. If it
+isn't the one that the block has, the work is done again without this. ethrex also makes the tries while the
+block runs.
+
+The block doesn't wait for its helpers to end either: they notice within a few milliseconds that it
+is over. What they still hold in memory can't change meanwhile, so new nodes are kept beside it, and
+come together with the rest when nobody waits.
+
+| Test | |
+|---|---|
+| Random blocks with and without a draft, also with wrong ones and with ones that stopped halfway | `commits_the_same_from_a_draft` in `crates/evm/src/draft.rs` |
+| Random changes to many tries, some of them made ahead | `changes_many_tries_at_once` in `crates/trie/src/nodes.rs` |
+| Nodes that were there already, and that only a draft still needs | `keeps_what_a_draft_has_found` there |
+| Nodes that several copies share | `copies_share_the_layers` in `crates/trie/src/map.rs` |
+| All reads for the root are there before it is made | `crates/evm/tests/disk.rs` |
+
+### Many authorizations
+
+A transaction of EIP-7702 can have hundreds of signatures, and finding out who made them is nearly all
+the work with it. Several threads share that now, and whoever finds a signer does so for the pool, for
+what runs ahead, and for the block.
+
+Blocks made for this went through the Engine API on a computer with 32 processors, on 25 December
+2026:
+
+| Signatures in the block | Before | Now |
+|---|---|---|
+| 959 | 25 ms | 8.3 to 8.6 ms |
+| More than 6,000 | 49 to 51 ms | 36 to 40 ms |
+
+### Going over to a copy
+
+Old states go away when a copy with only the newer ones takes the place of the files. Four waits for
+the disk came while the node could do nothing else, so one block after each copy took about 60 ms
+longer. Now the copy is made safe before, and all that needs a look at each node in memory comes before
+the change too. The change itself takes less than 1 ms on hegota-devnet-0.
+
+### At the start
+
+At its start, the client reads the index of all blocks and checks whether the newest ones came to the
+disk as a whole. Several threads now read the index, decode the headers and check the blocks, and
+transactions are sorted once at the end instead of one by one. Only blocks after the state on disk are
+checked, since all before it were safe on the disk before that state went there. The state and the
+blocks are also opened at the same time. These are the times until the first answer, with the first
+70,000 blocks of hegota-devnet-0, on 25 December 2026. Both versions took turns, three times:
+
+| | Before | Now |
+|---|---|---|
+| With no file in memory | 4.0 to 4.2 s | 1.9 to 2.0 s |
+| With all files in memory | 2.3 s | 0.7 s |
+| Memory of its own after that | 316 to 318 MB | 223 to 262 MB |
 
 ### Transactions ahead of their block
 
@@ -550,8 +831,9 @@ balances of USDT or USDC as one before them.
 time. In a simulation on 16 of these blocks, in which each part of the state takes about 0.15 ms when a
 block first reads it, a block took 0.25 s instead of 1.5 s. A real disk may give more or less.
 
-A block can be made so that each transaction depends on the one before. Then all of this is for nothing,
-and such blocks took up to 4% longer with 32 processors, and up to 18% with four.
+A block can be made so that each transaction depends on the one before. Then all of this is for
+nothing. With the version of 23 December, such blocks took up to 5% longer than without it with 32
+processors, 30% with four, and 50% with two.
 
 `takes_only_what_would_be_the_same` in [chain/together.rs](../crates/chain/src/together.rs) compares
 both ways on 1,499 random blocks, whose transactions often depend on each other. It and
@@ -608,6 +890,141 @@ compared:
 
 With fewer than 4 processors, no other thread makes these roots, since that took 1 ms more.
 
+### Saves of a large state
+
+Every 64 blocks, what has changed goes to the disk. With mainnet's state, that is about 450,000 nodes.
+Finding out which of them to write, and where those below them are, took more than a second, and the
+next block had to wait for that. Geth, Reth and ethrex have a frozen layer of changes that another
+thread writes. Now eth-rattle does the same: a thread gets the nodes as they are at that moment, and
+its own view of the files. The state takes over the result in one short step, and the nodes that no
+state needs any more go in the same way.
+
+Both versions took a turn on the same 300 blocks of mainnet, 26,707,422 to 26,707,721, one a second,
+on 25 December 2026. Each started from a new linked copy of the state on a network disk, with no files
+in memory, and first ran the 300 blocks before these without a pause:
+
+| `engine_newPayload` | Before | Now |
+|---|---|---|
+| The five blocks after a save | 1,341 to 1,662 ms | 66 to 262 ms |
+| The 295 others, on average | 206 ms | 206 ms |
+| All 300, on average | 227 ms | 205 ms |
+| 95 of 100 blocks | 676 ms | 484 ms |
+| Blocks that took over a second | 10 | 5 |
+
+What is left is mostly waiting for the disk: a block needs about 2,470 reads.
+
+### Until the block has ended
+
+The threads that run transactions ahead went over a block four times and then ended, often long before
+the block did. Now they go on until then: when a guess has changed, they run again what started from
+it. They also read each transaction just before it runs, and prepare its receipt. So nobody waits for
+all signatures any more. If a block has no use for most of what they do, each transaction runs ahead
+only once.
+
+A signature takes less time too. Of the point that it is checked with, only odd multiples are
+prepared, and those of the generator are there from the start. Reading a transaction went from 104 to
+71 µs in the middle. As a comparison, checking the signature alone takes libsecp256k1 (v0.7.0) 55 to
+57 µs on this machine, and this code 66 µs.
+
+Two versions took turns on the same 140 blocks on 23 December 2026. Again, only the numbers in one row
+can be compared:
+
+| | Before | Now | Middle before | Middle now |
+|---|---|---|---|---|
+| 32 processors | 37.7 ms | 30.9 ms | 34.2 ms | 26.3 ms |
+| 8 processors | 38.3 ms | 31.9 ms | 34.9 ms | 28.7 ms |
+| 4 processors | 49.5 ms | 43.2 ms | 48.3 ms | 41.2 ms |
+| 2 processors | 78.6 ms | 73.3 ms | 75.7 ms | 71.7 ms |
+
+With 32 processors, the block had to run 5 of its 267 transactions again, and 24 before. With two,
+the helper threads have less time, and the gain comes mostly from reading each transaction just
+before it runs.
+
+### The longest transactions
+
+After that, a block took about as long as its longest transaction, and those check proofs of
+rollups: a bn254 pairing of four pairs took 4 to 5 ms. Several things made the pairings faster.
+
+- Whether a point of the twist has the right order follows from where the pairing's own loop
+  ends, which it works out anyway. That saves a separate check of about 0.2 ms for each point.
+  For BLS12-381 it is the check of Scott's note. For bn254 it is that the loop ends at
+  -psi^3(q), and only points of the right order do. Only a point whose pair is at infinity still
+  gets a check of its own.
+- The loop works on all pairs at once, with one inversion for all of them in each step.
+- The loop's count and the last power use signed digits.
+- Each coefficient of a product in the tower is a sum of products that is reduced only once.
+- The setup's points of KZG have their lines prepared, multiples of P-256's generator are in a
+  table, and a number for bn254 is cut into two halves.
+
+On one core, the same input each time, on 23 December 2026:
+
+| Precompiled contract | Seconds for 20 million gas, before | Now |
+|---|---|---|
+| bn254 pairing | 0.506 | 0.266 |
+| bn254 multiplication | 0.700 | 0.202 |
+| Point evaluation (KZG) | 1.222 | 0.810 |
+| P-256 signature | 0.661 | 0.351 |
+| BLS12-381 pairing | 0.665 | 0.529 |
+| BLS12-381 multiplication in G2 | 0.537 | 0.429 |
+| BLS12-381 sum of multiples in G2 | 0.624 | 0.545 |
+| BLS12-381 mapping to G2 | 0.556 | 0.519 |
+| BLS12-381 addition in G2 | 0.435 | 0.377 |
+
+The others stayed the same. A state also no longer copies its table of code for every thread
+that runs ahead: all of them share one, and each adds what it reads.
+
+A block with a list now reads, checks and runs its transactions in one round of threads. Before,
+all threads first read what the list says, and only then did transactions start. Whoever first
+needs a value now reads it for all.
+
+The same 140 blocks of mainnet, two versions in turns, and 14 of them made again with Amsterdam's
+rules and a list of what they change:
+
+| | Before | Now | Middle before | Middle now |
+|---|---|---|---|---|
+| 140 blocks without lists | 30.9 ms | 28.9 ms | 27.1 ms | 26.3 ms |
+| The slowest of them | 142.0 ms | 92.9 ms | | |
+| 14 blocks with lists | 36.8 ms | 26.1 ms | 23.4 ms | 18.0 ms |
+
+### Waiting less for each other
+
+A block of hegota-devnet-0 is small, and its transactions prove who has sent them with signatures that
+quantum computers aren't known to break. Such a block takes a few milliseconds, so it matters
+who waits for what. On 24 and 25 December 2026, these things changed:
+
+- The threads that work on a block wait for the next one, instead of starting for each. Starting took
+  about 75 µs for each thread, so the last of 30 came when the first were nearly done.
+- A block's list says what it reads and changes. So reading the state and making its new root begin
+  before the first transaction, and go on while transactions run. Reading the payload, checking
+  signatures and the roots of transactions and receipts also happen beside each other.
+- A block takes what the checks of signatures have found from the pool, if its transactions were there.
+- Up to four inputs of Keccak are hashed at once with AVX2: those of leanSPHINCS signatures, of the
+  nodes of tries and of a block's transactions. The last step of that took one
+  short hash from 592 to 446 ns, and one check of a leanSPHINCS signature from 253 to 187 µs.
+- A save of the state, every 64 blocks, held up the consensus client for about 110 ms. Now it only does
+  so for short steps. A call waited 789 µs on average for its turn, and now 45. With mainnet's state,
+  those steps [were still too long](#saves-of-a-large-state).
+- Blocks go to the disk in a thread of their own.
+
+Two programs, both built with proofs, took turns on the 2,001 blocks 70,000 to 72,000 of hegota-devnet-0,
+with 7.7 million gas and 43 transactions on average. Each time they started from a new copy of the
+state, and got one block after another through the Engine API. In the first two rows, no files were
+in memory at the start. In the last two they were, and each block's transactions came to the pool
+before the block, except for the 4% with blobs. The machine has 32 processors (Intel Xeon at 2.20
+GHz). These are the times for `engine_newPayload` in milliseconds, for each round:
+
+| Program | Average | In the middle | 95 of 100 blocks |
+|---|---|---|---|
+| Before | 9.97, 10.21, 10.07 | 8.96, 9.01, 9.07 | 13.7, 14.0, 13.7 |
+| Now | 2.57, 2.54, 2.53 | 2.06, 2.07, 2.03 | 4.4, 4.2, 4.2 |
+| Before, with a filled pool | 9.79, 9.89 | 9.10, 9.05 | 13.3, 13.4 |
+| Now, with a filled pool | 2.39, 2.20 | 1.94, 1.93 | 2.8, 2.7 |
+
+Without a filled pool, the slowest block took 90 to 102 ms before, and 50 to 54 now.
+
+What this doesn't say: these blocks are small. Blocks of mainnet have no lists before Amsterdam, and
+most of their time goes to [reads from the disk](#a-smaller-table), which this doesn't change.
+
 ### Beside other clients
 
 On 20 and 21 December 2026, each client got the same 90 blocks of Hoodi, 4,250,701 to 4,250,790,
@@ -642,6 +1059,132 @@ What to keep in mind:
   the few that they ran here.
 - eth-rattle ran often while it was made faster, and its blocks were the same ones. Nobody tuned
   the other clients.
+
+### On hegota-devnet-0
+
+hegota-devnet-0 is a public test network with the rules of Bogota. Seven other clients have
+[images](https://github.com/ethpandaops/hegota-devnets) for it. On 26 December 2026, all eight ran the
+same blocks through the Engine API, three rounds in turns, on a computer with 32 processors (Xeon, 2.2
+GHz), 125 GB of memory and a network disk. Each round began with copies of the same files, after block
+83,263. A block has 7.3 million gas and 41 transactions on average. Each client ran alone, in a
+container, with its default settings, without other nodes and with all blocks since the first one. In
+each round, every client started with no files in memory and got 10 blocks to warm up, 200 blocks one a
+second, and 300 without a pause. Then it made 60 blocks of its own from a pool with the transactions of
+the next three blocks, and answered users. Each number is the middle of the rounds, and the best ones
+are bold:
+
+| Milliseconds, or as the row says | eth-rattle | Besu | Erigon | ethrex | Geth | Nethermind | Nimbus | Reth |
+|---|---|---|---|---|---|---|---|---|
+| `engine_newPayload`, one block a second | **3.4** | 17.0 | 14.3 | 7.0 | 9.0 | 7.7 | 19.9 | 17.1 |
+| The slowest of those 200 | **5.9** | 59.1 | 205 | 10.8 | 17.3 | 30.6 | 59.6 | 33.5 |
+| `engine_newPayload`, without a pause | **2.9** | 11.6 | 88.5 | 5.9 | 8.1 | 5.5 | 19.8 | 15.6 |
+| `engine_forkchoiceUpdated` | **0.46** | 9.45 | 1.64 | 1.00 | 2.85 | 0.94 | 1.09 | 2.02 |
+| Processor time per block, one a second | 26 | 197 | 1,209 | 44 | 63 | 111 | **25** | 345 |
+| `engine_getPayload` | **1.9** | 6.7 | 11.3 | 7.6 | 3.2 | 2.4 | 5.5 | 2.0 |
+| Transactions in that block | **123** | 47 | 45 | 50 | 45 | **123** | **123** | 49 |
+| First answer after the start, s | **1.3** | 14.0 | 1.5 | 2.8 | 4.9 | 9.3 | 13.9 | 1.4 |
+| Own memory, MB | 342 | 1,689 | **329** | 712 | 703 | 972 | 417 | 614 |
+| Files, MB | **8,550** | 9,420 | 12,129 | 8,936 | 9,149 | 8,971 | 8,627 | 9,351 |
+
+| One question at a time, ms | eth-rattle | Besu | Erigon | ethrex | Geth | Nethermind | Nimbus | Reth |
+|---|---|---|---|---|---|---|---|---|
+| `eth_blockNumber` | **0.14** | 0.53 | 0.22 | 0.19 | 0.28 | 0.20 | 0.45 | 0.17 |
+| `eth_getBlockByNumber` | **2.17** | 3.56 | 3.54 | 3.78 | 3.90 | 2.66 | 4.82 | 2.92 |
+| `eth_getBalance` | **0.17** | 0.48 | 0.26 | 0.22 | 0.39 | 0.24 | 0.51 | 0.26 |
+| `eth_getTransactionReceipt` | **0.27** | 2.21 | 0.94 | 3.17 | 1.25 | 1.24 | 1.43 | 1.08 |
+| `eth_getBlockReceipts` | **0.70** | 3.16 | 1.28 | 2.43 | 4.28 | 1.32 | 3.41 | 1.01 |
+| `eth_getLogs` | **1.92** | 44.46 | 33.95 | 7.37 | 21.89 | 3.12 | 32.56 | 13.60 |
+| `eth_getProof` | **0.22** | 0.84 | 0.49 | 0.53 | 0.48 | 0.45 | 0.67 | 0.67 |
+| `eth_call` | **0.21** | 0.80 | 0.38 | 0.44 | 0.48 | 0.32 | 0.59 | 0.45 |
+| `eth_feeHistory` | **1.96** | 9.13 | 2.82 | 2.74 | 8.63 | 16.39 | 22.08 | 4.27 |
+
+Then 16 users asked the same questions as fast as they could, each with one connection, in three more
+rounds. Each kind of question had one second to warm up and then three that count:
+
+| Answers a second to 16 users | eth-rattle | Besu | Erigon | ethrex | Geth | Nethermind | Nimbus | Reth |
+|---|---|---|---|---|---|---|---|---|
+| `eth_blockNumber` | **301,094** | 22,345 | 102,207 | 87,292 | 80,380 | 70,358 | 3,892 | 204,557 |
+| `eth_getBlockByNumber` | **63,212** | 5,278 | 18,517 | 47,894 | 3,796 | 3,774 | 249 | 19,979 |
+| `eth_getBalance` | **230,788** | 35,978 | 84,078 | 76,776 | 62,810 | 113,621 | 3,694 | 69,033 |
+| `eth_getTransactionReceipt` | **119,252** | 18,858 | 53,275 | 85,407 | 43,315 | 38,961 | 1,251 | 57,690 |
+| `eth_getBlockReceipts` | **122,790** | 5,633 | 33,391 | 70,452 | 2,574 | 12,444 | 349 | 30,859 |
+| `eth_getLogs` | **15,800** | 417 | 5,622 | 4,801 | 424 | 1,307 | 20 | 1,955 |
+| `eth_getProof` | **150,216** | 25,436 | 41,014 | 44,820 | 42,099 | 92,722 | 2,698 | 40,629 |
+| `eth_call` | **118,052** | 29,256 | 60,962 | 56,328 | 46,047 | 92,676 | 3,147 | 60,624 |
+| `eth_feeHistory` | **124,859** | 18,854 | 22,901 | 47,017 | 589 | 10,414 | 34 | 989 |
+
+The users are `tools/load`, a program with one thread for each. With users in Python, no client gave more
+than about 60,000 answers a second, because the users were no faster:
+
+```sh
+cargo build --release --manifest-path tools/load/Cargo.toml
+tools/load/target/release/load 8545 16 3 QUESTIONS
+```
+
+What to keep in mind:
+
+- **These blocks and this state are small.** The state is in memory after a while, so this says
+  nothing about mainnet. [There](#beside-ethrex-on-mainnet), ethrex is far faster.
+- The blocks have access lists and signatures of a new kind. The other clients' images are
+  versions for a test network, not releases, and nobody tuned them.
+- Clients that put fewer transactions into their own blocks have less to do for that.
+- Erigon was busy with its files now and then, and said that it was syncing. The question was
+  asked again until it had an answer, and that time counts. Without a pause, that was 17 to 19
+  seconds for one block of each round. The other blocks took it 29 to 31 ms on average.
+- Nethermind answered most of the questions of 16 users for `eth_feeHistory` with an error. Those
+  don't count as answers.
+- eth-rattle's answers were the same as those of Geth, Erigon and Nethermind, but for whole
+  blocks: there each client writes the new kind of transactions in another way. Besu leaves most
+  of it out, so its blocks have a tenth of the size.
+- eth-rattle was made faster with these measurements, so it had an advantage that no other
+  client had.
+- Here and on mainnet, eth-rattle was a build from some hours before version 0.2.0. After that came only
+  fixes that a review had asked for. They cost no time: 1,201 other blocks of this network took 2.18 ms on
+  average before them and 2.15 ms after, in four turns each.
+
+### Beside ethrex on mainnet
+
+**On mainnet, ethrex is still faster on average.** On 26 December 2026, version 35.0.0-rc.3 of it and
+eth-rattle took turns on the same new blocks, one a second through the Engine API. The computer has 32
+processors (EPYC 7B12), 125 GB of memory and a network disk. Both states are from the same block. Both
+clients began with no files in memory, and first ran the blocks before these without a pause: 300 of
+them in the first comparison, and 1,900 in the second. eth-rattle had a [flat state](#a-flat-state) and
+tries in [the new order](#nodes-next-to-those-below-them). A block has 30.7 million gas and 190
+transactions on average.
+
+| Blocks 26,711,722 to 26,712,021, three turns each | eth-rattle | ethrex |
+|---|---|---|
+| Average | 63.6 to 64.3 ms | 51.5 to 52.2 ms |
+| Middle | 53.9 to 55.4 ms | 48.2 to 50.3 ms |
+| 95 of 100 blocks within | 156 to 157 ms | 108 to 112 ms |
+| The slowest | 429 to 462 ms | 168 to 180 ms |
+| Reads from the disk for a block | 979 to 980 | 614 to 624 |
+| Processor time for a block | 634 to 637 ms | 971 to 998 ms |
+| Memory of its own | 3.3 to 3.4 GB | 19.5 to 19.7 GB |
+
+| Blocks 26,713,322 to 26,713,621, one turn each | eth-rattle | ethrex |
+|---|---|---|
+| Average | 55.4 ms | 45.3 ms |
+| Middle | 39.7 ms | 35.3 ms |
+| 95 of 100 blocks within | 134 ms | 96 ms |
+| The slowest | 525 ms | 275 ms |
+| Reads from the disk for a block | 2,115 | 621 |
+| Processor time for a block | 623 ms | 929 ms |
+| Memory of its own | 4.3 GB | 38.0 GB |
+
+Reads and processor time include what a client does after its answer. During the first minute and a half
+of this turn, eth-rattle also wrote all changes since its start to the file of its flat state.
+
+What to keep in mind:
+
+- ethrex writes down which pages it uses most, and reads up to 8 GB of them at the start. eth-rattle
+  begins with nothing in memory.
+- ethrex keeps many accounts and slots in memory of its own, and eth-rattle leaves that to the system.
+- The day before, without these changes, eth-rattle took 207 ms on average for 300 such blocks and
+  ethrex 52. The slowest one took eth-rattle 1.7 seconds.
+- About two thirds of what is left is waiting for one or two long transactions, whose slots depend on
+  each other or that compute much.
+- No other client was measured on mainnet.
 
 ## hegota-devnet-1
 
@@ -953,8 +1496,37 @@ them so. All were also run without the fixes, and failed.
 No machine has really lost its power, and these cuts can't show what a drive does that loses data
 which it has called written.
 
-What is missing: somebody outside who looks for more, with more time. And it has run for days,
-not for months.
+### A second review
+
+On 27 December 2026, six reviews went through one part each: the EVM, the rules for blocks, the
+cryptography, the network, the APIs, and the files and threads. The worst that they found:
+
+- Transactions of type 0 that were cut in the wrong places made a block *valid* that Geth and Reth
+  refuse. **Versions 0.1.0 and 0.2.0 have this fault.**
+- A block could get a wrong state, and count as invalid, if three of its transactions made the same
+  contract and one of them ran ahead of its turn. **So do they have this one.**
+- One node could stop a client that was fetching a state, by hanging up about 50 times.
+- Calls of precompiled contracts with large inputs, for which nobody had to pay, kept a block for
+  seconds.
+
+The others were less severe, such as questions of users that held up the consensus client,
+transactions with frames that pushed out those of other accounts, and a client that didn't start any
+more after a failed write and a power cut. All of these are fixed, and nearly all have a test that fails
+without the fix. New are:
+
+| What | Where |
+|---|---|
+| Random transactions, run in all the ways that the client has: alone, ahead, together, with an access list | `crates/evm/tests/ways_to_run.rs` |
+| Blocks whose transactions depend on each other, also in chains, with changed bytes, and as official tests for other programs | `tools/random_blocks` with `--ways`, `--chains`, `--hostile` and `--tests` |
+| Random chains with branches, saves, copies and restarts, against a chain without a disk | `crates/node/tests/chains.rs` |
+| Random and changed packets and messages of other nodes | `crates/p2p/tests/fuzz.rs` |
+
+Known and left as they are: the pool doesn't look for what frames may not do before somebody pays
+(EIP-8141), users can add peers and remove old states, and ten nodes that announce a transaction and
+never send it can delay it by about a minute.
+
+The reviewers are the ones that wrote the client. What is missing is somebody outside who looks for
+more, with more time. And it has run for days, not for months.
 
 ## Witnesses
 
@@ -963,7 +1535,7 @@ not for months.
 
 | What | Result |
 |---|---|
-| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. | 336,246 of 336,246 |
+| All valid blocks of the official blockchain tests above, with all forks, run again from nothing but their witnesses. With half of a witness, each had to be called unknown, and neither valid nor invalid. Three of these blocks also count as unknown with a whole one, since it can't say which ommers the blocks before them have. | 336,246 of 336,246 |
 | The last 240 of the first 12,366 blocks of hegota-devnet-0, from the client's JSON-RPC to `stateless` | 240 of 240 valid |
 
 ```sh
@@ -982,7 +1554,8 @@ each request to the client's code, and compares the answers.
 
 - `eth_capabilities` describes how a node deletes old states, and this one has no such
   strategy.
-- `txpool_content` has the same transactions, but writes the addresses in small letters.
+- `txpool_content` comes after a block made from the pool. Here it took all six waiting transactions, in
+  geth fewer, so the pools differ. The file only asks for the form.
 
 Besu has recorded answers about two more chains: 882 requests about 33 blocks for the methods
 that begin with `trace_`, and 377 answers of geth for its tracers about 39 blocks. Of the first
@@ -997,6 +1570,47 @@ clients don't agree with each other:
 - In `vmTrace`, a CALL shows all the memory that its output may go to, as in Erigon.
 - With `diffMode`, geth's `prestateTracer` gives a hash of zero for the code of accounts that
   have never been there. Here they aren't in the answer.
+
+### Answers to users
+
+An answer that needs only blocks doesn't need the node for long: it looks up where they are, and reads
+and writes the answer while others go on. Answers about blocks that no longer change stay in memory
+for a while, up to 128 MB of them, and up to 64 MB of what they are made from. Bytes are written as
+hexadecimal digits with vectors of 32 bytes. An `eth_call` runs on a state of its own, so a long one
+no longer holds up other users.
+
+Most questions about the state are about the newest block. The first one after a block takes that state
+from the node, and the others share it, so they don't need the node at all. `eth_blockNumber`,
+`eth_chainId` and a few others never do.
+
+A search for logs, or for past fees, often needs blocks that are only on the disk. Each gets a thread of
+its own, up to 24 at once, since a disk answers many reads as fast as one. Nethermind has several threads
+for this too. And the hashes of a block's transactions are beside it, so nobody has to read and hash the
+transactions to say where a log comes from. These are searches over 21 blocks that weren't in memory:
+
+| Search for logs, on 25 December 2026 | Time | From the disk |
+|---|---|---|
+| Blocks without hashes beside them, from an older version | 10.9 ms | 2,400 kB |
+| With hashes, and 8 threads | 6.2 to 7.5 ms | 175 kB |
+| With hashes, and up to 24 threads | 3.2 to 3.5 ms | 175 kB |
+
+These are the times for the same questions about 3,570 blocks of hegota-devnet-0, on a computer with
+32 processors, on 26 December 2026, with version 0.1.0 and the new one. The answers were the same, but for the
+receipts of frame transactions: these no longer have fields for blobs, as in Geth, ethrex and Nethermind.
+
+| Question | One at a time, version 0.1.0 | Now | Answers a second to 16 users, version 0.1.0 | Now |
+|---|---|---|---|---|
+| `eth_blockNumber` | 0.14 ms | 0.14 ms | 283,821 | 301,094 |
+| `eth_getBlockByNumber`, with transactions | 3.00 ms | 2.17 ms | 643 | 63,212 |
+| `eth_getBalance` | 0.17 ms | 0.17 ms | 88,353 | 230,788 |
+| `eth_getTransactionReceipt` | 0.44 ms | 0.27 ms | 6,295 | 119,252 |
+| `eth_getBlockReceipts` | 1.59 ms | 0.70 ms | 832 | 122,790 |
+| `eth_getLogs`, over 20 blocks | 10.56 ms | 1.92 ms | 166 | 15,800 |
+| `eth_getProof` | 0.21 ms | 0.22 ms | 35,810 | 150,216 |
+| `eth_call` | 0.18 ms | 0.21 ms | 38,003 | 118,052 |
+| `eth_feeHistory` | 8.11 ms | 1.96 ms | 135 | 124,859 |
+
+[Other clients](#on-hegota-devnet-0) got the same questions.
 
 ## Vectors from other clients' repositories
 

@@ -4,13 +4,13 @@
 use std::collections::BTreeMap;
 
 use chain::{
-    Attributes, Choosing, Config, Error, Head, Header, MAINNET_DEPOSIT_CONTRACT, NO_OMMERS, Rules,
-    encode_block, execute_block,
+    Attributes, Built, Choosing, Config, Error, Extras, Head, Header, MAINNET_DEPOSIT_CONTRACT,
+    Made, NO_OMMERS, Rules, TransactionError, decode_block, encode_block, execute_block,
 };
 use evm::State;
 use hashes::keccak256;
 use rlp::{put_bytes, put_list, put_u64, put_u256};
-use trie::EMPTY_ROOT;
+use trie::{EMPTY_ROOT, ordered_root};
 use u256::U256;
 
 const CONTRACT: [u8; 20] = [0xcc; 20];
@@ -91,30 +91,112 @@ fn first() -> Head {
     Head::new(header, state)
 }
 
+/// The block after the first one, with these transactions.
+fn build(config: &Config, transactions: &[Vec<u8>]) -> Built {
+    let wanted = Attributes {
+        timestamp: 12,
+        prev_randao: [1; 32],
+        coinbase: [2; 20],
+        withdrawals: Vec::new(),
+        parent_beacon_root: [0; 32],
+        slot_number: 0,
+        gas_limit: 30_000_000,
+        listed: Vec::new(),
+    };
+    let choosing = Choosing {
+        has_all: true,
+        most_gas: u64::MAX,
+        time: None,
+        extra_data: Vec::new(),
+    };
+    let built = first().build(config, &wanted, transactions, choosing);
+    built.unwrap()
+}
+
+/// Whoever hands over a block may know the root of its transactions already. Then nobody makes
+/// it again, and one transaction may not turn into two, or two into one.
+#[test]
+fn a_block_has_the_transactions_of_its_root() {
+    let config = config();
+    let calls = [call(0), call(1)];
+    let built = build(&config, &calls);
+    let both = calls.concat();
+    // Another place in the first one where the rest looks like a list too.
+    let middle = (1..calls[0].len())
+        .find(|at| calls[0][*at] >= 0xc0)
+        .unwrap();
+    let parts = |place: usize| vec![both[..place].to_vec(), both[place..].to_vec()];
+    let three = {
+        let mut three = parts(middle);
+        three[1].truncate(calls[0].len() - middle);
+        three.push(calls[1].clone());
+        three
+    };
+    for (transactions, is_right) in [
+        (calls.to_vec(), true),
+        (vec![both.clone()], false),
+        (parts(middle), false),
+        (three, false),
+    ] {
+        let mut header = built.header.clone();
+        header.transactions_root = ordered_root(&transactions);
+        let block = encode_block(&header.encode(Rules::PARIS.fork), &transactions, None);
+        for transactions_root in [Some(header.transactions_root), None] {
+            let made = Made {
+                transactions_root,
+                ..Made::default()
+            };
+            let extras = Extras {
+                made: Some(&made),
+                ..Extras::default()
+            };
+            match first().advance(&config, &block, extras) {
+                Ok(_) => assert!(is_right, "{} are as good as two", transactions.len()),
+                Err(error) => {
+                    assert!(!is_right);
+                    assert_eq!(error, Error::Transaction(0, TransactionError::Type));
+                }
+            }
+        }
+    }
+}
+
+/// A block falls into the parts that it was put together from, or it is refused.
+#[test]
+fn nothing_changes_when_a_block_is_put_together() {
+    let whole = call(7);
+    let mut cases = vec![
+        vec![0xc0],
+        vec![0xc1, 5],
+        vec![0xf8, 1, 5],
+        vec![0xbf],
+        vec![],
+    ];
+    cases.push([&whole[..], &[0x80]].concat());
+    for at in 1..whole.len() {
+        cases.push(whole[..at].to_vec());
+        cases.push(whole[at..].to_vec());
+    }
+    cases.push(whole.clone());
+    for case in cases {
+        let transactions = [whole.clone(), case.clone(), whole.clone()];
+        let block = encode_block(&[0xc0], &transactions, None);
+        match decode_block(&block) {
+            Ok(body) => assert_eq!(body.transactions, transactions),
+            Err(error) => {
+                assert!(case[0] >= 0xc0 && case != whole);
+                assert_eq!(error, Error::Transaction(1, TransactionError::Type));
+            }
+        }
+    }
+}
+
 #[test]
 fn the_first_wrong_root_counts() {
     let config = config();
     for count in [0, 1, 15, 16, 17, 60] {
         let transactions: Vec<Vec<u8>> = (0..count).map(call).collect();
-        let wanted = Attributes {
-            timestamp: 12,
-            prev_randao: [1; 32],
-            coinbase: [2; 20],
-            withdrawals: Vec::new(),
-            parent_beacon_root: [0; 32],
-            slot_number: 0,
-            gas_limit: 30_000_000,
-            listed: Vec::new(),
-        };
-        let choosing = Choosing {
-            has_all: true,
-            most_gas: u64::MAX,
-            time: None,
-            extra_data: Vec::new(),
-        };
-        let built = first()
-            .build(&config, &wanted, &transactions, choosing)
-            .unwrap();
+        let built = build(&config, &transactions);
         assert_eq!(built.transactions.len() as u64, count);
 
         // Each bit says that something is wrong.
@@ -147,13 +229,12 @@ fn the_first_wrong_root_counts() {
 
             // The same head still takes the right block after a wrong one.
             let mut head = first();
-            let extras = chain::Extras::default();
+            let extras = Extras::default();
             assert_eq!(head.advance(&config, &block, extras).is_ok(), wrong == 0);
             if wrong != 0 {
                 let right =
                     encode_block(&built.header.encode(Rules::PARIS.fork), &transactions, None);
-                head.advance(&config, &right, chain::Extras::default())
-                    .unwrap();
+                head.advance(&config, &right, Extras::default()).unwrap();
                 assert_eq!(head.header.state_root, built.header.state_root);
             }
         }

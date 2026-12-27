@@ -197,7 +197,7 @@ fn program(random: &mut Random) -> Vec<u8> {
                 code.extend([0, 0, 0x56]);
             }
             // While there is some gas: GAS, PUSH, LT, PUSH and JUMPI
-            2 | 3 | 4 => {
+            2..=4 => {
                 code.extend([0x5a, 0x61]);
                 code.extend(((random.next(3000)) as u16).to_be_bytes());
                 code.extend([0x10, 0x61]);

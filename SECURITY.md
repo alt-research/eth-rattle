@@ -1,12 +1,12 @@
 # Security
 
-This is research. Nobody has audited it, and there are no releases. Only the newest
-commit of `main` gets fixes. Please don't run a validator or keep money with it.
+This is research. Nobody has audited it. Only the newest commit of `main` gets fixes, and
+releases get them with the next one. Please don't run a validator or keep money with it.
 
 ## Report a problem
 
 Please use GitHub's
-[private vulnerability reporting](https://github.com/jiayaoqijia/eth-rattle/security/advisories/new)
+[private vulnerability reporting](https://github.com/alt-research/eth-rattle/security/advisories/new)
 and not a public issue. Say which commit it is about, and add the block, witness or
 test that shows it.
 
@@ -31,7 +31,7 @@ or stop another client, please tell the Ethereum Foundation's
 
 ## What doesn't count
 
-- Side channels. Nothing here runs in constant time, as the
+- Side channels of the curves, which don't run in constant time, as the
   [README](README.md#security) says.
 - What is listed as [not in the core](README.md#what-is-in-the-core).
 - Input that only the person who runs the program can choose, such as a genesis file.

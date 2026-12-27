@@ -22,6 +22,25 @@ pub struct Receipt {
     pub frames: Option<(Address, Vec<FrameReceipt>)>,
 }
 
+/// What doesn't depend on where in a block the transaction is, so that it can be made before
+/// its turn.
+#[derive(Clone, Debug)]
+pub(crate) struct Prepared {
+    /// The filter of its logs.
+    bloom: Vec<u8>,
+    /// Encoded, all that comes after the gas used by the block.
+    rest: Vec<u8>,
+}
+
+impl Prepared {
+    /// Adds the logs to the filter of the block.
+    pub fn add_to(&self, bloom: &mut [u8]) {
+        for (all, own) in bloom.iter_mut().zip(&self.bloom) {
+            *all |= *own;
+        }
+    }
+}
+
 /// Adds one address or topic to a filter of 256 bytes.
 pub fn add_to_bloom(bloom: &mut [u8], item: &[u8]) {
     let hash = keccak256(item);
@@ -57,6 +76,22 @@ fn put_logs(out: &mut Vec<u8>, logs: &[Log]) {
         put_list(&mut all, &fields);
     }
     put_list(out, &all);
+}
+
+fn put_frames(out: &mut Vec<u8>, payer: &Address, frames: &[FrameReceipt]) {
+    let mut items = Vec::new();
+    for frame in frames {
+        let mut gas = Vec::new();
+        put_u64(&mut gas, frame.gas);
+        put_u64(&mut gas, frame.state_gas);
+        let mut fields = Vec::new();
+        put_u64(&mut fields, frame.status as u64);
+        put_list(&mut fields, &gas);
+        put_logs(&mut fields, &frame.logs);
+        put_list(&mut items, &fields);
+    }
+    put_bytes(out, payer);
+    put_list(out, &items);
 }
 
 fn read_logs(reader: &mut Reader) -> Result<Vec<Log>, RlpError> {
@@ -151,21 +186,35 @@ impl Receipt {
         })
     }
 
-    pub fn encode(&self) -> Vec<u8> {
-        if let Some((payer, frames)) = &self.frames {
-            return self.encode_frames(payer, frames);
-        }
+    pub(crate) fn prepare(&self) -> Prepared {
         let mut bloom = vec![0u8; 256];
         logs_bloom(&mut bloom, &self.logs);
-        let mut fields = Vec::new();
-        match &self.state_root {
-            Some(root) => put_bytes(&mut fields, root),
-            None => put_u64(&mut fields, self.success as u64),
+        let mut rest = Vec::new();
+        if let Some((payer, frames)) = &self.frames {
+            put_frames(&mut rest, payer, frames);
+        } else {
+            put_bytes(&mut rest, &bloom);
+            put_logs(&mut rest, &self.logs);
+        }
+        Prepared { bloom, rest }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        self.encode_with(&self.prepare())
+    }
+
+    /// The same with what `prepare` has made.
+    pub(crate) fn encode_with(&self, prepared: &Prepared) -> Vec<u8> {
+        let mut fields = Vec::with_capacity(prepared.rest.len() + 48);
+        if self.frames.is_none() {
+            match &self.state_root {
+                Some(root) => put_bytes(&mut fields, root),
+                None => put_u64(&mut fields, self.success as u64),
+            }
         }
         put_u64(&mut fields, self.cumulative_gas);
-        put_bytes(&mut fields, &bloom);
-        put_logs(&mut fields, &self.logs);
-        let mut out = Vec::new();
+        fields.extend_from_slice(&prepared.rest);
+        let mut out = Vec::with_capacity(fields.len() + 8);
         if self.kind != 0 {
             out.push(self.kind);
         }
@@ -179,11 +228,9 @@ impl Receipt {
         let mut fields = Vec::new();
         put_u64(&mut fields, self.kind as u64);
         if let Some((payer, frames)) = &self.frames {
-            let whole = self.encode_frames(payer, frames);
             // The same fields after the type.
-            if let Ok(rest) = Reader::of_list(&whole[1..]) {
-                fields.extend_from_slice(rest.rest());
-            }
+            put_u64(&mut fields, self.cumulative_gas);
+            put_frames(&mut fields, payer, frames);
         } else {
             match &self.state_root {
                 Some(root) => put_bytes(&mut fields, root),
@@ -193,27 +240,6 @@ impl Receipt {
             put_logs(&mut fields, &self.logs);
         }
         let mut out = Vec::new();
-        put_list(&mut out, &fields);
-        out
-    }
-
-    fn encode_frames(&self, payer: &Address, frames: &[FrameReceipt]) -> Vec<u8> {
-        let mut items = Vec::new();
-        for frame in frames {
-            let mut gas = Vec::new();
-            put_u64(&mut gas, frame.gas);
-            put_u64(&mut gas, frame.state_gas);
-            let mut fields = Vec::new();
-            put_u64(&mut fields, frame.status as u64);
-            put_list(&mut fields, &gas);
-            put_logs(&mut fields, &frame.logs);
-            put_list(&mut items, &fields);
-        }
-        let mut fields = Vec::new();
-        put_u64(&mut fields, self.cumulative_gas);
-        put_bytes(&mut fields, payer);
-        put_list(&mut fields, &items);
-        let mut out = vec![self.kind];
         put_list(&mut out, &fields);
         out
     }

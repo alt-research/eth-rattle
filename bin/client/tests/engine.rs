@@ -195,6 +195,18 @@ impl Client {
         self.process.wait().unwrap();
     }
 
+    /// Starts it again with the same files, after a crash.
+    fn restart(&mut self, options: &[&str]) {
+        // A block is written just after the answer. Whoever wants all of it waits for that.
+        self.user("debug_getRawReceipts", "[\"latest\"]");
+        self.user("debug_getRawBlock", "[\"latest\"]");
+        self.stop();
+        let mut old = Client::start_with(self.folder.clone(), GENESIS, options);
+        std::mem::swap(self, &mut old);
+        // They stay.
+        old.folder = PathBuf::new();
+    }
+
     /// The whole answer to a call by the consensus layer.
     fn engine(&self, method: &str, parameters: &str) -> Json {
         let token = token(&self.secret, now());
@@ -381,6 +393,10 @@ fn makes_blocks_and_takes_them() {
     assert_eq!(status(&client.insert(&three)), "VALID");
     client.choose(&hash_of(&three), "null");
     assert_eq!(client.text("eth_blockNumber", "[]"), "0x3");
+    // Whoever reads a block waits until it is in the files.
+    let of_three = format!("[\"{}\"]", hash_of(&three));
+    let bodies = client.engine("engine_getPayloadBodiesByHashV2", &format!("[{of_three}]"));
+    assert_eq!(at(&bodies, &["result"]).items().len(), 1);
 
     // All of it is still there after a crash.
     client.stop();
@@ -1296,7 +1312,7 @@ fn gives_numbers_to_programs_that_watch_it() {
         );
         assert!(answer.contains("\n# TYPE eth_rattle_head_block gauge\n"));
         for line in [
-            "build_info{version=\"0.1.0\"} 1",
+            "build_info{version=\"0.2.0\"} 1",
             "block_seconds_bucket{le=\"8.000\"} 1",
             "block_seconds_bucket{le=\"+Inf\"} 1",
             "block_seconds_count 1",
@@ -1309,6 +1325,71 @@ fn gives_numbers_to_programs_that_watch_it() {
     // A page could have given this name the address of this machine.
     assert!(ask(&client.rpc, "evil.example:8545").starts_with("HTTP/1.1 403 "));
     assert!(ask(&client.engine, &client.engine).starts_with("HTTP/1.1 401 "));
+}
+
+/// Whether the client's flat state is in use, 1 while it is being made, or 0 without one.
+fn flat_state(client: &Client) -> u64 {
+    let host = &client.rpc;
+    let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+    let answer = talk(host, &request);
+    let name = "\neth_rattle_flat_state ";
+    let (_, rest) = answer.split_once(name).unwrap();
+    rest.lines().next().unwrap().parse().unwrap()
+}
+
+/// With a flat state, all blocks give the same, also after crashes.
+#[test]
+fn keeps_a_flat_state() {
+    let on = ["--flat", "on"];
+    let mut client = Client::start_with(folder("flat"), GENESIS, &on);
+    let other = Client::start("not-flat");
+    assert_eq!(flat_state(&other), 0);
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[1]));
+    let mut slot = 0;
+    // Every 64 blocks, the state goes to the disk.
+    for blocks in [100, 90, 5, 70] {
+        wait_until("the flat state is made", &|| flat_state(&client) == 2);
+        for _ in 0..blocks {
+            slot += 1;
+            let made = client.make(&parent, slot);
+            for client in [&client, &other] {
+                assert_eq!(status(&client.insert(&made)), "VALID");
+            }
+            parent = hash_of(&made);
+        }
+        for client in [&client, &other] {
+            client.choose(&parent, "null");
+        }
+        assert_eq!(flat_state(&client), 2);
+        if blocks == 90 {
+            // Without it for some blocks, it is too old, and has to be made again.
+            client.restart(&[]);
+            assert_eq!(flat_state(&client), 0);
+            assert!(!client.folder.join("flat").exists());
+            // The state is far too small for one.
+            client.restart(&["--flat", "auto"]);
+            assert_eq!(flat_state(&client), 0);
+            assert!(!client.folder.join("flat").exists());
+            for _ in 0..130 {
+                slot += 1;
+                let made = client.make(&parent, slot);
+                assert_eq!(status(&client.insert(&made)), "VALID");
+                assert_eq!(status(&other.insert(&made)), "VALID");
+                parent = hash_of(&made);
+            }
+            client.choose(&parent, "null");
+        }
+        client.restart(&on);
+    }
+    for address in [RECEIVER, SENDER, &format!("0x{}", "c0".repeat(20))] {
+        let question = format!("[\"{address}\",\"latest\"]");
+        let balance = client.text("eth_getBalance", &question);
+        assert_eq!(balance, other.text("eth_getBalance", &question));
+        assert_ne!(balance, "0x0");
+    }
 }
 
 /// The user's side of a WebSocket.
@@ -1519,4 +1600,208 @@ fn users_cannot_shut_out_the_consensus_client() {
     drop(silent);
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(client.text("eth_chainId", "[]"), "0x539");
+}
+
+/// The same for those that connect where the consensus client does. They have no token, but
+/// they don't have to say so. Some even send the head of a request, a byte now and then.
+#[test]
+fn whoever_has_no_token_cannot_shut_out_the_consensus_client() {
+    let client = Client::start("strangers");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    let mut silent = Vec::new();
+    for i in 0..300 {
+        let mut stream = TcpStream::connect(&client.engine).unwrap();
+        if i % 2 == 0 {
+            // The other side may have ended this connection already.
+            let _ = stream.write_all(b"POST / HTTP/1.1\r\n");
+        }
+        silent.push(stream);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    let chosen = client.choose(first, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// Sends some bytes to the users' address, and returns all that comes back.
+fn send_raw(client: &Client, bytes: &[u8]) -> String {
+    let mut stream = TcpStream::connect(&client.rpc).unwrap();
+    // The client may end the connection before it has read all.
+    let _ = stream.write_all(bytes);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8(answer).unwrap()
+}
+
+#[test]
+fn reads_all_forms_of_a_body() {
+    let client = Client::start("bodies");
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n";
+    let call = request("eth_chainId", "[]");
+    let whole = format!("{head}Content-Length: {}\r\n\r\n{call}", call.len());
+    let mut chunks = format!("{head}Transfer-Encoding: chunked\r\n\r\n");
+    for part in call.as_bytes().chunks(7) {
+        let part = std::str::from_utf8(part).unwrap();
+        chunks.push_str(&format!("{:x};a=b\r\n{part}\r\n", part.len()));
+    }
+    chunks.push_str("0\r\nMore: 1\r\n\r\n");
+    // All of these come at once, and each has its own answer.
+    let answers = send_raw(
+        &client,
+        [&whole[..], &chunks, &whole, &chunks].concat().as_bytes(),
+    );
+    assert_eq!(answers.matches("HTTP/1.1 200 ").count(), 4, "{answers}");
+    assert_eq!(answers.matches("\"0x539\"").count(), 4, "{answers}");
+    // Or byte by byte.
+    let mut stream = TcpStream::connect(&client.rpc).unwrap();
+    stream.set_nodelay(true).unwrap();
+    for byte in chunks.as_bytes() {
+        stream.write_all(&[*byte]).unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let mut start = [0; 12];
+    stream.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 200");
+
+    // What some other program could read in another way has no answer, and nothing after it does.
+    for line in [
+        "Content-Length : 5",
+        "Content-Length: +5",
+        " Content-Length: 5",
+        "Content-Length: 5\nA: b",
+        "Transfer-Encoding: chunked\r\nContent-Length: 5",
+        "Transfer-Encoding: chunked, chunked",
+        "Host: localhost",
+    ] {
+        let text = format!("{head}{line}\r\n\r\n0\r\n\r\n{whole}");
+        assert_eq!(send_raw(&client, text.as_bytes()), "", "{line}");
+    }
+    // The body of this isn't the next request.
+    let text = format!(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{whole}",
+        whole.len()
+    );
+    let answer = send_raw(&client, text.as_bytes());
+    assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+}
+
+/// Many small parts take little more time than one large one.
+#[test]
+fn small_parts_are_little_work() {
+    let client = Client::start("parts");
+    let text = format!("[{}1]", "0,".repeat(500_000));
+    let mut body = String::from(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    for byte in text.chars() {
+        body.push_str("1\r\n");
+        body.push(byte);
+        body.push_str("\r\n");
+    }
+    body.push_str("0\r\n\r\n");
+    let start = Instant::now();
+    let answer = send_raw(&client, body.as_bytes());
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(4), "{time:?}");
+    // There are more values than a user has a use for.
+    assert!(answer.contains("too many values"), "{answer}");
+
+    let (mut socket, status) = Socket::open(&client, "");
+    assert_eq!(status, 101);
+    // These are answers to pings that never were.
+    let frames = [0x8a, 0x80, 1, 2, 3, 4].repeat(3_000_000);
+    let start = Instant::now();
+    socket.0.write_all(&frames).unwrap();
+    socket.send(0x81, request("eth_chainId", "[]").as_bytes());
+    let answer = socket.message();
+    let time = start.elapsed();
+    assert_eq!(at(&answer, &["result"]).text(), Some("0x539"));
+    assert!(time < Duration::from_secs(3), "{time:?}");
+}
+
+/// The most memory that a process has had so far, in megabytes, if the system says that.
+fn most_memory(process: u32) -> Option<u64> {
+    let all = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+    let line = all.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let size: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(size / 1024)
+}
+
+/// Many users ask at once for what takes the most time and memory. The consensus client gives up
+/// on some answers after a second.
+#[test]
+fn expensive_questions_leave_room_for_the_consensus_client() {
+    let mut client = Client::start("expensive");
+    // 40 million rounds of the contract at 9, a loop without end, and one that returns 100 kB.
+    let rounds = "{\"data\":\"0x6302625a0060e01b5f5260405f60d55f60095afa00\"}";
+    let endless = "{\"data\":\"0x5b5f56\"}";
+    let returns = "{\"gas\":\"0xf000\",\"data\":\"0x620186a05ffd\"}";
+    let returns = vec![returns; 800].join(",");
+    let simulation = |calls: &str| format!("[{{\"blockStateCalls\":[{{\"calls\":[{calls}]}}]}}]");
+    let questions = [
+        request("eth_simulateV1", &simulation(rounds)),
+        request("debug_traceCall", &format!("[{rounds},\"latest\"]")),
+        request("trace_call", &format!("[{rounds},[\"trace\"]]")),
+        request("eth_call", &format!("[{rounds}]")),
+        request("eth_fillTransaction", &format!("[{rounds}]")),
+        request("eth_simulateV1", &simulation(&returns)),
+        request("debug_traceCall", &format!("[{endless},\"latest\"]")),
+        request(
+            "trace_call",
+            &format!("[{endless},[\"trace\",\"vmTrace\"]]"),
+        ),
+    ];
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let is_over = std::sync::atomic::AtomicBool::new(false);
+    let (mut worst, mut memory) = (Duration::ZERO, None);
+    std::thread::scope(|scope| {
+        for i in 0..48 {
+            let (address, questions, is_over) = (client.rpc.clone(), &questions, &is_over);
+            scope.spawn(move || {
+                let mut turn = i;
+                while !is_over.load(Ordering::SeqCst) {
+                    let body = &questions[turn % questions.len()];
+                    let text = format!(
+                        "POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    // The client ends before the last of them has an answer.
+                    if let Ok(mut stream) = TcpStream::connect(&address) {
+                        let _ = stream.write_all(text.as_bytes());
+                        let _ = stream.read_to_end(&mut Vec::new());
+                    }
+                    turn += 1;
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let start = Instant::now();
+        let mut slot = 1;
+        while start.elapsed() < Duration::from_secs(9) {
+            // Each of these is a few requests.
+            let step = Instant::now();
+            let made = client.make(&parent, slot);
+            worst = std::cmp::max(worst, step.elapsed());
+            let step = Instant::now();
+            assert_eq!(status(&client.insert(&made)), "VALID");
+            parent = hash_of(&made);
+            client.choose(&parent, "null");
+            worst = std::cmp::max(worst, step.elapsed());
+            slot += 1;
+            // Each request stops the calls, which need some time to use much memory.
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        is_over.store(true, Ordering::SeqCst);
+        memory = most_memory(client.process.id());
+        client.stop();
+    });
+    println!("{worst:?}, {memory:?} MB");
+    assert!(worst < Duration::from_secs(1), "{worst:?}");
+    assert!(memory.is_none_or(|size| size < 1024), "{memory:?} MB");
 }

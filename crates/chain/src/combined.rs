@@ -6,7 +6,7 @@ use evm::{Fork, Hash, Signed};
 use hashes::keccak256;
 use trie::ordered_root;
 
-use crate::ahead::Decoded;
+use crate::ahead::Incoming;
 use crate::block::Built;
 use crate::error::Error;
 use crate::header::Header;
@@ -52,10 +52,11 @@ fn sort(all: &mut Vec<Signed>) {
 
 /// What the signatures say that these transactions lack, each once and in order. If one of
 /// them can't be in any block, this says why.
-pub fn left_out(raw: &[Vec<u8>], fork: Fork) -> Result<Vec<Signed>, Error> {
+pub fn left_out(raw: &[impl AsRef<[u8]>], fork: Fork) -> Result<Vec<Signed>, Error> {
     let mut all = Vec::new();
     for (index, bytes) in raw.iter().enumerate() {
         // Others have no frames.
+        let bytes = bytes.as_ref();
         if bytes.first() == Some(&6) {
             let transaction = Transaction::decode_in_block(bytes, fork)
                 .map_err(|error| Error::Transaction(index, error))?;
@@ -77,15 +78,15 @@ pub fn hash_of_signed(all: &[Signed]) -> Hash {
 pub(crate) fn check_left_out(
     header: &Header,
     fork: Fork,
-    transactions: &[Decoded],
+    transactions: &Incoming,
     proof: CombinedProof,
 ) -> Result<Option<Check>, Error> {
     if fork < Fork::Bogota8288 {
         return Ok(None);
     }
     let mut all = Vec::new();
-    for transaction in transactions {
-        match transaction {
+    for index in 0..transactions.len() {
+        match transactions.get(index) {
             Ok(transaction) => add_left_out(transaction, fork, &mut all),
             Err(_) => return Ok(None),
         }
@@ -161,7 +162,7 @@ impl Built {
             return None;
         }
         built.combined_proof = proof.to_vec();
-        built.header.transactions_root = ordered_root(built.transactions.clone());
+        built.header.transactions_root = ordered_root(&built.transactions);
         built.header.combined_proof_hash = keccak256(proof);
         built.header.left_out_hash = hash_of_signed(all);
         built.header.hash = keccak256(&built.header.encode(self.fork));

@@ -2,10 +2,12 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 
 rattle_library(
     name = "trie",
+    const_eval = True,
     visibility = ["//visibility:public"],
     deps = [
         "@rattle//library/std",
         "//crates/disk",
+        "//crates/flat",
         "//crates/hashes",
         "//crates/rlp",
         "//crates/threads",

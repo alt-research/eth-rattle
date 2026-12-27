@@ -256,6 +256,14 @@ fn another_node_takes_a_block_without_signatures() {
     wrong[70_000] ^= 1;
     set(&mut other, "dependencyProof", Json::Text(to_hex(&wrong)));
     assert_eq!(two.status(&other, &requests), "INVALID");
+    // Do not accept a quantity or unprefixed hex as DATA.
+    for malformed in ["", "00", "0x0", "0x01a", "0xgg"] {
+        set(&mut other, "dependencyProof", Json::Text(malformed.into()));
+        assert_eq!(error_code(&two.give(&other, &requests)), "-32602");
+    }
+    let unprefixed = to_hex(&proof)[2..].to_string();
+    set(&mut other, "dependencyProof", Json::Text(unprefixed));
+    assert_eq!(error_code(&two.give(&other, &requests)), "-32602");
     // More than one MiB is too much, whatever the hashes are.
     let long = Json::Text(to_hex(&vec![0; (1 << 20) + 1]));
     set(&mut other, "dependencyProof", long);
@@ -376,7 +384,7 @@ fn a_block_without_its_proof_is_not_invalid() {
     );
     let parameters = parse(parameters.as_bytes()).unwrap();
     let (config, _) = genesis::read(&genesis_file()).unwrap();
-    let mut parsed = engine::read_payload(&config, 7, parameters.items()).unwrap();
+    let mut parsed = engine::read_payload(&config, 7, parameters.items(), None).unwrap();
     let proof = parsed.combined_proof.take();
     assert_eq!(two.node.insert(parsed.clone()), Status::Waiting);
     parsed.combined_proof = proof;
@@ -422,4 +430,21 @@ fn wrong_proofs_with_the_right_hashes() {
     let mut unknown = all.clone();
     unknown[1][79] ^= 1;
     assert!(built.leave_out(&unknown, &right).is_none());
+}
+
+#[test]
+fn proof_budget_includes_warm_access_in_pool() {
+    let mut one = Tester::start("warm-budget");
+    // Use an explicit message so that changing only the gas limit keeps the signature valid.
+    let mut raw = transaction(&WALLETS[0], 0, &[4], Some([9; 40]));
+    let at = raw
+        .windows(3)
+        .position(|w| w == [0x82, 0x75, 0x30])
+        .unwrap()
+        + 1;
+    raw[at..at + 2].copy_from_slice(&23_599u16.to_be_bytes());
+    let answer = one.ask_for("eth_sendRawTransaction", &format!("[\"{}\"]", to_hex(&raw)));
+    assert_eq!(error_code(&answer), "-32000");
+    raw[at..at + 2].copy_from_slice(&23_600u16.to_be_bytes());
+    one.send(&raw);
 }

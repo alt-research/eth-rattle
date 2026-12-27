@@ -136,7 +136,7 @@ fn simulate_all(
             }
         }
         let found = run
-            .finish(config, state, &withdrawals)
+            .finish(config, state, &withdrawals, None)
             .map_err(SimulationError::Block)?;
         let mut encoded = Vec::with_capacity(transactions.len());
         for (_, raw) in &transactions {

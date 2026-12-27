@@ -426,7 +426,7 @@ pub fn answer_id(payload: &[u8]) -> Result<u64, RlpError> {
 
 /// Others send at most this many transactions, headers or blocks in a list. Each takes
 /// more memory here than in the message, where an empty one is a single byte.
-const MOST_LISTED: usize = 1 << 16;
+pub(crate) const MOST_LISTED: usize = 1 << 16;
 /// How many transactions a node can tell of at once. Any more are left out, as in geth.
 const MOST_ANNOUNCED: usize = 4096;
 
@@ -467,7 +467,13 @@ fn read_transactions(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
         out.push(if items.next_is_list() {
             items.raw()?.to_vec()
         } else {
-            items.bytes()?.to_vec()
+            // Only one with a type is in a string. What begins like a list would come out as
+            // another kind of transaction than the one that was sent.
+            let bytes = items.bytes()?;
+            if bytes.first().is_none_or(|first| *first >= 0xc0) {
+                return Err(RlpError::WrongKind);
+            }
+            bytes.to_vec()
         });
     }
     Ok(out)
@@ -589,6 +595,23 @@ pub fn read_enode(text: &str) -> Option<(PublicKey, &str, Option<u16>)> {
 mod tests {
     use super::*;
 
+    /// A transaction of type 0 is a list, and one with a type is a string that begins with it.
+    #[test]
+    fn transactions_have_one_form() {
+        let message = |items: &[&[u8]]| {
+            let mut out = Vec::new();
+            put_list(&mut out, &items.concat());
+            out
+        };
+        let read = |items: &[&[u8]]| transactions(&message(items), false);
+        let (list, typed): (&[u8], &[u8]) = (&[0xc2, 1, 2], &[0x82, 2, 0xc0]);
+        assert_eq!(read(&[list, typed]), Ok(vec![list.to_vec(), vec![2, 0xc0]]));
+        // A list in a string, one that is only a part of one, and nothing at all.
+        for wrong in [&[0x83, 0xc2, 1, 2][..], &[0x81, 0xc2], &[0x80]] {
+            assert_eq!(read(&[list, wrong]), Err(RlpError::WrongKind));
+        }
+    }
+
     #[test]
     fn messages_come_back() {
         let status = Status {
@@ -657,10 +680,10 @@ mod tests {
         let read = read_announcement(&announce(&announced)).unwrap();
         assert_eq!(read[..], announced[..MOST_ANNOUNCED]);
 
-        // Each of these is an empty transaction.
-        let many = list(&vec![0x80; MOST_LISTED]);
+        // Each of these is a transaction without fields.
+        let many = list(&vec![0xc0; MOST_LISTED]);
         assert_eq!(transactions(&many, false).unwrap().len(), MOST_LISTED);
-        let many = list(&vec![0x80; MOST_LISTED + 1]);
+        let many = list(&vec![0xc0; MOST_LISTED + 1]);
         assert!(transactions(&many, false).is_err());
         assert!(read_answer(&answer(1, &vec![0xc0; MOST_LISTED + 1])).is_err());
     }

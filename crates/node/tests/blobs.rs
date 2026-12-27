@@ -3,11 +3,13 @@
 // the pool does with frames, whose signatures others can change.
 
 use chain::{BLOB_GAS, Transaction};
+use engine::read_payload;
 use evm::Fork;
 use hashes::{keccak256, sha256};
 use json::{Json, hex, parse, to_hex, write};
 use node::{Neighbor, Node, has_right_proofs, respond};
-use rlp::{put_bytes, put_list, put_u64, put_u256};
+use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
+use trie::ordered_root;
 use u256::U256;
 
 const GENESIS: &str = include_str!("../../../bin/client/tests/genesis-1.json");
@@ -222,7 +224,8 @@ impl Tester {
     fn ask(&mut self, method: &str, parameters: &str) -> Json {
         let request = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{parameters}}}");
         let request = parse(request.as_bytes()).unwrap();
-        respond(&mut self.node, &request, true, &mut Vec::new())
+        let answer = respond(&mut self.node, &request, true, &mut Vec::new());
+        parse(write(&answer).as_bytes()).unwrap()
     }
 
     fn call(&mut self, method: &str, parameters: &str) -> Json {
@@ -291,6 +294,12 @@ impl Tester {
 
     /// Hands a block to the node, which checks the hashes of the blobs.
     fn insert(&mut self, made: &Json, blobs: &[&Blob]) {
+        let status = self.offer(made, blobs);
+        assert_eq!(text(at(&status, &["status"])), "VALID");
+    }
+
+    /// The same, but returns what the node says.
+    fn offer(&mut self, made: &Json, blobs: &[&Blob]) -> Json {
         let payload = write(at(made, &["executionPayload"]));
         let mut hashes = Vec::new();
         for hash in hex_of(blobs) {
@@ -301,11 +310,31 @@ impl Tester {
             Some(requests) => format!(",{}", write(requests)),
             None => String::new(),
         };
-        let status = self.call(
+        self.call(
             &format!("engine_newPayloadV{}", self.versions[2]),
             &format!("[{payload},{hashes},\"{NO_BLOCK}\"{requests}]"),
-        );
-        assert_eq!(text(at(&status, &["status"])), "VALID");
+        )
+    }
+
+    /// A block with another transaction in the place of its only one, and the hash that fits.
+    fn swap(&mut self, made: &Json, old: &[u8], new: &[u8]) -> Json {
+        let config = self.node.config.clone();
+        let mut parameters = vec![at(made, &["executionPayload"]).clone(), Json::List(vec![])];
+        parameters.push(Json::Text(String::from(NO_BLOCK)));
+        parameters.push(at(made, &["executionRequests"]).clone());
+        let version = self.versions[2];
+        let payload = read_payload(&config, version, &parameters, None).unwrap();
+        let header = Reader::of_list(&payload.block)
+            .unwrap()
+            .raw()
+            .unwrap()
+            .to_vec();
+        let (from, to) = (ordered_root(&[old.to_vec()]), ordered_root(&[new.to_vec()]));
+        let place = header.windows(32).position(|part| part == from).unwrap();
+        let changed = [&header[..place], &to, &header[place + 32..]].concat();
+        let text = write(made).replace(&to_hex(old), &to_hex(new));
+        let text = text.replace(&to_hex(&keccak256(&header)), &to_hex(&keccak256(&changed)));
+        parse(text.as_bytes()).unwrap()
     }
 
     /// Asks for blobs by their hashes.
@@ -693,6 +722,18 @@ fn takes_only_right_signatures_of_frames() {
     let block = tester.make(&parent, 4);
     let transactions = at(&block, &["executionPayload", "transactions"]);
     assert_eq!(write(transactions), format!("[\"{}\"]", to_hex(&right)));
+
+    // That it has seen the right signature doesn't help a block with the wrong one.
+    assert_eq!(tester.node.seen().len(), 1);
+    let changed = tester.swap(&block, &right, &wrong);
+    let status = tester.offer(&changed, &[]);
+    assert_eq!(text(at(&status, &["status"])), "INVALID");
+    let problem = text(at(&status, &["validationError"]));
+    assert!(problem.contains("Proof"), "{problem}");
+    tester.insert(&block, &[]);
+    tester.choose(&hash_of(&block), None);
+    assert_eq!(tester.node.pooled(), 0);
+    assert!(tester.node.seen().is_empty());
 }
 
 /// As `bin/client` does it for other nodes.
@@ -728,5 +769,20 @@ fn passes_blobs_on() {
     tester.refuses("0x", "not a transaction");
     for size in [1, 2, 5, 300, 131_500, sent.len() - 1] {
         assert!(tester.node.add_transaction(sent[..size].to_vec()).is_err());
+    }
+    // Nor is anything else a reason to stop. The blobs are between the first bytes and the last.
+    let mut state = 1u64;
+    for _ in 0..1000 {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        let number = (state >> 33) as usize;
+        let at = match number % 3 {
+            0 => sent.len() - 1 - number / 8 % 12_000,
+            _ => number / 8 % 250,
+        };
+        let mut changed = sent.clone();
+        changed[at] = [0, 0x7f, 0x80, 0xb8, 0xc0, 0xff, 1, (number >> 16) as u8][number % 8];
+        let _ = tester.node.offer_transaction(&changed, false);
     }
 }

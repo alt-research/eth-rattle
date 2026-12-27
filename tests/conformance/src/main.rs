@@ -1,6 +1,6 @@
 // Runs official test vectors and prints what fails.
 //
-//     conformance KIND [--hegota-devnet-0 | --eip-8288] PATH...
+//     conformance KIND [--hegota-devnet-0 | --eip-8288] [--flat | --compare-flat] PATH...
 //
 // KIND is `state`, `blockchain`, `engine`, `reorg`, `transaction` or `difficulty`,
 // for the tests that Ethereum's clients share, or `opcodes` or `precompiles`, for
@@ -14,6 +14,10 @@
 // them as fit is ready in time. The kind
 // `guest` is for those that have such parts with them (the releases `tests-zkevm`).
 //
+// With `--flat`, blocks and transactions read the state from a flat one, which is made from
+// what each test begins with. With `--compare-flat` they read it from the tries too, and a
+// test fails if there is any difference.
+//
 //     conformance rpc FOLDER
 //
 // Sends the recorded requests of https://github.com/ethereum/execution-apis. The
@@ -22,6 +26,7 @@
 mod blockchain;
 mod difficulty;
 mod fixture;
+mod flat;
 mod guest;
 mod opcodes;
 mod payloads;
@@ -74,7 +79,7 @@ fn main() {
     let arguments: Vec<String> = std::env::args().collect();
     if arguments.len() < 3 {
         eprintln!(
-            "usage: conformance KIND [--hegota-devnet-0 | --eip-8288] PATH...\n\
+            "usage: conformance KIND [--hegota-devnet-0 | --eip-8288] [--flat | --compare-flat] PATH...\n\
              KIND: state, blockchain, witness, together, build, own, guest, engine, reorg,\n\
              transaction, difficulty, opcodes or precompiles\n\
              or: conformance rpc FOLDER"
@@ -88,6 +93,9 @@ fn main() {
         paths = &paths[1..];
     } else if paths[0] == "--eip-8288" {
         bogota = Rules::BOGOTA8288;
+        paths = &paths[1..];
+    }
+    if paths.first().is_some_and(|option| flat::choose(option)) {
         paths = &paths[1..];
     }
     let mut report = Report::new();
@@ -131,6 +139,7 @@ fn main() {
             }
         }
     }
+    flat::show();
     if !report.finish() {
         std::process::exit(1);
     }

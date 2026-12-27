@@ -18,6 +18,7 @@ mod point;
 mod secp256k1;
 mod secp256r1;
 mod setup;
+mod split;
 
 pub use bls12381::Bls12381;
 pub use bn254::Bn254;

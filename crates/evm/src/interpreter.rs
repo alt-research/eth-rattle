@@ -10,6 +10,10 @@ use crate::gas::Meter;
 use crate::state::Log;
 use crate::{Address, Halt, gas};
 
+/// As how many jumps a run counts, in the choice of what code is worth its faster form. On
+/// mainnet, code runs about 240 instructions until it calls, returns or ends.
+const JUMPS_PER_RUN: u64 = 16;
+
 /// What a frame leaves to its caller.
 #[derive(Debug)]
 pub enum Action {
@@ -66,6 +70,11 @@ impl<'a> Evm<'a> {
             None
         };
         let mut jumps_to_hot = hot_after.saturating_mul(1 + code.len() as u64 / 64);
+        // Code that many transactions run is worth it too, without any long loop.
+        if may_be_fast && fast.is_none() {
+            let before = shared.count_run().saturating_mul(JUMPS_PER_RUN);
+            jumps_to_hot = jumps_to_hot.saturating_sub(before);
+        }
         loop {
             if pc >= code.len() {
                 frame.pc = pc;
@@ -712,7 +721,10 @@ impl<'a> Evm<'a> {
                 gas::COLD_SLOT
             };
             frame.charge(cost)?;
-            return frame.push(self.state.slot(&address, &key));
+            self.state.start_place(frame.code, frame.pc);
+            let value = self.state.slot(&address, &key);
+            self.state.end_place(&value);
+            return frame.push(value);
         }
         if op == 0x55 {
             let value = frame.pop()?;

@@ -74,7 +74,7 @@ with a client that runs beside a consensus client. It is written in the Rust dia
 With [stable Rust](https://rustup.rs), on x86-64 Linux or macOS arm64:
 
 ```sh
-git clone https://github.com/jiayaoqijia/eth-rattle.git
+git clone https://github.com/alt-research/eth-rattle.git
 cd eth-rattle
 cargo build --release
 
@@ -92,14 +92,17 @@ target/release/stateless blocks/*.json | python3 tools/compare_hashes.py OTHER_U
 26664418 0x236d0b040dc087cf2569acefd1ca27601fce7bda2ff5052565f8cf7f20e116bd is valid, with 53024608 gas
 ```
 
-What Cargo builds has no proof. For that, see [Checking the proofs](#checking-the-proofs).
+What Cargo builds has no proof. The programs in the
+[releases](https://github.com/alt-research/eth-rattle/releases) for x86-64 Linux were built with
+proofs, and [RELEASES.md](docs/RELEASES.md) says how to check that. To build them yourself, see
+[Checking the proofs](#checking-the-proofs).
 
 ### With an AI agent
 
 The repository has [skills](skills) for coding agents. In Claude Code, install them with:
 
 ```text
-/plugin install eth-rattle --marketplace jiayaoqijia/eth-rattle
+/plugin install eth-rattle --marketplace alt-research/eth-rattle
 ```
 
 Then ask in your own words, or name a skill. In a checkout of this repository they load
@@ -174,7 +177,8 @@ The established clients have these, and this one doesn't:
 - **Some ways to ask.** There are no `txpool_` methods, no GraphQL and no IPC socket.
 - **Proofs of work.** Blocks from before the merge are run, but their proofs of work aren't
   checked.
-- **Releases.** There are no programs or images to download. It is built from source.
+- **Images and other systems.** [Releases](https://github.com/alt-research/eth-rattle/releases)
+  have programs for x86-64 Linux. There are no Docker images, and nothing for arm64 to download.
 - **An audit.** Nobody outside has reviewed it.
 
 ## Usage
@@ -354,16 +358,20 @@ network disk. That is 7.9 billion gas per second with 32 processors. Reth and Ne
 for the same blocks, Erigon 18 ms and Besu 57 ms. It needs the least memory of the five, 0.2 GB of
 its own where Reth has 0.5 GB and Besu 4.3 GB, and the least processor time: 0.10 s for a block,
 where Nethermind takes 0.21 s and Reth 0.33 s.
-[The table](docs/TESTS.md#beside-other-clients) has all of these.
+[The table](docs/TESTS.md#beside-other-clients) has all of these. But full blocks of Hoodi mostly repeat one
+loop and change few slots, and their access lists let the client read the state ahead and run
+transactions at the same time. Mainnet has no such lists before Amsterdam.
 
-**This says little about mainnet.** Full blocks of Hoodi mostly repeat one loop and change few slots,
-and their access lists let the client read the state ahead and run transactions at the same time.
-Blocks of mainnet have no such lists before Amsterdam. [New blocks of
-mainnet](docs/TESTS.md#mainnet) took a version of 21 December 0.4 seconds on average there, and some
-took an earlier one 8 to 13. Since then, other threads [run transactions
-ahead](docs/TESTS.md#transactions-ahead-of-their-block), and a block takes over what doesn't depend on
-those before. With the state in memory, that takes a block of mainnet from 84 to 42 ms. It hasn't
-been measured on mainnet itself, and no other client was.
+**On hegota-devnet-0**, a public test network with the rules of Bogota, all eight clients that
+have an image for it ran the same blocks. eth-rattle checks a block in 3.4 ms on average, and
+the next one, ethrex, in 7.0 ms. [The table](docs/TESTS.md#on-hegota-devnet-0) also has processor
+time, memory, files and answers to users. eth-rattle is first on 15 of 17 counts, but Nimbus needs
+4% less processor time, and Erigon 4% less memory. These blocks and this state are small.
+
+**On mainnet, ethrex is still faster.** The same 300 new blocks took ethrex 52 ms on average and
+eth-rattle [64 ms](docs/TESTS.md#beside-ethrex-on-mainnet), with the state on a network disk. eth-rattle
+needs two thirds of ethrex's processor time there, and a sixth of its memory. No other client was
+measured on mainnet.
 
 **Some blocks are far slower.** Those full of operations on elliptic curves run at [15 to 50
 million gas per second](docs/TESTS.md#blocks-that-take-the-most-time) on one thread. The slowest
@@ -401,6 +409,7 @@ standard library and leanVM-rattle, which `crates/aggregate` uses.
 | [`crates/node`](crates/node) | The client without its server: forks, waiting blocks, the files on disk, the pool, and all answers |
 | [`crates/p2p`](crates/p2p) | What execution clients say to each other: discovery v4 and v5, encrypted connections (RLPx), and `eth` in the versions 69 to 71 |
 | [`crates/disk`](crates/disk) | Files for the state: pieces of data that are found by their hash, safe against a crash at any moment |
+| [`crates/flat`](crates/flat) | A [flat state](docs/TESTS.md#a-flat-state) beside the tries: accounts and slots of recent states, each found with one read |
 | [`crates/threads`](crates/threads) | Shares out work among threads |
 | [`crates/trie`](crates/trie), [`crates/rlp`](crates/rlp) | Merkle-Patricia tries, also ones of which only some nodes are known, and RLP |
 | [`crates/curves`](crates/curves) | secp256k1, P-256, BN254 and BLS12-381, with pairings, hashing to curves and KZG proofs |
@@ -422,9 +431,10 @@ none of these, so the tests look for them.
 **The client.** Don't put its ports for the consensus client and for users on a public address, and never use it for a validator with
 real money. [SOUNDNESS.md](SOUNDNESS.md#what-the-client-takes-on-trust) says what it trusts.
 
-**Side channels.** Nothing here runs in constant time. That is fine for checking blocks,
-which are public. The only secrets are the key that names the node to others and the one for
-the consensus client. Never sign transactions with this code.
+**Side channels.** The curves don't run in constant time. That is fine for checking blocks, which
+are public. AES, GCM and the comparison of codes do, and secret scalars are split with a fresh random
+number for each use. That is meant for the key that names the node to others, and for no other. Never
+sign transactions with this code.
 
 **Reporting.** Please report security problems in private, as
 [SECURITY.md](SECURITY.md) says.

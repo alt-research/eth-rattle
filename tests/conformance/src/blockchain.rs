@@ -5,13 +5,16 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::{Duration, Instant};
 
-use chain::{Attributes, Choosing, CombinedProof, Extras, TimeLimits, decode_block, left_out};
+use chain::{Attributes, Choosing, TimeLimits, decode_block};
+use chain::{CombinedProof, Extras, left_out};
 use chain::{Config, Error, Head, Header, Rules, has_enough_headers};
-use evm::{Fork, Hash, Witness};
+use evm::{Fork, Hash, Unknown, Witness};
 use json::Json;
 use rlp::Reader;
+use trie::TrieError;
 
 use crate::fixture::{bytes, chain_id, config, hash, header, state};
+use crate::flat::Watched;
 use crate::reasons;
 use crate::report::{Report, to_hex};
 use crate::together;
@@ -136,27 +139,72 @@ fn check_witness(
     if let Some(expected) = expected {
         compare_witness(&witness, expected)?;
     }
-    let run = |nodes: &[Vec<u8>]| {
-        let codes = witness.codes.clone();
-        match Head::from_witness(headers.clone(), nodes.to_vec(), codes) {
-            Some(parent) => run_after(config, &parent, block, CombinedProof::Checked),
-            None => Err(Error::ParentHash),
-        }
+    let run = |nodes: &[Vec<u8>], codes: &[Vec<u8>], headers: &[Header]| match Head::from_witness(
+        headers.to_vec(),
+        nodes.to_vec(),
+        codes.to_vec(),
+    ) {
+        Some(parent) => run_after(config, &parent, block, CombinedProof::Checked),
+        None => Err(Error::ParentHash),
     };
-    match run(&witness.nodes) {
+    let (nodes, codes) = (&witness.nodes, &witness.codes);
+    match run(nodes, codes, &headers) {
         Ok(head) if head.header.hash == wanted.header.hash => (),
         Ok(_) => return Err("it gives another block".to_string()),
+        // The headers don't say which ommers the last blocks have, and this block may have one of
+        // them again.
+        Err(Error::Unknown(Unknown::Trie(TrieError::Missing(hash))))
+            if headers.iter().any(|header| header.ommers_hash == hash) =>
+        {
+            return Ok(());
+        }
         Err(error) => return Err(format!("{error:?}")),
     }
-    if witness.nodes.is_empty() {
-        // An empty block may need nothing of the state.
-        return Ok(());
+    // With too little, nobody can say that the block isn't valid. It may still be, if nobody
+    // needs what is missing, or if the block makes that anew itself.
+    let mut missing = Vec::new();
+    for index in spread(nodes.len()) {
+        let nodes = [&nodes[..index], &nodes[index + 1..]].concat();
+        missing.push((format!("node {index}"), run(&nodes, codes, &headers)));
     }
-    // With too little, nobody can say that the block is valid, or that it isn't.
-    match run(&witness.nodes[..witness.nodes.len() / 2]) {
-        Err(Error::Unknown(_)) => Ok(()),
-        other => Err(format!("half of it gives {:?}", other.err())),
+    for index in spread(codes.len()) {
+        let codes = [&codes[..index], &codes[index + 1..]].concat();
+        missing.push((format!("code {index}"), run(nodes, &codes, &headers)));
     }
+    // The last one is the parent.
+    for from in 1..headers.len() {
+        missing.push((
+            format!("{from} headers"),
+            run(nodes, codes, &headers[from..]),
+        ));
+    }
+    if !nodes.is_empty() {
+        let half = run(&nodes[..nodes.len() / 2], codes, &headers);
+        if half.is_ok() {
+            return Err("half of it is enough".to_string());
+        }
+        missing.push(("half of the nodes".to_string(), half));
+    }
+    for (what, found) in missing {
+        match found {
+            Ok(head) if head.header.hash == wanted.header.hash => (),
+            Err(Error::Unknown(_)) => (),
+            other => return Err(format!("without {what} it gives {:?}", other.err())),
+        }
+    }
+    Ok(())
+}
+
+/// At most this many parts of each kind are left out of a witness, one at a time.
+const MOST_LEFT_OUT: usize = 24;
+
+/// Some of the numbers below `count`, from all over.
+fn spread(count: usize) -> Vec<usize> {
+    let mut out = Vec::new();
+    for i in 0..count.min(MOST_LEFT_OUT) {
+        out.push(i * count / count.min(MOST_LEFT_OUT));
+    }
+    out
 }
 
 /// With fewer bytes than this, a block has room for all transactions of the one that it
@@ -294,6 +342,7 @@ fn run_one(
     if root != header.state_root {
         return Err(format!("the first state root is {}", to_hex(&root)));
     }
+    let flat = Watched::new(&mut state)?;
 
     let mut built = 0;
     let mut last = header.hash;
@@ -356,6 +405,7 @@ fn run_one(
     if last != wanted && !heads.contains_key(&wanted) {
         return Err(format!("the last block is {}", to_hex(&last)));
     }
+    flat.end()?;
     Ok(built)
 }
 

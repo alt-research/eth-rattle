@@ -2,7 +2,7 @@
 // what they use of the state.
 
 use chain::{
-    Access, AccountChange, Authorization, BlockChange, ChangeError, Changes, Error, Limits,
+    Access, AccountChange, Authorization, BlockChange, ChangeError, Changes, Config, Error, Limits,
     Transaction, Trial,
 };
 use evm::{Address, Fork, Hash, Uses, create_address, is_precompile};
@@ -13,11 +13,11 @@ use crate::answer::{
     Answer, Failure, broken, fail, parameter, to_address, to_bytes, to_hash, to_number, to_wide,
     wrong,
 };
-use crate::node::Node;
 use crate::overrides::{read_accounts, read_block_of_call};
 use crate::show;
-use crate::show::{data, object, quantity};
-use crate::users::{need_block, no_state};
+use crate::show::{object, quantity};
+use crate::users::no_state;
+use crate::visit::{Chain, Visit};
 
 /// How much gas a call can use that isn't a transaction.
 pub const MOST_CALL_GAS: u64 = 50_000_000;
@@ -56,14 +56,14 @@ fn authorizations(value: &Json) -> Result<Vec<Authorization>, Failure> {
             Some(parity) => to_number(parity)?,
             None => to_number(field("v")?)?,
         };
-        out.push(Authorization {
-            chain_id: to_wide(field("chainId")?, "the chain")?,
-            address: to_address(field("address")?)?,
-            nonce: to_number(field("nonce")?)?,
-            y_parity: u8::try_from(y_parity).map_err(|_| wrong("yParity"))?,
-            r: to_wide(field("r")?, "r")?,
-            s: to_wide(field("s")?, "s")?,
-        });
+        out.push(Authorization::new(
+            to_wide(field("chainId")?, "the chain")?,
+            to_address(field("address")?)?,
+            to_number(field("nonce")?)?,
+            u8::try_from(y_parity).map_err(|_| wrong("yParity"))?,
+            to_wide(field("r")?, "r")?,
+            to_wide(field("s")?, "s")?,
+        ));
     }
     Ok(out)
 }
@@ -86,7 +86,7 @@ pub fn given<'a>(value: &'a Json, name: &str) -> Option<&'a Json> {
 }
 
 /// Reads what a call is to do, for a block of this fork.
-pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure> {
+pub fn read_call(config: &Config, value: &Json, fork: Fork) -> Result<Call, Failure> {
     if !matches!(value, Json::Object(_)) {
         return Err(wrong("the call"));
     }
@@ -110,7 +110,7 @@ pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure>
         }
     };
     if let Some(id) = number("chainId")? {
-        if id != node.config.chain_id {
+        if id != config.chain_id {
             return Err(fail(-32000, "the call is for another chain"));
         }
     }
@@ -160,7 +160,7 @@ pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure>
         gas,
         transaction: Transaction {
             kind,
-            chain_id: Some(node.config.chain_id),
+            chain_id: Some(config.chain_id),
             nonce: 0,
             max_priority_fee,
             max_fee,
@@ -190,7 +190,7 @@ pub fn read_call(node: &Node, value: &Json, fork: Fork) -> Result<Call, Failure>
 /// Reads a call, the block after which it is to run, and what it wants to be
 /// different there. These are the first parameters of many methods.
 pub fn read_request(
-    node: &Node,
+    chain: &impl Chain,
     parameters: &[Json],
 ) -> Result<(Call, Hash, Changes, Fork), Failure> {
     let value = parameter(parameters, 0, "the call")?;
@@ -198,7 +198,7 @@ pub fn read_request(
     if given(value, "maxFeePerBlobGas").is_some() && blobs == 0 {
         return Err(fail(-32000, "maxFeePerBlobGas without blobs"));
     }
-    let at = need_block(node, parameters.get(1))?;
+    let at = chain.need(parameters.get(1))?;
     let accounts = match parameters.get(2) {
         Some(accounts) => read_accounts(accounts)?,
         None => Vec::new(),
@@ -207,27 +207,24 @@ pub fn read_request(
         Some(block) => read_block_of_call(block)?,
         None => BlockChange::default(),
     };
-    let (call, changes, fork) = read_with(node, value, &at, accounts, block)?;
+    let (call, changes, fork) = read_with(chain, value, &at, accounts, block)?;
     Ok((call, at, changes, fork))
 }
 
 /// The same when the changes have been read already.
 pub fn read_with(
-    node: &Node,
+    chain: &impl Chain,
     value: &Json,
     at: &Hash,
     accounts: Vec<AccountChange>,
     block: BlockChange,
 ) -> Result<(Call, Changes, Fork), Failure> {
-    let header = match node.block(at) {
-        Some(known) => &known.header,
-        None => return Err(no_state()),
-    };
-    let fork = match block.rules(&node.config, header) {
+    let header = chain.header(at).ok_or(no_state())?;
+    let fork = match block.rules(chain.config(), &header) {
         Some(rules) => rules.fork,
         None => return Err(fail(-32000, "no fork is known for this block")),
     };
-    let call = read_call(node, value, fork)?;
+    let call = read_call(chain.config(), value, fork)?;
     Ok((call, Changes { accounts, block }, fork))
 }
 
@@ -278,20 +275,6 @@ pub fn change_failure(error: ChangeError) -> Failure {
     )
 }
 
-pub fn attempt(
-    node: &mut Node,
-    at: &Hash,
-    changes: &Changes,
-    call: &Transaction,
-    limits: Limits,
-) -> Result<Trial, Failure> {
-    match node.attempt(at, changes, call, limits) {
-        Some(Ok(trial)) => Ok(trial),
-        Some(Err(error)) => Err(refusal(error)),
-        None => Err(no_state()),
-    }
-}
-
 /// What to say of a call that hasn't run.
 pub fn refusal(error: Error) -> Failure {
     match error {
@@ -314,24 +297,9 @@ pub fn failure(trial: &Trial) -> Failure {
     }
 }
 
-pub fn call(node: &mut Node, parameters: &[Json]) -> Answer {
-    let (call, at, changes, _) = read_request(node, parameters)?;
-    let trial = attempt(node, &at, &changes, &call.transaction, Limits::default())?;
-    if trial.success {
-        Ok(data(&trial.output))
-    } else {
-        Err(failure(&trial))
-    }
-}
-
 /// The balance and the size of the code that accounts have for a call.
-fn read_account(
-    node: &mut Node,
-    at: &Hash,
-    changes: &Changes,
-    address: &Address,
-) -> Result<(U256, usize), Failure> {
-    let state = node.state(at).ok_or(no_state())?;
+fn read_account(visit: &mut Visit, changes: &Changes, address: &Address) -> (U256, usize) {
+    let state = visit.state();
     let mut balance = state.balance(address);
     let place = state.code_of(address);
     let mut size = state.code(place).bytes.len();
@@ -343,22 +311,12 @@ fn read_account(
             }
         }
     }
-    Ok((balance, size))
+    (balance, size)
 }
 
 /// The most gas that a call can have.
-fn most_gas(
-    node: &mut Node,
-    at: &Hash,
-    changes: &Changes,
-    call: &Call,
-    fork: Fork,
-) -> Result<u64, Failure> {
-    let mut most = match (changes.block.gas_limit, node.block(at)) {
-        (Some(gas_limit), _) => gas_limit,
-        (None, Some(known)) => known.header.gas_limit,
-        (None, None) => return Err(no_state()),
-    };
+fn most_gas(visit: &mut Visit, changes: &Changes, call: &Call, fork: Fork) -> Result<u64, Failure> {
+    let mut most = changes.block.gas_limit.unwrap_or(visit.gas_limit());
     if let Some(gas) = call.gas {
         if gas >= TRANSFER_GAS {
             most = gas;
@@ -370,7 +328,7 @@ fn most_gas(
     // Nobody can use more gas than they can pay for.
     let transaction = &call.transaction;
     if !transaction.max_fee.is_zero() {
-        let (balance, _) = read_account(node, at, changes, &transaction.sender)?;
+        let (balance, _) = read_account(visit, changes, &transaction.sender);
         let blob_gas = chain::BLOB_GAS * transaction.blob_hashes.len() as u64;
         let blobs = transaction
             .max_blob_fee
@@ -395,20 +353,18 @@ fn most_gas(
 
 /// Finds a gas limit that is enough for a call, and at most 1.5% more than that.
 /// Other clients go the same way, so that they all come to the same number.
-pub fn estimate(node: &mut Node, parameters: &[Json]) -> Answer {
-    let (mut call, at, changes, fork) = read_request(node, parameters)?;
+pub fn estimate(visit: &mut Visit, mut call: Call, changes: &Changes, fork: Fork) -> Answer {
     let limits = Limits {
         gas_cap: fork >= Fork::Amsterdam,
         ..Limits::default()
     };
-    let most = most_gas(node, &at, &changes, &call, fork)?;
+    let most = most_gas(visit, changes, &call, fork)?;
     // A plain transfer runs no code, so it needs just what it uses.
     if let (Some(to), true) = (call.transaction.to, call.transaction.data.is_empty()) {
-        let (_, code_size) = read_account(node, &at, &changes, &to)?;
+        let (_, code_size) = read_account(visit, changes, &to);
         if code_size == 0 {
             call.transaction.gas = TRANSFER_GAS;
-            let tried = node.attempt(&at, &changes, &call.transaction, limits);
-            if let Some(Ok(trial)) = tried {
+            if let Ok(trial) = visit.attempt(changes, &call.transaction, limits) {
                 if trial.success {
                     return Ok(quantity(trial.gas_used));
                 }
@@ -416,7 +372,9 @@ pub fn estimate(node: &mut Node, parameters: &[Json]) -> Answer {
         }
     }
     call.transaction.gas = most;
-    let trial = attempt(node, &at, &changes, &call.transaction, limits)?;
+    let trial = visit
+        .attempt(changes, &call.transaction, limits)
+        .map_err(refusal)?;
     if !trial.success {
         return Err(failure(&trial));
     }
@@ -445,8 +403,8 @@ pub fn estimate(node: &mut Node, parameters: &[Json]) -> Answer {
             continue;
         }
         call.transaction.gas = next as u64;
-        match node.attempt(&at, &changes, &call.transaction, limits) {
-            Some(Ok(trial)) if trial.success => enough = next as u64,
+        match visit.attempt(changes, &call.transaction, limits) {
+            Ok(trial) if trial.success => enough = next as u64,
             _ => too_little = next as u64,
         }
     }
@@ -493,8 +451,12 @@ fn size_of(list: &[Access]) -> usize {
 
 /// Finds the access list with which a call would use the least gas, or at least
 /// name all that it uses.
-pub fn create_access_list(node: &mut Node, parameters: &[Json]) -> Answer {
-    let (mut call, at, changes, fork) = read_request(node, parameters)?;
+pub fn create_access_list(
+    visit: &mut Visit,
+    mut call: Call,
+    changes: &Changes,
+    fork: Fork,
+) -> Answer {
     if fork < Fork::Berlin {
         return Err(fail(-32000, "access lists only exist since Berlin"));
     }
@@ -504,7 +466,7 @@ pub fn create_access_list(node: &mut Node, parameters: &[Json]) -> Answer {
     let sender = call.transaction.sender;
     let nonce = match call.nonce {
         Some(nonce) => nonce,
-        None => node.state(&at).ok_or(no_state())?.nonce(&sender),
+        None => visit.state().nonce(&sender),
     };
     let to = match call.transaction.to {
         Some(to) => to,
@@ -532,14 +494,12 @@ pub fn create_access_list(node: &mut Node, parameters: &[Json]) -> Answer {
         let list = to_access_list(&uses, &free, fork);
         let size = size_of(&list);
         call.transaction.access_list = list;
-        let tried = node.find_uses(&at, &changes, &call.transaction, &mut uses);
-        let trial = match tried {
-            Some(Ok(trial)) => trial,
-            Some(Err(Error::Change(error))) => return Err(change_failure(error)),
-            Some(Err(error)) => {
+        let trial = match visit.find_uses(changes, &call.transaction, &mut uses) {
+            Ok(trial) => trial,
+            Err(Error::Change(error)) => return Err(change_failure(error)),
+            Err(error) => {
                 return Err(fail(-32000, &format!("the call can't run: {error:?}")));
             }
-            None => return Err(no_state()),
         };
         // With another list it may go another way.
         rounds += 1;

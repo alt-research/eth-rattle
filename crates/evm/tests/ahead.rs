@@ -229,3 +229,65 @@ fn guesses() {
     assert_eq!(found, number(8));
     assert!(state.could_take(&second));
 }
+
+/// The code of an account, as a state finds it.
+fn code_in(state: &mut State, address: &Address) -> Vec<u8> {
+    let place = state.code_of(address);
+    state.code(place).bytes.clone()
+}
+
+#[test]
+fn others_see_all_code() {
+    let mut state = start();
+    let mut first = state.share().unwrap();
+    assert_eq!(code_in(&mut first, &CONTRACT), [0]);
+    assert_eq!(code_in(&mut first, &PLAIN), []);
+
+    // Code that comes later doesn't get to those that are there already.
+    state.set_code(&USED, vec![1, 2]);
+    state.finish_transaction(Fork::Osaka);
+    let root = state.commit().unwrap();
+    let mut second = state.share().unwrap();
+    assert_eq!(code_in(&mut second, &CONTRACT), [0]);
+    assert_eq!(code_in(&mut second, &USED), [1, 2]);
+    assert_eq!(code_in(&mut first, &USED), []);
+
+    // The state forgets this code, and something else takes its place.
+    state.set_code(&PLAIN, vec![3]);
+    state.finish_transaction(Fork::Osaka);
+    state.go_to(root);
+    let place = state.hold_code(vec![4]);
+    let mut third = state.share().unwrap();
+    assert_eq!(code_in(&mut third, &USED), [1, 2]);
+    assert_eq!(code_in(&mut third, &PLAIN), []);
+    state.drop_code(place);
+}
+
+/// A transaction finds what an earlier one may leave in a slot of a contract that isn't there
+/// before the block. If that one then does something else in the block, there is no contract, and
+/// a new one at the same address begins with nothing in its slots.
+#[test]
+fn guesses_about_accounts_that_nobody_makes() {
+    let guesses = Arc::new(Guesses::new());
+    let mut state = start();
+    let mut own = state.share().unwrap();
+    let mut create = |index: usize| {
+        own.start_ahead(&SENDER, 1, Some((Arc::clone(&guesses), index)));
+        assert!(own.is_free(Fork::Osaka, &NOBODY));
+        own.mark_created(&NOBODY);
+        own.set_nonce(&NOBODY, 1);
+        let found = own.slot(&NOBODY, &number(1));
+        own.set_slot(&NOBODY, number(1), found.wrapping_add(&number(7)));
+        own.finish_transaction(Fork::Osaka);
+        own.end_ahead().unwrap()
+    };
+    create(1).show(None);
+    let second = create(2);
+    // In the block, the first one only looks at the account.
+    assert!(!state.is_alive(&NOBODY));
+    state.finish_transaction(Fork::Osaka);
+    if state.could_take(&second) {
+        state.take_left(second);
+        assert_eq!(state.slot(&NOBODY, &number(1)), number(7));
+    }
+}

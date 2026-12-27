@@ -6,11 +6,11 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{ErrorKind, Read, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use chain::{Config, Header, decode_block, encode_block};
+use chain::{Config, Header, Made, decode_block, encode_block};
 use engine::Payload;
 use hashes::keccak256;
 use json::to_hex;
@@ -20,6 +20,7 @@ use p2p::snap::{self, AccountRequest, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Random, Record};
 
 use crate::announced::{Announced, Source};
+use crate::serve::Turns;
 use crate::{Shared, serve, sync, tell};
 
 type Hash = [u8; 32];
@@ -35,8 +36,8 @@ const MOST_OLD: usize = 5;
 const FULL_WAIT: u64 = 40;
 /// How many it knows to call.
 const MOST_CONTACTS: usize = 1000;
-/// How many of the known ones, and of those that have called, may be in the same network,
-/// as in geth. Whoever has one address there mostly has others too.
+/// How many of the known ones, of those that have called, and of new calls may be from the
+/// same network, as in geth. Whoever has one address there mostly has others too.
 pub const MOST_BESIDE: usize = 10;
 /// How many seconds another node has for a message of its own, for everything up to its
 /// status, and to take one from here.
@@ -59,6 +60,14 @@ const MOST_RECENT: usize = 1000;
 const MOST_OPEN: usize = 100;
 /// After so many bad or missing answers a node has to go.
 const MOST_TROUBLE: usize = 3;
+
+/// For how many milliseconds a request for parts of states waits for those of others.
+const MOST_TURN: u64 = 1_000;
+/// When more than a quarter of so many transactions of a node were refused, it takes a pause
+/// of so many milliseconds until the next ones are looked at, as in geth. Finding out who has
+/// signed one costs far more than making one up.
+const CHECKED_AT_ONCE: usize = 128;
+const REFUSED_PAUSE: u64 = 200;
 
 /// The most that goes into one answer.
 const MOST_HEADERS: u64 = 1024;
@@ -202,24 +211,84 @@ pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     }
 }
 
+/// The same, but gives up after so many milliseconds.
+fn lock_within<T>(mutex: &Mutex<T>, milliseconds: u64) -> Option<MutexGuard<'_, T>> {
+    let start = Instant::now();
+    loop {
+        match mutex.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(TryLockError::Poisoned(_)) => std::process::exit(1),
+            Err(TryLockError::WouldBlock) => (),
+        }
+        if start.elapsed().as_millis() as u64 >= milliseconds {
+            return None;
+        }
+        pause(2);
+    }
+}
+
 /// Whether an address is in the same computer or network, and only known there.
 pub fn is_near(address: &IpAddr) -> bool {
     match address.to_canonical() {
         IpAddr::V4(address) => {
-            address.is_loopback() || address.is_private() || address.is_link_local()
+            let [a, b, _, _] = address.octets();
+            // The last ones are for networks between those of users and all others.
+            let is_shared = a == 100 && b & 0xc0 == 64;
+            address.is_loopback() || address.is_private() || address.is_link_local() || is_shared
         }
-        IpAddr::V6(address) => address.is_loopback() || (address.octets()[0] & 0xfe) == 0xfc,
+        IpAddr::V6(address) => {
+            let [a, b, ..] = address.octets();
+            address.is_loopback() || a & 0xfe == 0xfc || a == 0xfe && b & 0xc0 == 0x80
+        }
     }
 }
 
-/// The network that an address is in: the first 24 bits, or 64 of a long one.
+/// Whether no other node can be at an address: those for many at once, for examples, for
+/// tests, and for other uses. Geth refuses nearly the same.
+pub fn is_special(address: &IpAddr) -> bool {
+    match address.to_canonical() {
+        IpAddr::V4(address) => matches!(
+            address.octets(),
+            [0, ..]
+                | [192, 0, 0 | 2, _]
+                | [192, 31, 196, _]
+                | [192, 52, 193, _]
+                | [192, 88, 99, _]
+                | [192, 175, 48, _]
+                | [198, 18 | 19, ..]
+                | [198, 51, 100, _]
+                | [203, 0, 113, _]
+                | [224..=255, ..]
+        ),
+        IpAddr::V6(address) => match address.segments() {
+            [0, 0, 0, 0, 0, 0, 0, 0] | [0xff00..=0xffff, ..] => true,
+            [0x100, 0, 0, 0, ..] | [0x2002, ..] => true,
+            [0x2001, second, ..] => {
+                second <= 5 || (0x10..0x30).contains(&second) || second == 0xdb8
+            }
+            _ => false,
+        },
+    }
+}
+
+/// The network that an address is in: the first 24 bits, or 32 of a long one. Whoever wants
+/// can have many of the networks with 64 bits.
 pub fn net_of(address: &IpAddr) -> [u8; 8] {
     let mut out = [0; 8];
     match address.to_canonical() {
         IpAddr::V4(address) => out[5..].copy_from_slice(&address.octets()[..3]),
-        IpAddr::V6(address) => out.copy_from_slice(&address.octets()[..8]),
+        IpAddr::V6(address) => out[..4].copy_from_slice(&address.octets()[..4]),
     }
     out
+}
+
+/// Whether two addresses probably are those of the same computer. One with a long address has
+/// all with the same first 64 bits.
+fn is_same_computer(a: &IpAddr, b: &IpAddr) -> bool {
+    match (a.to_canonical(), b.to_canonical()) {
+        (IpAddr::V6(a), IpAddr::V6(b)) => a.octets()[..8] == b.octets()[..8],
+        (a, b) => a == b,
+    }
 }
 
 pub fn pause(milliseconds: u64) {
@@ -465,6 +534,30 @@ impl Peer {
     }
 }
 
+/// How many transactions of a node have been looked at since the last pause, and how many of
+/// them were refused.
+#[derive(Default)]
+struct Checked {
+    all: usize,
+    refused: usize,
+}
+
+impl Checked {
+    fn is_junk(&self) -> bool {
+        self.refused > self.all / 4
+    }
+
+    /// Lets some time pass before the next one if most others were junk.
+    fn wait(&mut self) {
+        if self.all >= CHECKED_AT_ONCE {
+            if self.is_junk() {
+                pause(REFUSED_PAUSE);
+            }
+            *self = Checked::default();
+        }
+    }
+}
+
 impl Contact {
     pub fn new(key: PublicKey, address: SocketAddr, is_fixed: bool, is_new: bool) -> Contact {
         Contact {
@@ -567,7 +660,7 @@ impl Network {
     /// Adds the node with this record, at `ip`, if it has the same chain.
     pub fn add_record(&self, record: &Record, ip: &IpAddr) {
         if let Some(fork) = &record.fork {
-            if self.has_fork(fork) && record.tcp != 0 {
+            if self.has_fork(fork) && record.tcp != 0 && !is_special(ip) {
                 let address = SocketAddr::new(*ip, record.tcp);
                 let is_new = self.is_newest(fork);
                 self.add_contact(Contact::new(record.key, address, false, is_new));
@@ -719,6 +812,7 @@ impl Network {
         if !self.forks.has(&status.fork) {
             return Err(broken("it has other forks"));
         }
+        receiver.most = MOST_MESSAGE;
 
         let peer = Arc::new(Peer {
             key: *key,
@@ -806,6 +900,10 @@ impl Network {
         receiver: &mut p2p::Receiver,
     ) -> std::io::Result<()> {
         let wrong = |_| against_rules("it has sent a wrong message");
+        // While others keep this busy, a node gets nothing, as if the state weren't here. If it
+        // had to wait, so would what it sends itself.
+        let turn = || lock_within(&self.serving, MOST_TURN);
+        let mut checked = Checked::default();
         while peer.is_here() {
             let (number, payload) = read_message(stream, receiver, in_seconds(PATIENCE))?;
             let kind = peer
@@ -858,32 +956,28 @@ impl Network {
                 }
                 snap::GET_ACCOUNTS => {
                     let (id, request) = AccountRequest::decode(&payload).map_err(wrong)?;
-                    let turn = lock(&self.serving);
-                    let (accounts, proof) = serve::accounts(shared, &request).unwrap_or_default();
-                    drop(turn);
+                    let found = turn().and_then(|_turn| serve::accounts(shared, &request));
+                    let (accounts, proof) = found.unwrap_or_default();
                     let answer = snap::answer_accounts(id, &accounts, &proof);
                     peer.answer(snap::ACCOUNTS, &answer);
                 }
                 snap::GET_SLOTS => {
                     let (id, request) = SlotRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
-                    let turn = lock(&self.serving);
-                    let (slots, proof) = serve::slots(shared, &request).unwrap_or_default();
-                    drop(turn);
+                    let found = turn().and_then(|_turn| serve::slots(shared, &request));
+                    let (slots, proof) = found.unwrap_or_default();
                     peer.answer(snap::SLOTS, &snap::answer_slots(id, &slots, &proof));
                 }
                 snap::GET_CODES => {
                     let (id, hashes, most) =
                         snap::read_by_hash(&payload, MOST_ITEMS).map_err(wrong)?;
-                    let turn = lock(&self.serving);
-                    let codes = serve::codes(shared, &hashes, most);
-                    drop(turn);
+                    let found = turn().map(|_turn| serve::codes(shared, &hashes, most));
+                    let codes = found.unwrap_or_default();
                     peer.answer(snap::CODES, &snap::answer_strings(id, &codes));
                 }
                 snap::GET_NODES => {
                     let (id, request) = NodeRequest::decode(&payload, MOST_ITEMS).map_err(wrong)?;
-                    let turn = lock(&self.serving);
-                    let nodes = serve::nodes(shared, &request);
-                    drop(turn);
+                    let found = turn().map(|_turn| serve::nodes(shared, &request));
+                    let nodes = found.unwrap_or_default();
                     peer.answer(snap::NODES, &snap::answer_strings(id, &nodes));
                 }
                 snap::GET_LISTS => {
@@ -905,7 +999,7 @@ impl Network {
                 eth::TRANSACTIONS | eth::POOLED_TRANSACTIONS => {
                     let is_answer = kind == eth::POOLED_TRANSACTIONS;
                     let sent = eth::transactions(&payload, is_answer).map_err(wrong)?;
-                    self.take_transactions(shared, peer, sent, is_answer)
+                    self.take_transactions(shared, peer, sent, is_answer, &mut checked)
                         .map_err(against_rules)?;
                     if is_answer {
                         let id = eth::answer_id(&payload).map_err(wrong)?;
@@ -1010,6 +1104,7 @@ impl Network {
         peer: &Peer,
         transactions: Vec<Vec<u8>>,
         is_answer: bool,
+        checked: &mut Checked,
     ) -> Result<(), &'static str> {
         let mut names = BTreeSet::new();
         for raw in transactions {
@@ -1031,9 +1126,14 @@ impl Network {
                 node.fork()
             };
             // Finding out who has signed it takes most of the time, and needs no node.
-            let offer = match Offer::read(&raw, fork) {
+            checked.wait();
+            checked.all += 1;
+            let mut offer = match Offer::read(&raw, fork) {
                 Ok(offer) => offer,
-                Err(_) => continue,
+                Err(_) => {
+                    checked.refused += 1;
+                    continue;
+                }
             };
             let name = *offer.name();
             if is_answer {
@@ -1055,10 +1155,12 @@ impl Network {
                     if !has_right_proofs(&raw) {
                         return Err("it has sent blobs with wrong proofs");
                     }
+                    offer.find_signers();
                     shared.node_after_others().take_offer(&offer, true)
                 }
                 offered => offered,
             };
+            checked.refused += !matches!(taken, Ok(Some(_))) as usize;
             let is_bad = match taken {
                 Ok(Some(_)) => {
                     peer.remember(&name);
@@ -1249,11 +1351,7 @@ impl Network {
             };
             recent.retain(|(_, time)| time.elapsed().as_secs() < CALL_AGAIN);
             if !is_near(&address) {
-                // Whoever has a long address has many of them.
-                let is_same = |other: &IpAddr| {
-                    *other == address || other.is_ipv6() && net_of(other) == net_of(&address)
-                };
-                if recent.iter().any(|(other, _)| is_same(other)) || recent.len() >= MOST_RECENT {
+                if !may_call(&recent, &address) {
                     continue;
                 }
                 recent.push((address, Instant::now()));
@@ -1359,15 +1457,10 @@ impl Network {
         if done < count {
             return None;
         }
-        let path = match shared.node_after_others().end_parts() {
-            Ok(path) => path,
-            Err(problem) => {
-                tell(&[problem]);
-                return None;
-            }
-        };
-        sync::sync_file(&path);
-        let started = shared.node().start_from(&hash);
+        let path = shared.node_after_others().end_parts();
+        let started = path
+            .and_then(|path| sync::sync_file(&path))
+            .and_then(|()| shared.node().start_from(&hash));
         if let Err(problem) = started {
             tell(&[problem]);
             return None;
@@ -1753,10 +1846,14 @@ impl Network {
                 hash: one.header.hash,
                 parent_hash: one.header.parent_hash,
                 number: one.header.number,
-                block: encode_block(header, &body.transactions, withdrawals),
+                block: Arc::new(encode_block(header, &body.transactions, withdrawals)),
                 access_list: Vec::new(),
                 listed: Vec::new(),
                 combined_proof: None,
+                made: Made {
+                    transactions_root: Some(one.header.transactions_root),
+                    ..Made::default()
+                },
             });
         }
         let got = (payloads.len() - before) as u64;
@@ -1870,6 +1967,18 @@ fn add_contact(contacts: &mut Vec<Contact>, new: Contact) {
     contacts.push(new);
 }
 
+/// Whether a call from an address is taken after these.
+fn may_call(recent: &[(IpAddr, Instant)], address: &IpAddr) -> bool {
+    let mut beside = 0;
+    for (other, _) in recent {
+        if is_same_computer(other, address) {
+            return false;
+        }
+        beside += (net_of(other) == net_of(address)) as usize;
+    }
+    beside < MOST_BESIDE && recent.len() < MOST_RECENT
+}
+
 // Reading from a connection.
 
 fn in_seconds(seconds: u64) -> Instant {
@@ -1977,14 +2086,19 @@ fn refused(payload: &[u8]) -> std::io::Error {
 // Answers to other nodes.
 
 fn headers_for(shared: &Shared, request: &HeaderRequest) -> Vec<u8> {
-    let node = shared.node();
+    // Old ones come from the disk, so others get their turn in between.
+    let mut turns = Turns::new(shared);
     let mut out = Vec::new();
     let mut at = match &request.start {
         Start::Hash(hash) => Some(*hash),
-        Start::Number(number) => node.at_number(*number),
+        Start::Number(number) => turns.node().at_number(*number),
     };
     let mut left = std::cmp::min(request.count, MOST_HEADERS);
-    while let Some(known) = at.and_then(|hash| node.block(&hash)) {
+    while let Some(hash) = at {
+        let node = turns.node();
+        let Some(known) = node.block(&hash) else {
+            break;
+        };
         if left == 0 || out.len() > MOST_ANSWER {
             break;
         }
@@ -2124,7 +2238,9 @@ mod tests {
             ("8.8.9.", MOST_BESIDE),
             ("::ffff:8.8.9.", 0),
             ("2001:db8:0:1:", MOST_BESIDE),
-            ("2001:db8:0:2:5:", MOST_BESIDE),
+            // Everybody gets many such networks at once.
+            ("2001:db8:0:2:5:", 0),
+            ("2001:db9:0:2:5:", MOST_BESIDE),
             ("10.1.2.", 50),
             ("fd00::", 50),
         ] {
@@ -2148,6 +2264,82 @@ mod tests {
         add_contact(&mut contacts, contact(1, "9.9.9.9", true));
         assert_eq!(contacts.len(), count);
         assert!(contacts[0].is_fixed && contacts[0].address.ip().to_string() == "9.9.9.9");
+    }
+
+    /// One network can't take all calls for itself, and one computer has only one.
+    #[test]
+    fn few_calls_from_one_network() {
+        let mut recent = Vec::new();
+        for (net, most) in [
+            ("8.8.8.", MOST_BESIDE),
+            ("::ffff:8.8.8.", 0),
+            ("8.8.9.", MOST_BESIDE),
+            ("2001:db8:0:1::", 1),
+            ("2001:db8:0:1:5::", 0),
+            ("2001:db8:0:2::", 1),
+        ] {
+            let mut count = 0;
+            for i in 1..=50 {
+                let address: IpAddr = format!("{net}{i}").parse().unwrap();
+                for _ in 0..2 {
+                    if may_call(&recent, &address) {
+                        recent.push((address, Instant::now()));
+                        count += 1;
+                    }
+                }
+            }
+            assert_eq!(count, most, "{net}");
+        }
+    }
+
+    #[test]
+    fn kinds_of_addresses() {
+        for (address, is_known, is_strange) in [
+            ("8.8.8.8", false, false),
+            ("127.0.0.1", true, false),
+            ("::ffff:127.0.0.1", true, false),
+            ("10.1.2.3", true, false),
+            ("100.63.0.1", false, false),
+            ("100.64.0.1", true, false),
+            ("100.127.9.9", true, false),
+            ("169.254.1.1", true, false),
+            ("0.0.0.0", false, true),
+            ("::ffff:0.0.0.0", false, true),
+            ("0.1.2.3", false, true),
+            ("224.0.0.1", false, true),
+            ("::ffff:239.1.2.3", false, true),
+            ("255.255.255.255", false, true),
+            ("192.0.2.7", false, true),
+            ("203.0.113.5", false, true),
+            ("198.19.0.1", false, true),
+            ("198.20.0.1", false, false),
+            ("::", false, true),
+            ("::1", true, false),
+            ("fd00::1", true, false),
+            ("fe80::1", true, false),
+            ("ff02::1", false, true),
+            ("2001:db8::1", false, true),
+            ("2002:7f00:1::", false, true),
+            ("2a01:4f8::1", false, false),
+            ("2001:4860::1", false, false),
+        ] {
+            let ip: IpAddr = address.parse().unwrap();
+            assert_eq!(
+                (is_near(&ip), is_special(&ip)),
+                (is_known, is_strange),
+                "{address}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lock_can_take_too_long() {
+        let mutex = Mutex::new(());
+        assert!(lock_within(&mutex, 0).is_some());
+        let _held = lock(&mutex);
+        let start = Instant::now();
+        assert!(lock_within(&mutex, 50).is_none());
+        assert!(start.elapsed().as_millis() < 1000);
     }
 
     #[test]

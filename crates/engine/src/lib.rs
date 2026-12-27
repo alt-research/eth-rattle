@@ -1,16 +1,21 @@
 // The parameters of the Engine API, by which the consensus layer hands over
 // blocks, says which of them is the head, and asks for new ones.
 
+mod ahead;
 mod guest;
 
+use std::sync::Arc;
+
+pub use ahead::{Ahead, Readers, Underway};
 pub use guest::run_guest;
 
-use chain::{Attributes, Config, Header, MOST_PROOF_SIZE, NO_OMMERS, Transaction};
-use chain::{encode_block, hash_of_signed, left_out, requests_hash};
-use evm::{Address, Fork, Hash};
+use chain::requests_hash;
+use chain::{Attributes, Config, Header, Made, NO_OMMERS, Transaction, blob_hashes, encode_block};
+use chain::{MOST_PROOF_SIZE, hash_of_signed, left_out};
+use evm::{Accesses, Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
-use rlp::{put_bytes, put_list, put_u64};
+use rlp::{Reader, put_bytes, put_list, put_u64};
 use trie::ordered_root;
 use u256::U256;
 
@@ -53,7 +58,7 @@ pub struct Payload {
     pub parent_hash: Hash,
     pub number: u64,
     /// The encoded block, for `chain::execute_block`.
-    pub block: Vec<u8>,
+    pub block: Arc<Vec<u8>>,
     /// What the block reads and changes, from Amsterdam on.
     pub access_list: Vec<u8>,
     /// Transactions that the consensus layer wants to see in there (EIP-7805).
@@ -61,6 +66,8 @@ pub struct Payload {
     /// The proof for the signatures that the block leaves out (EIP-8288), if somebody has
     /// sent one. It can be empty.
     pub combined_proof: Option<Vec<u8>>,
+    /// What was made of the block and its access list on the way.
+    pub made: Made,
 }
 
 impl Payload {
@@ -68,6 +75,18 @@ impl Payload {
     pub fn size(&self) -> usize {
         let proof = self.combined_proof.as_ref().map_or(0, Vec::len);
         self.block.len() + self.access_list.len() + proof
+    }
+
+    /// Says what is wrong if a part of the payload can't be read at all, for payloads that
+    /// `read_payload` has made. That makes it invalid even if nobody can run the block yet.
+    pub fn broken_part(&self) -> Option<&'static str> {
+        if self.made.transactions_root.is_none() {
+            return Some("a transaction is empty or ends elsewhere than it says");
+        }
+        if self.made.access_list_hash.is_some() && self.made.list.is_none() {
+            return Some("the access list can't be read");
+        }
+        None
     }
 }
 
@@ -177,7 +196,12 @@ fn check_requests(requests: &[Vec<u8>]) -> Result<(), PayloadError> {
 
 /// Checks the hashes of all blobs. A transaction that can't be read is left to
 /// the block's execution, which says what is wrong with it.
-fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<(), PayloadError> {
+fn check_blobs(fork: Fork, transactions: &[&[u8]], wanted: &[Hash]) -> Result<(), PayloadError> {
+    // Their hashes can be read without the rest of each transaction, which takes long. If
+    // those are the ones that are wanted, all of it can't give other ones.
+    if blobs_alone(transactions).as_deref() == Some(wanted) {
+        return Ok(());
+    }
     let mut found = Vec::new();
     for bytes in transactions {
         if bytes.is_empty() || (bytes[0] != 3 && bytes[0] != 6) {
@@ -192,6 +216,23 @@ fn check_blobs(fork: Fork, transactions: &[Vec<u8>], wanted: &[Hash]) -> Result<
         return Err(PayloadError::VersionedHashes);
     }
     Ok(())
+}
+
+fn blobs_alone(transactions: &[&[u8]]) -> Option<Vec<Hash>> {
+    let mut found = Vec::new();
+    for bytes in transactions {
+        found.extend_from_slice(&blob_hashes(bytes).ok()?);
+    }
+    Some(found)
+}
+
+/// Whether a transaction ends where it says so, if it is of type 0. All others get their lengths
+/// from the block. That gets those of type 0 without their borders, so with others it would have
+/// other transactions than its root stands for.
+fn is_whole(transaction: &[u8]) -> bool {
+    let mut reader = Reader::new(transaction);
+    !transaction.is_empty()
+        && (!reader.next_is_list() || (reader.raw().is_ok() && reader.is_empty()))
 }
 
 /// Whether a version of the method takes blocks of a fork.
@@ -211,11 +252,13 @@ fn is_for(version: u64, fork: Fork) -> bool {
 }
 
 /// Reads the parameters of a version of `engine_newPayload`, from 1 to 7, and
-/// checks what can be checked without the parent.
+/// checks what can be checked without the parent. `ahead` is what somebody has read of them
+/// already.
 pub fn read_payload(
     config: &Config,
     version: u64,
     parameters: &[Json],
+    ahead: Option<Ahead>,
 ) -> Result<Payload, PayloadError> {
     let count = match version {
         1 | 2 => 1,
@@ -245,14 +288,43 @@ pub fn read_payload(
         return Err(PayloadError::Parameters("dependencyProof"));
     }
 
-    let transactions = list_of_bytes(member(payload, "transactions"), "transactions")?;
+    let mut made = Made::default();
+    let mut read_list = None;
+    let mut read = Vec::new();
+    let incoming;
+    let mut transactions = None;
+    if let Some(ahead) = ahead {
+        incoming = ahead.transactions;
+        transactions = incoming.all_bytes();
+        made.transactions_root = Some(ahead.root);
+        made.transactions = Some(Arc::clone(&incoming));
+        read_list = ahead.list;
+    }
+    let transactions = match transactions {
+        Some(transactions) => transactions,
+        None => {
+            read = list_of_bytes(member(payload, "transactions"), "transactions")?;
+            read.iter().map(Vec::as_slice).collect()
+        }
+    };
+    let transactions_root = match made.transactions_root {
+        Some(root) => root,
+        None => ordered_root(&read),
+    };
+    if transactions.iter().all(|raw| is_whole(raw)) {
+        made.transactions_root = Some(transactions_root);
+    } else {
+        // Whoever runs the block has to look for itself.
+        made.transactions_root = None;
+        made.transactions = None;
+    }
     let mut header = Header {
         hash: hash(payload, "blockHash")?,
         parent_hash: hash(payload, "parentHash")?,
         ommers_hash: NO_OMMERS,
         coinbase: [0; 20],
         state_root: hash(payload, "stateRoot")?,
-        transactions_root: ordered_root(transactions.clone()),
+        transactions_root,
         receipts_root: hash(payload, "receiptsRoot")?,
         logs_bloom: sized(payload, "logsBloom", 256)?,
         difficulty: u256::ZERO,
@@ -280,7 +352,7 @@ pub fn read_payload(
     let mut paid = Vec::new();
     if has_withdrawals {
         paid = withdrawals(member(payload, "withdrawals"))?;
-        header.withdrawals_root = ordered_root(paid.clone());
+        header.withdrawals_root = ordered_root(&paid);
     }
     if version >= 3 {
         header.blob_gas_used = small(payload, "blobGasUsed")?;
@@ -294,13 +366,30 @@ pub fn read_payload(
     }
     let mut access_list = Vec::new();
     if version >= 5 {
-        access_list = bytes(payload, "blockAccessList")?;
-        header.access_list_hash = keccak256(&access_list);
+        (access_list, header.access_list_hash) = match read_list {
+            Some(read) => {
+                made.list = read.decoded;
+                (read.bytes, read.hash)
+            }
+            None => {
+                let read = bytes(payload, "blockAccessList")?;
+                let hash = keccak256(&read);
+                made.list = Accesses::decode(&read).ok().map(Arc::new);
+                (read, hash)
+            }
+        };
+        made.access_list_hash = Some(header.access_list_hash);
         header.slot_number = small(payload, "slotNumber")?;
     }
     let mut combined_proof = None;
     if version >= 7 {
-        combined_proof = Some(bytes(payload, "dependencyProof")?);
+        // DATA requires a 0x prefix and two hex digits per byte, even for an empty proof.
+        let proof = member(payload, "dependencyProof")
+            .and_then(Json::text)
+            .filter(|text| text.starts_with("0x") && text.len() % 2 == 0)
+            .and_then(json::hex)
+            .ok_or(PayloadError::Parameters("dependencyProof"))?;
+        combined_proof = Some(proof);
     }
 
     let fork = match config.rules_at(header.timestamp) {
@@ -338,10 +427,11 @@ pub fn read_payload(
         hash: header.hash,
         parent_hash: header.parent_hash,
         number: header.number,
-        block: encode_block(&encoded, &transactions, withdrawals),
+        block: Arc::new(encode_block(&encoded, &transactions, withdrawals)),
         access_list,
         listed,
         combined_proof,
+        made,
     })
 }
 

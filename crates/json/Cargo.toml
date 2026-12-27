@@ -7,3 +7,7 @@ publish.workspace = true
 
 [lints]
 workspace = true
+
+# Rattle's builds turn this on (BUILD.bazel), for the vectors of `std::simd`.
+[features]
+simd = []

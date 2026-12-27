@@ -42,6 +42,7 @@ fn run(genesis_path: &str, chain_path: &str) -> Result<(), String> {
                     gas += next.header.gas_used;
                     count += 1;
                     head = next;
+                    head.settle();
                 }
                 Err(error) => problem = Some(format!("block {number}: {error:?}")),
             },

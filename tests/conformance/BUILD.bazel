@@ -2,6 +2,7 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 
 rattle_binary(
     name = "conformance",
+    const_eval = True,
     o3 = True,
     whole_program = True,
     deps = [
@@ -14,6 +15,7 @@ rattle_binary(
         "//crates/json",
         "//crates/node",
         "//crates/rlp",
+        "//crates/trie",
         "//crates/u256",
     ],
 )

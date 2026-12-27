@@ -1,10 +1,13 @@
 // Signed transactions, as they are in a block.
 
+use std::sync::{Arc, OnceLock};
+
 use curves::{is_low_s, recover};
 use evm::claim_size;
 use evm::{Address, ELIDED, Fork, FrameTransaction, Hash, PROOF, Signed, TransactionFrame};
 use hashes::{keccak256, shake256};
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
+use threads::{processors, share_out};
 use u256::U256;
 
 use crate::error::TransactionError;
@@ -16,6 +19,11 @@ pub struct Access {
     pub slots: Vec<U256>,
 }
 
+/// With fewer authorizations, or fewer for each thread, the threads would cost more than they
+/// save.
+const FEWEST_SIGNERS: usize = 16;
+const SIGNERS_FOR_EACH: usize = 8;
+
 /// An account's agreement to run another one's code, from EIP-7702.
 #[derive(Clone, Debug)]
 pub struct Authorization {
@@ -25,11 +33,53 @@ pub struct Authorization {
     pub y_parity: u8,
     pub r: U256,
     pub s: U256,
+    /// Who has signed it, once somebody has found out. Copies share this.
+    signer: Arc<OnceLock<Option<Address>>>,
 }
 
 impl Authorization {
+    pub fn new(
+        chain_id: U256,
+        address: Address,
+        nonce: u64,
+        y_parity: u8,
+        r: U256,
+        s: U256,
+    ) -> Authorization {
+        Authorization {
+            chain_id,
+            address,
+            nonce,
+            y_parity,
+            r,
+            s,
+            signer: Arc::new(OnceLock::new()),
+        }
+    }
+
     /// The account that has signed this, if the signature is valid.
     pub fn signer(&self) -> Option<Address> {
+        *self.signer.get_or_init(|| self.find_signer())
+    }
+
+    /// Whether anybody has to know who has signed it: it is for this chain or for all of them, and
+    /// its nonce can still grow.
+    pub(crate) fn may_count(&self, chain_id: Option<u64>) -> bool {
+        let is_for = |chain_id| self.chain_id == U256::from_u64(chain_id);
+        self.nonce != u64::MAX && (self.chain_id.is_zero() || chain_id.is_some_and(is_for))
+    }
+
+    /// Whether somebody has looked for the signer.
+    pub(crate) fn has_signer(&self) -> bool {
+        self.signer.get().is_some()
+    }
+
+    /// Takes the signer from a copy, or gives it there, whoever finds it first.
+    pub(crate) fn share_with(&mut self, copy: &Authorization) {
+        self.signer = Arc::clone(&copy.signer);
+    }
+
+    fn find_signer(&self) -> Option<Address> {
         if self.y_parity > 1 {
             return None;
         }
@@ -40,6 +90,26 @@ impl Authorization {
         let mut message = vec![0x05];
         put_list(&mut message, &payload);
         signer(&keccak256(&message), self.y_parity == 1, &self.r, &self.s)
+    }
+}
+
+/// Finds out who has signed the authorizations of a transaction that runs by itself. That is most
+/// of the work for one with many of them, so several threads share it.
+pub(crate) fn find_signers(transaction: &Transaction) {
+    let mut wanted = Vec::new();
+    for one in &transaction.authorizations {
+        if one.may_count(transaction.chain_id) && !one.has_signer() {
+            wanted.push(one);
+        }
+    }
+    if wanted.len() >= FEWEST_SIGNERS {
+        let threads = std::cmp::min(processors(), wanted.len() / SIGNERS_FOR_EACH);
+        share_out(
+            wanted.len(),
+            threads,
+            || (),
+            |_, index| wanted[index].signer(),
+        );
     }
 }
 
@@ -126,11 +196,16 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
 /// can change the proofs of one with frames, and since hegota-devnet-1 the hash that
 /// names it stays the same then. This one is of all its bytes.
 pub fn payload_hash(raw: &[u8], fork: Fork) -> Hash {
-    if fork >= Fork::Bogota1 {
+    if is_of_all_bytes(raw, fork) {
         keccak256(raw)
     } else {
         transaction_hash(raw, fork)
     }
+}
+
+/// Whether the payload hash of this transaction is just the hash of its bytes.
+pub fn is_of_all_bytes(raw: &[u8], fork: Fork) -> bool {
+    fork >= Fork::Bogota1 || raw.first() != Some(&6)
 }
 
 /// Whether a fork has a type of transactions.
@@ -149,29 +224,72 @@ pub fn has_type(fork: Fork, kind: u8) -> bool {
 impl Transaction {
     /// Reads a transaction, and finds who has signed it.
     pub fn decode(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
-        decode(bytes, fork, false)
+        Transaction::decode_any(bytes, fork, None)
     }
 
-    /// Reads a transaction of a block, which may lack proofs that the block has one proof
-    /// for (EIP-8288). Whoever runs it has to check that one.
+    /// Reads a block transaction whose proof may be covered by EIP-8288.
     pub fn decode_in_block(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
-        decode(bytes, fork, fork >= Fork::Bogota8288)
+        if bytes.first() == Some(&6) && fork >= Fork::Bogota8288 {
+            return decode_frames(&bytes[1..], fork, true);
+        }
+        Transaction::decode(bytes, fork)
+    }
+
+    /// The same for one that is known to come from this sender. Nothing checks that here.
+    pub fn decode_from(
+        bytes: &[u8],
+        fork: Fork,
+        sender: Address,
+    ) -> Result<Transaction, TransactionError> {
+        if bytes.first() == Some(&6) {
+            return Transaction::decode_in_block(bytes, fork);
+        }
+        Transaction::decode_any(bytes, fork, Some(sender))
+    }
+
+    fn decode_any(
+        bytes: &[u8],
+        fork: Fork,
+        known: Option<Address>,
+    ) -> Result<Transaction, TransactionError> {
+        if bytes.is_empty() {
+            return Err(TransactionError::Type);
+        }
+        match bytes[0] {
+            0xc0..=0xff => decode_legacy(bytes, fork, known),
+            kind if !has_type(fork, kind) => Err(TransactionError::Type),
+            6 => decode_frames(&bytes[1..], fork, false),
+            kind => decode_typed(kind, &bytes[1..], known),
+        }
     }
 }
 
-fn decode(bytes: &[u8], fork: Fork, can_lack: bool) -> Result<Transaction, TransactionError> {
-    if bytes.is_empty() {
-        return Err(TransactionError::Type);
+/// The blob hashes of an encoded transaction of type 3 or 6, read without its other fields.
+/// Nothing for other types. A transaction that is wrong elsewhere may still give some.
+pub fn blob_hashes(bytes: &[u8]) -> Result<Vec<Hash>, TransactionError> {
+    let before = match bytes.first() {
+        Some(3) => 10,
+        Some(6) => 6,
+        _ => return Ok(Vec::new()),
+    };
+    let mut reader = Reader::of_list(&bytes[1..])?;
+    for _ in 0..before {
+        reader.raw()?;
     }
-    match bytes[0] {
-        0xc0..=0xff => decode_legacy(bytes, fork),
-        kind if !has_type(fork, kind) => Err(TransactionError::Type),
-        6 => decode_frames(&bytes[1..], fork, can_lack),
-        kind => decode_typed(kind, &bytes[1..]),
+    let mut items = reader.list()?;
+    let mut hashes = Vec::new();
+    while !items.is_empty() {
+        hashes.push(items.hash()?);
     }
+    Ok(hashes)
 }
 
-fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
+/// `known` is the sender, if somebody has found it before.
+fn decode_legacy(
+    bytes: &[u8],
+    fork: Fork,
+    known: Option<Address>,
+) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();
     let nonce = reader.u64()?;
@@ -199,15 +317,17 @@ fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
     } else {
         return Err(TransactionError::Signature);
     };
-    let mut message = Vec::new();
-    put_list(&mut message, &signed);
-    let hash = keccak256(&message);
-    let sender = if fork < Fork::Homestead {
-        any_signer(&hash, is_odd, &r, &s)
-    } else {
-        signer(&hash, is_odd, &r, &s)
+    let find = || {
+        let mut message = Vec::new();
+        put_list(&mut message, &signed);
+        let hash = keccak256(&message);
+        if fork < Fork::Homestead {
+            any_signer(&hash, is_odd, &r, &s)
+        } else {
+            signer(&hash, is_odd, &r, &s)
+        }
     };
-    let sender = sender.ok_or(TransactionError::Signature)?;
+    let sender = known.or_else(find).ok_or(TransactionError::Signature)?;
     Ok(Transaction {
         kind: 0,
         chain_id,
@@ -227,7 +347,11 @@ fn decode_legacy(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionErr
     })
 }
 
-fn decode_typed(kind: u8, bytes: &[u8]) -> Result<Transaction, TransactionError> {
+fn decode_typed(
+    kind: u8,
+    bytes: &[u8],
+    known: Option<Address>,
+) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let start = reader.rest();
     let chain_id = reader.u64()?;
@@ -268,10 +392,12 @@ fn decode_typed(kind: u8, bytes: &[u8]) -> Result<Transaction, TransactionError>
     if y_parity > u256::ONE {
         return Err(TransactionError::Signature);
     }
-    let mut message = vec![kind];
-    put_list(&mut message, signed);
-    let sender = signer(&keccak256(&message), !y_parity.is_zero(), &r, &s)
-        .ok_or(TransactionError::Signature)?;
+    let find = || {
+        let mut message = vec![kind];
+        put_list(&mut message, signed);
+        signer(&keccak256(&message), !y_parity.is_zero(), &r, &s)
+    };
+    let sender = known.or_else(find).ok_or(TransactionError::Signature)?;
     Ok(Transaction {
         kind,
         chain_id: Some(chain_id),
@@ -318,14 +444,14 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
     let r = item.u256()?;
     let s = item.u256()?;
     item.finish()?;
-    Ok(Authorization {
+    Ok(Authorization::new(
         chain_id,
         address,
         nonce,
-        y_parity: y_parity as u8,
+        y_parity as u8,
         r,
         s,
-    })
+    ))
 }
 
 /// Reads a transaction of EIP-8141, which may lack proofs if `can_lack`. Those that it has
@@ -575,4 +701,69 @@ pub fn leave_out(raw: &[u8], fork: Fork, is_covered: impl Fn(&Signed) -> bool) -
         &frames,
         &transaction.blob_hashes,
     ))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A transaction on chain 1 with so many authorizations.
+    pub(crate) fn with_authorizations(count: u64) -> Transaction {
+        Transaction {
+            kind: 4,
+            chain_id: Some(1),
+            nonce: 0,
+            max_priority_fee: u256::ZERO,
+            max_fee: u256::ZERO,
+            gas: 0,
+            to: None,
+            value: u256::ZERO,
+            data: Vec::new(),
+            access_list: Vec::new(),
+            max_blob_fee: u256::ZERO,
+            blob_hashes: Vec::new(),
+            authorizations: some(count),
+            sender: [0; 20],
+            frames: None,
+        }
+    }
+
+    /// About half of all numbers are the x of a point, so half of these have a signer.
+    fn some(count: u64) -> Vec<Authorization> {
+        let mut out = Vec::new();
+        for i in 0..count {
+            let r = U256::from_be_bytes(&keccak256(&[i as u8, (i >> 8) as u8]));
+            let chain_id = U256::from_u64([1, 0, 2][i as usize % 3]);
+            let nonce = if i % 10 == 9 { u64::MAX } else { i };
+            let s = U256::from_u64(i + 1);
+            out.push(Authorization::new(
+                chain_id,
+                [7; 20],
+                nonce,
+                i as u8 % 2,
+                r,
+                s,
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn threads_find_the_same_signers() {
+        for count in [0, 1, 15, 16, 30, 300] {
+            let transaction = with_authorizations(count);
+            find_signers(&transaction);
+            let all = &transaction.authorizations;
+            let mut found = 0;
+            for (i, one) in all.iter().enumerate() {
+                let is_wanted = i % 3 != 2 && i % 10 != 9;
+                if count > 20 || one.has_signer() {
+                    assert_eq!(one.has_signer(), is_wanted, "{i} of {count}");
+                }
+                assert_eq!(one.signer(), one.find_signer());
+                found += one.signer().is_some() as usize;
+            }
+            assert!(count < 300 || (found > 100 && found < 200), "{found}");
+        }
+    }
 }

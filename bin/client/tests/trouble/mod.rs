@@ -45,7 +45,9 @@ fn keeps_others_from_its_folder() {
     assert_eq!(other.status.code(), Some(1));
     let said = String::from_utf8(other.stderr).unwrap();
     assert!(said.contains("another client uses this folder"), "{said}");
-    // After a crash there is nothing in the way.
+    // After a crash there is nothing in the way. The last block comes from the disk here, so it is
+    // there by then.
+    client.user("debug_getRawBlock", "[\"0x3\"]");
     client.stop();
     let again = Client::start_in(client.folder.clone(), GENESIS);
     assert_eq!(again.text("eth_blockNumber", "[]"), "0x3");
@@ -163,8 +165,8 @@ fn starts_after_a_power_cut() {
         file.set_len(size - size / share).unwrap();
         file.set_len(size).unwrap();
     };
-    cut("blocks", 12);
-    cut("index", 20);
+    cut("blocks/all", 12);
+    cut("blocks/index", 20);
     let again = Client::start_in(client.folder.clone(), GENESIS);
     let number = u64::from_str_radix(&again.text("eth_blockNumber", "[]")[2..], 16).unwrap();
     assert!(number > 330 && number < 380, "{number}");

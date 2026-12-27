@@ -89,6 +89,13 @@ block's state root, so the other nodes don't have to be trusted.
   the first one.
 - The option changes nothing in a folder in which blocks have been run.
 
+## Faster blocks with a large state
+
+`--flat auto` keeps accounts and slots in a file of their own too, where each takes one read, if the
+tries have 16 GB or more. `--flat on` does it for any size, and `--flat off` is the default. The client
+makes the file after its first start with this and runs blocks meanwhile. That can take hours, and
+[needs room](../../docs/OPERATING.md#a-flat-state).
+
 ## For tests only
 
 `--testing on` lets users make any block the head, with `testing_buildBlockV1` and
@@ -125,6 +132,8 @@ says. `--keep FOLDER` keeps the blocks for another run.
 | `goes on with the state after block N` | The sync takes long, so it changes to a newer state. Nothing is lost. |
 | `has the state after block N` | That state is complete. |
 | `saved the state` | A restart goes on from here. It runs all later blocks again. |
+| `makes a flat state`, `the flat state has N values` | With `--flat`. It is in use from the second line on. |
+| `doesn't use the flat state any more: REASON` | All goes on with the tries, a bit slower. The next start makes a new one. |
 | `copies what is still needed of the state` | Most of the files in `data/tries` is for old states. It makes new files without them while it goes on, which needs room for one more state and can take hours. |
 | `uses the new files` | The old ones are gone. |
 

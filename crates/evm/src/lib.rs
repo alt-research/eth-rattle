@@ -4,7 +4,11 @@ mod accesses;
 mod brake;
 mod calls;
 mod copy;
+mod draft;
+mod early;
 mod env;
+mod fill;
+mod flats;
 mod frame;
 mod frames;
 mod gas;
@@ -15,16 +19,22 @@ mod known;
 mod modexp;
 mod plan;
 mod precompiles;
+mod scout;
 mod starts;
 mod state;
 mod steps;
 mod trace;
+mod ways;
 
 pub use accesses::Accesses;
 pub use brake::{Brake, Stop};
 pub use calls::{ETHER, Evm, Outcome, create_address, delegated_to, delegation_to};
-pub use copy::Copier;
+pub use copy::{Copier, Prepared};
+pub use draft::{Draft, Drafting};
+pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
+pub use fill::Filler;
+pub use flat::Flat;
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, ELIDED, FrameError, FrameReceipt,
     FrameTransaction, PROOF, SENDER, SIGNED, Signed, TransactionFrame, VERIFY, claim_size,
@@ -36,16 +46,19 @@ pub use gas::{
 };
 pub use guesses::Guesses;
 pub use known::Known;
-pub use plan::{Early, Lookup, Plan};
+pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};
+pub use scout::{Caller, Calls, Guess, Missing, SlotName, Slots, named_in};
 pub use state::{
-    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Left, Log, State, Unknown, Uses, Witness,
+    Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Keeping, Lead, Left, Log, Saved, Saving,
+    State, Unknown, Uses, Witness,
 };
-pub use state::{has_code, parts_of, view_has_code, write_code};
+pub use state::{has_code, parts_of, storage_of, view_has_code, write_code};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,
 };
+pub use ways::{Walker, Way, Ways};
 
 pub type Address = [u8; 20];
 pub type Hash = [u8; 32];

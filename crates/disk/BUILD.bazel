@@ -4,6 +4,7 @@ rattle_library(
     name = "disk",
     visibility = ["//visibility:public"],
     deps = [
+        "//crates/threads",
         "@rattle//library/std",
     ],
 )

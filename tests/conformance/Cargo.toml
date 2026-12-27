@@ -17,4 +17,5 @@ hashes = { path = "../../crates/hashes" }
 json = { path = "../../crates/json" }
 node = { path = "../../crates/node" }
 rlp = { path = "../../crates/rlp" }
+trie = { path = "../../crates/trie" }
 u256 = { path = "../../crates/u256" }
