@@ -443,16 +443,23 @@ impl Node {
     /// the old ones isn't, or if somebody wants it.
     pub fn start_copy(&mut self) -> Result<Option<Copier>, String> {
         let is_time = self.wants_copy || self.runner.state.is_large(SPARE_BYTES);
-        if !is_time || self.copied.is_some() || self.is_new() {
+        if !is_time || self.copied.is_some() || self.is_new() || self.check_saves().is_err() {
             return Ok(None);
         }
         self.wants_copy = false;
         let copier = self.runner.state.start_copy()?;
-        // States from before this one are too old by the time that the copy is ready.
-        let count = self.saves.len();
-        self.saves.drain(..count - 1);
         self.copied = Some(Vec::new());
         Ok(Some(copier))
+    }
+
+    /// The saved states can all be those of a chain that was left. The copy wouldn't have the ones
+    /// that the head needs, and nobody could go on from there.
+    fn check_saves(&self) -> Result<(), String> {
+        let mut saves = self.saves.iter();
+        match saves.any(|(_, save)| self.is_before(save, &self.head)) {
+            true => Ok(()),
+            false => Err(String::from("no saved state comes before the head")),
+        }
     }
 
     /// Gives up, or notes that the copy is in use.
@@ -465,7 +472,13 @@ impl Node {
     pub fn next_round(&mut self, copier: &Copier, threads: usize) -> Result<Round, String> {
         let mut copied = self.copied.take().unwrap_or_default();
         let before = copied.len();
-        for (_, hash) in &self.saves {
+        // The first round takes long if the state is large, and those before the newest state may
+        // be too old after it.
+        let skipped = match before {
+            0 => self.saves.len().saturating_sub(1),
+            _ => 0,
+        };
+        for (_, hash) in &self.saves[skipped..] {
             if !copied.contains(hash) {
                 if let Some(known) = self.block(hash) {
                     copier.add(&known.header.state_root);
@@ -481,6 +494,7 @@ impl Node {
             Some((_, last)) => *last,
             None => return Err(String::from("no state is on disk")),
         };
+        self.check_saves()?;
         // Until `use_copy`, nothing else may write to the disk.
         self.is_going_over = true;
         Ok(Round::Finish(newest))
@@ -506,10 +520,7 @@ impl Node {
         prepared: &mut Prepared,
     ) -> Result<Disk, String> {
         self.settle();
-        let oldest = match self.saves.first() {
-            Some((_, first)) => *first,
-            None => return Err(String::from("no state is on disk")),
-        };
+        self.check_saves()?;
         // What runs just now has read the old files.
         self.forget_rehearsal();
         let old = self.runner.state.use_copy_apart(copier, prepared)?;
@@ -517,10 +528,11 @@ impl Node {
         // Questions have read these codes in the old files, and the copy may lack some. Those
         // under way still add to the old list.
         self.codes = Found::default();
-        // Others need some of what is gone.
+        // Others need some of what is gone. The saved states can be on more than one branch.
         let mut gone = Vec::new();
         for (hash, known) in self.blocks.all_recent() {
-            if known.has_state && !self.is_before(&oldest, hash) {
+            let mut saves = self.saves.iter();
+            if known.has_state && !saves.any(|(_, save)| self.is_before(save, hash)) {
                 gone.push(*hash);
             }
         }

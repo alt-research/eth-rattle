@@ -550,7 +550,7 @@ impl Tester {
     }
 
     /// Does the next round of a copy. Somebody may do something else before its end.
-    fn copy(&mut self) {
+    fn copy(&mut self, is_alone: bool) {
         // The client does this in its first second. The new files don't have that state.
         if self.filler.is_none() {
             self.filler = self.node().take_filler(1);
@@ -566,7 +566,11 @@ impl Tester {
             self.copier = Some(copier);
             return;
         }
-        match self.node().next_round(&copier, 2).unwrap() {
+        let round = match self.node().next_round(&copier, 2) {
+            Ok(round) => round,
+            Err(problem) => return self.give_up(&copier, &problem),
+        };
+        match round {
             Round::Copy(views) => {
                 std::thread::scope(|scope| {
                     for view in &views {
@@ -580,19 +584,27 @@ impl Tester {
                 let moving = self.node().start_moving();
                 let mut prepared = copier.prepare(moving).unwrap();
                 copier.finish(&newest).unwrap();
-                if self.random.below(4) == 0 {
+                if !is_alone && self.random.below(4) == 0 {
                     self.restart();
                     return;
                 }
-                if self.random.below(2) == 0 {
+                if !is_alone && self.random.below(2) == 0 {
                     self.extend();
                 }
-                let old = self.node().use_copy_apart(&copier, &mut prepared);
-                old.unwrap().remove();
+                match self.node().use_copy_apart(&copier, &mut prepared) {
+                    Ok(old) => old.remove(),
+                    Err(problem) => return self.give_up(&copier, &problem),
+                }
                 self.node().end_copy();
                 self.counts[2] += 1;
             }
         }
+    }
+
+    fn give_up(&mut self, copier: &Copier, problem: &str) {
+        assert!(problem.contains("no saved state"), "{problem}");
+        self.node().end_copy();
+        copier.remove();
     }
 
     /// The node ends at once, or is only killed. The next one has what is on the disk.
@@ -710,7 +722,7 @@ impl Tester {
                     }
                 }
             }
-            84..87 => self.copy(),
+            84..87 => self.copy(false),
             87..90 => {
                 self.node().settle();
                 if let Some(merge) = self.node().start_merge() {
@@ -803,6 +815,14 @@ impl Tester {
         }
         last
     }
+
+    fn copy_all(&mut self) {
+        self.copy(true);
+        while self.copier.is_some() {
+            self.copy(true);
+        }
+        assert_eq!(self.counts[2], 1);
+    }
 }
 
 /// While nothing is finalized, the chain can change from any block on. States that are older than
@@ -820,6 +840,55 @@ fn the_chain_changes_far_before_the_head() {
     tester.follow(ours);
     tester.restart();
     tester.follow(theirs);
+}
+
+/// A copy keeps all states from which the chain may still change.
+#[test]
+fn the_chain_changes_after_a_copy() {
+    let mut tester = alone(1002);
+    let ours = tester.grow(0, 2 * KEPT);
+    let start = tester.chain.before(ours, KEPT - 20);
+    tester.copy_all();
+    tester.check(start);
+    assert!(tester.node().oldest_state() <= KEPT);
+    tester.grow(start, 3);
+}
+
+/// The last saved state is one of a chain that isn't the node's any more.
+#[test]
+fn a_copy_keeps_the_state_after_the_head() {
+    let mut tester = alone(1003);
+    let start = tester.grow(0, 10);
+    let ours = tester.grow(start, 3 * KEPT / 4);
+    let theirs = tester.grow(start, KEPT);
+    assert_eq!(tester.node().saved(), SURE);
+    tester.follow(ours);
+    tester.copy_all();
+    tester.grow(ours, 3);
+    tester.follow(theirs);
+}
+
+/// After a restart, all saved states that the node knows of can be those of another chain.
+#[test]
+fn a_copy_waits_for_a_state_of_the_chain() {
+    let mut tester = alone(1004);
+    let start = tester.grow(0, 10);
+    let theirs = tester.grow(start, 2 * KEPT);
+    tester.restart();
+    tester.node().saves_apart = false;
+    let saved = tester.node().saved();
+    let ours = tester.grow(start, KEPT);
+    assert_eq!(tester.node().saved(), saved);
+    tester.copy(true);
+    while tester.copier.is_some() {
+        tester.copy(true);
+    }
+    let ours = tester.grow(ours, 3);
+    tester.follow(theirs);
+    let ours = tester.grow(ours, 2 * KEPT);
+    assert!(tester.node().saved() > saved);
+    tester.copy_all();
+    tester.grow(ours, 3);
 }
 
 /// Nothing says more of the time and the slot of a block than that they come after the last ones.
