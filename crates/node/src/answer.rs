@@ -218,7 +218,8 @@ fn answer(
         Some(parameters) => parameters.items(),
         None => &[],
     };
-    let answer = if method.is_empty() {
+    let has_id = !matches!(id, Json::List(_) | Json::Object(_));
+    let answer = if method.is_empty() || !has_id {
         Err(fail(-32600, "not a request"))
     } else if method.starts_with("engine_") {
         if is_trusted {
@@ -309,12 +310,21 @@ fn strict_bytes(value: &Json) -> Option<Vec<u8>> {
     }
 }
 
+/// The same, with two digits for each byte.
+fn whole_bytes(value: &Json) -> Option<Vec<u8>> {
+    if value.text()?.len() % 2 == 0 {
+        strict_bytes(value)
+    } else {
+        None
+    }
+}
+
 pub fn to_bytes(value: &Json, name: &str) -> Result<Vec<u8>, Failure> {
-    strict_bytes(value).ok_or(wrong(name))
+    whole_bytes(value).ok_or(wrong(name))
 }
 
 pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
-    match strict_bytes(value) {
+    match whole_bytes(value) {
         Some(bytes) if bytes.len() == 32 => {
             let mut hash = [0u8; 32];
             hash.copy_from_slice(&bytes);
@@ -325,7 +335,7 @@ pub fn to_hash(value: &Json) -> Result<Hash, Failure> {
 }
 
 pub fn to_address(value: &Json) -> Result<Address, Failure> {
-    match strict_bytes(value) {
+    match whole_bytes(value) {
         Some(bytes) if bytes.len() == 20 => {
             let mut address = [0u8; 20];
             address.copy_from_slice(&bytes);

@@ -176,8 +176,10 @@ impl Visit {
         &mut self,
         changes: &Changes,
         calls: &[(Transaction, TraceOptions)],
+        are_signed: bool,
     ) -> Result<Vec<Trace>, Error> {
-        self.head.trace_attempts(&self.config, changes, calls)
+        self.head
+            .trace_attempts(&self.config, changes, calls, are_signed)
     }
 
     /// Runs blocks of calls after the block, none of which stays.

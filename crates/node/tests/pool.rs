@@ -39,8 +39,14 @@ impl Account {
 
     /// A transfer with a tip and the highest fee in wei.
     fn transfer(&self, nonce: u64, tip: u64, fee: u64, gas: u64, random: &mut Random) -> Vec<u8> {
+        self.transfer_on(1337, [nonce, tip, fee, gas], random)
+    }
+
+    /// The same on some chain.
+    fn transfer_on(&self, chain_id: u64, numbers: [u64; 4], random: &mut Random) -> Vec<u8> {
+        let [nonce, tip, fee, gas] = numbers;
         let mut fields = Vec::new();
-        for number in [1337, nonce, tip, fee, gas] {
+        for number in [chain_id, nonce, tip, fee, gas] {
             put_u64(&mut fields, number);
         }
         put_bytes(&mut fields, &[0xaa; 20]);
@@ -1031,6 +1037,66 @@ fn frames_need_somebody_who_pays() {
     assert_eq!(tester.node.pooled(), 4);
     assert_eq!(tester.add_block(48), 4);
     assert_eq!(tester.node.pooled(), 0);
+}
+
+/// What takes the place of one with frames has to offer a tenth more in all, however much gas
+/// it has.
+#[test]
+fn compares_all_that_frames_offer() {
+    let mut tester = Tester::start("more-frames", 1, 1_000_000_000);
+    tester.add_block(36);
+    let mut framed = Framed::new(&tester.accounts[0], 0, GWEI);
+    // The highest fee, the gas of one frame, and whether it is taken.
+    for (fee, gas, is_taken) in [
+        (10_000_000, 30_000, true),
+        (11_000_000, 50_000, true),
+        (12_000_000, 30_000, false),
+        (12_100_000, 50_000, true),
+    ] {
+        (framed.max_fee, framed.gas) = (fee, gas);
+        framed.tip *= 2;
+        let raw = framed.signed(Some(&tester.accounts[0]), &mut tester.random);
+        let result = tester.node.add_transaction(raw).map(|_| ());
+        if is_taken {
+            result.unwrap();
+        } else {
+            tester.refuses(result, "underpriced");
+        }
+    }
+    assert_eq!(tester.node.pooled(), 1);
+}
+
+/// `trace_rawTransaction` is for what a block could have next.
+#[test]
+fn traces_only_what_could_be_next() {
+    let mut tester = Tester::start("raw", 1, 1_000_000_000);
+    tester.add_block(36);
+    let cases = [
+        (1337, [0, 1, 10 * GWEI, 100_000], ""),
+        (1338, [0, 1, 10 * GWEI, 100_000], "ChainId"),
+        (1337, [1, 1, 10 * GWEI, 100_000], "NonceTooHigh"),
+        (1337, [0, 0, 0, 100_000], "MaxFeeUnderBaseFee"),
+        (1337, [0, 1, 10 * GWEI, 1000], "Gas"),
+        (1337, [0, 1, 1_000_000 * GWEI, 100_000], "Funds"),
+    ];
+    for (chain_id, numbers, problem) in cases {
+        let raw = tester.accounts[0].transfer_on(chain_id, numbers, &mut tester.random);
+        let raw = json::to_hex(&raw);
+        let text =
+            format!(r#"{{"id":1,"method":"trace_rawTransaction","params":["{raw}",["trace"]]}}"#);
+        let request = parse(text.as_bytes()).unwrap();
+        let answer = node::respond(&mut tester.node, &request, false, &mut Vec::new());
+        match answer.get("error").and_then(|error| error.get("message")) {
+            Some(message) => {
+                let message = message.text().unwrap();
+                assert!(
+                    !problem.is_empty() && message.contains(problem),
+                    "{message}"
+                );
+            }
+            None => assert_eq!(problem, ""),
+        }
+    }
 }
 
 /// Those that offer less than a block wants go some time.

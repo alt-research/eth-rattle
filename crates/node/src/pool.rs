@@ -77,7 +77,8 @@ struct Waiting {
     /// The highest price of blob gas, or for frames the highest fee for everything.
     /// There is none without blobs.
     max_blob_fee: Option<U256>,
-    has_frames: bool,
+    /// The highest fee for everything, if it has frames.
+    max_frame_fee: Option<U256>,
     /// The most that its sender can have to pay.
     cost: U256,
     /// Somebody else who pays for its frames, and how much that can be.
@@ -91,6 +92,10 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn has_frames(&self) -> bool {
+        self.max_frame_fee.is_some()
+    }
+
     /// Whether this offers enough to take the place of another one, so that others don't
     /// get many almost for nothing. Blobs are a lot of work for everybody, so those that
     /// have some need twice the price.
@@ -104,7 +109,12 @@ impl Waiting {
                 return false;
             }
         }
-        is_more(&self.max_fee, &old.max_fee, tenths) && is_more(&self.tip, &old.tip, tenths)
+        // EIP-8141 compares what two with frames offer in all.
+        let (new_fee, old_fee) = match (&self.max_frame_fee, &old.max_frame_fee) {
+            (Some(new), Some(old)) => (new, old),
+            _ => (&self.max_fee, &old.max_fee),
+        };
+        is_more(new_fee, old_fee, tenths) && is_more(&self.tip, &old.tip, tenths)
     }
 }
 
@@ -151,7 +161,7 @@ impl Prices {
 
     /// The rank of one if all before it are fine.
     fn rank(&self, waiting: &Waiting) -> Rank {
-        if let (Some(fee), false) = (&waiting.max_blob_fee, waiting.has_frames) {
+        if let (Some(fee), false) = (&waiting.max_blob_fee, waiting.has_frames()) {
             if *fee < self.blob_gas {
                 return Rank::Cheap(waiting.max_fee);
             }
@@ -506,7 +516,7 @@ impl Pool {
             return Err(String::from("transaction underpriced: it offers no tip"));
         }
         let mut new = Waiting {
-            has_frames: transaction.frames.is_some(),
+            max_frame_fee: transaction.frames.as_ref().map(|frames| frames.max_fee),
             cost,
             payer: None,
             authorities: Vec::new(),
@@ -582,7 +592,7 @@ impl Pool {
         self.bell.ring();
         self.drop_one(&key);
         self.size += new.raw.len();
-        self.with_frames += new.has_frames as usize;
+        self.with_frames += new.has_frames() as usize;
         if let Some((payer, cost)) = &new.payer {
             let all = self.payers.entry(*payer).or_insert(u256::ZERO);
             // They can't be more than what the account has.
@@ -601,7 +611,7 @@ impl Pool {
     fn remove(&mut self, key: &(Address, u64)) -> Option<Waiting> {
         let old = self.waiting.remove(key)?;
         self.size -= old.raw.len();
-        self.with_frames -= old.has_frames as usize;
+        self.with_frames -= old.has_frames() as usize;
         self.places.remove(&old.hash);
         self.names.remove(&old.payload_hash);
         self.seen.remove(&old.whole);
@@ -690,7 +700,8 @@ impl Pool {
             }
         }
         // EIP-8141 has the same for them, whatever the account is.
-        if transaction.frames.is_some() && self.others(&key.0, key).any(|other| other.has_frames) {
+        if transaction.frames.is_some() && self.others(&key.0, key).any(|other| other.has_frames())
+        {
             return Err(String::from(ONE_WITH_FRAMES));
         }
         Ok(())
@@ -853,7 +864,7 @@ impl Pool {
     ) -> Result<(), String> {
         let old = self.waiting.get(key);
         let is_full = old.is_none() && self.is_full(new.raw.len());
-        let more_frames = new.has_frames && !old.is_some_and(|old| old.has_frames);
+        let more_frames = new.has_frames() && !old.is_some_and(|old| old.has_frames());
         let only_frames = !is_full && more_frames && self.with_frames >= MOST_WITH_FRAMES;
         if !is_full && !only_frames {
             return Ok(());
@@ -865,7 +876,7 @@ impl Pool {
         }
         let mut worse = self.worse(key, rank, prices, state);
         if only_frames {
-            worse.retain(|(_, old)| self.waiting[old].has_frames);
+            worse.retain(|(_, old)| self.waiting[old].has_frames());
         }
         let has_room = |pool: &Pool| match only_frames {
             true => pool.with_frames < MOST_WITH_FRAMES,
@@ -989,7 +1000,7 @@ impl Pool {
             for (rank, key) in self.ranks(&Prices::after(head, &rules), state) {
                 let is_old = head.timestamp > self.waiting[&key].since.saturating_add(MOST_WAIT);
                 // Whether a block could still have frames shows only when they run.
-                if is_old && (rank == Rank::Stuck || self.waiting[&key].has_frames) {
+                if is_old && (rank == Rank::Stuck || self.waiting[&key].has_frames()) {
                     old.push(key);
                 }
             }

@@ -672,11 +672,12 @@ impl Head {
         let mut block = block_values(config, &self.header, &rules, older);
         block.has_all_hashes = true;
         change_block(&mut block, &rules, &changes.block);
-        if transaction.max_fee.is_zero() {
+        if transaction.max_fee.is_zero() && !limits.is_signed {
             block.base_fee = u256::ZERO;
         }
         // Without blobs, the call can ask what they would cost.
-        if transaction.max_blob_fee.is_zero() && !transaction.blob_hashes.is_empty() {
+        let has_blobs = !transaction.blob_hashes.is_empty();
+        if transaction.max_blob_fee.is_zero() && has_blobs && !limits.is_signed {
             block.blob_base_fee = u256::ZERO;
         }
         let state = &mut self.state;

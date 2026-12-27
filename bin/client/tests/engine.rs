@@ -1006,6 +1006,8 @@ fn refuses_what_is_wrong() {
     assert_eq!(code(client.choose(&first, &attributes(0))), "-38003");
     let wrong = attributes(1).replace("\"slotNumber\":\"0x1\",", "");
     assert_eq!(code(client.choose(&first, &wrong)), "-38003");
+    let wrong = attributes(1).replace("\"slotNumber\":\"0x1\",", "\"slotNumber\":true,");
+    assert_eq!(code(client.choose(&first, &wrong)), "-38003");
 
     let (status, body) = post(&client.rpc, None, "{");
     assert_eq!(status, 200);
