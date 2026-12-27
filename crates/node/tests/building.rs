@@ -1,13 +1,14 @@
 // This node's own blocks have to be ready in time, whatever waits in the pool.
 
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use chain::{Config, Header};
 use engine::{Readers, Underway, read_payload};
 use hashes::keccak256;
 use json::{Json, hex, parse, to_hex, write};
-use node::{Node, Status, respond};
+use node::{Node, Status, Subscriptions, respond, respond_to};
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use trie::ordered_root;
 use u256::U256;
@@ -641,4 +642,89 @@ fn refuses_transactions_with_other_borders() {
         // The right ones are still valid.
         assert_eq!(tester.fetch(&id), good);
     }
+}
+
+fn subscribe(tester: &mut Tester, subscriptions: &mut Subscriptions, parameters: &str) -> Json {
+    let request = format!("{{\"method\":\"eth_subscribe\",\"params\":{parameters}}}");
+    let request = parse(request.as_bytes()).unwrap();
+    respond_to(&mut tester.node, &request, subscriptions)
+}
+
+/// Somebody can wait for a lot in many ways, but not while the consensus layer waits.
+#[test]
+fn news_give_way_to_the_consensus_layer() {
+    let mut tester = Tester::start("news");
+    let mut subscriptions = Subscriptions::default();
+    for _ in 0..4 {
+        subscribe(&mut tester, &mut subscriptions, "[\"newHeads\"]");
+    }
+    let filter = write(&tester.call("eth_newBlockFilter", "[]"));
+    let mut head = tester.head();
+    for slot in 1..4 {
+        let id = tester.ask(&head, slot);
+        let block = tester.fetch(&id).0;
+        head = tester.choose(&block);
+    }
+    let urgent = Arc::clone(&tester.node.urgent);
+    urgent.fetch_add(1, Ordering::SeqCst);
+    assert!(subscriptions.news(&mut tester.node).unwrap().len() <= 1);
+    let some = tester.call("eth_getFilterChanges", &format!("[{filter}]"));
+    assert_eq!(some.items().len(), 1);
+
+    // The rest comes after that, and nothing twice.
+    urgent.fetch_sub(1, Ordering::SeqCst);
+    let mut all = Vec::new();
+    loop {
+        match subscriptions.news(&mut tester.node).unwrap() {
+            some if some.is_empty() => break,
+            some => all.extend(some.iter().map(write)),
+        }
+    }
+    all.sort();
+    all.dedup();
+    assert_eq!(all.len(), 12);
+    let rest = tester.call("eth_getFilterChanges", &format!("[{filter}]"));
+    assert_eq!(rest.items().len(), 2);
+}
+
+/// Without limits, some requests of a few megabytes would take all memory, as filters stay.
+#[test]
+fn filters_have_limits() {
+    let mut tester = Tester::start("limits");
+    let address = |index: usize| format!("\"0x{index:040x}\"");
+    let topic = |index: usize| format!("\"0x{index:064x}\"");
+    let list = |count, one: &dyn Fn(usize) -> String| {
+        let all: Vec<String> = (0..count).map(one).collect();
+        format!("[{}]", all.join(","))
+    };
+    let mut refuses = |method: &str, filter: &str| {
+        let request = format!("{{\"method\":\"{method}\",\"params\":[{filter}]}}");
+        let request = parse(request.as_bytes()).unwrap();
+        let answer = respond(&mut tester.node, &request, false, &mut Vec::new());
+        answer.get("error").is_some()
+    };
+    for method in ["eth_newFilter", "eth_getLogs"] {
+        for (count, is_refused) in [(1000, false), (1001, true)] {
+            let (addresses, topics) = (list(count, &address), list(count, &topic));
+            let filter = format!("{{\"address\":{addresses}}}");
+            assert_eq!(refuses(method, &filter), is_refused, "{method}");
+            let filter = format!("{{\"topics\":[null,{topics}]}}");
+            assert_eq!(refuses(method, &filter), is_refused, "{method}");
+        }
+        assert!(refuses(method, "{\"topics\":[null,null,null,null,null]}"));
+        assert!(!refuses(
+            method,
+            "{\"blockHash\":null,\"fromBlock\":null,\"toBlock\":\"latest\"}"
+        ));
+    }
+
+    // One connection can have ten times as much.
+    let mut subscriptions = Subscriptions::default();
+    let logs = format!("[\"logs\",{{\"topics\":[{}]}}]", list(1000, &topic));
+    for i in 0..11 {
+        let answer = subscribe(&mut tester, &mut subscriptions, &logs);
+        assert_eq!(answer.get("error").is_some(), i == 10);
+    }
+    let answer = subscribe(&mut tester, &mut subscriptions, "[\"newHeads\"]");
+    assert!(answer.get("result").is_some());
 }

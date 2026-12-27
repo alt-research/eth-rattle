@@ -16,7 +16,7 @@ use crate::answer::{
 };
 use crate::blobs::Sidecar;
 use crate::blocks::Known;
-use crate::calls::read_request;
+use crate::calls::{given, read_request};
 use crate::events::{answer_filters, wanted_by_filter};
 use crate::forks::{capabilities, show_config};
 use crate::node::Node;
@@ -28,6 +28,8 @@ use crate::simulate::simulate;
 use crate::trace::{trace_call, trace_transaction, trace_whole_block};
 use crate::visit::ask;
 
+/// How many addresses somebody can search for, and how many topics at each place, as in geth.
+const MOST_WANTED: usize = 1000;
 /// How many blocks can be read for the logs in one answer.
 const MOST_SEARCHED: usize = 20_000;
 /// How many names of nodes wait at most until they are called.
@@ -300,43 +302,94 @@ pub struct LogFilter {
     addresses: Vec<Address>,
     /// For each place, any of these, or all if there are none.
     topics: Vec<Vec<Hash>>,
+    /// For the addresses and for each place, the bits that each of them sets in a bloom filter.
+    bits: Vec<Vec<Bits>>,
+}
+
+/// Places in a bloom filter, each with a byte and what is set in it.
+type Bits = [(u8, u8); 3];
+
+/// The bits that an address or a topic sets.
+fn bits_of(item: &[u8]) -> Bits {
+    let mut bloom = [0u8; 256];
+    chain::add_to_bloom(&mut bloom, item);
+    let mut out = [(0, 0); 3];
+    let mut count = 0;
+    for (place, byte) in bloom.iter().enumerate() {
+        // There are at most three.
+        if *byte != 0 && count < 3 {
+            out[count] = (place as u8, *byte);
+            count += 1;
+        }
+    }
+    out
 }
 
 /// One value or a list of them. Nothing stands for any.
-fn one_or_more(value: &Json) -> Vec<&Json> {
-    match value {
-        Json::Null => Vec::new(),
-        Json::List(items) => items.iter().collect(),
-        value => vec![value],
+fn one_or_more(value: &Json) -> Result<&[Json], Failure> {
+    let some = match value {
+        Json::Null => &[],
+        Json::List(items) => items.as_slice(),
+        value => std::slice::from_ref(value),
+    };
+    if some.len() > MOST_WANTED {
+        return Err(wrong("too many addresses or topics at one place"));
     }
+    Ok(some)
 }
 
 pub fn read_log_filter(value: &Json) -> Result<LogFilter, Failure> {
     let mut filter = LogFilter {
         addresses: Vec::new(),
         topics: Vec::new(),
+        bits: Vec::new(),
     };
-    if let Some(address) = value.get("address") {
-        for address in one_or_more(address) {
-            filter.addresses.push(to_address(address)?);
-        }
+    let mut bits = Vec::new();
+    for address in one_or_more(value.get("address").unwrap_or(&Json::Null))? {
+        let address = to_address(address)?;
+        bits.push(bits_of(&address));
+        filter.addresses.push(address);
     }
+    filter.bits.push(bits);
     if let Some(topics) = value.get("topics") {
+        if topics.items().len() > 4 {
+            return Err(wrong("a log has at most four topics"));
+        }
         for place in topics.items() {
-            let mut any = Vec::new();
-            for topic in one_or_more(place) {
-                any.push(to_hash(topic)?);
+            let (mut any, mut bits) = (Vec::new(), Vec::new());
+            for topic in one_or_more(place)? {
+                let topic = to_hash(topic)?;
+                bits.push(bits_of(&topic));
+                any.push(topic);
             }
             filter.topics.push(any);
+            filter.bits.push(bits);
         }
-    }
-    if filter.topics.len() > 4 {
-        return Err(wrong("a log has at most four topics"));
     }
     Ok(filter)
 }
 
 impl LogFilter {
+    /// How many addresses and topics it has.
+    pub fn size(&self) -> usize {
+        self.bits.iter().map(Vec::len).sum()
+    }
+
+    /// The members of a request for the same logs.
+    pub fn show(&self) -> Vec<(&'static str, Json)> {
+        let list = |some: &[Hash]| Json::List(some.iter().map(|topic| data(topic)).collect());
+        vec![
+            (
+                "address",
+                Json::List(self.addresses.iter().map(|one| data(one)).collect()),
+            ),
+            (
+                "topics",
+                Json::List(self.topics.iter().map(|any| list(any)).collect()),
+            ),
+        ]
+    }
+
     pub fn fits(&self, log: &evm::Log) -> bool {
         if !self.addresses.is_empty() && !self.addresses.contains(&log.address) {
             return false;
@@ -354,35 +407,20 @@ impl LogFilter {
 
     /// Whether a block with this bloom filter may have such logs.
     pub fn may_be_in(&self, bloom: &[u8]) -> bool {
-        let has = |item: &[u8]| {
-            let mut own = vec![0u8; 256];
-            chain::add_to_bloom(&mut own, item);
-            let mut i = 0;
-            while i < 256 {
-                if own[i] & bloom[i] != own[i] {
-                    return false;
-                }
-                i += 1;
-            }
-            true
+        let has = |bits: &Bits| {
+            let is_set = |(place, byte): &(u8, u8)| bloom[*place as usize] & byte == *byte;
+            bits.iter().all(is_set)
         };
-        if !self.addresses.is_empty() && !self.addresses.iter().any(|address| has(address)) {
-            return false;
-        }
-        for any in &self.topics {
-            if !any.is_empty() && !any.iter().any(|topic| has(topic)) {
-                return false;
-            }
-        }
-        true
+        let fits = |any: &Vec<Bits>| any.is_empty() || any.iter().any(has);
+        self.bits.iter().all(fits)
     }
 }
 
 /// The blocks that a search is about, as their first and last numbers or one
 /// hash.
 fn range(node: &mut Node, value: &Json) -> Result<Vec<Hash>, Failure> {
-    if let Some(hash) = value.get("blockHash") {
-        if value.get("fromBlock").is_some() || value.get("toBlock").is_some() {
+    if let Some(hash) = given(value, "blockHash") {
+        if given(value, "fromBlock").is_some() || given(value, "toBlock").is_some() {
             return Err(wrong("either a block or a range"));
         }
         let hash = to_hash(hash)?;
