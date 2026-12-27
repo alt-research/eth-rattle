@@ -1443,8 +1443,37 @@ them so. All were also run without the fixes, and failed.
 No machine has really lost its power, and these cuts can't show what a drive does that loses data
 which it has called written.
 
-What is missing: somebody outside who looks for more, with more time. And it has run for days,
-not for months.
+### A second review
+
+On 27 December 2026, six reviews went through one part each: the EVM, the rules for blocks, the
+cryptography, the network, the APIs, and the files and threads. The worst that they found:
+
+- Transactions of type 0 that were cut in the wrong places made a block *valid* that Geth and Reth
+  refuse. **Versions 0.1.0 and 0.2.0 have this fault.**
+- A block could get a wrong state, and count as invalid, if three of its transactions made the same
+  contract and one of them ran ahead of its turn. **So do they have this one.**
+- One node could stop a client that was fetching a state, by hanging up about 50 times.
+- Calls of precompiled contracts with large inputs, for which nobody had to pay, kept a block for
+  seconds.
+
+The others were less severe, such as questions of users that held up the consensus client,
+transactions with frames that pushed out those of other accounts, and a client that didn't start any
+more after a failed write and a power cut. All of these are fixed, and nearly all have a test that fails
+without the fix. New are:
+
+| What | Where |
+|---|---|
+| Random transactions, run in all the ways that the client has: alone, ahead, together, with an access list | `crates/evm/tests/ways_to_run.rs` |
+| Blocks whose transactions depend on each other, also in chains, with changed bytes, and as official tests for other programs | `tools/random_blocks` with `--ways`, `--chains`, `--hostile` and `--tests` |
+| Random chains with branches, saves, copies and restarts, against a chain without a disk | `crates/node/tests/chains.rs` |
+| Random and changed packets and messages of other nodes | `crates/p2p/tests/fuzz.rs` |
+
+Known and left as they are: the pool doesn't look for what frames may not do before somebody pays
+(EIP-8141), users can add peers and remove old states, and ten nodes that announce a transaction and
+never send it can delay it by about a minute.
+
+The reviewers are the ones that wrote the client. What is missing is somebody outside who looks for
+more, with more time. And it has run for days, not for months.
 
 ## Witnesses
 
@@ -1472,7 +1501,8 @@ each request to the client's code, and compares the answers.
 
 - `eth_capabilities` describes how a node deletes old states, and this one has no such
   strategy.
-- `txpool_content` has the same transactions, but writes the addresses in small letters.
+- `txpool_content` comes after a block made from the pool. Here it took all six waiting transactions, in
+  geth fewer, so the pools differ. The file only asks for the form.
 
 Besu has recorded answers about two more chains: 882 requests about 33 blocks for the methods
 that begin with `trace_`, and 377 answers of geth for its tracers about 39 blocks. Of the first

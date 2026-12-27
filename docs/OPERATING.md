@@ -3,7 +3,7 @@
 For whoever keeps `client` running on a server. [`skills/run-client`](../skills/run-client/SKILL.md)
 says how to start it and what its options mean, and [TESTS.md](TESTS.md) what it was tried with.
 
-It is still research: nobody outside has audited it, it has followed mainnet for hours only, and
+It is still research: nobody outside has audited it, it has followed mainnet for three days at most, and
 nobody has made blocks with it for a live network. Don't let a validator with real money depend on it.
 
 ## What it needs

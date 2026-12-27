@@ -208,6 +208,11 @@ difference there only counts if it is also one for a block with that transaction
 
 [TESTS.md](TESTS.md#hegota-devnet-1) has what came out for hegota-devnet-1.
 
+The same program also looks for contradictions within this client. `--ways` runs each block in all
+the ways that there are, `--chains` does that for chains of blocks on one state, and `--hostile` changes
+bytes of blocks and witnesses. `--tests` writes blocks as official tests, for the `blocktest` of Geth or the
+specs in Python. The [top of its source](../tools/random_blocks/src/main.rs) says what each one takes.
+
 ## Looking for the reason of a failure
 
 - **An invalid block.** The folder `bad` in the data has the block, its access list and the reason.
