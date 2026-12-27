@@ -1060,8 +1060,11 @@ impl Run {
     /// Ends a transaction that has run.
     pub fn keep(&mut self, state: &mut State, mut receipt: Receipt) {
         if self.rules.fork < Fork::Byzantium {
-            // If this fails, the state remembers the problem.
-            receipt.state_root = state.commit().ok();
+            // Without all that this needs of the state, there is no receipt to compare.
+            match state.commit() {
+                Ok(root) => receipt.state_root = Some(root),
+                Err(problem) => state.note(problem),
+            }
         }
         let prepared = receipt.prepare();
         self.keep_receipt(receipt, &prepared);
