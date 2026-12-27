@@ -98,3 +98,13 @@ fn a_header_has_only_what_its_hash_covers() {
         assert!(wrong.contains("ExcessBlobGas"), "{name}: {wrong}");
     }
 }
+
+/// The block is right, but whoever made the witness chose another header.
+#[test]
+fn a_witness_for_another_parent_says_nothing_about_a_block() {
+    let parent = parent("");
+    let other = parent.replacen("\"gasUsed\":\"0x0\"", "\"gasUsed\":\"0x1\"", 1);
+    assert_ne!(other, parent);
+    let found = check("other-parent", 0, &other);
+    assert!(found.contains("can't be checked"), "{found}");
+}

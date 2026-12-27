@@ -139,6 +139,10 @@ fn check(config: &Config, path: &str) -> Result<Head, String> {
     match execute_block(config, &parent, &bytes(&file, "block")?) {
         Ok(head) => Ok(head),
         Err(Error::Unknown(unknown)) => Err(format!("can't be checked: {}", missing(unknown))),
+        // Nothing vouches for the witness, so that says nothing about the block.
+        Err(Error::ParentHash) => {
+            Err("can't be checked: the witness is for another parent".to_string())
+        }
         Err(error) => Err(format!("isn't valid: {error:?}")),
     }
 }
