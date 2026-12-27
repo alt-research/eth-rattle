@@ -1112,6 +1112,31 @@ machine has other processors now (Intel Xeon, 2.20 GHz), so these numbers can't 
 
 With the averages of the three turns, eth-rattle was faster on 207 of the 211 blocks. It had no flat state here.
 
+**Nethermind followed on the same evening**, with a state that it had got from this client by `snap/1`, at a
+later block. So this table has only the last 161 of these blocks, 4,250,851 to 4,251,011, for all three.
+Nethermind had its three turns after the others and not between them, but in the same way: a fresh copy of its
+files, nothing in memory, and 10 blocks before these.
+
+| | eth-rattle 0.3.0 | Reth 2.12.1 | Nethermind 2.3.0 |
+|---|---|---|---|
+| Small blocks | **7.3 to 7.5 ms** | 13.9 to 14.9 ms | 9.2 to 9.9 ms |
+| Full blocks | **13.2 to 13.4 ms** | 17.7 to 18.1 ms | 24.2 to 27.2 ms |
+| All | **10.3 to 10.4 ms** | 16.1 to 16.4 ms | 17.5 to 19.1 ms |
+| Middle | **11.6 to 11.9 ms** | 15.2 to 15.5 ms | 20.9 to 23.0 ms |
+| 95 of 100 blocks within | **15 to 16 ms** | 28 to 29 ms | 28 to 32 ms |
+| The slowest | **34 to 36 ms** | 70 to 85 ms | 42 to 52 ms |
+| Processor time per block | **0.14 s** | 0.72 to 0.74 s | 1.12 to 1.16 s |
+| Own memory | **0.3 GB** | 0.6 GB | 2.3 GB |
+
+- With the averages of the turns, eth-rattle was faster than Reth on 157 of the 161 blocks, and than
+  Nethermind on 149.
+- A fourth turn of Nethermind, with its sync turned off, took 17.1 ms, with 34 ms for the slowest block. So
+  work for the sync isn't what takes its time.
+- On 20 December, Nethermind took 11.9 ms and 0.21 s of processor time per block, on other blocks and older
+  processors. We don't know why it needs five times as much now. Its state was new and came in another
+  way, so its own team may well get better numbers.
+- Erigon, Besu and Geth haven't run again.
+
 ### On hegota-devnet-0
 
 hegota-devnet-0 is a public test network with the rules of Bogota. Seven other clients have

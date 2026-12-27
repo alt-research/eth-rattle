@@ -354,8 +354,9 @@ work. The program stops at an integer overflow. No other client was measured the
 
 On Hoodi, the client takes 10 ms for a block on average, with 106 million gas and the state on a
 network disk. That is 10 billion gas per second with 32 processors. Reth takes 17 ms for the same
-blocks, five times the processor time and twice the memory. A week before, on other blocks and processors,
-an older version took 13 ms, Reth and Nethermind 12 ms, Erigon 18 ms and Besu 57 ms.
+blocks, five times the processor time and twice the memory. Nethermind takes 17 to 19 ms for most of
+them. A week before, on other blocks and processors, an older version took 13 ms, Reth and Nethermind
+12 ms, Erigon 18 ms and Besu 57 ms.
 [The tables](docs/TESTS.md#beside-other-clients) have all of these. But full blocks of Hoodi mostly repeat one
 loop and change few slots, and their access lists let the client read the state ahead and run
 transactions at the same time. Mainnet has no such lists before Amsterdam.
