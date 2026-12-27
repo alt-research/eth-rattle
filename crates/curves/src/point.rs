@@ -392,41 +392,68 @@ impl<'a, F: Arithmetic> Curve<'a, F> {
         sum
     }
 
-    /// The first odd multiples of a point.
+    /// The first odd multiples of a point, as x and y for a z that they share.
+    ///
+    /// Where `a` isn't zero, these are on another curve, unless z is divided out. The order of
+    /// the point has to be above twice `count`.
+    pub(crate) fn odd_multiples_over(
+        &self,
+        point: &(F::Element, F::Element),
+        count: usize,
+    ) -> (Vec<(F::Element, F::Element)>, F::Element) {
+        let f = self.field;
+        let twice = self.double(&self.jacobian(&Some(*point)));
+        let step = (twice.x, twice.y);
+        // If the z of all points lacks that of the double, the double is easier to add.
+        let square = f.square(&twice.z);
+        let mut multiple = Jacobian {
+            x: f.mul(&point.0, &square),
+            y: f.mul(&point.1, &f.mul(&square, &twice.z)),
+            z: f.one(),
+        };
+        let mut multiples = Vec::with_capacity(count);
+        let mut before = Vec::with_capacity(count);
+        let mut product = f.one();
+        while multiples.len() < count {
+            if !multiples.is_empty() {
+                multiple = self.add_affine(&multiple, &step);
+            }
+            multiples.push(multiple);
+            before.push(product);
+            product = f.mul(&product, &multiple.z);
+        }
+        // They share the product of all z. Each one lacks what comes before it and after it.
+        let mut out = vec![*point; count];
+        let mut after = f.one();
+        let mut at = count;
+        while at > 0 {
+            at -= 1;
+            let multiple = &multiples[at];
+            let factor = f.mul(&before[at], &after);
+            let square = f.square(&factor);
+            let x = f.mul(&multiple.x, &square);
+            out[at] = (x, f.mul(&multiple.y, &f.mul(&square, &factor)));
+            after = f.mul(&after, &multiple.z);
+        }
+        (out, f.mul(&product, &twice.z))
+    }
+
+    /// The same in affine coordinates.
     pub(crate) fn odd_multiples(
         &self,
         point: &(F::Element, F::Element),
         count: usize,
     ) -> Vec<(F::Element, F::Element)> {
         let f = self.field;
-        let step = self.double(&self.jacobian(&Some(*point)));
-        let mut multiple = self.jacobian(&Some(*point));
-        let mut multiples = Vec::with_capacity(count);
-        // The products of all z before each one.
-        let mut before = Vec::with_capacity(count);
-        let mut product = f.one();
-        while multiples.len() < count {
-            if !multiples.is_empty() {
-                multiple = self.add(&multiple, &step);
-            }
-            multiples.push(multiple);
-            before.push(product);
-            product = f.mul(&product, &multiple.z);
+        let (mut multiples, z) = self.odd_multiples_over(point, count);
+        let inverse = f.invert(&z);
+        let square = f.square(&inverse);
+        let cube = f.mul(&square, &inverse);
+        for (x, y) in multiples.iter_mut() {
+            *x = f.mul(x, &square);
+            *y = f.mul(y, &cube);
         }
-        // One inversion does for all of them.
-        let mut inverse = f.invert(&product);
-        let mut out = vec![*point; count];
-        let mut at = count;
-        while at > 0 {
-            at -= 1;
-            let multiple = &multiples[at];
-            let of_z = f.mul(&inverse, &before[at]);
-            inverse = f.mul(&inverse, &multiple.z);
-            let square = f.square(&of_z);
-            let x = f.mul(&multiple.x, &square);
-            out[at] = (x, f.mul(&multiple.y, &f.mul(&square, &of_z)));
-        }
-        out
+        multiples
     }
 
     /// The sum of two products of points and numbers, each from the number's digits and the

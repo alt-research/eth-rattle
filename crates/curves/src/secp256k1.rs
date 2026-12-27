@@ -135,44 +135,6 @@ fn write_point(point: &Jacobian<Element>) -> Option<[u8; 64]> {
     Some(out)
 }
 
-/// The first odd multiples of a point, as x and y for a z that they share.
-fn odd_multiples(point: &(Element, Element), count: usize) -> (Vec<(Element, Element)>, Element) {
-    let twice = CURVE.double(&CURVE.jacobian(&Some(*point)));
-    let step = (twice.x, twice.y);
-    // If the z of all points lacks that of the double, the double is easier to add.
-    let square = Base.square(&twice.z);
-    let mut multiple = Jacobian {
-        x: Base.mul(&point.0, &square),
-        y: Base.mul(&point.1, &Base.mul(&square, &twice.z)),
-        z: Base.one(),
-    };
-    let mut multiples = Vec::with_capacity(count);
-    let mut before = Vec::with_capacity(count);
-    let mut product = Base.one();
-    while multiples.len() < count {
-        if !multiples.is_empty() {
-            multiple = CURVE.add_affine(&multiple, &step);
-        }
-        multiples.push(multiple);
-        before.push(product);
-        product = Base.mul(&product, &multiple.z);
-    }
-    // They share the product of all z. Each one lacks what comes before it and after it.
-    let mut out = vec![(product, product); count];
-    let mut after = Base.one();
-    let mut at = count;
-    while at > 0 {
-        at -= 1;
-        let multiple = &multiples[at];
-        let factor = Base.mul(&before[at], &after);
-        let square = Base.square(&factor);
-        let x = Base.mul(&multiple.x, &square);
-        out[at] = (x, Base.mul(&multiple.y, &Base.mul(&square, &factor)));
-        after = Base.mul(&after, &multiple.z);
-    }
-    (out, Base.mul(&product, &twice.z))
-}
-
 /// How many bits the digits have for multiples of the generator, and of other points.
 const G_WIDTH: usize = 10;
 const WIDTH: usize = 5;
@@ -188,17 +150,7 @@ fn find_g_multiples() -> [Vec<(Element, Element)>; 2] {
         i += 1;
     }
     let high = CURVE.affine(&high).unwrap_or(G);
-    [G, high].map(|point| {
-        let (mut multiples, z) = odd_multiples(&point, 1 << (G_WIDTH - 2));
-        let inverse = Base.invert(&z);
-        let square = Base.square(&inverse);
-        let cube = Base.mul(&square, &inverse);
-        for (x, y) in multiples.iter_mut() {
-            *x = Base.mul(x, &square);
-            *y = Base.mul(y, &cube);
-        }
-        multiples
-    })
+    [G, high].map(|point| CURVE.odd_multiples(&point, 1 << (G_WIDTH - 2)))
 }
 
 /// The generator times the sum of `of_g`, and `point` times the sum of `of_point`.
@@ -211,7 +163,7 @@ fn add_multiples(
     let g_multiples = G_MULTIPLES.get_or_init(find_g_multiples);
     let (mut multiples, mut others, mut z) = (Vec::new(), Vec::new(), Base.one());
     if !of_point.is_empty() {
-        (multiples, z) = odd_multiples(point, 1 << (WIDTH - 2));
+        (multiples, z) = CURVE.odd_multiples_over(point, 1 << (WIDTH - 2));
         // The same for lambda times the point.
         others = multiples.clone();
         for other in others.iter_mut() {

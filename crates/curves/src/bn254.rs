@@ -244,8 +244,11 @@ impl Bn254 {
     pub fn add(&self, input: &[u8]) -> Result<[u8; 64], InvalidInput> {
         let curve = self.g1();
         let p = curve.jacobian(&self.read_g1(&input[..64])?);
-        let q = curve.jacobian(&self.read_g1(&input[64..128])?);
-        Ok(self.write_g1(&curve.affine(&curve.add(&p, &q))))
+        let sum = match self.read_g1(&input[64..128])? {
+            Some(q) => curve.add_affine(&p, &q),
+            None => p,
+        };
+        Ok(self.write_g1(&curve.affine(&sum)))
     }
 
     /// Multiplies the point in the first 64 bytes by the number in the next
@@ -262,16 +265,19 @@ impl Bn254 {
 
     fn multiple(&self, point: &(Short, Short), number: &Short) -> Jacobian<Short> {
         let curve = self.g1();
-        let multiples = curve.odd_multiples(point, 1 << (WIDTH - 2));
+        let (multiples, z) = curve.odd_multiples_over(point, 1 << (WIDTH - 2));
         let mut others = multiples.clone();
         for other in others.iter_mut() {
             other.0 = self.field.mul(&other.0, &BETA);
         }
         let [first, second] = SPLIT.apply(&SCALARS, number);
-        curve.add_two([
+        let mut sum = curve.add_two([
             (&digits_modulo(&SCALARS, &first, WIDTH), &multiples),
             (&digits_modulo(&SCALARS, &second, WIDTH), &others),
-        ])
+        ]);
+        // The multiples share this z, which was left out until now.
+        sum.z = self.field.mul(&sum.z, &z);
+        sum
     }
 
     /// Whether the product of the pairings of all pairs is one. Each pair has
