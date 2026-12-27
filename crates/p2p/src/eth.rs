@@ -426,7 +426,7 @@ pub fn answer_id(payload: &[u8]) -> Result<u64, RlpError> {
 
 /// Others send at most this many transactions, headers or blocks in a list. Each takes
 /// more memory here than in the message, where an empty one is a single byte.
-const MOST_LISTED: usize = 1 << 16;
+pub(crate) const MOST_LISTED: usize = 1 << 16;
 /// How many transactions a node can tell of at once. Any more are left out, as in geth.
 const MOST_ANNOUNCED: usize = 4096;
 
