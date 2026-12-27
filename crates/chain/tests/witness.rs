@@ -262,7 +262,7 @@ fn ommers_that_nobody_knows_leave_a_block_unknown() {
 
     let parent = heads.last().unwrap();
     let check = |ommer: &Header| {
-        let block = with_ommers(parent, &[ommer.clone()]).1;
+        let block = with_ommers(parent, std::slice::from_ref(ommer)).1;
         let known = execute_block(&config, parent, &block).map(|_| ()).err();
         // Another one of the same miner needs the same nodes, and nobody has had it.
         let mut other = ommer.clone();
