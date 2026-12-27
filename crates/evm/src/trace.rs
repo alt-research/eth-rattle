@@ -1027,6 +1027,7 @@ mod tests {
                 adds_account: false,
             },
             snapshot: state.snapshot(),
+            other_ways: Vec::new(),
         };
         let transaction = Transaction {
             origin: OWN,

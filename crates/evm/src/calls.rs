@@ -13,7 +13,7 @@ use crate::frame::{Frame, Input, Purpose, cost_of_words};
 use crate::frames::{FrameRun, is_protocol_verifier};
 use crate::gas::Meter;
 use crate::interpreter::Action;
-use crate::precompiles::{is_precompile, run_precompile};
+use crate::precompiles::{given_if_right, is_precompile, run_precompile};
 use crate::state::{EMPTY_CODE, Log, State};
 use crate::trace::{TracedCall, refused_call, refused_code};
 use crate::{Address, Halt, Hash, gas, max_code_size, max_init_code_size};
@@ -339,6 +339,7 @@ impl<'a> Evm<'a> {
             is_static: call.is_static,
             purpose: call.purpose,
             snapshot,
+            other_ways: Vec::new(),
         })
     }
 
@@ -378,6 +379,7 @@ impl<'a> Evm<'a> {
             is_static: false,
             purpose: create.purpose,
             snapshot,
+            other_ways: Vec::new(),
         })
     }
 
@@ -533,6 +535,16 @@ impl<'a> Evm<'a> {
         if let Some((cost, output)) = known.get(address, input) {
             let left = gas.checked_sub(cost).ok_or(Halt)?;
             return Ok((left, output));
+        }
+        if self.state.is_scouting() {
+            // Nobody has to find out, since nothing that a scout does counts.
+            if let Some((cost, output)) = given_if_right(self.fork, address, input) {
+                let left = gas.checked_sub(cost).ok_or(Halt)?;
+                return Ok((left, output));
+            }
+            if self.state.has_guessed() {
+                return run_precompile(self.fork, address, input, gas);
+            }
         }
         if let Some(brake) = self.state.brake.as_mut().filter(|brake| brake.trusts()) {
             if let Some(((cost, output), check)) = known.assume(self.fork, address, input) {

@@ -63,6 +63,9 @@ impl DerefMut for Stack {
 /// smaller size leaves room in 64 bits for its cost.
 const MEMORY_LIMIT: u64 = 1 << 35;
 
+/// How many branches a scout can go back to.
+const MOST_WAYS: usize = 16;
+
 /// What to do with a call's result.
 #[derive(Clone, Copy, Debug)]
 pub enum Purpose {
@@ -122,6 +125,9 @@ pub struct Frame {
     pub purpose: Purpose,
     /// What to go back to if this fails.
     pub snapshot: Snapshot,
+    /// The ways that the last branches of a scout haven't taken: where each begins, and how large
+    /// the stack is there.
+    pub other_ways: Vec<(usize, usize)>,
 }
 
 /// A range of memory that has been paid for.
@@ -132,6 +138,26 @@ pub struct Region {
 }
 
 impl Frame {
+    /// Notes where the way begins that a branch hasn't taken.
+    pub(crate) fn note_other_way(&mut self, at: usize) {
+        if self.other_ways.len() >= MOST_WAYS {
+            self.other_ways.remove(0);
+        }
+        self.other_ways.push((at, self.stack.len()));
+    }
+
+    /// Goes back to the last branch, for the other way, if there is one. The stack below it is
+    /// mostly as it was, since code that is about to fail only puts a message together.
+    pub(crate) fn turn_back(&mut self) -> bool {
+        let Some((at, size)) = self.other_ways.pop() else {
+            return false;
+        };
+        self.pc = at;
+        self.stack.size = size;
+        self.unpaid = 0;
+        true
+    }
+
     pub fn charge(&mut self, amount: u64) -> Result<(), Halt> {
         let result = self.gas.charge(amount);
         if result.is_err() {

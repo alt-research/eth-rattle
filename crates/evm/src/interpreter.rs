@@ -37,7 +37,17 @@ impl<'a> Evm<'a> {
         if self.state.trace.is_some() {
             return self.trace_frame(frame, depth);
         }
-        self.run_code(frame, depth, false).unwrap_or(Action::Halt)
+        let mut action = self.run_code(frame, depth, false).unwrap_or(Action::Halt);
+        // With what a scout has made up, checks fail that wouldn't really, and nobody would see
+        // what comes behind them. So it goes back and takes the other way.
+        while matches!(action, Action::Revert(_) | Action::Halt)
+            && self.state.has_guessed()
+            && !self.must_stop()
+            && frame.turn_back()
+        {
+            action = self.run_code(frame, depth, false).unwrap_or(Action::Halt);
+        }
+        action
     }
 
     /// The same without a trace. With `only_one` this stops after one instruction,
@@ -59,8 +69,12 @@ impl<'a> Evm<'a> {
         // Code that runs often is faster in another form. Its instructions are the same
         // in all forks since Shanghai.
         let hot_after = self.state.hot_after;
-        let may_be_fast =
-            !is_special && has_push0 && hot_after != u64::MAX && code.len() < steps::MOST_CODE;
+        let is_scouting = self.state.is_scouting();
+        let may_be_fast = !is_special
+            && !is_scouting
+            && has_push0
+            && hot_after != u64::MAX
+            && code.len() < steps::MOST_CODE;
         let fast = if may_be_fast {
             Some(shared.fast())
         } else {
@@ -203,6 +217,17 @@ impl<'a> Evm<'a> {
                             let to = stack[size - 1];
                             let is_taken = op == 0x56 || !stack[size - 2].is_zero();
                             stack.truncate(size - taken);
+                            if is_scouting && op == 0x57 {
+                                let other = if is_taken {
+                                    Some(pc)
+                                } else {
+                                    let to = to.to_u64().map(|to| to as usize);
+                                    to.filter(|to| shared.is_destination(*to))
+                                };
+                                if let Some(other) = other {
+                                    frame.note_other_way(other);
+                                }
+                            }
                             if is_taken {
                                 match to.to_u64() {
                                     Some(to)

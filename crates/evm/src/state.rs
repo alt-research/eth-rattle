@@ -32,7 +32,7 @@ use crate::jumps::destinations;
 use crate::known::Known;
 use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
-use crate::scout::{Caller, Guess, Missing, Scout, SlotName, Slots};
+use crate::scout::{Caller, Errand, Errands, Guess, Scout, Slots};
 use crate::starts::{Found, Starts};
 use crate::steps::{Fast, WINDOW};
 use crate::trace::{Trace, TracedAccount};
@@ -970,16 +970,22 @@ impl State {
 
     /// From now on, this takes a guess for what nobody has read yet, and notes that. So nothing
     /// that it does counts.
-    pub fn start_scouting(&mut self, guess: Guess) {
-        self.scout = Some(Scout::new(guess));
+    pub fn start_scouting(&mut self, guess: Guess, errands: &Arc<Errands>) {
+        self.scout = Some(Scout::new(guess, errands));
     }
 
-    /// What nobody had read.
-    pub fn end_scouting(&mut self) -> Missing {
-        self.scout
-            .take()
-            .map(Scout::into_missing)
-            .unwrap_or_default()
+    pub(crate) fn is_scouting(&self) -> bool {
+        self.scout.is_some()
+    }
+
+    /// Whether a scout has made something up in this run.
+    pub(crate) fn has_guessed(&self) -> bool {
+        self.scout.as_ref().is_some_and(Scout::has_guessed)
+    }
+
+    /// Says whether everything was known that the scout has read.
+    pub fn end_scouting(&mut self) -> bool {
+        self.scout.take().is_some_and(|scout| !scout.has_guessed())
     }
 
     /// Tells a scout which place in a code reads the next slot.
@@ -997,7 +1003,7 @@ impl State {
     }
 
     /// Reads an account for the others, and its code.
-    pub fn fetch_account(&mut self, address: &Address) {
+    fn fetch_account(&mut self, address: &Address) {
         if self.slots.is_some() && !self.ends_reads() && self.read_account(address).is_ok() {
             self.code_of(address);
         }
@@ -1057,10 +1063,17 @@ impl State {
         }
     }
 
-    /// Reads a slot for others. If that fails, whoever needs it finds out.
-    pub fn fetch(&mut self, name: &SlotName) {
+    /// Reads something for others. If that fails, whoever needs it finds out.
+    pub fn fetch(&mut self, errand: &Errand) {
+        let name = match errand {
+            Errand::Slot(name) => name,
+            Errand::Account(address) => return self.fetch_account(address),
+        };
         let (address, storage, key) = name;
         if let (Some(slots), false) = (&self.slots, self.ends_reads()) {
+            if slots.get(name).is_some() {
+                return;
+            }
             if let Ok(value) = read_slot(&mut self.nodes, &self.root, address, storage, key) {
                 slots.add(*name, value);
             }

@@ -4,8 +4,11 @@
 // can help it, since only the transaction itself says which slot comes next. But most keys don't
 // depend on what other slots hold, or only on a few of them. So once a transaction has waited
 // for some time, a scout runs it with made-up values for all slots that nobody has read yet,
-// which takes no time, and notes their keys. Many threads then read these at once, and the scout
-// begins again with the real values, until it finds nothing new.
+// which takes no time, and says their keys. Many threads read these at once, and the scout begins
+// again with the real values, until it finds nothing new.
+//
+// A made-up value fails many checks that the real one doesn't, and then the rest of the code
+// wouldn't run. So a scout whose call fails goes back to the last branch, and takes the other way.
 //
 // Nothing that a scout does counts. What stays are the values of slots by the root of their
 // storage, which are right whoever has read them. The idea is from ethrex.
@@ -26,12 +29,12 @@ const PARTS: usize = 64;
 const MOST_SLOTS: usize = 1 << 18;
 /// How many bytes of codes do.
 const MOST_CODE: usize = 1 << 26;
-/// How many slots a scout notes in one run.
-const MOST_MISSING: usize = 1 << 13;
+/// How much the scouts of one transaction can ask for.
+const MOST_ERRANDS: usize = 1 << 15;
 /// What takes more microseconds than this has come from the disk.
 const FROM_DISK: u128 = 80;
 /// After how many slots from the disk a transaction gets a scout.
-const PATIENCE: usize = 8;
+const PATIENCE: usize = 4;
 
 /// A slot: its account, the root of the storage that it is in, and its number.
 pub type SlotName = (Address, Hash, U256);
@@ -131,11 +134,103 @@ pub struct Guess {
     pub skips_accounts: bool,
 }
 
-/// What nobody had read.
-#[derive(Clone, Debug, Default)]
-pub struct Missing {
-    pub slots: BTreeSet<SlotName>,
-    pub accounts: BTreeSet<Address>,
+/// Something to read: a slot, or an account with its code.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum Errand {
+    Slot(SlotName),
+    Account(Address),
+}
+
+/// What the scouts of a transaction have found so far, for the threads that read it. They begin
+/// with each at once instead of when a scout is done, since the transaction may be about to need
+/// it.
+#[derive(Debug, Default)]
+pub struct Errands {
+    list: Mutex<List>,
+    has_more: Condvar,
+    has_ended: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct List {
+    all: Vec<Errand>,
+    known: BTreeSet<Errand>,
+    /// How many some thread has begun with, and which of them it is still reading.
+    begun: usize,
+    under_way: Vec<usize>,
+    /// Whether there will be no more.
+    is_over: bool,
+}
+
+impl Errands {
+    pub fn new() -> Errands {
+        Errands::default()
+    }
+
+    /// Asks for something, unless somebody has before.
+    pub fn add(&self, errand: Errand) {
+        let Ok(mut list) = self.list.lock() else {
+            return;
+        };
+        if list.all.len() < MOST_ERRANDS && list.known.insert(errand) {
+            list.all.push(errand);
+            self.has_more.notify_one();
+        }
+    }
+
+    /// Reads what anybody asks for until there will be no more.
+    pub fn work(&self, read: &mut dyn FnMut(&Errand)) {
+        let Ok(mut list) = self.list.lock() else {
+            return;
+        };
+        while !list.is_over {
+            let index = list.begun;
+            let next = list.all.get(index).copied();
+            let again = match next {
+                Some(errand) => {
+                    list.begun += 1;
+                    list.under_way.push(index);
+                    drop(list);
+                    read(&errand);
+                    let mut again = self.list.lock();
+                    if let Ok(list) = &mut again {
+                        list.under_way.retain(|other| *other != index);
+                    }
+                    self.has_ended.notify_all();
+                    again
+                }
+                None => self.has_more.wait(list),
+            };
+            match again {
+                Ok(again) => list = again,
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Waits until everything is known that somebody has asked for until now.
+    pub fn wait(&self) {
+        let Ok(mut list) = self.list.lock() else {
+            return;
+        };
+        let end = list.all.len();
+        while !list.is_over && (list.begun < end || list.under_way.iter().any(|index| *index < end))
+        {
+            match self.has_ended.wait(list) {
+                Ok(again) => list = again,
+                Err(_) => return,
+            }
+        }
+    }
+
+    /// Says that nobody wants anything any more.
+    pub fn end(&self) {
+        if let Ok(mut list) = self.list.lock() {
+            list.is_over = true;
+        }
+        self.has_more.notify_all();
+        self.has_ended.notify_all();
+    }
 }
 
 /// How many zeros come before an address in the input of a call, and how many nobody finds in one.
@@ -184,17 +279,20 @@ pub(crate) struct Scout {
     /// The last known value that each place has read, and how often it was the answer.
     seen: BTreeMap<Place, (U256, usize)>,
     is_missing: bool,
-    missing: Missing,
+    /// Whether it has made something up in this run.
+    has_guessed: bool,
+    errands: Arc<Errands>,
 }
 
 impl Scout {
-    pub fn new(guess: Guess) -> Scout {
+    pub fn new(guess: Guess, errands: &Arc<Errands>) -> Scout {
         Scout {
             guess,
             place: (0, 0),
             seen: BTreeMap::new(),
             is_missing: false,
-            missing: Missing::default(),
+            has_guessed: false,
+            errands: Arc::clone(errands),
         }
     }
 
@@ -214,9 +312,8 @@ impl Scout {
 
     pub fn ask(&mut self, name: SlotName) -> U256 {
         self.is_missing = true;
-        if self.missing.slots.len() < MOST_MISSING {
-            self.missing.slots.insert(name);
-        }
+        self.has_guessed = true;
+        self.errands.add(Errand::Slot(name));
         match self.seen.get_mut(&self.place) {
             Some((value, count)) if *count < MOST_REPEATS => {
                 *count += 1;
@@ -228,14 +325,15 @@ impl Scout {
 
     /// Whether an account that nobody has read isn't there.
     pub fn skips(&mut self, address: &Address) -> bool {
-        if self.guess.skips_accounts && self.missing.accounts.len() < MOST_MISSING {
-            self.missing.accounts.insert(*address);
+        if self.guess.skips_accounts {
+            self.has_guessed = true;
+            self.errands.add(Errand::Account(*address));
         }
         self.guess.skips_accounts
     }
 
-    pub fn into_missing(self) -> Missing {
-        self.missing
+    pub fn has_guessed(&self) -> bool {
+        self.has_guessed
     }
 }
 
