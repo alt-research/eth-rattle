@@ -167,12 +167,12 @@ impl Sender<'_> {
             data.extend_from_slice(&[0; 65]);
             frames.push(proof(&SECP256K1_VERIFIER, 30_000, data));
         }
-        if let Some(index) = start.made_up {
-            if !dice.one_in(10) {
-                let size = dice.pick(&[32, 40]);
-                let data = claim(&made_up_key(index), &vec![0; size]);
-                frames.push(proof(&TRUSTING, 3_000 + dice.below(9_000), data));
-            }
+        if let Some(index) = start.made_up
+            && !dice.one_in(10)
+        {
+            let size = dice.pick(&[32, 40]);
+            let data = claim(&made_up_key(index), &vec![0; size]);
+            frames.push(proof(&TRUSTING, 3_000 + dice.below(9_000), data));
         }
         while dice.one_in(3) {
             frames.push(self.any_proof(dice));
@@ -224,17 +224,15 @@ impl Sender<'_> {
             put_list(&mut fields, &[]);
             encode(6, &fields)
         };
-        if has_signature {
-            if let Ok(read) = Transaction::decode(&whole(&frames), Fork::Bogota1) {
-                let mut hash = [0; 32];
-                let all = read.frames.expect("frames").signature_hash;
-                hash.copy_from_slice(&all[..32]);
-                let signature = self.scene.near[who].sign(&hash);
-                let data = &mut frames[0].data;
-                data[66] = signature.odd as u8;
-                data[67..99].copy_from_slice(&signature.r);
-                data[99..].copy_from_slice(&signature.s);
-            }
+        if has_signature && let Ok(read) = Transaction::decode(&whole(&frames), Fork::Bogota1) {
+            let mut hash = [0; 32];
+            let all = read.frames.expect("frames").signature_hash;
+            hash.copy_from_slice(&all[..32]);
+            let signature = self.scene.near[who].sign(&hash);
+            let data = &mut frames[0].data;
+            data[66] = signature.odd as u8;
+            data[67..99].copy_from_slice(&signature.r);
+            data[99..].copy_from_slice(&signature.s);
         }
         whole(&frames)
     }

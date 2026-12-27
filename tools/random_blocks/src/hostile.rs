@@ -62,11 +62,12 @@ impl Item {
 
     /// Changes one thing somewhere in it.
     fn change(&mut self, dice: &mut Dice) {
-        if let Item::List(items) = self {
-            if !items.is_empty() && !dice.one_in(6) {
-                let place = dice.below(items.len() as u64) as usize;
-                return items[place].change(dice);
-            }
+        if let Item::List(items) = self
+            && !items.is_empty()
+            && !dice.one_in(6)
+        {
+            let place = dice.below(items.len() as u64) as usize;
+            return items[place].change(dice);
         }
         if dice.one_in(12) {
             *self = Item::Raw(wrong_encoding(&self.encode(), dice));
@@ -211,14 +212,13 @@ impl Found {
 fn check_block(found: &mut Found, round: &Round, dice: &mut Dice, place: &str) {
     let config = &round.network.config;
     let block = changed(&round.case.encode(&round.network.rules), dice);
-    if let Ok(body) = decode_block(&block) {
-        if let (Ok((header, rules)), true) =
+    if let Ok(body) = decode_block(&block)
+        && let (Ok((header, rules)), true) =
             (Header::decode(&body.header, config), body.ommers.is_empty())
-        {
-            let withdrawals = body.withdrawals.as_deref();
-            let again = encode_block(&header.encode(rules.fork), &body.transactions, withdrawals);
-            assert_eq!(again, block, "{place}: a block has two encodings");
-        }
+    {
+        let withdrawals = body.withdrawals.as_deref();
+        let again = encode_block(&header.encode(rules.fork), &body.transactions, withdrawals);
+        assert_eq!(again, block, "{place}: a block has two encodings");
     }
     let result = found.compare(config, &round.head, &block, &[], "blocks", place);
     assert!(
