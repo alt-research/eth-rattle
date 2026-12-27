@@ -632,15 +632,23 @@ impl Store {
         let synced_at = last.iter().rposition(is_synced);
         // The block of the state on disk was safe before the state was, so without it the files
         // are damaged. All blocks after that place may still be good, and the state is of no use
-        // without them.
-        let is_cut = index.metadata().map_err(fail)?.len() > good || size > end;
-        if let (Some(hash), None, true) = (synced, synced_at, is_cut) {
-            if hash != first && !has_line(&index, good, hash).map_err(fail)? {
-                return Err(format!(
-                    "{}: damaged from byte {good} on, before the block of the state on disk",
-                    index_in(folder)
-                ));
+        // without them. So nothing may be cut off then.
+        let check_state = |index: &File, end: u64| -> Result<(), String> {
+            match synced {
+                Some(hash) if synced_at.is_none() && hash != first => {
+                    if has_line(index, end, hash).map_err(fail)? {
+                        return Ok(());
+                    }
+                }
+                _ => return Ok(()),
             }
+            let path = index_in(folder);
+            Err(format!(
+                "{path}: damaged from byte {end} on, before the block of the state on disk"
+            ))
+        };
+        if index.metadata().map_err(fail)?.len() > good || size > end {
+            check_state(&index, good)?;
         }
         let mut files = Files {
             folder: String::from(folder),
@@ -677,6 +685,7 @@ impl Store {
             good += 1;
         }
         if let Some(next) = last.get(good) {
+            check_state(&files.index, next.place.line)?;
             files.end = next.place.start;
             files.index_end = next.place.line;
             files.cut().map_err(fail)?;
@@ -1449,14 +1458,14 @@ mod tests {
                 count += some.len();
                 Ok(())
             };
-            Store::open(folder, synced.as_ref(), &[0; 32], add).unwrap();
-            count
+            Store::open(folder, synced.as_ref(), &[0; 32], add).map(|_| count)
         };
-        assert_eq!(count(Some(keccak256(&records[4].header))), 5);
-        assert_eq!(count(Some(keccak256(&records[2].header))), 3);
-        // Without a state that is known, all of them are checked.
-        assert_eq!(count(Some([7; 32])), 1);
-        assert_eq!(count(None), 1);
+        assert_eq!(count(Some(keccak256(&records[4].header))), Ok(5));
+        // Nobody could go on from a state after another block.
+        assert!(count(Some([7; 32])).is_err());
+        assert_eq!(count(Some(keccak256(&records[2].header))), Ok(3));
+        // Without a state, all of them are checked.
+        assert_eq!(count(None), Ok(1));
         std::fs::remove_dir_all(folder).unwrap();
     }
 
@@ -1501,6 +1510,13 @@ mod tests {
             std::fs::write(blocks_in(folder), &whole[0]).unwrap();
             std::fs::write(index_in(folder), &whole[1]).unwrap();
         }
+        // The same if the line of that block itself says something else.
+        let mut index = whole[1].clone();
+        index[records[3].place.line as usize + 2] ^= 1;
+        std::fs::write(index_in(folder), &index).unwrap();
+        assert!(try_open(3).is_err());
+        assert_eq!(read(), [whole[0].clone(), index]);
+        std::fs::write(index_in(folder), &whole[1]).unwrap();
         // The same if the blocks themselves are gone.
         std::fs::write(
             blocks_in(folder),
