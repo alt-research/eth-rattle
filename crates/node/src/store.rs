@@ -694,7 +694,13 @@ impl Store {
             }
             Ok(())
         };
-        write().map_err(|error: std::io::Error| format!("{folder}: {error}"))
+        write().map_err(|error: std::io::Error| {
+            // Nobody would find them again without the last file.
+            for end in ["rlp", "list.rlp", "txt"] {
+                let _ = std::fs::remove_file(format!("{name}.{end}"));
+            }
+            format!("{folder}: {error}")
+        })
     }
 
     /// The last blocks that weren't valid, the newest at the end.
@@ -1270,6 +1276,13 @@ mod tests {
             store.add_bad(&bad(index), "a reason").unwrap();
         }
         let (store, _) = open(folder);
+        // What is there only in part doesn't stay.
+        let name = format!("{folder}/bad/{:010}-0-{}", most + 6, to_hex(&[250; 32]));
+        std::fs::create_dir(format!("{name}.list.rlp")).unwrap();
+        let mut another = bad(250);
+        another.number = 0;
+        assert!(store.add_bad(&another, "a reason").is_err());
+        assert!(std::fs::metadata(format!("{name}.rlp")).is_err());
         let kept = store.bad(1000);
         assert_eq!(kept, (5..most + 5).map(|i| vec![i]).collect::<Vec<_>>());
         assert_eq!(store.bad(2), [[most + 3], [most + 4]]);
