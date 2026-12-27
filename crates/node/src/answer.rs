@@ -278,6 +278,7 @@ fn is_long(method: &str) -> bool {
             | "eth_getFilterLogs"
             | "eth_feeHistory"
     ) || method.starts_with("debug_")
+        || method.starts_with("trace_")
 }
 
 pub fn parameter<'a>(

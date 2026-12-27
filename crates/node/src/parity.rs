@@ -19,7 +19,7 @@ use crate::calls::{read_with, refusal};
 use crate::node::Node;
 use crate::show::{data, object, quantity, text, wide};
 use crate::trace::{number, too_large, trace_block};
-use crate::users::{need_block, no_state, read_block};
+use crate::users::{need_block, no_state, read_block, stopped};
 
 /// How many blocks one filter can go through.
 const MOST_BLOCKS: u64 = 1000;
@@ -183,7 +183,7 @@ fn replay(
 ) -> Result<Vec<Json>, Failure> {
     let mut out = Vec::new();
     for (hash, trace) in run_again(node, block, only, wanted)? {
-        out.push(show(wanted, &trace, Some(&hash)));
+        out.push(show(node, wanted, &trace, Some(&hash))?);
     }
     Ok(out)
 }
@@ -231,7 +231,7 @@ fn calls_of_block(
         .enumerate()
     {
         place.transaction = Some((hash, first + i));
-        out.append(&mut show_calls(&trace, Some(&place)));
+        out.append(&mut show_calls(node, &trace, Some(&place))?);
     }
     if only.is_some() || *block == node.first {
         return Ok(out);
@@ -321,7 +321,7 @@ fn try_calls(
         if trace.is_full {
             return Err(too_large());
         }
-        out.push(show(*wanted, &trace, None));
+        out.push(show(node, *wanted, &trace, None)?);
     }
     Ok(out)
 }
@@ -338,7 +338,7 @@ fn try_raw(node: &mut Node, raw: &[u8], wanted: Wanted) -> Answer {
     let calls = [(transaction, wanted.options())];
     match node.trace_attempts(&head, &Default::default(), &calls) {
         Some(Ok(traces)) => match traces.into_iter().next() {
-            Some(trace) if !trace.is_full => Ok(show(wanted, &trace, None)),
+            Some(trace) if !trace.is_full => show(node, wanted, &trace, None),
             _ => Err(too_large()),
         },
         Some(Err(error)) => Err(refusal(error)),
@@ -486,10 +486,11 @@ fn filter(node: &mut Node, value: &Json) -> Answer {
 
 // Showing it.
 
-fn show(wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Json {
+/// This can take longer than the transaction, so it stops like that.
+fn show(node: &mut Node, wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Answer {
     let output = trace.calls.first().map_or(&[][..], |call| &call.output);
     let calls = if wanted.calls {
-        show_calls(trace, None)
+        show_calls(node, trace, None)?
     } else {
         Vec::new()
     };
@@ -507,7 +508,7 @@ fn show(wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Json {
         (
             "vmTrace",
             if wanted.steps {
-                show_steps(trace)
+                show_steps(node, trace)?
             } else {
                 Json::Null
             },
@@ -516,7 +517,7 @@ fn show(wanted: Wanted, trace: &Trace, hash: Option<&Hash>) -> Json {
     if let Some(hash) = hash {
         members.push(("transactionHash", data(hash)));
     }
-    object(members)
+    Ok(object(members))
 }
 
 /// Calls of precompiled contracts are left out, unless they bring ether or are the
@@ -576,10 +577,13 @@ fn show_way(way: &[u64]) -> Json {
 }
 
 /// The calls in the order in which they started, each with its way from the first one.
-fn show_calls(trace: &Trace, place: Option<&Place>) -> Vec<Json> {
+fn show_calls(node: &mut Node, trace: &Trace, place: Option<&Place>) -> Result<Vec<Json>, Failure> {
     let tree = Tree::new(&trace.calls, is_shown);
     let mut out = Vec::with_capacity(trace.calls.len());
     for (i, call) in trace.calls.iter().enumerate() {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         if !is_shown(call) {
             continue;
         }
@@ -595,7 +599,7 @@ fn show_calls(trace: &Trace, place: Option<&Place>) -> Vec<Json> {
         }
         out.push(object(members));
     }
-    out
+    Ok(out)
 }
 
 /// One call without those that it makes. `result` is there if it has come to an end, which a
@@ -788,7 +792,7 @@ fn word(value: &U256) -> String {
 
 /// The code of a call and its instructions, where each one that calls has the same of that
 /// call in it. One tree for all of them would take much more memory than their text.
-fn show_steps(trace: &Trace) -> Json {
+fn show_steps(node: &mut Node, trace: &Trace) -> Answer {
     let mut makers: BTreeMap<usize, &TracedCall> = BTreeMap::new();
     for call in trace.calls.iter().skip(1) {
         if let Some(step) = call.step {
@@ -806,6 +810,9 @@ fn show_steps(trace: &Trace) -> Json {
     let mut open = vec![(own_code.len(), false)];
     start_code(&mut out, own_code);
     for (i, step) in trace.steps.iter().enumerate() {
+        if node.must_stop() {
+            return Err(stopped());
+        }
         while open.len() > step.depth && open.len() > 1 {
             open.pop();
             out.push_str("]}}");
@@ -850,7 +857,7 @@ fn show_steps(trace: &Trace) -> Json {
         out.push_str("]}}");
     }
     out.push_str("]}");
-    Json::Written(Arc::new(out))
+    Ok(Json::Written(Arc::new(out)))
 }
 
 fn start_code(out: &mut String, code: &[u8]) {

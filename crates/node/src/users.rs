@@ -96,7 +96,7 @@ pub fn no_receipts() -> Failure {
 }
 
 /// Nobody gets to see this, since whoever asks then says why.
-fn stopped() -> Failure {
+pub fn stopped() -> Failure {
     fail(-32000, "stopped")
 }
 
