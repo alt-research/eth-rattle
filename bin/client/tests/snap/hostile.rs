@@ -612,3 +612,95 @@ fn missing_lists_cost_little() {
     println!("{bytes} bytes");
     assert!(bytes < 1_000_000, "{bytes} bytes");
 }
+
+/// A node that is asked for a state and hangs up each time can do so as often as it likes.
+#[test]
+fn failing_nodes_do_not_stop_a_sync() {
+    let genesis = genesis("failing");
+    let server = Client::start_with(
+        folder("failing-old"),
+        &genesis,
+        &["--listen", &next_address()],
+    );
+    let last = grow(&server, 1..=80, 5);
+    let is_over = Arc::new(AtomicBool::new(false));
+    let has_state = Arc::clone(&is_over);
+    // It has no state until the other one has failed often enough.
+    let between = Between::start(
+        &server,
+        Box::new(move |kind, _, _, answer| {
+            if kind != snap::GET_ACCOUNTS || has_state.load(Ordering::SeqCst) {
+                return Some(answer);
+            }
+            let id = eth::answer_id(&answer).unwrap();
+            Some(snap::answer_accounts(id, &Vec::new(), &[]))
+        }),
+    );
+    let client = start_new(&folder("failing-new"), &genesis, &[&between.name]);
+    wait_until("it is there", &|| count_peers(&client) == 1);
+    client.insert(&last);
+    client.choose(&hash_of(&last), "null");
+
+    let key = Key::fresh(&mut Random::new([0xee; 32]));
+    let name = enode(&client);
+    for _ in 0..70 {
+        wait_until("the last call lasts", &|| count_peers(&client) == 1);
+        let protocols = [("eth", 71), ("snap", 1)];
+        let (mut other, _) = Other::try_to_call_as(&key, &name, &protocols, 36).unwrap();
+        while other.receive().unwrap().0 != 36 {}
+    }
+    is_over.store(true, Ordering::SeqCst);
+    assert!(holds_within(60, &|| is_at(&client, &last)));
+}
+
+/// Some nodes answer at once, but always with a single account. Those that are slower and give
+/// a lot are asked too.
+#[test]
+fn crumbs_do_not_hold_up_a_sync() {
+    let genesis = genesis("crumbs");
+    let server = Client::start_with(
+        folder("crumbs-old"),
+        &genesis,
+        &["--listen", &next_address()],
+    );
+    let last = grow(&server, 1..=80, 200);
+    let good = Between::start(
+        &server,
+        Box::new(|_, _, _, answer| {
+            std::thread::sleep(Duration::from_millis(100));
+            Some(answer)
+        }),
+    );
+    let mut bad = Vec::new();
+    for _ in 0..4 {
+        let other = Other::call(&server, &[("eth", 71), ("snap", 1)], 36);
+        let other = std::sync::Mutex::new(other);
+        bad.push(Between::start(
+            &server,
+            Box::new(move |kind, question, _, answer| {
+                if kind != snap::GET_ACCOUNTS {
+                    return Some(answer);
+                }
+                let (id, request) = AccountRequest::decode(question).unwrap();
+                let less = AccountRequest { most: 1, ..request };
+                let (accounts, proof) = other.lock().unwrap().accounts(&less);
+                Some(snap::answer_accounts(id, &accounts, &proof))
+            }),
+        ));
+    }
+    let mut names = vec![&good.name[..]];
+    for one in &bad {
+        names.push(&one.name);
+    }
+    let client = start_new(&folder("crumbs-new"), &genesis, &names);
+    wait_until("they are there", &|| count_peers(&client) == 5);
+    client.insert(&last);
+    client.choose(&hash_of(&last), "null");
+    assert!(holds_within(60, &|| is_at(&client, &last)));
+    let mut count = 0;
+    for one in &bad {
+        count += one.count.load(Ordering::SeqCst);
+    }
+    println!("{count} questions");
+    assert!(count < 2000, "{count} questions");
+}

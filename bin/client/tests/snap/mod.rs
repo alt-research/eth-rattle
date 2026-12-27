@@ -164,7 +164,8 @@ impl Other {
         let (kind, payload) = other.receive().unwrap();
         assert_eq!(kind, 0);
         let hello = Hello::decode(&payload).unwrap();
-        for protocol in [("eth", 71), ("snap", 1), ("snap", 2)] {
+        // One that looks for a state only has the first version of `snap`.
+        for protocol in [("eth", 71), ("snap", 1)] {
             let is_there = |(name, version): &(String, u64)| (&name[..], *version) == protocol;
             assert!(hello.protocols.iter().any(is_there), "{protocol:?}");
         }
