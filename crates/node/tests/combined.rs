@@ -86,7 +86,8 @@ impl Tester {
     fn ask_for(&mut self, method: &str, parameters: &str) -> Json {
         let request = format!("{{\"id\":1,\"method\":\"{method}\",\"params\":{parameters}}}");
         let request = parse(request.as_bytes()).unwrap();
-        respond(&mut self.node, &request, true, &mut Vec::new())
+        let answer = respond(&mut self.node, &request, true, &mut Vec::new());
+        parse(write(&answer).as_bytes()).unwrap()
     }
 
     fn call(&mut self, method: &str, parameters: &str) -> Json {
@@ -447,4 +448,42 @@ fn proof_budget_includes_warm_access_in_pool() {
     assert_eq!(error_code(&answer), "-32000");
     raw[at..at + 2].copy_from_slice(&23_600u16.to_be_bytes());
     one.send(&raw);
+}
+
+#[test]
+fn several_proofs_before_payment() {
+    let mut tester = Tester::start("prefix");
+    // One VERIFY after the PROOF frames. Each budgets 30,000 gas.
+    let seeds = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+    let over = transaction(&WALLETS[0], 0, &seeds, None);
+    let answer = tester.ask_for(
+        "eth_sendRawTransaction",
+        &format!("[\"{}\"]", to_hex(&over)),
+    );
+    assert_eq!(error_code(&answer), "-32000");
+    let at_limit = transaction(&WALLETS[0], 0, &seeds[..9], None);
+    tester.send(&at_limit);
+}
+
+#[test]
+fn a_wallet_can_queue_consecutive_frames_for_one_proof() {
+    let mut tester = Tester::start("wallet-queue");
+    tester.node.combine_from = Some(2);
+    let first = transaction(&WALLETS[0], 0, &[1], None);
+    let second = transaction(&WALLETS[0], 1, &[2], None);
+    let gap = tester.ask_for(
+        "eth_sendRawTransaction",
+        &format!("[\"{}\"]", to_hex(&second)),
+    );
+    assert_eq!(error_code(&gap), "-32000");
+    tester.send(&first);
+    tester.send(&second);
+    let made = tester.make(1);
+    let payload = made.get("executionPayload").unwrap();
+    assert_eq!(payload.get("transactions").unwrap().items().len(), 2);
+    assert!(!proof_of(payload).is_empty());
+    assert_eq!(
+        tester.status(payload, made.get("executionRequests").unwrap()),
+        "VALID"
+    );
 }

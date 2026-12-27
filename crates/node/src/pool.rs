@@ -33,9 +33,16 @@ const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
 pub(crate) const MOST_BYTES: usize = 128 * 1024;
 /// The gas of everything that runs before a transaction with frames may wait here, until
-/// somebody has agreed to pay, and the state gas. EIP-8141 lets nodes pass on no transaction
-/// with more.
-const MOST_VERIFY_GAS: u64 = 100_000;
+/// somebody has agreed to pay. The EIP-8288 pool uses the same limit as Nethermind
+/// for a prefix with several proof frames. Neither limit applies to importing a block.
+fn most_verify_gas(fork: Fork) -> u64 {
+    if fork >= Fork::Bogota8288 {
+        300_000
+    } else {
+        100_000
+    }
+}
+
 const MOST_VERIFY_STATE_GAS: u64 = 500_000;
 
 const NEW_RULES: &str = "the rules have just changed";
@@ -44,6 +51,7 @@ const TOO_POOR: &str = "insufficient funds for gas * price + value";
 const ONE_AT_A_TIME: &str = "an account that delegates can have only one transaction waiting";
 const IS_RESERVED: &str = "it delegates an account that has several transactions waiting";
 const ONE_WITH_FRAMES: &str = "an account can have only one transaction with frames waiting";
+const FRAME_QUEUE: &str = "a contract wallet needs consecutive transactions within its queue limit";
 const NO_PAYER: &str = "nobody agrees to pay for the frames";
 
 /// Whether a transaction that was refused for this reason may be taken a moment later.
@@ -55,12 +63,15 @@ pub fn may_pass(reason: &str) -> bool {
         ONE_AT_A_TIME,
         IS_RESERVED,
         ONE_WITH_FRAMES,
+        FRAME_QUEUE,
     ]
     .contains(&reason)
 }
 
 /// How many transactions with blobs an account may have here.
 const MOST_WITH_BLOBS: usize = 16;
+/// Bound how much work one contract wallet can invalidate on an EIP-8288 network.
+const MOST_WALLET_FRAMES: u64 = 16;
 /// For how many blocks the blobs of a transaction stay after it has been in one,
 /// in case that this one leaves the chain.
 const KEPT_BLOCKS: u64 = 64;
@@ -212,7 +223,7 @@ pub(crate) fn has_right_signatures(transaction: &mut Transaction, fork: Fork) ->
         Some(frames) => frames,
         None => return true,
     };
-    let mut left = MOST_VERIFY_GAS;
+    let mut left = most_verify_gas(fork);
     frames.check_proofs(fork, |gas| {
         if gas > left {
             return false;
@@ -231,7 +242,7 @@ pub(crate) fn has_right_signatures(transaction: &mut Transaction, fork: Fork) ->
 /// A transaction with frames of which nothing can run any more after somebody has agreed to
 /// pay, since a block can have it from then on. Nothing if it doesn't have the form that
 /// EIP-8141 wants from those that nodes pass on.
-fn until_payment(frames: &FrameTransaction) -> Option<FrameTransaction> {
+fn until_payment(fork: Fork, frames: &FrameTransaction) -> Option<FrameTransaction> {
     let mut out = frames.clone();
     let (mut gas, mut state_gas) = (0u64, 0u64);
     let mut is_paid = false;
@@ -252,7 +263,7 @@ fn until_payment(frames: &FrameTransaction) -> Option<FrameTransaction> {
         let approves = frame.flags & APPROVE_SCOPE;
         is_paid = frame.mode == VERIFY && approves & !APPROVE_EXECUTION != 0;
     }
-    if is_paid && gas <= MOST_VERIFY_GAS && state_gas <= MOST_VERIFY_STATE_GAS {
+    if is_paid && gas <= most_verify_gas(fork) && state_gas <= MOST_VERIFY_STATE_GAS {
         Some(out)
     } else {
         None
@@ -269,7 +280,7 @@ fn find_payer(
     state: &mut State,
     transaction: &Transaction,
 ) -> Option<Address> {
-    let frames = until_payment(transaction.frames.as_ref()?)?;
+    let frames = until_payment(fork, transaction.frames.as_ref()?)?;
     let block = Block {
         chain_id: config.chain_id,
         number: head.number.saturating_add(1),
@@ -684,7 +695,27 @@ impl Pool {
             }
         }
         let mut later = self.authorities.range((key.0, nonce)..=(key.0, u64::MAX));
-        if has_code || later.next().is_some() {
+        let will_delegate = later.next().is_some();
+        // EIP-8288 builders can aggregate signatures across consecutive transactions
+        // of a contract wallet. Keep the single slot for accounts that delegate.
+        if fork >= Fork::Bogota8288 && transaction.frames.is_some() && has_code && !will_delegate {
+            let place = state.code_of(&key.0);
+            if delegated_to(fork, &state.code(place).bytes).is_none() {
+                let ahead = key.1 - nonce;
+                if ahead >= MOST_WALLET_FRAMES
+                    || self
+                        .waiting
+                        .range((key.0, nonce)..*key)
+                        .filter(|(_, tx)| tx.has_frames)
+                        .count() as u64
+                        != ahead
+                {
+                    return Err(String::from(FRAME_QUEUE));
+                }
+                return Ok(());
+            }
+        }
+        if has_code || will_delegate {
             if key.1 != nonce || self.others(&key.0, key).next().is_some() {
                 return Err(String::from(ONE_AT_A_TIME));
             }
