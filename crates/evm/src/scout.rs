@@ -141,6 +141,8 @@ pub struct Guess {
 pub enum Errand {
     Slot(SlotName),
     Account(Address),
+    /// A slot of an account of which only the address is known. The account comes with it.
+    SlotOf(Address, U256),
 }
 
 /// A transaction that scouts look at.

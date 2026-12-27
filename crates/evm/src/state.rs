@@ -1086,16 +1086,23 @@ impl State {
     /// Reads something for others. If that fails, whoever needs it finds out.
     pub fn fetch(&mut self, errand: &Errand) {
         let name = match errand {
-            Errand::Slot(name) => name,
+            Errand::Slot(name) => *name,
             Errand::Account(address) => return self.fetch_account(address),
+            Errand::SlotOf(address, key) => {
+                self.fetch_account(address);
+                match self.encoded_account(address) {
+                    Ok(Some(account)) => (*address, account.storage_root, *key),
+                    _ => return,
+                }
+            }
         };
-        let (address, storage, key) = name;
+        let (address, storage, key) = &name;
         if let (Some(slots), false) = (&self.slots, self.ends_reads()) {
-            if slots.get(name).is_some() {
+            if slots.get(&name).is_some() {
                 return;
             }
             if let Ok(value) = read_slot(&mut self.nodes, &self.root, address, storage, key) {
-                slots.add(*name, value);
+                slots.add(name, value);
             }
         }
     }

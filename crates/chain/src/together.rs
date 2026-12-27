@@ -45,7 +45,10 @@ const MOST_AHEAD: u64 = 12;
 const MOST_QUESTS: usize = 4;
 const READERS: usize = 32;
 /// How many threads read what the next root needs, if there is a flat state.
-const WALKERS: usize = 16;
+///
+/// A cloud disk gives the most with about 32 reads at once, and most of these threads have nothing
+/// to do in most blocks. In those that change a lot, the block waits for them.
+const WALKERS: usize = 48;
 /// How many threads check the proofs that transactions which run ahead have taken to be right.
 const CHECKERS: usize = 4;
 /// How many milliseconds a run with a guess may take, and how many microseconds later each guess
@@ -441,6 +444,14 @@ impl Turns {
         self.has_changed.notify_all();
         self.calls.end();
         self.errands.end();
+    }
+
+    /// Lets others read what the block itself is going to need.
+    pub fn read_first(&self, errands: Vec<Errand>) {
+        let quest = Arc::new(Quest::new(self.turns.len()));
+        for errand in errands {
+            self.errands.add(errand, &quest);
+        }
     }
 
     /// Says that nobody has to look at this transaction any more.

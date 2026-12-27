@@ -7,9 +7,9 @@ use std::time::{Duration, Instant};
 use evm::{
     Accesses, Address, Block, EMPTY_CODE, Evm, Fork, Hash, Log, Meter, NEW_SLOT_STATE, State, Uses,
 };
-use evm::{Brake, Stop};
+use evm::{Brake, Errand, Stop};
 use evm::{Unknown, Witness};
-use rlp::{Reader, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
+use rlp::{Reader, RlpError, put_bytes, put_list, size_of_bytes, size_of_list, start_list};
 use threads::{AtEnd, Crew, beside, processors};
 use trie::{Nodes, TrieError, ordered_root};
 use u256::U256;
@@ -72,6 +72,9 @@ const HISTORY: Address = [
     0x00, 0x00, 0xf9, 0x08, 0x27, 0xf1, 0xc5, 0x3a, 0x10, 0xcb, 0x7a, 0x02, 0x33, 0x5b, 0x17, 0x53,
     0x20, 0x00, 0x29, 0x35,
 ];
+/// How many slots the last two have for the blocks before.
+const BEACON_ROOTS_KEPT: u64 = 8191;
+const HASHES_KEPT: u64 = 8191;
 /// EIP-7002.
 const WITHDRAWAL_REQUESTS: Address = [
     0x00, 0x00, 0x09, 0x61, 0xef, 0x48, 0x0e, 0xb5, 0x5e, 0x80, 0xd1, 0x9a, 0xd8, 0x35, 0x79, 0xa6,
@@ -320,14 +323,43 @@ fn system_call(
 }
 
 /// Pays out a withdrawal from the consensus layer.
-fn withdraw(state: &mut State, raw: &[u8]) -> Result<(), Error> {
+/// What a block reads that isn't for one of its transactions, as far as that is easy to say. The
+/// idea is from Nethermind.
+fn own_reads(header: &Header, rules: &Rules, withdrawals: Option<&[&[u8]]>) -> Vec<Errand> {
+    let mut out = Vec::new();
+    if rules.fork >= Fork::Cancun {
+        let place = header.timestamp % BEACON_ROOTS_KEPT;
+        for place in [place, place + BEACON_ROOTS_KEPT] {
+            out.push(Errand::SlotOf(BEACON_ROOTS, U256::from_u64(place)));
+        }
+    }
+    if rules.fork >= Fork::Prague {
+        let place = header.number.wrapping_sub(1) % HASHES_KEPT;
+        out.push(Errand::SlotOf(HISTORY, U256::from_u64(place)));
+    }
+    out.push(Errand::Account(header.coinbase));
+    for raw in withdrawals.unwrap_or(&[]) {
+        // Whatever is wrong with one, the block finds out itself.
+        if let Ok((address, _)) = read_withdrawal(raw) {
+            out.push(Errand::Account(address));
+        }
+    }
+    out
+}
+
+/// Who gets how many Gwei. Its index and the validator's don't matter here.
+fn read_withdrawal(raw: &[u8]) -> Result<(Address, u64), RlpError> {
     let mut reader = Reader::of_list(raw)?;
-    // Its index and the validator's don't matter here.
     reader.u64()?;
     reader.u64()?;
     let address = reader.address()?;
     let amount = reader.u64()?;
     reader.finish()?;
+    Ok((address, amount))
+}
+
+fn withdraw(state: &mut State, raw: &[u8]) -> Result<(), Error> {
+    let (address, amount) = read_withdrawal(raw)?;
     let amount = U256::from_u128(amount as u128 * GWEI as u128);
     state.add_balance(&address, &amount);
     Ok(())
@@ -802,6 +834,7 @@ fn run_block(
         let block = block_values(config, &header, &rules, hashes);
         let helpers = Helpers::new(warm, &transactions, block, &rules, &turns);
         next.helpers = Some(helpers.start(crew));
+        turns.read_first(own_reads(&header, &rules, parts.withdrawals.as_deref()));
     }
     let (ways, known) = (state.ways.clone(), state.known.clone());
     // The threads that read ahead for the root wait for more to read, and those that check proofs
