@@ -2794,8 +2794,11 @@ impl State {
     /// What the transaction that has just ended leaves, if a block could take that.
     pub fn end_ahead(&mut self) -> Option<Left> {
         let starts = self.starts.take()?;
+        if let (Some(brake), Some(known)) = (&mut self.brake, &self.known) {
+            brake.check_proofs(known);
+        }
         let has_stopped = match &self.brake {
-            Some(brake) => brake.stop.is_some() || brake.ends_reads(),
+            Some(brake) => !brake.has_let_it_end(),
             None => false,
         };
         if self.problem.is_some() || has_stopped || starts.is_lost {

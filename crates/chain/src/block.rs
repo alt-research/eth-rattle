@@ -790,12 +790,16 @@ fn run_block(
         let helpers = Helpers::new(warm, &transactions, block, &rules, &turns);
         next.helpers = Some(helpers.start(crew));
     }
-    let ways = state.ways.clone();
-    // The threads that read ahead for the root wait for more to read, also if this ends early.
+    let (ways, known) = (state.ways.clone(), state.known.clone());
+    // The threads that read ahead for the root wait for more to read, and those that check proofs
+    // for more of them, also if this ends early.
     let _over = AtEnd(|| {
         turns.end();
         if let Some(ways) = &ways {
             ways.end(false);
+        }
+        if let Some(known) = &known {
+            known.end();
         }
     });
     let can_take = rules.fork < Fork::Amsterdam && state.takes_plan();
@@ -837,7 +841,12 @@ fn run_block(
                 }
                 Ok(())
             };
-            let over = AtEnd(|| turns.end());
+            let over = AtEnd(|| {
+                turns.end();
+                if let Some(known) = &known {
+                    known.end();
+                }
+            });
             let result = one_by_one();
             drop(over);
             result?;

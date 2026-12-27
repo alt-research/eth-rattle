@@ -521,7 +521,7 @@ impl<'a> Evm<'a> {
 
     /// Runs the precompiled contract at an address, unless it is known what it gives.
     fn run_or_recall(
-        &self,
+        &mut self,
         address: &Address,
         input: &[u8],
         gas: u64,
@@ -531,6 +531,18 @@ impl<'a> Evm<'a> {
             None => return run_precompile(self.fork, address, input, gas),
         };
         if let Some((cost, output)) = known.get(address, input) {
+            let left = gas.checked_sub(cost).ok_or(Halt)?;
+            return Ok((left, output));
+        }
+        if let Some(brake) = self.state.brake.as_mut().filter(|brake| brake.trusts()) {
+            if let Some(((cost, output), check)) = known.assume(self.fork, address, input) {
+                let left = gas.checked_sub(cost).ok_or(Halt)?;
+                brake.assume(check);
+                return Ok((left, output));
+            }
+        }
+        if let Some(real) = known.real(address, input) {
+            let (cost, output) = real.ok_or(Halt)?;
             let left = gas.checked_sub(cost).ok_or(Halt)?;
             return Ok((left, output));
         }

@@ -45,6 +45,8 @@ const SCOUTS: usize = 4;
 const MOST_READERS: usize = 32;
 /// How many threads read what the next root needs, if there is a flat state.
 const WALKERS: usize = 16;
+/// How many threads check the proofs that transactions which run ahead have taken to be right.
+const CHECKERS: usize = 4;
 /// How many milliseconds a run with a guess may take, and how many microseconds later each guess
 /// begins than the last one, since most transactions that call for a scout are done soon.
 const MOST_LOOKING: u64 = 50;
@@ -631,6 +633,8 @@ enum Role {
     Scout(State),
     /// Reads what the next root needs.
     Walker(Walker),
+    /// Checks proofs.
+    Checker(Arc<Known>),
 }
 
 /// Runs transactions on states of their own while the block runs them one after another, so
@@ -675,6 +679,11 @@ impl Helpers {
                 roles.push(Role::Walker(first.walker()));
             }
         }
+        if let Some(known) = first.and_then(|first| first.known.as_ref()) {
+            for _ in 0..std::cmp::min(CHECKERS, processors() / 2) {
+                roles.push(Role::Checker(Arc::clone(known)));
+            }
+        }
         // The runners begin first.
         let mut all: Vec<Role> = states.into_iter().map(Role::Runner).collect();
         all.append(&mut roles);
@@ -695,10 +704,11 @@ impl Helpers {
         crew.begin(Arc::new(self), count, count)
     }
 
-    fn brake(&self, time: Duration) -> Option<Box<Brake>> {
+    fn brake(&self, time: Duration, trusts: bool) -> Option<Box<Brake>> {
         Some(Box::new(Brake::ahead(
             Arc::clone(&self.turns.is_over),
             time,
+            trusts,
         )))
     }
 
@@ -706,10 +716,21 @@ impl Helpers {
         let work = |index: usize| {
             let transaction = self.transactions.get(index).as_ref().ok()?;
             self.transactions.find_signers();
-            own.brake = self.brake(Duration::from_secs(MOST_AHEAD));
-            own.caller = own.slots.is_some().then(|| self.turns.caller(index));
-            let guesses = Some((Arc::clone(&self.turns.guesses), index));
-            run_ahead(&mut own, &self.block, &self.rules, transaction, guesses)
+            let mut run = |trusts: bool| {
+                own.brake = self.brake(Duration::from_secs(MOST_AHEAD), trusts);
+                own.caller = own.slots.is_some().then(|| self.turns.caller(index));
+                let guesses = Some((Arc::clone(&self.turns.guesses), index));
+                let done = run_ahead(&mut own, &self.block, &self.rules, transaction, guesses);
+                (
+                    done,
+                    own.brake.as_ref().is_some_and(|brake| brake.was_wrong),
+                )
+            };
+            match run(true) {
+                // A proof is wrong. Now all results are waited for.
+                (_, true) => run(false).0,
+                (done, false) => done,
+            }
         };
         let draft = || {
             let reader = self.reader.lock().ok().and_then(|mut reader| reader.take());
@@ -721,14 +742,14 @@ impl Helpers {
     }
 
     fn look_ahead(&self, mut base: State) {
-        base.brake = self.brake(Duration::from_secs(MOST_AHEAD));
+        base.brake = self.brake(Duration::from_secs(MOST_AHEAD), false);
         while let Some(index) = self.turns.calls.next() {
             let Ok(transaction) = self.transactions.get(index).as_ref() else {
                 continue;
             };
             let is_wanted = || self.turns.is_under_way[index].load(Ordering::Relaxed);
             scout(&base, &transaction.data, &is_wanted, &|own, guess| {
-                own.brake = self.brake(Duration::from_millis(MOST_LOOKING));
+                own.brake = self.brake(Duration::from_millis(MOST_LOOKING), false);
                 let guesses = Some((Arc::clone(&self.turns.guesses), index));
                 look(own, &self.block, &self.rules, transaction, guesses, guess)
             });
@@ -753,6 +774,7 @@ impl Work for Helpers {
         match (role, &self.ways) {
             (Role::Runner(own), _) => self.run(own),
             (Role::Scout(base), _) => self.look_ahead(base),
+            (Role::Checker(known), _) => known.work(),
             (Role::Walker(walker), Some(ways)) => walker.work(ways),
             (Role::Walker(_), None) => {}
         }
@@ -970,6 +992,122 @@ mod tests {
             Some(number(600))
         );
         assert_eq!(slots.get(&(contract, root, number(601))), None);
+    }
+
+    fn bytes(text: &str) -> Vec<u8> {
+        let digit = |at: usize| u8::from_str_radix(&text[at..at + 2], 16).unwrap();
+        (0..text.len() / 2).map(|i| digit(2 * i)).collect()
+    }
+
+    /// Calls of contracts that check proofs: which contract, its input, and whether it says yes.
+    fn some_proofs() -> Vec<(u8, Vec<u8>, bool)> {
+        let one = "0000000000000000000000000000000000000000000000000000000000000001";
+        let two = "0000000000000000000000000000000000000000000000000000000000000002";
+        let less = "30644e72e131a029b85045b68181585d97816a916871ca8d3c208c16d87cfd45";
+        let other = "198e9393920d483a7260bfb731fb5d25f1aa493335a9e71297e485b7aef312c2\
+            1800deef121f1e76426a00665e5c4479674322d4f75edadd46debd5cd992f6ed\
+            090689d0585ff075ec9e99ad690c3395bc4b313370b38ef355acdadcd122975b\
+            12c85ea5db8c6deb4aab71808dcb408fe3d1e7690c43d37b4ce6cc0166fa7daa";
+        let first = bytes(&format!("{one}{two}{other}"));
+        let both = [first.clone(), bytes(&format!("{one}{less}{other}"))].concat();
+        let mut off_curve = first.clone();
+        off_curve[63] = 3;
+        // A blob of zeros, and what it holds at 0.
+        let mut nothing = vec![0; 48];
+        nothing[0] = 0xc0;
+        let mut name = hashes::sha256(&nothing).to_vec();
+        name[0] = 1;
+        let blob = |value: u8| {
+            let mut words = [0; 64];
+            words[63] = value;
+            [&name[..], &words, &nothing, &nothing].concat()
+        };
+        vec![
+            (8, vec![0; 192], true),
+            (8, both.clone(), true),
+            (8, first, false),
+            (8, off_curve, false),
+            (8, both[..383].to_vec(), false),
+            (8, Vec::new(), true),
+            (10, blob(0), true),
+            (10, blob(1), false),
+            (10, vec![0; 192], false),
+            (10, blob(0)[..191].to_vec(), false),
+            (15, vec![0; 384], true),
+            (15, vec![1; 384], false),
+        ]
+    }
+
+    /// What runs ahead may take a proof to be right that another thread still checks, but it
+    /// counts only if that is so. Then all is as if the transaction had waited.
+    #[test]
+    fn nothing_counts_that_took_a_wrong_proof_to_be_right() {
+        let (sender, contract) = ([1; 20], [0x22; 20]);
+        // Calls the contract whose number comes first with the rest of the input, and keeps
+        // whether that has worked, the output, and how much gas is left.
+        let code = bytes("600136038060015f3760205f825f5f355f1a620493e0fa5f555f516001555a60025500");
+        let block = some_block();
+        let mut rules = Rules::FRONTIER;
+        rules.fork = Fork::Prague;
+        let (mut trusted, mut wrong) = (0, 0);
+        for (number, input, is_right) in some_proofs() {
+            for (gas, has_other) in [(1_000_000, false), (1_000_000, true), (110_000, true)] {
+                let mut state = State::new();
+                state.set_balance(&sender, U256::from_u64(1 << 60));
+                state.set_code(&contract, code.clone());
+                state.finish_transaction(rules.fork);
+                state.commit().unwrap();
+                let transaction = Transaction {
+                    nonce: 0,
+                    gas,
+                    to: Some(contract),
+                    value: u256::ZERO,
+                    data: [&[number][..], &input].concat(),
+                    sender,
+                    ..some_transaction(&mut Dice(1))
+                };
+                let mut alone = state.share().unwrap();
+                let mut used = Usage::default();
+                let receipt =
+                    execute_transaction(&mut alone, &block, &rules, &transaction, &mut used);
+                let expected = format!("{:?} {used:?}", receipt.unwrap());
+                let root = alone.commit().unwrap();
+
+                let known = Arc::new(Known::new());
+                let mut own = state.share().unwrap();
+                own.known = Some(Arc::clone(&known));
+                let is_over = Arc::new(AtomicUsize::new(0));
+                let mut run = |trusts: bool| {
+                    let most = Duration::from_secs(60);
+                    let brake = Brake::ahead(Arc::clone(&is_over), most, trusts);
+                    own.brake = Some(Box::new(brake));
+                    let done = run_ahead(&mut own, &block, &rules, &transaction, None);
+                    (done, own.brake.as_ref().unwrap().was_wrong)
+                };
+                let done = std::thread::scope(|scope| {
+                    if has_other {
+                        scope.spawn(|| known.work());
+                    }
+                    let (done, was_wrong) = run(true);
+                    trusted += is_right as usize;
+                    wrong += was_wrong as usize;
+                    assert_eq!(done.is_none(), was_wrong);
+                    assert!(!is_right || !was_wrong);
+                    let done = done.or_else(|| run(false).0);
+                    known.end();
+                    done.unwrap()
+                });
+                let found = format!("{:?} {:?}", done.receipt, done.used);
+                assert_eq!(found, expected, "{number}, {gas}");
+                assert!(state.could_take(&done.left));
+                state.take_left(done.left);
+                assert_eq!(state.commit(), Ok(root));
+                // A block that is over doesn't wait for a proof.
+                is_over.store(1, Ordering::Relaxed);
+                assert!(run(true).0.is_none());
+            }
+        }
+        assert!(trusted == 15 && wrong >= 12, "{trusted} {wrong}");
     }
 
     /// All transactions of a sender run ahead at the same time, and not only the first.
