@@ -178,9 +178,8 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     let mut proofs = Vec::new();
     for frame in &frames.frames {
         if frame.mode == PROOF {
-            if let Some(size) = claim_size(fork, &frame.data) {
-                proofs.extend_from_slice(&keccak256(&frame.data[size..]));
-            }
+            let start = proof_start(fork, &frame.data);
+            proofs.extend_from_slice(&keccak256(&frame.data[start..]));
         }
     }
     let mut fields = Vec::new();
@@ -566,6 +565,18 @@ pub fn frame_size(frame: &TransactionFrame) -> usize {
     out.len()
 }
 
+/// Where the proof starts in a proof frame's data. The transaction isn't valid if the claim
+/// before it can't be one, but on hegota-devnet-0 it still has a hash.
+fn proof_start(fork: Fork, data: &[u8]) -> usize {
+    if fork >= Fork::Bogota1 {
+        claim_size(fork, data).unwrap_or(data.len())
+    } else if data.len() < 64 {
+        data.len()
+    } else {
+        64
+    }
+}
+
 /// The hash that the proofs are about. It has only the length of each proof.
 fn signature_hash(
     fork: Fork,
@@ -577,8 +588,7 @@ fn signature_hash(
     for frame in &transaction.frames {
         let mut fields = Vec::new();
         if frame.mode == PROOF {
-            // Without a valid claim, the transaction isn't valid either.
-            let start = claim_size(fork, &frame.data).unwrap_or(frame.data.len());
+            let start = proof_start(fork, &frame.data);
             let size = frame.data.len() - start;
             if fork >= Fork::Bogota1 {
                 put_frame_start(&mut fields, frame, frame.flags | ELIDED);
