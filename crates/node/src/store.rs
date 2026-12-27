@@ -34,7 +34,7 @@ use threads::{Begun, Crew, Work};
 
 use crate::places::START_SIZE;
 
-/// How many blocks `Store::open` checks at most. The node calls `sync` more often than that.
+/// How many blocks `Store::open` checks at most. All but so many are surely on the disk.
 const CHECKED: usize = 1024;
 const SUM_SIZE: usize = 8;
 /// How many lines of the index somebody gets at once.
@@ -217,6 +217,9 @@ struct Files {
     index_end: u64,
     /// Whether something that isn't a whole line may come after that.
     is_torn: bool,
+    /// How many blocks were written, and how many of them are surely on the disk.
+    written: u64,
+    synced: u64,
 }
 
 /// What a line of the index says about a block, besides what comes from the block itself.
@@ -628,6 +631,8 @@ impl Store {
             end,
             index_end: good,
             is_torn: false,
+            written: 0,
+            synced: 0,
         };
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
@@ -649,6 +654,7 @@ impl Store {
             files.cut().map_err(fail)?;
         }
         last.truncate(good);
+        files.written = (good - safe) as u64;
         each(last)?;
         Ok(Store {
             folder: String::from(folder),
@@ -730,21 +736,27 @@ impl Store {
         result.map_err(|error| format!("{}: {error}", self.folder))
     }
 
-    /// The files that `sync` waits for. Somebody can do that without the store.
-    pub fn paths(&mut self) -> Result<[String; 2], String> {
+    /// The files that `sync` waits for, and what to give to `note_synced` after that. Somebody
+    /// can do it without the store.
+    pub fn paths(&mut self) -> Result<([String; 2], u64), String> {
         self.settle()?;
-        Ok([blocks_in(&self.folder), index_in(&self.folder)])
+        let written = lock(&self.files)?.written;
+        let paths = [blocks_in(&self.folder), index_in(&self.folder)];
+        Ok((paths, written))
+    }
+
+    /// Somebody has waited for those files.
+    pub fn note_synced(&mut self, written: u64) {
+        if let Ok(mut files) = lock(&self.files) {
+            files.synced = std::cmp::max(files.synced, written);
+        }
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
     pub fn sync(&mut self) -> Result<(), String> {
         self.settle()?;
-        let files = lock(&self.files)?;
-        files
-            .blocks
-            .sync_all()
-            .and_then(|_| files.index.sync_all())
-            .map_err(|error| format!("{}: {error}", self.folder))
+        let result = lock(&self.files)?.sync();
+        result.map_err(|error| format!("{}: {error}", self.folder))
     }
 
     /// Adds a block, with what is left of it if it has been run.
@@ -1018,6 +1030,13 @@ impl Files {
         Ok(keccak256(&bytes)[..SUM_SIZE] == sum[..])
     }
 
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.blocks.sync_all()?;
+        self.index.sync_all()?;
+        self.synced = self.written;
+        Ok(())
+    }
+
     /// Cuts off what comes after the good part of both files.
     fn cut(&mut self) -> std::io::Result<()> {
         self.index.set_len(self.index_end)?;
@@ -1085,6 +1104,11 @@ impl Files {
         if self.is_torn {
             self.cut()?;
         }
+        // A save can take long or fail while many blocks come, and after a power cut a start checks
+        // only the last ones.
+        if self.written - self.synced >= CHECKED as u64 / 2 {
+            self.sync()?;
+        }
         self.is_torn = true;
         self.blocks.seek(SeekFrom::Start(self.end))?;
         let mut size = 0;
@@ -1095,6 +1119,7 @@ impl Files {
         self.index.write_all(line)?;
         self.end += size;
         self.index_end += line.len() as u64;
+        self.written += 1;
         self.is_torn = false;
         Ok(())
     }
@@ -1381,6 +1406,34 @@ mod tests {
             assert_eq!(try_open(0), Ok(0));
             assert_eq!(read(), [vec![], vec![]]);
         }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// However many blocks come, a start checks all that may not be on the disk yet.
+    #[test]
+    fn waits_for_the_disk_at_times() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-sync-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        let left = |store: &Store| {
+            let files = lock(&store.files).unwrap();
+            files.written - files.synced
+        };
+        for number in 0..2 * CHECKED {
+            add(&mut store, number as u8 & 0x7f);
+            assert!(left(&store) <= CHECKED as u64 / 2);
+        }
+        let (_, written) = store.paths().unwrap();
+        add(&mut store, 1);
+        store.note_synced(written);
+        assert_eq!(left(&store), 1);
+        add(&mut store, 2);
+        drop(store);
+        // Nobody knows of those after a start, but all are there.
+        let synced = keccak256(&[0xc1, 1]);
+        let store = Store::open(folder, Some(&synced), &[0; 32], |_| Ok(())).unwrap();
+        assert_eq!(left(&store), 1);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

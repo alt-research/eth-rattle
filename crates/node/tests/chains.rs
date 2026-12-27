@@ -612,7 +612,7 @@ impl Tester {
     /// How many blocks can leave the chain. A flat state doesn't go back to before a saved one.
     fn room(&mut self) -> u64 {
         let least = std::cmp::max(self.chain.number(self.finalized), self.node().saved());
-        self.chain.number(self.head) - least
+        self.chain.number(self.head).saturating_sub(least)
     }
 
     /// Some more blocks after the head, or a little before it.
@@ -720,7 +720,9 @@ impl Tester {
                 self.follow(head);
             }
         }
-        let problems = self.node().take_problems();
+        // The branch of a held block may have become too old meanwhile.
+        let mut problems = self.node().take_problems();
+        problems.retain(|problem| !problem.ends_with("the states there are gone"));
         assert!(problems.is_empty(), "{problems:?}");
         let flat = self.node().flat();
         let reason = self

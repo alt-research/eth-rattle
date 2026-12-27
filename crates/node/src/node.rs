@@ -351,6 +351,8 @@ fn hash_of_list(listed: &[Vec<u8>]) -> Hash {
 /// What somebody has to do between `Node::start_save` and `Node::end_save`.
 pub struct Save {
     blocks: [String; 2],
+    /// How many blocks are in them.
+    written: u64,
     state: evm::Saving,
     number: u64,
     hash: Hash,
@@ -362,6 +364,7 @@ impl Save {
         Saved {
             number: self.number,
             hash: self.hash,
+            written: self.written,
             state: sync_all(&self.blocks).and_then(|()| self.state.run(&self.hash)),
         }
     }
@@ -381,6 +384,7 @@ fn sync_all(blocks: &[String]) -> Result<(), String> {
 pub struct Saved {
     number: u64,
     hash: Hash,
+    written: u64,
     state: Result<evm::Saved, String>,
 }
 
@@ -1780,13 +1784,14 @@ impl Node {
             return Ok(None);
         }
         self.failed = Some(Instant::now());
-        let blocks = self.store.paths()?;
+        let (blocks, written) = self.store.paths()?;
         self.settle();
         let state = self.runner.state.start_save(&header.state_root)?;
         // Until the end, nothing else may write to the disk.
         self.is_saving = true;
         Ok(Some(Save {
             blocks,
+            written,
             state,
             number: header.number,
             hash: header.hash,
@@ -1810,6 +1815,7 @@ impl Node {
         self.is_saving = false;
         self.settle();
         let written = self.runner.state.end_save(saved.state)?;
+        self.store.note_synced(saved.written);
         self.saved = saved.number;
         self.saves.push((saved.number, saved.hash));
         self.failed = None;
