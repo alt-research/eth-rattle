@@ -1601,3 +1601,124 @@ fn users_cannot_shut_out_the_consensus_client() {
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(client.text("eth_chainId", "[]"), "0x539");
 }
+
+/// The same for those that connect where the consensus client does. They have no token, but
+/// they don't have to say so. Some even send the head of a request, a byte now and then.
+#[test]
+fn whoever_has_no_token_cannot_shut_out_the_consensus_client() {
+    let client = Client::start("strangers");
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let first = at(&first, &["result", "hash"]).text().unwrap();
+    let mut silent = Vec::new();
+    for i in 0..300 {
+        let mut stream = TcpStream::connect(&client.engine).unwrap();
+        if i % 2 == 0 {
+            // The other side may have ended this connection already.
+            let _ = stream.write_all(b"POST / HTTP/1.1\r\n");
+        }
+        silent.push(stream);
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let start = Instant::now();
+    let chosen = client.choose(first, "null");
+    assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
+    assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// Sends some bytes to the users' address, and returns all that comes back.
+fn send_raw(client: &Client, bytes: &[u8]) -> String {
+    let mut stream = TcpStream::connect(&client.rpc).unwrap();
+    // The client may end the connection before it has read all.
+    let _ = stream.write_all(bytes);
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let mut answer = Vec::new();
+    let _ = stream.read_to_end(&mut answer);
+    String::from_utf8(answer).unwrap()
+}
+
+#[test]
+fn reads_all_forms_of_a_body() {
+    let client = Client::start("bodies");
+    let head = "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n";
+    let call = request("eth_chainId", "[]");
+    let whole = format!("{head}Content-Length: {}\r\n\r\n{call}", call.len());
+    let mut chunks = format!("{head}Transfer-Encoding: chunked\r\n\r\n");
+    for part in call.as_bytes().chunks(7) {
+        let part = std::str::from_utf8(part).unwrap();
+        chunks.push_str(&format!("{:x};a=b\r\n{part}\r\n", part.len()));
+    }
+    chunks.push_str("0\r\nMore: 1\r\n\r\n");
+    // All of these come at once, and each has its own answer.
+    let answers = send_raw(
+        &client,
+        [&whole[..], &chunks, &whole, &chunks].concat().as_bytes(),
+    );
+    assert_eq!(answers.matches("HTTP/1.1 200 ").count(), 4, "{answers}");
+    assert_eq!(answers.matches("\"0x539\"").count(), 4, "{answers}");
+    // Or byte by byte.
+    let mut stream = TcpStream::connect(&client.rpc).unwrap();
+    stream.set_nodelay(true).unwrap();
+    for byte in chunks.as_bytes() {
+        stream.write_all(&[*byte]).unwrap();
+        std::thread::sleep(Duration::from_micros(200));
+    }
+    let mut start = [0; 12];
+    stream.read_exact(&mut start).unwrap();
+    assert_eq!(&start, b"HTTP/1.1 200");
+
+    // What some other program could read in another way has no answer, and nothing after it does.
+    for line in [
+        "Content-Length : 5",
+        "Content-Length: +5",
+        " Content-Length: 5",
+        "Content-Length: 5\nA: b",
+        "Transfer-Encoding: chunked\r\nContent-Length: 5",
+        "Transfer-Encoding: chunked, chunked",
+        "Host: localhost",
+    ] {
+        let text = format!("{head}{line}\r\n\r\n0\r\n\r\n{whole}");
+        assert_eq!(send_raw(&client, text.as_bytes()), "", "{line}");
+    }
+    // The body of this isn't the next request.
+    let text = format!(
+        "GET /metrics HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{whole}",
+        whole.len()
+    );
+    let answer = send_raw(&client, text.as_bytes());
+    assert_eq!(answer.matches("HTTP/1.1 ").count(), 1, "{answer}");
+}
+
+/// Many small parts take little more time than one large one.
+#[test]
+fn small_parts_are_little_work() {
+    let client = Client::start("parts");
+    let text = format!("[{}1]", "0,".repeat(500_000));
+    let mut body = String::from(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+    );
+    for byte in text.chars() {
+        body.push_str("1\r\n");
+        body.push(byte);
+        body.push_str("\r\n");
+    }
+    body.push_str("0\r\n\r\n");
+    let start = Instant::now();
+    let answer = send_raw(&client, body.as_bytes());
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(4), "{time:?}");
+    // There are more values than a user has a use for.
+    assert!(answer.contains("too many values"), "{answer}");
+
+    let (mut socket, status) = Socket::open(&client, "");
+    assert_eq!(status, 101);
+    // These are answers to pings that never were.
+    let frames = [0x8a, 0x80, 1, 2, 3, 4].repeat(3_000_000);
+    let start = Instant::now();
+    socket.0.write_all(&frames).unwrap();
+    socket.send(0x81, request("eth_chainId", "[]").as_bytes());
+    let answer = socket.message();
+    let time = start.elapsed();
+    assert_eq!(at(&answer, &["result"]).text(), Some("0x539"));
+    assert!(time < Duration::from_secs(3), "{time:?}");
+}
