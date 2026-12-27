@@ -451,7 +451,7 @@ pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Optio
     // Nobody asks here who has sent it, and to find out would be most of the work.
     gas_price(
         fork,
-        &Transaction::decode_from(raw, fork, [0; 20]).ok()?,
+        &decode(raw, fork, Some([0; 20]))?,
         prices,
         Some(gas_used),
     )
@@ -460,8 +460,9 @@ pub fn price_of(raw: &[u8], fork: Fork, prices: &Prices, gas_used: u64) -> Optio
 /// Reads a transaction. To find out who has sent it is most of the work, if nobody has kept that.
 fn decode(raw: &[u8], fork: Fork, sender: Option<Address>) -> Option<Transaction> {
     match sender {
-        Some(sender) => Transaction::decode_from(raw, fork, sender).ok(),
-        None => Transaction::decode_in_block(raw, fork).ok(),
+        // Type 6 carries its sender and can lack proofs inside a block.
+        Some(sender) if raw.first() != Some(&6) => Transaction::decode_from(raw, fork, sender).ok(),
+        _ => Transaction::decode_in_block(raw, fork).ok(),
     }
 }
 

@@ -241,9 +241,6 @@ impl Transaction {
         fork: Fork,
         sender: Address,
     ) -> Result<Transaction, TransactionError> {
-        if bytes.first() == Some(&6) {
-            return Transaction::decode_in_block(bytes, fork);
-        }
         Transaction::decode_any(bytes, fork, Some(sender))
     }
 

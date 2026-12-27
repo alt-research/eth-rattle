@@ -485,6 +485,7 @@ fn does_the_same_without_a_signature() {
     assert_eq!(leave_out(&raw, rules.fork, |_| false), None);
     assert_eq!(leave_out(&raw, Rules::BOGOTA1.fork, |_| true), None);
     assert!(Transaction::decode(&shorter, rules.fork).is_err());
+    assert!(Transaction::decode_from(&shorter, rules.fork, [0; 20]).is_err());
     assert!(Transaction::decode_in_block(&shorter, Rules::BOGOTA1.fork).is_err());
     let hash = transaction_hash(&raw, rules.fork);
     assert_eq!(hash, transaction_hash(&shorter, rules.fork));
