@@ -31,7 +31,7 @@ pub use answer::{
     respond_to_consensus,
 };
 pub use blobs::has_right_proofs;
-pub use disk::View as DiskView;
+pub use disk::{Leftover, View as DiskView};
 pub use events::Subscriptions;
 pub use evm::{Copier, Filler, Flat};
 pub use forks::Forks;

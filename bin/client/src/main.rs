@@ -54,7 +54,7 @@ use json::{Json, to_hex};
 use lists::Finder;
 use network::{Contact, Network};
 use node::{
-    Copier, DiskView, Filler, Flat, FlatPlace, Node, Quick, Reply, Round, Save, Status,
+    Copier, DiskView, Filler, Flat, FlatPlace, Leftover, Node, Quick, Reply, Round, Save, Status,
     Subscriptions,
 };
 use p2p::discovery::{Found, Place};
@@ -665,8 +665,12 @@ fn rehearse(shared: &Shared) {
 /// Tidies up after a block, and makes new tables of what is on the disk when it is time. That
 /// takes long if there is much, so it doesn't hold the node.
 fn tidy(shared: &Shared) {
+    // Old tables that somebody still reads. The last one to do so would have to wait until the
+    // system has freed their memory, and that should be this thread.
+    let mut leftovers: Vec<Leftover> = Vec::new();
     loop {
         thread::sleep(Duration::from_secs(1));
+        leftovers.retain(|leftover| leftover.is_in_use());
         let mut node = shared.node_after_others();
         node.settle();
         node.prepare();
@@ -675,9 +679,12 @@ fn tidy(shared: &Shared) {
         if let Some(merge) = merge {
             let result = merge.run();
             let ended = shared.node_when_saved().end_merge(merge, result);
-            if let Err(problem) = ended {
-                tell(&[problem]);
-                thread::sleep(Duration::from_secs(TIDY_AGAIN));
+            match ended {
+                Ok(leftover) => leftovers.push(leftover),
+                Err(problem) => {
+                    tell(&[problem]);
+                    thread::sleep(Duration::from_secs(TIDY_AGAIN));
+                }
             }
         }
     }

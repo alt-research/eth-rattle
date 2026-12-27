@@ -984,17 +984,24 @@ impl Flat {
             sync_folder(&self.folder)?;
         }
         let written = head.write(&self.folder);
+        let is_replaced = larger.is_some();
         if let Some(larger) = larger {
             // What has changed is still in memory too, so it doesn't matter which one somebody
             // asks.
             self.set_base(Some((larger, next)));
+        }
+        if written.is_ok() {
+            writer.first = next;
+            self.logged.store(writer.log.size(), Ordering::Relaxed);
+        }
+        drop(writer);
+        if is_replaced {
+            // The system frees what it has of these files in memory now, which takes seconds if
+            // they are large. A state that is saved meanwhile shouldn't wait for that.
             base.cut();
             let _ = base::remove(&base_path(&self.folder, base_number));
         }
         written?;
-        writer.first = next;
-        self.logged.store(writer.log.size(), Ordering::Relaxed);
-        drop(writer);
         for number in first..next {
             remove_file(log_path(&self.folder, number))?;
         }
