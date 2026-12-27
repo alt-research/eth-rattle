@@ -4,10 +4,10 @@
 use std::collections::BTreeMap;
 
 use chain::{
-    Config, Error, Head, Header, MAINNET_DEPOSIT_CONTRACT, NO_OMMERS, Rules, encode_block,
-    execute_block, next_difficulty,
+    Attributes, Choosing, Config, Error, Head, Header, MAINNET_DEPOSIT_CONTRACT, NO_OMMERS, Rules,
+    encode_block, execute_block, next_difficulty, system_contracts,
 };
-use evm::{Address, State, Unknown};
+use evm::{Address, State, Unknown, delegation_to};
 use hashes::keccak256;
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use trie::{EMPTY_ROOT, TrieError, ordered_root};
@@ -30,33 +30,76 @@ fn number(digits: &str) -> U256 {
     U256::from_be_slice(&bytes)
 }
 
-/// The address with the private key 1.
+/// The addresses with the private keys 1 and 2.
 fn sender() -> Address {
     number("7e5f4552091a69125d5dfcb7b8c2659029395bdf").to_address()
 }
+fn other_sender() -> Address {
+    number("2b5ad5c4795c026514f8317c7a215e218dccd6cf").to_address()
+}
 
-/// A call to the contract, signed by the private key 1 with the nonce 1, which is for tests
-/// only.
+/// A call to the contract.
 fn call() -> Vec<u8> {
+    signed(1, 0, 50_000, &CONTRACT)
+}
+
+/// Adds a signature by a private key with the nonce 1, which is for tests only.
+fn put_signature(fields: &mut Vec<u8>, message: &[u8], first: u64, key: u64) {
+    let order = number("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
+    let r = number("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
+    let product = r.mul_mod(&U256::from_u64(key), &order);
+    let s = U256::from_be_slice(&keccak256(message)).add_mod(&product, &order);
+    let other = order.wrapping_sub(&s);
+    let (parity, s) = if other < s { (1, other) } else { (0, s) };
+    put_u64(fields, first + parity);
+    put_u256(fields, &r);
+    put_u256(fields, &s);
+}
+
+fn signed(key: u64, nonce: u64, gas: u64, to: &Address) -> Vec<u8> {
     let mut fields = Vec::new();
-    put_u64(&mut fields, 0);
+    put_u64(&mut fields, nonce);
     put_u64(&mut fields, GWEI);
-    put_u64(&mut fields, 50_000);
-    put_bytes(&mut fields, &CONTRACT);
+    put_u64(&mut fields, gas);
+    put_bytes(&mut fields, to);
     put_u64(&mut fields, 0);
     put_bytes(&mut fields, &[]);
     let mut message = Vec::new();
     put_list(&mut message, &fields);
-
-    let order = number("fffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141");
-    let r = number("79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798");
-    let s = U256::from_be_slice(&keccak256(&message)).add_mod(&r, &order);
-    let other = order.wrapping_sub(&s);
-    let (parity, s) = if other < s { (1, other) } else { (0, s) };
-    put_u64(&mut fields, 27 + parity);
-    put_u256(&mut fields, &r);
-    put_u256(&mut fields, &s);
+    put_signature(&mut fields, &message, 27, key);
     let mut out = Vec::new();
+    put_list(&mut out, &fields);
+    out
+}
+
+/// Delegates the sender's account to each of these after another (EIP-7702). The key is 1.
+fn delegating(nonce: u64, targets: &[Address]) -> Vec<u8> {
+    let mut all = Vec::new();
+    for (index, target) in targets.iter().enumerate() {
+        let mut one = Vec::new();
+        put_u64(&mut one, 1);
+        put_bytes(&mut one, target);
+        put_u64(&mut one, nonce + 1 + index as u64);
+        let mut message = vec![5];
+        put_list(&mut message, &one);
+        put_signature(&mut one, &message, 0, 1);
+        put_list(&mut all, &one);
+    }
+    let mut fields = Vec::new();
+    put_u64(&mut fields, 1);
+    put_u64(&mut fields, nonce);
+    put_u64(&mut fields, 0);
+    put_u64(&mut fields, GWEI);
+    put_u64(&mut fields, 200_000);
+    put_bytes(&mut fields, &targets[0]);
+    put_u64(&mut fields, 0);
+    put_bytes(&mut fields, &[]);
+    put_list(&mut fields, &[]);
+    put_list(&mut fields, &all);
+    let mut message = vec![4];
+    put_list(&mut message, &fields);
+    put_signature(&mut fields, &message, 0, 1);
+    let mut out = vec![4];
     put_list(&mut out, &fields);
     out
 }
@@ -235,4 +278,75 @@ fn ommers_that_nobody_knows_leave_a_block_unknown() {
     assert_eq!(check(&second), (Some(Error::Ommers), Some(unknown)));
     // The third block can't have one from its own height, so this one is new for sure.
     assert_eq!(check(&third), (None, None));
+}
+
+/// A code that a block's own transactions bring isn't in its witness, also if some account has it
+/// already. Here nobody has the new one after its transaction, so that only those who run all of
+/// that know the code.
+#[test]
+fn a_code_that_comes_and_goes_is_known_after_that() {
+    const BUSY: Address = [0xb0; 20];
+    const LIBRARY: Address = [0x11; 20];
+    const DELEGATED: Address = [0x22; 20];
+    let rules = Rules::PRAGUE;
+    let config = Config {
+        before_merge: Vec::new(),
+        terminal_difficulty: u256::ZERO,
+        forks: vec![(0, rules)],
+        ..config()
+    };
+    let mut state = State::new();
+    let mut add = |address: Address, balance: u64, code: Vec<u8>| {
+        let balance = U256::from_u64(balance);
+        state.insert_account(address, 0, balance, code, BTreeMap::new());
+    };
+    for (_, address) in system_contracts(&config, &rules) {
+        add(address, 0, vec![0]);
+    }
+    add(sender(), ETHER, Vec::new());
+    add(other_sender(), ETHER, Vec::new());
+    add(MINER, 1, Vec::new());
+    // Goes round until its gas is gone, so that others run ahead meanwhile.
+    add(BUSY, 0, vec![0x5b, 0x5f, 0x56]);
+    let delegation = delegation_to(&LIBRARY);
+    add(DELEGATED, 0, delegation.clone());
+    let mut header = empty_header();
+    header.withdrawals_root = EMPTY_ROOT;
+    header.gas_limit = 30_000_000;
+    header.base_fee = U256::from_u64(GWEI);
+    header.state_root = state.commit().unwrap();
+    header.hash = keccak256(&header.encode(rules.fork));
+    let first = Head::new(header, state);
+
+    let transactions = [
+        signed(2, 0, 20_000_000, &BUSY),
+        delegating(0, &[LIBRARY, [0; 20]]),
+        signed(2, 1, 100_000, &DELEGATED),
+    ];
+    let wanted = Attributes {
+        timestamp: 12,
+        prev_randao: [0; 32],
+        coinbase: MINER,
+        withdrawals: Vec::new(),
+        parent_beacon_root: [0; 32],
+        slot_number: 0,
+        gas_limit: 30_000_000,
+        listed: Vec::new(),
+    };
+    let built = first
+        .clone()
+        .build(&config, &wanted, &transactions, Choosing::most(u64::MAX))
+        .unwrap();
+    assert_eq!(built.transactions, transactions);
+    let header = built.header.encode(rules.fork);
+    let block = encode_block(&header, &built.transactions, Some(&[]));
+
+    let witness = first.clone().witness(&config, &block).unwrap();
+    assert!(!witness.codes.contains(&delegation));
+    for _ in 0..10 {
+        let (nodes, codes) = (witness.nodes.clone(), witness.codes.clone());
+        let parent = Head::from_witness(vec![first.header.clone()], nodes, codes).unwrap();
+        let found = execute_block(&config, &parent, &block);
+        assert_eq!(found.map(|head| head.header.hash), Ok(keccak256(&header)));
+    }
 }
