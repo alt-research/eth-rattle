@@ -1092,6 +1092,25 @@ mod tests {
         assert_eq!(slots.get(&(contract, root, number(601))), None);
     }
 
+    /// Takes that many errands, and says which slots they are for.
+    fn slots_of(errands: &Errands, count: usize) -> Vec<U256> {
+        let mut keys = Vec::new();
+        std::thread::scope(|scope| {
+            let keys = &mut keys;
+            scope.spawn(move || {
+                errands.work(&mut |errand, _| {
+                    if let Errand::Slot((_, _, key)) = errand {
+                        keys.push(*key);
+                    }
+                    true
+                });
+            });
+            errands.wait(count);
+            errands.end();
+        });
+        keys
+    }
+
     /// No guess gives what the code wants of the first slot, and only then it reads the second.
     #[test]
     fn a_scout_goes_on_past_a_check_that_fails() {
@@ -1126,22 +1145,7 @@ mod tests {
             own.start_scouting(guess, &errands, &Arc::new(Quest::new(0)));
             run_ahead(&mut own, &block, &rules, &transaction, None);
             assert_eq!(own.end_scouting(), Some(2));
-            let mut keys = Vec::new();
-            std::thread::scope(|scope| {
-                let keys = &mut keys;
-                let errands = &errands;
-                scope.spawn(move || {
-                    errands.work(&mut |errand, _| {
-                        if let Errand::Slot((_, _, key)) = errand {
-                            keys.push(*key);
-                        }
-                        true
-                    });
-                });
-                errands.wait(2);
-                errands.end();
-            });
-            assert_eq!(keys, [u256::ZERO, U256::from_u64(7)]);
+            assert_eq!(slots_of(&errands, 2), [u256::ZERO, U256::from_u64(7)]);
         }
     }
 
@@ -1187,6 +1191,41 @@ mod tests {
             (15, vec![0; 384], true),
             (15, vec![1; 384], false),
         ]
+    }
+
+    /// A scout only has to find out what comes after a proof, so it doesn't work out whether that
+    /// is right.
+    #[test]
+    fn a_scout_takes_each_proof_to_be_right() {
+        let (sender, contract) = ([1; 20], [0x22; 20]);
+        // Reads the slot whose number the pairing gives.
+        let code = bytes("365f5f3760205f365f60085afa505f51545000");
+        let (_, input, is_right) = some_proofs().swap_remove(2);
+        assert!(!is_right);
+        let mut state = State::new();
+        state.set_balance(&sender, U256::from_u64(1 << 60));
+        state.set_code(&contract, code);
+        state.set_slot(&contract, U256::from_u64(7), u256::ONE);
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap();
+        let transaction = Transaction {
+            gas: 1_000_000,
+            to: Some(contract),
+            data: input,
+            sender,
+            ..some_transaction(&mut Dice(1))
+        };
+        let mut rules = Rules::FRONTIER;
+        rules.fork = Fork::Osaka;
+        let mut base = state.share().unwrap();
+        base.slots = Some(Arc::new(Slots::new(state.root())));
+        base.known = Some(Arc::new(Known::new()));
+        let mut own = base.share_on();
+        let errands = Arc::new(Errands::new());
+        own.start_scouting(guesses()[0], &errands, &Arc::new(Quest::new(0)));
+        run_ahead(&mut own, &some_block(), &rules, &transaction, None);
+        assert_eq!(own.end_scouting(), Some(1));
+        assert_eq!(slots_of(&errands, 1), [u256::ONE]);
     }
 
     /// What runs ahead may take a proof to be right that another thread still checks, but it

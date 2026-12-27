@@ -1070,6 +1070,7 @@ impl State {
         state.root = self.root;
         state.shelf = Arc::clone(&self.shelf);
         state.slots = self.slots.clone();
+        state.known = self.known.clone();
         state.brake = self.brake.clone();
         state
     }
