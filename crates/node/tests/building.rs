@@ -232,7 +232,9 @@ impl Tester {
 #[test]
 fn leaves_out_what_is_too_slow() {
     let mut tester = Tester::start("slow");
-    tester.node.each_time = Duration::from_millis(5);
+    // The 16M gas loop takes about 3 ms on fast arm64 hosts. Keep the cutoff
+    // below that while allowing the plain transfer to finish.
+    tester.node.each_time = Duration::from_millis(1);
     // Those that take long pay the most, so they come first.
     tester.send(3, 0, 16_000_000, &LOOP);
     tester.send(2, 0, 5_000_000, &SUM);
