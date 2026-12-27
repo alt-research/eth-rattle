@@ -11,7 +11,7 @@ pub use guest::run_guest;
 
 use chain::requests_hash;
 use chain::{Attributes, Config, Header, Made, NO_OMMERS, Transaction, blob_hashes, encode_block};
-use evm::{Address, Fork, Hash};
+use evm::{Accesses, Address, Fork, Hash};
 use hashes::keccak256;
 use json::Json;
 use rlp::{Reader, put_bytes, put_list, put_u64};
@@ -60,6 +60,20 @@ pub struct Payload {
     pub listed: Vec<Vec<u8>>,
     /// What was made of the block and its access list on the way.
     pub made: Made,
+}
+
+impl Payload {
+    /// Says what is wrong if a part of the payload can't be read at all, for payloads that
+    /// `read_payload` has made. That makes it invalid even if nobody can run the block yet.
+    pub fn broken_part(&self) -> Option<&'static str> {
+        if self.made.transactions_root.is_none() {
+            return Some("a transaction is empty or ends elsewhere than it says");
+        }
+        if self.made.access_list_hash.is_some() && self.made.list.is_none() {
+            return Some("the access list can't be read");
+        }
+        None
+    }
 }
 
 /// A member, where null is the same as missing.
@@ -199,10 +213,12 @@ fn blobs_alone(transactions: &[&[u8]]) -> Option<Vec<Hash>> {
 }
 
 /// Whether a transaction ends where it says so, if it is of type 0. All others get their lengths
-/// from the block.
+/// from the block. That gets those of type 0 without their borders, so with others it would have
+/// other transactions than its root stands for.
 fn is_whole(transaction: &[u8]) -> bool {
     let mut reader = Reader::new(transaction);
-    !reader.next_is_list() || (reader.raw().is_ok() && reader.is_empty())
+    !transaction.is_empty()
+        && (!reader.next_is_list() || (reader.raw().is_ok() && reader.is_empty()))
 }
 
 /// Whether a version of the method takes blocks of a fork.
@@ -280,8 +296,7 @@ pub fn read_payload(
     if transactions.iter().all(|raw| is_whole(raw)) {
         made.transactions_root = Some(transactions_root);
     } else {
-        // The block gets them without their borders, so it may have others than this root stands
-        // for. Whoever runs it has to look for itself.
+        // Whoever runs the block has to look for itself.
         made.transactions_root = None;
         made.transactions = None;
     }
@@ -339,6 +354,7 @@ pub fn read_payload(
             None => {
                 let read = bytes(payload, "blockAccessList")?;
                 let hash = keccak256(&read);
+                made.list = Accesses::decode(&read).ok().map(Arc::new);
                 (read, hash)
             }
         };

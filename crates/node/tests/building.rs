@@ -87,6 +87,11 @@ fn text(value: &Json) -> String {
 
 impl Tester {
     fn start(name: &str) -> Tester {
+        Tester::start_at(name, 0)
+    }
+
+    /// Starts with a first block of this difficulty.
+    fn start_at(name: &str, difficulty: u64) -> Tester {
         let mut genesis = parse(GENESIS.as_bytes()).unwrap();
         let mut accounts = Vec::new();
         for sender in SENDERS {
@@ -109,6 +114,9 @@ impl Tester {
             r#"{"balance":"0x0","code":"0x5b60006000610180600060085afa50600056"}"#,
         ));
         if let Json::Object(members) = &mut genesis {
+            members.retain(|(name, _)| name != "difficulty");
+            let difficulty = Json::Text(format!("{difficulty:#x}"));
+            members.push((String::from("difficulty"), difficulty));
             let found = members.iter_mut().find(|(name, _)| name == "alloc");
             if let Some((_, Json::Object(all))) = found {
                 all.retain(|(address, _)| !accounts.iter().any(|(other, _)| other == address));
@@ -767,41 +775,33 @@ fn answers_without_the_node() {
     check_quick(&mut tester.node, "0x1");
 }
 
-/// The parameters of a call with a payload whose transactions are others. The block's hash and
-/// the root of the transactions are the right ones for that. `mark` makes it another block.
-fn with_transactions(
+/// The parameters of `engine_newPayload` for a block that a node has made, after some changes. Its
+/// hash is right.
+fn changed(
     config: &Config,
     header: &[u8],
     made: &Json,
-    items: &[Vec<u8>],
-    mark: bool,
+    change: impl FnOnce(&mut Header, &mut dyn FnMut(&str, Json)),
 ) -> String {
     let (mut header, rules) = Header::decode(header, config).unwrap();
-    header.transactions_root = ordered_root(items);
-    header.extra_data = vec![mark as u8];
-    let hash = to_hex(&keccak256(&header.encode(rules.fork)));
-    let mut texts = Vec::new();
-    for item in items {
-        texts.push(Json::Text(to_hex(item)));
-    }
     let mut payload = made.get("executionPayload").unwrap().clone();
-    if let Json::Object(members) = &mut payload {
-        for (name, value) in members {
-            match name.as_str() {
-                "transactions" => *value = Json::List(texts.clone()),
-                "blockHash" => *value = Json::Text(hash.clone()),
-                "extraData" => *value = Json::Text(to_hex(&header.extra_data)),
-                _ => (),
-            }
+    let mut put = |name: &str, value: Json| {
+        if let Json::Object(members) = &mut payload {
+            let member = members.iter_mut().find(|(other, _)| other == name);
+            member.unwrap().1 = value;
         }
-    }
+    };
+    change(&mut header, &mut put);
+    let hash = keccak256(&header.encode(rules.fork));
+    put("blockHash", Json::Text(to_hex(&hash)));
     let requests = write(made.get("executionRequests").unwrap());
     format!("[{},[],\"{NO_BLOCK}\",{requests}]", write(&payload))
 }
 
 /// Transactions of type 0 whose borders in the payload aren't where they end. The root is that of
 /// the wrong items, so for other clients the block isn't valid, though whoever puts the items
-/// together finds good transactions.
+/// together finds good transactions. The answer is the same for an empty one and for what is no
+/// access list, also if nobody knows the block's parent.
 #[test]
 fn refuses_transactions_with_other_borders() {
     for count in [2, 9] {
@@ -827,29 +827,116 @@ fn refuses_transactions_with_other_borders() {
         let mut moved = all.clone();
         moved[1] = [&all[0][cut..], &all[1]].concat();
         moved[0].truncate(cut);
+        let mut empty = all.clone();
+        empty.push(Vec::new());
+        let mut cases = Vec::new();
+        for items in [joined, vec![all.concat()], moved, empty] {
+            cases.push((items, None, true));
+        }
+        cases.push((all.clone(), Some(vec![0xc2, 1]), true));
+        cases.push((all.clone(), Some(Vec::new()), true));
+        cases.push((all.clone(), None, false));
         let readers = Readers::default();
-        for items in [joined, vec![all.concat()], moved] {
-            // Also if threads have read them already.
-            for is_ahead in [false, true] {
-                let parameters = with_transactions(&config, &header, &made, &items, is_ahead);
+        for (items, list, is_wrong) in &cases {
+            for is_known in [false, true] {
+                let parameters = changed(&config, &header, &made, |header, put| {
+                    header.transactions_root = ordered_root(items);
+                    let texts = items.iter().map(|item| Json::Text(to_hex(item)));
+                    put("transactions", Json::List(texts.collect()));
+                    header.extra_data = vec![7];
+                    put("extraData", Json::Text(to_hex(&header.extra_data)));
+                    if !is_known {
+                        header.parent_hash = [7; 32];
+                        put("parentHash", Json::Text(to_hex(&header.parent_hash)));
+                    }
+                    if let Some(list) = list {
+                        header.access_list_hash = keccak256(list);
+                        put("blockAccessList", Json::Text(to_hex(list)));
+                    }
+                });
                 let call =
                     format!("{{\"method\":\"engine_newPayloadV5\",\"params\":{parameters}}}");
                 let call = Arc::new(parse(call.as_bytes()).unwrap());
-                let ahead = match is_ahead {
-                    true => readers.read_any(&config, &call).and_then(Underway::finish),
-                    false => None,
-                };
-                assert_eq!(ahead.is_some(), is_ahead);
-                let read = call.get("params").unwrap().items();
-                let payload = read_payload(&config, 5, read, ahead).unwrap();
-                match tester.node.insert(payload) {
-                    Status::Invalid { last_valid, .. } => assert_eq!(to_hex(&last_valid), head),
-                    other => panic!("{other:?}"),
+                // Also if threads have read them already.
+                let ahead = readers.read_any(&config, &call).and_then(Underway::finish);
+                assert!(ahead.is_some());
+                for ahead in [ahead, None] {
+                    let read = call.get("params").unwrap().items();
+                    let payload = read_payload(&config, 5, read, ahead).unwrap();
+                    assert_eq!(payload.broken_part().is_some(), *is_wrong);
+                    // Whoever runs it all the same finds out too.
+                    let status = tester.node.insert(payload);
+                    let is_invalid = matches!(status, Status::Invalid { .. });
+                    assert_eq!(is_invalid, *is_wrong && is_known);
                 }
+                let answer = tester.call("engine_newPayloadV5", &parameters);
+                let (status, last) = match (is_wrong, is_known) {
+                    (true, _) => ("INVALID", None),
+                    (false, false) => ("SYNCING", None),
+                    // Its access list has the old extra data nowhere, so the block is fine.
+                    (false, true) => ("VALID", answer.get("latestValidHash")),
+                };
+                assert_eq!(text(answer.get("status").unwrap()), status);
+                assert_eq!(answer.get("latestValidHash"), last.or(Some(&Json::Null)));
             }
         }
         // The right ones are still valid.
         assert_eq!(tester.fetch(&id), good);
+    }
+}
+
+/// The first block of many private networks looks like one from before the merge, and the
+/// consensus layer wants zeros in its place.
+#[test]
+fn names_no_block_from_before_the_merge() {
+    for has_difficulty in [false, true] {
+        let mut tester = Tester::start_at("work", has_difficulty as u64);
+        let first = tester.head();
+        let id = tester.ask(&first, 1);
+        let made = tester.call("engine_getPayloadV6", &format!("[{}]", write(&id)));
+        let (block, _) = tester.fetch(&id);
+        let header = tester.call("debug_getRawHeader", &format!("[\"{block}\"]"));
+        let header = header.bytes().unwrap();
+        let config = tester.node.config.clone();
+        let parameters = changed(&config, &header, &made, |header, put| {
+            header.gas_used += 1;
+            put("gasUsed", Json::Text(format!("{:#x}", header.gas_used)));
+        });
+        let answer = tester.call("engine_newPayloadV5", &parameters);
+        assert_eq!(text(answer.get("status").unwrap()), "INVALID");
+        let last = text(answer.get("latestValidHash").unwrap());
+        assert_eq!(last, if has_difficulty { NO_BLOCK } else { &first });
+        let read = parse(parameters.as_bytes()).unwrap();
+        let hash = text(read.items()[0].get("blockHash").unwrap());
+        let parameters = format!(
+            "[{{\"headBlockHash\":\"{hash}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
+             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},null,\"0x{}\"]",
+            "ff".repeat(16),
+        );
+        let answer = tester.call("engine_forkchoiceUpdatedV4", &parameters);
+        let status = answer.get("payloadStatus").unwrap();
+        assert_eq!(text(status.get("latestValidHash").unwrap()), last);
+    }
+}
+
+#[test]
+fn wants_columns_of_the_right_size() {
+    let mut tester = Tester::start("columns");
+    let head = tester.head();
+    for (columns, is_right) in [
+        ("null", true),
+        ("\"0x00000000000000000000000000000000\"", true),
+        ("\"0x000000000000000000000000000000\"", false),
+        ("[1]", false),
+    ] {
+        let request = format!(
+            "{{\"method\":\"engine_forkchoiceUpdatedV4\",\"params\":[{{\"headBlockHash\":\
+             \"{head}\",\"safeBlockHash\":\"{NO_BLOCK}\",\"finalizedBlockHash\":\
+             \"{NO_BLOCK}\"}},null,{columns}]}}"
+        );
+        let request = parse(request.as_bytes()).unwrap();
+        let answer = respond(&mut tester.node, &request, true, &mut Vec::new());
+        assert_eq!(answer.get("result").is_some(), is_right, "{columns}");
     }
 }
 
