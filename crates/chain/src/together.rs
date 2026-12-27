@@ -18,7 +18,6 @@ use evm::{
 };
 use threads::{Begun, Crew, Work, processors};
 use trie::{TrieError, ordered_root};
-use u256::U256;
 
 use crate::ahead::{Incoming, threads_to_decode};
 use crate::block::Run;
@@ -878,23 +877,18 @@ impl Work for Helpers {
 }
 
 /// What the scouts of a transaction take unknown slots to hold. With 1, most checks pass. If the
-/// transaction fails, maybe it wants something that isn't there yet, a large number, or what is in
-/// another part of the slot. The same place in a loop mostly reads slots with about the same.
+/// transaction fails, maybe it wants something that isn't there yet. The same place in a loop mostly
+/// reads slots with about the same. Three more guesses, with large numbers, made no block faster.
 fn guesses() -> [Guess; GUESSES] {
     let guess = |answer, goes_by_place, skips_accounts| Guess {
         answer,
         goes_by_place,
         skips_accounts,
     };
-    let mut large = [0; 32];
-    large[19] = 1;
     [
         guess(u256::ONE, true, false),
         guess(u256::ONE, false, true),
         guess(u256::ZERO, true, true),
-        guess(u256::ZERO, false, false),
-        guess(U256::from_be_bytes(&large), true, false),
-        guess(U256::from_be_bytes(&[1; 32]), false, true),
     ]
 }
 

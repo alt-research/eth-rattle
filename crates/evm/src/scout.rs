@@ -33,7 +33,7 @@ const MOST_CODE: usize = 1 << 26;
 /// How much the scouts of a block can ask for.
 const MOST_ERRANDS: usize = 1 << 16;
 /// How many guesses there are for each transaction.
-pub const GUESSES: usize = 6;
+pub const GUESSES: usize = 3;
 /// What takes more microseconds than this has come from the disk.
 const FROM_DISK: u128 = 80;
 /// After how many slots from the disk a transaction gets a scout.
