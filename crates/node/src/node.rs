@@ -1006,6 +1006,16 @@ impl Node {
         self.pool.content(&mut self.runner.state)
     }
 
+    /// How many transactions could go into a block after those before them, and how many can't
+    /// yet.
+    pub fn pool_counts(&mut self) -> [usize; 2] {
+        let head = self.head;
+        if !self.go_to(&head) {
+            return [0, 0];
+        }
+        self.pool.counts(&mut self.runner.state)
+    }
+
     /// The fork that the head is in.
     pub fn fork(&self) -> Fork {
         let head = self.block(&self.head);

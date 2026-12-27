@@ -123,6 +123,8 @@ pub struct Common {
     is_told: bool,
     votes: Votes,
     socket: UdpSocket,
+    /// Whether it is one for both kinds of addresses, where those of IPv4 have a longer form.
+    is_for_both: bool,
 }
 
 pub struct Discovery {
@@ -243,8 +245,12 @@ impl Common {
     }
 
     pub fn send(&self, bytes: &[u8], to: &SocketAddr) {
+        let ip = match to.ip() {
+            IpAddr::V4(ip) if self.is_for_both => IpAddr::V6(ip.to_ipv6_mapped()),
+            ip => ip,
+        };
         // It can get lost on its way too.
-        let _ = self.socket.send_to(bytes, to);
+        let _ = self.socket.send_to(bytes, SocketAddr::new(ip, to.port()));
     }
 
     /// What enough others see is where this node is, unless it was told another address. If
@@ -285,6 +291,7 @@ impl Discovery {
     ) -> Discovery {
         let own_id = keccak256(network.public());
         let newer = Table::new(network.public(), first.clone());
+        let is_for_both = socket.local_addr().is_ok_and(|own| own.is_ipv6());
         let mut common = Common {
             network,
             random: Random::new(seed),
@@ -296,6 +303,7 @@ impl Discovery {
             is_told: !place.ip.is_unspecified(),
             votes: Votes::default(),
             socket,
+            is_for_both,
         };
         common.renew_record((0, 0));
         Discovery {
@@ -334,6 +342,8 @@ impl Discovery {
         let mut told = 0;
         loop {
             if let Ok((size, from)) = self.common.socket.recv_from(&mut buffer) {
+                // Records say the short form.
+                let from = SocketAddr::new(from.ip().to_canonical(), from.port());
                 if size <= MOST_PACKET {
                     let bytes = &buffer[..size];
                     if !self.newer.take(&mut self.common, &shared, bytes, &from) {

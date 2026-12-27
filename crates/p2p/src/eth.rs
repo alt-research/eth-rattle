@@ -467,7 +467,13 @@ fn read_transactions(mut items: Reader) -> Result<Vec<Vec<u8>>, RlpError> {
         out.push(if items.next_is_list() {
             items.raw()?.to_vec()
         } else {
-            items.bytes()?.to_vec()
+            // Only one with a type is in a string. What begins like a list would come out as
+            // another kind of transaction than the one that was sent.
+            let bytes = items.bytes()?;
+            if bytes.first().is_none_or(|first| *first >= 0xc0) {
+                return Err(RlpError::WrongKind);
+            }
+            bytes.to_vec()
         });
     }
     Ok(out)
@@ -588,6 +594,23 @@ pub fn read_enode(text: &str) -> Option<(PublicKey, &str, Option<u16>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A transaction of type 0 is a list, and one with a type is a string that begins with it.
+    #[test]
+    fn transactions_have_one_form() {
+        let message = |items: &[&[u8]]| {
+            let mut out = Vec::new();
+            put_list(&mut out, &items.concat());
+            out
+        };
+        let read = |items: &[&[u8]]| transactions(&message(items), false);
+        let (list, typed): (&[u8], &[u8]) = (&[0xc2, 1, 2], &[0x82, 2, 0xc0]);
+        assert_eq!(read(&[list, typed]), Ok(vec![list.to_vec(), vec![2, 0xc0]]));
+        // A list in a string, one that is only a part of one, and nothing at all.
+        for wrong in [&[0x83, 0xc2, 1, 2][..], &[0x81, 0xc2], &[0x80]] {
+            assert_eq!(read(&[list, wrong]), Err(RlpError::WrongKind));
+        }
+    }
 
     #[test]
     fn messages_come_back() {

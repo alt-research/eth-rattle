@@ -946,6 +946,22 @@ impl Pool {
     /// is missing.
     pub fn content(&self, state: &mut State) -> Vec<(Address, u64, bool, Vec<u8>)> {
         let mut out = Vec::with_capacity(self.waiting.len());
+        self.for_each(state, &mut |key, is_blocked, waiting| {
+            out.push((key.0, key.1, is_blocked, waiting.raw.clone()));
+        });
+        out
+    }
+
+    /// How many could go into a block after those before them, and how many can't yet.
+    pub fn counts(&self, state: &mut State) -> [usize; 2] {
+        let mut counts = [0, 0];
+        self.for_each(state, &mut |_, is_blocked, _| {
+            counts[is_blocked as usize] += 1
+        });
+        counts
+    }
+
+    fn for_each(&self, state: &mut State, each: &mut dyn FnMut(&(Address, u64), bool, &Waiting)) {
         let mut sender = None;
         let mut next = 0;
         for (key, waiting) in &self.waiting {
@@ -957,9 +973,8 @@ impl Pool {
             if is_next {
                 next += 1;
             }
-            out.push((key.0, key.1, !is_next, waiting.raw.clone()));
+            each(key, !is_next, waiting);
         }
-        out
     }
 
     /// Drops the transactions whose nonces have been used, those whose blobs have proofs

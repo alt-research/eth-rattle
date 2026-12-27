@@ -874,13 +874,10 @@ fn decimal(mut value: U256) -> String {
 }
 
 fn pool_status(node: &mut Node) -> Answer {
-    let mut counts = [0, 0];
-    for (_, _, is_blocked, _) in node.pool_content() {
-        counts[is_blocked as usize] += 1;
-    }
+    let [pending, queued] = node.pool_counts();
     Ok(object(vec![
-        ("pending", quantity(counts[0])),
-        ("queued", quantity(counts[1])),
+        ("pending", quantity(pending as u64)),
+        ("queued", quantity(queued as u64)),
     ]))
 }
 
