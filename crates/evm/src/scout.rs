@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use threads::Sleepers;
 use u256::U256;
 
 use crate::state::{Code, Encoded};
@@ -208,6 +209,7 @@ struct List {
     waiting: Vec<usize>,
     /// Whether there will be no more.
     is_over: bool,
+    sleepers: Sleepers,
 }
 
 impl List {
@@ -236,8 +238,11 @@ impl Errands {
         }
         list.places.insert(errand, place);
         list.all.push((errand, Arc::clone(quest)));
+        let wakes = list.sleepers.needs_waking();
         drop(list);
-        self.has_more.notify_one();
+        if wakes {
+            self.has_more.notify_one();
+        }
         place + 1
     }
 
@@ -254,7 +259,11 @@ impl Errands {
                 Some((errand, quest)) => {
                     list.begun += 1;
                     list.under_way.push(index);
+                    let wakes = list.all.len() > index + 1 && list.sleepers.needs_waking();
                     drop(list);
+                    if wakes {
+                        self.has_more.notify_one();
+                    }
                     let has_read = read(&errand, &quest);
                     let mut again = self.list.lock();
                     if let Ok(list) = &mut again {
@@ -269,7 +278,14 @@ impl Errands {
                     }
                     again
                 }
-                None => self.has_more.wait(list),
+                None => {
+                    list.sleepers.sleeps();
+                    let mut again = self.has_more.wait(list);
+                    if let Ok(list) = &mut again {
+                        list.sleepers.has_come();
+                    }
+                    again
+                }
             };
             match again {
                 Ok(again) => list = again,

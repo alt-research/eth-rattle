@@ -12,6 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Condvar, Mutex};
 
 use hashes::keccak256;
+use threads::Sleepers;
 use trie::{EMPTY_ROOT, Nodes, Roots, TrieError};
 use u256::U256;
 
@@ -45,6 +46,7 @@ struct Waiting {
     /// How many are being gone.
     under_way: usize,
     is_over: bool,
+    sleepers: Sleepers,
 }
 
 /// Somebody goes a way until this is dropped.
@@ -67,11 +69,17 @@ impl Ways {
     }
 
     pub(crate) fn add(&self, way: Way) {
-        if let Ok(mut all) = self.all.lock() {
-            if !all.is_over && all.before.len() < MOST_WAYS && all.before.insert(way) {
-                all.ways.push(way);
-                self.has_more.notify_one();
-            }
+        let Ok(mut all) = self.all.lock() else {
+            return;
+        };
+        if all.is_over || all.before.len() >= MOST_WAYS || !all.before.insert(way) {
+            return;
+        }
+        all.ways.push(way);
+        let wakes = all.sleepers.needs_waking();
+        drop(all);
+        if wakes {
+            self.has_more.notify_one();
         }
     }
 
@@ -86,12 +94,19 @@ impl Ways {
         loop {
             if let Some(way) = all.ways.pop() {
                 all.under_way += 1;
+                let wakes = !all.ways.is_empty() && all.sleepers.needs_waking();
+                drop(all);
+                if wakes {
+                    self.has_more.notify_one();
+                }
                 return Some((way, Going(self)));
             }
             if all.is_over {
                 return None;
             }
+            all.sleepers.sleeps();
             all = self.has_more.wait(all).ok()?;
+            all.sleepers.has_come();
         }
     }
 
