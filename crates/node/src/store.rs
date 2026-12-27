@@ -235,6 +235,9 @@ struct Files {
     /// Whether the system couldn't write something after that. It says so only once, and then it
     /// may count as written.
     is_unsure: bool,
+    /// How many blocks were written again.
+    #[cfg(test)]
+    again: usize,
 }
 
 /// What a line of the index says about a block, besides what comes from the block itself.
@@ -650,6 +653,8 @@ impl Store {
             safe: Mark::default(),
             safe_before: Mark::default(),
             is_unsure: false,
+            #[cfg(test)]
+            again: 0,
         };
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
@@ -678,6 +683,10 @@ impl Store {
         }
         last.truncate(good);
         files.written = (good - safe) as u64;
+        // Whoever wrote these may have ended after the system couldn't bring them to the disk. If
+        // this fails, the next save tries again.
+        files.is_unsure = good > safe;
+        let _ = files.write_again();
         each(last)?;
         Ok(Store {
             folder: String::from(folder),
@@ -1131,6 +1140,10 @@ impl Files {
             }
             let block = threads::read_part(&self.blocks, record.place.start, record.size as usize)?;
             self.blocks.write_all_at(&block, record.place.start)?;
+            #[cfg(test)]
+            {
+                self.again += 1;
+            }
         }
         self.index.write_all_at(&lines, self.safe.index_end)
     }
@@ -1561,25 +1574,23 @@ mod tests {
         zero(blocks_in, safe.end);
         zero(index_in, safe.index_end);
         let zeroed = read();
-        let old = std::time::UNIX_EPOCH;
-        let written = |path: fn(&str) -> String| {
-            let about = std::fs::metadata(path(folder)).unwrap();
-            about.modified().unwrap() != old
-        };
-        let make_old = || {
-            for path in [blocks_in, index_in] {
-                let file = File::options().write(true).open(path(folder)).unwrap();
-                file.set_modified(old).unwrap();
-            }
-        };
-        make_old();
+        let again = |store: &Store| lock(&store.files).unwrap().again;
         let (_, mark) = store.start_sync().unwrap();
-        assert!(written(blocks_in) && written(index_in));
-        assert_eq!(read(), zeroed);
+        assert_eq!((again(&store), read()), (2, zeroed));
         store.end_sync(mark, true);
-        make_old();
         store.start_sync().unwrap();
-        assert!(!written(blocks_in) && !written(index_in));
+        assert_eq!(again(&store), 2);
+
+        // Nor does the next start know what the system has said.
+        drop(store);
+        for (synced, count) in [(1, 2), (3, 0)] {
+            std::fs::write(blocks_in(folder), &whole[0]).unwrap();
+            std::fs::write(index_in(folder), &whole[1]).unwrap();
+            let synced = keccak256(&[0xc1, synced]);
+            let store = Store::open(folder, Some(&synced), &[0; 32], |_| Ok(())).unwrap();
+            assert_eq!((again(&store), read()), (count, whole.clone()));
+        }
+        let (mut store, _) = open(folder);
 
         // If the system has only the old bytes any more, no state may count on them.
         for path in [blocks_in, index_in] {
