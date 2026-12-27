@@ -1076,3 +1076,89 @@ fn makes_room_for_better_frames() {
     assert_eq!(tester.nonces(MOST_WITH_FRAMES + 1), [0]);
     assert_eq!(tester.node.pooled(), MOST_WITH_FRAMES + 2 - 64);
 }
+
+/// Changes bytes in a way that looks random, and is the same each time.
+struct Changes(u64);
+
+impl Changes {
+    fn below(&mut self, limit: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 >> 16) as usize % limit
+    }
+
+    fn change(&mut self, bytes: &mut [u8]) {
+        const EDGES: [u8; 12] = [0, 1, 2, 3, 0x7f, 0x80, 0x81, 0xb8, 0xc0, 0xc1, 0xf8, 0xff];
+        let at = self.below(bytes.len());
+        match self.below(5) {
+            0 => bytes[at] ^= 1 << self.below(8),
+            1 | 2 => bytes[at] = EDGES[self.below(12)],
+            3 => bytes[at] = self.below(256) as u8,
+            _ => {
+                // The same length, but other content.
+                let from = self.below(bytes.len());
+                let size = self.below(9).min(bytes.len() - at.max(from));
+                let part = bytes[from..from + size].to_vec();
+                bytes[at..at + size].copy_from_slice(&part);
+            }
+        }
+    }
+}
+
+/// Transactions of all types with changes. Nobody has to sign one with frames, so changed ones
+/// come far.
+#[test]
+fn nothing_that_comes_is_too_strange() {
+    const SMART: [u8; 20] = [0xdd; 20];
+    let others = [
+        (PAYER, 1 << 63, PAYS),
+        // It agrees to everything.
+        (SMART, 1 << 63, "0x60035f5faa"),
+        ([0xaa; 20], 1, "0x5f545f5500"),
+    ];
+    let codes = [(1, DELEGATION)];
+    let mut tester = Tester::start_among("strange", 4, 1_000_000_000, &codes, &others);
+    tester.add_block(36);
+    let rounds = std::env::var("FUZZ_ROUNDS").map_or(1, |text| text.parse().unwrap());
+    let mut changes = Changes(0x9e37_79b9_7f4a_7c15);
+    let (mut taken, mut mined) = (0, 0);
+    for round in 0..rounds * 10_000u64 {
+        let kind = changes.below(8);
+        let account = [1, 3, 0, 0][kind.min(3)];
+        let address = match kind {
+            4.. => SMART,
+            _ => tester.accounts[account].address().try_into().unwrap(),
+        };
+        let nonce = tester.node.next_nonce(&address).unwrap() + changes.below(5) as u64 / 4;
+        let (accounts, random) = (&tester.accounts, &mut tester.random);
+        let mut framed = Framed::new(&accounts[0], nonce, GWEI);
+        framed.max_fee = 2_000_000;
+        let mut raw = match kind {
+            0 => accounts[1].transfer(nonce, GWEI, 10 * GWEI, 21_000, random),
+            1 => {
+                let signed = [accounts[2].authorize(1337, nonce, random)];
+                accounts[3].delegate(nonce, GWEI, &signed, random)
+            }
+            2 => framed.signed(Some(&accounts[0]), random),
+            3 => {
+                framed.payer = Some(PAYER.to_vec());
+                framed.signed(Some(&accounts[0]), random)
+            }
+            _ => {
+                framed.sender = SMART.to_vec();
+                framed.payer = (kind == 4).then(|| PAYER.to_vec());
+                framed.signed(None, random)
+            }
+        };
+        for _ in 0..changes.below(4) {
+            changes.change(&mut raw);
+        }
+        // What isn't changed can already be here.
+        taken += tester.node.offer_transaction(&raw, true).is_ok() as usize;
+        if round % 8 == 7 {
+            mined += tester.add_block(48 + 12 * (round / 8));
+        }
+    }
+    assert!(taken > 500 && mined > 500, "{taken} {mined}");
+}

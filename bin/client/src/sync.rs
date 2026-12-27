@@ -1090,6 +1090,112 @@ fn read_slots(
 mod tests {
     use super::*;
 
+    /// Numbers that look random, and are the same each time.
+    struct Changes(u64);
+
+    impl Changes {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            (self.0 >> 16) as usize % limit
+        }
+
+        /// Leaves something out of a list, says it twice, or exchanges two things.
+        fn change<T: Clone>(&mut self, list: &mut Vec<T>) {
+            if list.is_empty() {
+                return;
+            }
+            let (one, other) = (self.below(list.len()), self.below(list.len()));
+            match self.below(4) {
+                0 => {
+                    list.remove(one);
+                }
+                1 => list.insert(one, list[other].clone()),
+                2 => list.swap(one, other),
+                _ => list.truncate(one),
+            }
+        }
+    }
+
+    /// Whatever somebody makes of an answer, only one that has all entries of a range is right.
+    #[test]
+    fn no_lie_is_right() {
+        let mut changes = Changes(0x1234_5678_9abc_def1);
+        let mut nodes = trie::Nodes::new();
+        let mut all: BTreeMap<Hash, Vec<u8>> = BTreeMap::new();
+        for number in 0..80u64 {
+            let mut key = keccak256(&number.to_be_bytes());
+            if number % 4 > 0 {
+                // Some have the same start.
+                key[..number as usize % 7].fill(0x11);
+            }
+            all.insert(key, vec![number as u8 % 100 + 1; number as usize % 40 + 1]);
+        }
+        let mut entries = Vec::new();
+        for (key, value) in &all {
+            entries.push((key.to_vec(), value.clone()));
+        }
+        let root = nodes.update(&trie::EMPTY_ROOT, entries).unwrap();
+        let sorted: Vec<(Hash, Vec<u8>)> = all.into_iter().collect();
+        let accounts = [([7; 32], root)];
+
+        let (mut right, mut wrong) = (0, 0);
+        for round in 0..10_000 {
+            let first = changes.below(sorted.len());
+            let last = first + changes.below(sorted.len() - first);
+            let mut start = sorted[first].0;
+            if first > 0 && round % 3 == 0 {
+                // It can lie between two of them.
+                start = after(&sorted[first - 1].0);
+            }
+            let mut sent = sorted[first..=last].to_vec();
+            let mut proof = nodes.proof(&root, &start).unwrap();
+            proof.extend(nodes.proof(&root, &sorted[last].0).unwrap());
+            for _ in 0..changes.below(3) {
+                match changes.below(8) {
+                    0..=2 => changes.change(&mut sent),
+                    3 | 4 => changes.change(&mut proof),
+                    5 => {
+                        let other = changes.below(sorted.len());
+                        proof.extend(nodes.proof(&root, &sorted[other].0).unwrap());
+                    }
+                    6 if !sent.is_empty() => {
+                        let one = changes.below(sent.len());
+                        let bit = 1 << changes.below(8);
+                        match changes.below(2) {
+                            0 => sent[one].0[changes.below(32)] ^= bit,
+                            _ => sent[one].1[0] ^= bit,
+                        }
+                    }
+                    _ => start[changes.below(32)] ^= 1 << changes.below(8),
+                }
+            }
+            let mut answer = snap::answer_slots(1, &[sent], &proof);
+            if round % 5 == 0 {
+                let at = changes.below(answer.len());
+                answer[at] ^= 1 << changes.below(8);
+            }
+            let Answer::Right((slots, count, _)) = read_slots(&accounts, &start, &answer) else {
+                wrong += 1;
+                continue;
+            };
+            right += 1;
+            let (sent, _) = snap::read_slots(&answer).unwrap();
+            let sent = sent.into_iter().next().unwrap_or_default();
+            let begin = sorted.partition_point(|(key, _)| *key < start);
+            assert_eq!(count, sent.len());
+            assert!(sent == sorted[begin..begin + count]);
+            // It also has to be known whether there are more.
+            let has_more = begin + count < sorted.len();
+            assert_eq!(slots[0].checked.has_more, has_more);
+            for (hash, raw) in &slots[0].checked.whole {
+                assert_eq!(keccak256(raw), *hash);
+            }
+        }
+        assert!(right > 1_000 && wrong > 1_000, "{right} {wrong}");
+    }
+
     /// A node can fail for as long as a sync takes, and leave and come again between.
     #[test]
     fn any_number_of_failures() {

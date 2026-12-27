@@ -463,6 +463,35 @@ mod tests {
         assert!(there.receiver.open_start(&start).is_none());
     }
 
+    /// The parts of a handshake can be anything, also for a node that can encrypt them.
+    #[test]
+    fn strange_handshakes() {
+        let mut random = Random::new([7; 32]);
+        let (one, other) = (Key::fresh(&mut random), Key::fresh(&mut random));
+        let opening = Opening::new(&one, &other.public, &mut random).unwrap();
+        let (_, answer, _) = accept(&other, &opening.message, &mut random).unwrap();
+        let first = open(&opening.message, &other, &mut random).unwrap();
+        let second = open(&answer, &one, &mut random).unwrap();
+        for round in 0..1000 {
+            let numbers = random.take();
+            for (plain, to) in [(&first, &other), (&second, &one)] {
+                let mut changed = plain.clone();
+                // Most of it is zeros at the end.
+                let at = (numbers[0] as usize * 256 + numbers[1] as usize) % 200;
+                match round % 4 {
+                    0 => changed.truncate(at),
+                    1 => changed[at % 4] = numbers[2],
+                    2 => changed[at] = numbers[2],
+                    _ => changed = numbers.to_vec(),
+                }
+                let sealed = seal(&changed, &to.public, &mut random).unwrap();
+                assert_eq!(open(&sealed, to, &mut random), Some(changed));
+                accept(to, &sealed, &mut random);
+                opening.finish(to, &sealed, &mut random);
+            }
+        }
+    }
+
     /// Anyone can make a key and call, so until they have shown more they can't have this
     /// node keep much.
     #[test]
