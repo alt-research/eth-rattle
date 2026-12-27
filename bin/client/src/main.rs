@@ -151,6 +151,8 @@ struct Shared {
     writers: Vec<Mutex<()>>,
     /// How many have waited for one.
     waited: AtomicUsize,
+    /// Whoever makes an answer that can take hundreds of megabytes. There is only one at a time.
+    large: Mutex<()>,
     outbox: Outbox,
     secret: Vec<u8>,
     /// They read what the consensus layer sends, while others have the node.
@@ -198,6 +200,10 @@ impl Shared {
         if let Some(answer) = self.quick.answer(request) {
             return answer;
         }
+        let _alone = match node::is_large(request) {
+            true => self.large.lock().ok(),
+            false => None,
+        };
         // A call has the state from its start on, so it waits for a place before that. Some are
         // left for answers that never take long.
         let place = match node::is_call(request) {
@@ -1222,6 +1228,7 @@ fn run(options: &Options) -> Result<(), String> {
             .map(|_| Mutex::new(()))
             .collect(),
         waited: AtomicUsize::new(0),
+        large: Mutex::new(()),
         outbox: Outbox::default(),
         secret,
         names,

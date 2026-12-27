@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use json::Json;
-use node::Node;
+use json::{Json, parse};
+use node::{Node, Reply, begin};
 
 const GENESIS: &[u8] = include_bytes!("../../../bin/client/tests/genesis.json");
 
@@ -60,7 +60,7 @@ fn stops_for_more_urgent_things() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
-/// Those that show what calls do have the node all the time.
+/// Showing what calls do can take longer than the calls.
 #[test]
 fn traces_stop_for_more_urgent_things() {
     let (mut node, folder) = open("traces");
@@ -92,14 +92,14 @@ fn traces_stop_for_more_urgent_things() {
             assert!(!node.has_stopped);
         }
         let start = Instant::now();
-        node.urgent.fetch_add(1, Ordering::SeqCst);
+        node.busy.fetch_add(1, Ordering::SeqCst);
         assert!(
             respond(&mut node, method, parameters)
                 .get("error")
                 .is_some()
         );
         assert!(node.has_stopped);
-        node.urgent.fetch_sub(1, Ordering::SeqCst);
+        node.busy.fetch_sub(1, Ordering::SeqCst);
 
         node.patience = Duration::from_millis(20);
         let answer = respond(&mut node, method, parameters);
@@ -110,6 +110,40 @@ fn traces_stop_for_more_urgent_things() {
         node.patience = Duration::from_secs(5);
         let time = start.elapsed();
         assert!(time < Duration::from_secs(5), "{method} takes {time:?}");
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
+/// Nothing can stop a precompiled contract once it runs, and with all the gas that a call can
+/// have, it takes longer than the consensus layer waits. So whatever runs calls needs the node
+/// only at the start.
+#[test]
+fn calls_run_without_the_node() {
+    let (mut node, folder) = open("without");
+    let call = r#"{"data":"0x00"}"#;
+    let blocks = format!(r#"[{{"blockStateCalls":[{{"calls":[{call}]}}]}}]"#);
+    for (method, parameters) in [
+        ("eth_call", format!("[{call}]")),
+        ("eth_estimateGas", format!("[{call}]")),
+        ("eth_createAccessList", format!("[{call}]")),
+        ("eth_fillTransaction", format!("[{call}]")),
+        ("eth_simulateV1", blocks),
+        ("debug_traceCall", format!("[{call},\"latest\"]")),
+        ("trace_call", format!("[{call},[\"trace\"]]")),
+        ("trace_callMany", format!("[[[{call},[\"trace\"]]]]")),
+    ] {
+        let request = format!("{{\"id\":7,\"method\":\"{method}\",\"params\":{parameters}}}");
+        let request = parse(request.as_bytes()).unwrap();
+        let reply = begin(&mut node, &request, None);
+        assert!(matches!(reply, Reply::Planned(..)), "{method}");
+        // Another question that comes between doesn't matter.
+        respond(
+            &mut node,
+            "eth_getBalance",
+            "[\"0x0000000000000000000000000000000000000000\"]",
+        );
+        let answer = reply.finish().unwrap();
+        assert!(answer.get("result").is_some(), "{method}: {answer:?}");
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }

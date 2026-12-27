@@ -1,14 +1,14 @@
 // This node's own blocks have to be ready in time, whatever waits in the pool.
 
-use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chain::{Config, Header};
 use engine::{Readers, Underway, read_payload};
 use hashes::keccak256;
 use json::{Json, hex, parse, to_hex, write};
-use node::{Node, Status, Subscriptions, respond, respond_to};
+use node::{FlatPlace, Node, Reply, Round, Status, Subscriptions, begin, respond, respond_to};
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use trie::ordered_root;
 use u256::U256;
@@ -31,6 +31,8 @@ const SUM: [u8; 20] = [0xcc; 20];
 const HASHES: [u8; 20] = [0xee; 20];
 /// One that checks two pairs of points with the contract at 8, again and again.
 const PAIRS: [u8; 20] = [0xdd; 20];
+/// One that counts in its first slot how often somebody has called it.
+const COUNT: [u8; 20] = [0x99; 20];
 
 /// The signature of an account by its private key, with the nonce 1, which is for tests only.
 fn sign(key: u64, message: &[u8]) -> (u64, U256, U256) {
@@ -91,7 +93,8 @@ impl Tester {
             accounts.push((sender, r#"{"balance":"0xde0b6b3a7640000"}"#));
         }
         let (a, b, c) = (to_hex(&LOOP), to_hex(&SUM), to_hex(&PAIRS));
-        let d = to_hex(&HASHES);
+        let (d, e) = (to_hex(&HASHES), to_hex(&COUNT));
+        accounts.push((&e, r#"{"balance":"0x0","code":"0x5f54600101805f5500"}"#));
         accounts.push((
             &d,
             r#"{"balance":"0x0","code":"0x5b614000600020506000565b"}"#,
@@ -175,9 +178,14 @@ impl Tester {
 
     /// Makes a block the head, and returns the head.
     fn choose(&mut self, block: &str) -> String {
+        self.finalize(block, NO_BLOCK)
+    }
+
+    /// The same with a block that stays in the chain.
+    fn finalize(&mut self, block: &str, sure: &str) -> String {
         let parameters = format!(
-            "[{{\"headBlockHash\":\"{block}\",\"safeBlockHash\":\"{NO_BLOCK}\",\
-             \"finalizedBlockHash\":\"{NO_BLOCK}\"}},null]"
+            "[{{\"headBlockHash\":\"{block}\",\"safeBlockHash\":\"{sure}\",\
+             \"finalizedBlockHash\":\"{sure}\"}},null]"
         );
         self.call("engine_forkchoiceUpdatedV4", &parameters);
         self.head()
@@ -506,6 +514,207 @@ fn lends_the_newest_state() {
     }
 }
 
+/// Questions about the state after a block, each with a different answer for each block.
+fn questions(block: &str) -> Vec<Json> {
+    let (count, sender) = (to_hex(&COUNT), SENDERS[1]);
+    let call = format!("{{\"to\":\"{count}\"}}");
+    // This returns what the sender has.
+    let balance = format!("{{\"data\":\"0x73{}315f5260205ff3\"}}", &sender[2..]);
+    let blocks = format!("[{{\"calls\":[{call},{call}]}},{{\"calls\":[{call}]}}]");
+    let mut out = Vec::new();
+    for (method, parameters) in [
+        ("eth_call", format!("[{balance},\"{block}\"]")),
+        (
+            "eth_getProof",
+            format!("[\"{count}\",[\"0x0\"],\"{block}\"]"),
+        ),
+        (
+            "debug_traceCall",
+            format!("[{call},\"{block}\",{{\"tracer\":\"prestateTracer\"}}]"),
+        ),
+        ("debug_traceCall", format!("[{call},\"{block}\"]")),
+        (
+            "trace_call",
+            format!("[{call},[\"trace\",\"vmTrace\",\"stateDiff\"],\"{block}\"]"),
+        ),
+        (
+            "trace_callMany",
+            format!("[[[{call},[\"stateDiff\"]],[{call},[\"stateDiff\"]]],\"{block}\"]"),
+        ),
+        (
+            "eth_simulateV1",
+            format!("[{{\"blockStateCalls\":{blocks}}},\"{block}\"]"),
+        ),
+    ] {
+        let request = format!("{{\"method\":\"{method}\",\"params\":{parameters}}}");
+        out.push(parse(request.as_bytes()).unwrap());
+    }
+    out
+}
+
+/// The questions about a block, with their answers while nothing else happens.
+fn ask_all(tester: &mut Tester, block: &str) -> Vec<(Json, String)> {
+    let mut out = Vec::new();
+    for request in questions(block) {
+        let answer = respond(&mut tester.node, &request, false, &mut Vec::new());
+        assert!(answer.get("result").is_some(), "{}", write(&answer));
+        out.push((request, write(&answer)));
+    }
+    out
+}
+
+/// Questions run without the node, so all kinds of things happen meanwhile: blocks come, the
+/// chain goes over to others and back, states go to the disk, old ones go away, all goes to new
+/// files, and the flat state changes. Whoever asks still gets what was there after their block.
+#[test]
+fn questions_keep_their_state() {
+    let mut tester = Tester::start("keep");
+    tester.node.saves_apart = true;
+    tester.node.patience = Duration::from_secs(600);
+    tester.node.use_flat(FlatPlace {
+        folder: format!("{}/flat", tester.folder),
+        secret: [7; 16],
+        least: 0,
+    });
+    let (filler, views) = tester.node.take_filler(1).unwrap();
+    for view in views {
+        filler.work(view);
+    }
+    filler.finish().unwrap();
+    let flat = tester.node.flat().unwrap();
+
+    let mut parent = tester.head();
+    let tester = Mutex::new(tester);
+    // The newest blocks, and how often the head has changed.
+    let newest = Mutex::new(Vec::new());
+    let (changes, crossed) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let is_over = AtomicBool::new(false);
+    let ask = |index: usize| {
+        let mut turn = index;
+        while !is_over.load(Ordering::SeqCst) {
+            turn += 1;
+            let all: Vec<Arc<Vec<(Json, String)>>> = newest.lock().unwrap().clone();
+            let Some(all) = all.get(turn % std::cmp::max(all.len(), 1)) else {
+                std::thread::yield_now();
+                continue;
+            };
+            let (request, wanted) = &all[turn % all.len()];
+            let before = changes.load(Ordering::SeqCst);
+            let reply = begin(&mut tester.lock().unwrap().node, request, None);
+            assert!(matches!(reply, Reply::Planned(..)));
+            if turn % 2 == 0 {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let answer = write(&reply.finish().ok().unwrap());
+            assert_eq!(&answer, wanted, "{}", write(request));
+            if changes.load(Ordering::SeqCst) != before {
+                crossed.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    };
+    std::thread::scope(|scope| {
+        let mut askers = Vec::new();
+        for index in 0..4 {
+            askers.push(scope.spawn(move || ask(index)));
+        }
+        let mut kept = Vec::new();
+        let (mut hashes, mut saves, mut applied) = (Vec::new(), 0, 0);
+        let mut first = String::new();
+        for number in 1..150_u64 {
+            // A block, and now and then another one in its place before that.
+            let count = 1 + (number % 8 == 0) as u64;
+            for other in (0..count).rev() {
+                let mut tester = tester.lock().unwrap();
+                if other + 1 == count {
+                    tester.send(2, number - 1, 500_000, &COUNT);
+                }
+                let id = tester.ask(&parent, 2 * number + other);
+                let (block, sent) = tester.fetch(&id);
+                assert_eq!(sent, 1);
+                let sure = hashes.iter().rev().nth(4).unwrap_or(&block).clone();
+                assert_eq!(tester.finalize(&block, &sure), block);
+                changes.fetch_add(1, Ordering::SeqCst);
+                let all = Arc::new(ask_all(&mut tester, &block));
+                let mut newest = newest.lock().unwrap();
+                if let Some(last) = newest.last() {
+                    let last: &Arc<Vec<(Json, String)>> = last;
+                    for ((_, old), (request, new)) in last.iter().zip(all.iter()) {
+                        assert!(old != new || count > 1, "{}", write(request));
+                    }
+                }
+                newest.push(Arc::clone(&all));
+                if newest.len() > 3 {
+                    newest.remove(0);
+                }
+                if number == 1 {
+                    first = block.clone();
+                    for (request, wanted) in all.iter() {
+                        let reply = begin(&mut tester.node, request, None);
+                        kept.push((reply, wanted.clone()));
+                    }
+                }
+                if other == 0 {
+                    hashes.push(block.clone());
+                    parent = block;
+                }
+            }
+            // The state goes to the disk in the same steps as in the client.
+            let save = tester.lock().unwrap().node.start_save().unwrap();
+            if let Some(save) = save {
+                let saved = save.run();
+                let forget = tester.lock().unwrap().node.end_save_apart(saved).unwrap();
+                if let Some(forget) = forget {
+                    let reached = forget.run();
+                    let old = tester.lock().unwrap().node.end_forget(reached).unwrap();
+                    drop(old);
+                }
+                saves += 1;
+            }
+            applied += flat.apply().unwrap() as usize;
+        }
+        assert!(saves >= 2 && applied >= 1, "{saves} {applied}");
+        assert!(flat.reason().is_none());
+
+        // All goes to new files, and the old ones go away.
+        assert!(tester.lock().unwrap().node.want_copy());
+        let copier = tester.lock().unwrap().node.start_copy().unwrap().unwrap();
+        let last = loop {
+            let round = tester.lock().unwrap().node.next_round(&copier, 1).unwrap();
+            match round {
+                Round::Copy(views) => views.iter().for_each(|view| copier.work(view)),
+                Round::Finish(last) => break last,
+            }
+            copier.end_round().unwrap();
+        };
+        copier.finish(&last).unwrap();
+        tester
+            .lock()
+            .unwrap()
+            .node
+            .use_copy(&copier)
+            .unwrap()
+            .remove();
+        tester.lock().unwrap().node.end_copy();
+        let before = crossed.load(Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(200));
+        is_over.store(true, Ordering::SeqCst);
+        for asker in askers {
+            asker.join().unwrap();
+        }
+        assert!(before >= 50, "{before}");
+
+        // Nobody new can ask about the first block, but whoever has asked gets an answer.
+        for request in questions(&first) {
+            let mut tester = tester.lock().unwrap();
+            let answer = respond(&mut tester.node, &request, false, &mut Vec::new());
+            assert!(answer.get("error").is_some(), "{}", write(&request));
+        }
+        for (reply, wanted) in kept {
+            assert_eq!(write(&reply.finish().ok().unwrap()), wanted);
+        }
+    });
+}
+
 /// Whoever looks for work rests only until there is some.
 #[test]
 fn rings_when_there_is_a_block_to_make() {
@@ -685,6 +894,38 @@ fn news_give_way_to_the_consensus_layer() {
     assert_eq!(all.len(), 12);
     let rest = tester.call("eth_getFilterChanges", &format!("[{filter}]"));
     assert_eq!(rest.items().len(), 2);
+}
+
+/// Those that run blocks again have the node all the time.
+#[test]
+fn traces_of_blocks_stop_for_the_consensus_layer() {
+    let mut tester = Tester::start("blocks");
+    let hash = tester.send(1, 0, 100_000, &HASHES);
+    let head = tester.head();
+    let id = tester.ask(&head, 1);
+    let (block, count) = tester.fetch(&id);
+    assert_eq!(count, 1);
+    tester.choose(&block);
+    let ways = "[\"trace\",\"vmTrace\",\"stateDiff\"]";
+    for (method, parameters) in [
+        ("debug_traceBlockByNumber", String::from("[\"0x1\"]")),
+        ("debug_traceTransaction", format!("[\"{hash}\"]")),
+        ("trace_block", String::from("[\"0x1\"]")),
+        ("trace_transaction", format!("[\"{hash}\"]")),
+        ("trace_get", format!("[\"{hash}\",[]]")),
+        ("trace_filter", String::from("[{\"fromBlock\":\"0x0\"}]")),
+        ("trace_replayTransaction", format!("[\"{hash}\",{ways}]")),
+        ("trace_replayBlockTransactions", format!("[\"0x1\",{ways}]")),
+    ] {
+        tester.call(method, &parameters);
+        let request = format!("{{\"method\":\"{method}\",\"params\":{parameters}}}");
+        let request = parse(request.as_bytes()).unwrap();
+        tester.node.urgent.fetch_add(1, Ordering::SeqCst);
+        let answer = respond(&mut tester.node, &request, false, &mut Vec::new());
+        tester.node.urgent.fetch_sub(1, Ordering::SeqCst);
+        assert!(answer.get("error").is_some(), "{method}");
+        assert!(tester.node.has_stopped, "{method}");
+    }
 }
 
 /// Without limits, some requests of a few megabytes would take all memory, as filters stay.

@@ -147,7 +147,14 @@ impl Reply {
 /// Whether a request is for a call, which can take long and needs the node only at the start.
 pub fn is_call(request: &Json) -> bool {
     let method = request.get("method").and_then(Json::text);
-    method.is_some_and(visit::is_call)
+    // Whoever wants a transaction filled in mostly wants an estimate.
+    method.is_some_and(|name| visit::is_call(name) || name == "eth_fillTransaction")
+}
+
+/// Whether the answer can also take much memory, so that there shouldn't be many at once.
+pub fn is_large(request: &Json) -> bool {
+    let method = request.get("method").and_then(Json::text);
+    method.is_some_and(visit::is_large)
 }
 
 /// Answers a parsed request. Only who is trusted can use the methods for the
@@ -272,13 +279,8 @@ pub(crate) fn wrap(id: Json, answer: Answer) -> Json {
 fn is_long(method: &str) -> bool {
     matches!(
         method,
-        "eth_simulateV1"
-            | "eth_fillTransaction"
-            | "eth_getLogs"
-            | "eth_getFilterLogs"
-            | "eth_feeHistory"
-    ) || method.starts_with("debug_")
-        || method.starts_with("trace_")
+        "eth_fillTransaction" | "eth_getLogs" | "eth_getFilterLogs" | "eth_feeHistory"
+    ) || (method.starts_with("debug_") || method.starts_with("trace_")) && !visit::is_call(method)
 }
 
 pub fn parameter<'a>(

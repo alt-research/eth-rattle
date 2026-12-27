@@ -1722,3 +1722,86 @@ fn small_parts_are_little_work() {
     assert_eq!(at(&answer, &["result"]).text(), Some("0x539"));
     assert!(time < Duration::from_secs(3), "{time:?}");
 }
+
+/// The most memory that a process has had so far, in megabytes, if the system says that.
+fn most_memory(process: u32) -> Option<u64> {
+    let all = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;
+    let line = all.lines().find(|line| line.starts_with("VmHWM:"))?;
+    let size: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    Some(size / 1024)
+}
+
+/// Many users ask at once for what takes the most time and memory. The consensus client gives up
+/// on some answers after a second.
+#[test]
+fn expensive_questions_leave_room_for_the_consensus_client() {
+    let mut client = Client::start("expensive");
+    // 40 million rounds of the contract at 9, a loop without end, and one that returns 100 kB.
+    let rounds = "{\"data\":\"0x6302625a0060e01b5f5260405f60d55f60095afa00\"}";
+    let endless = "{\"data\":\"0x5b5f56\"}";
+    let returns = "{\"gas\":\"0xf000\",\"data\":\"0x620186a05ffd\"}";
+    let returns = vec![returns; 800].join(",");
+    let simulation = |calls: &str| format!("[{{\"blockStateCalls\":[{{\"calls\":[{calls}]}}]}}]");
+    let questions = [
+        request("eth_simulateV1", &simulation(rounds)),
+        request("debug_traceCall", &format!("[{rounds},\"latest\"]")),
+        request("trace_call", &format!("[{rounds},[\"trace\"]]")),
+        request("eth_call", &format!("[{rounds}]")),
+        request("eth_fillTransaction", &format!("[{rounds}]")),
+        request("eth_simulateV1", &simulation(&returns)),
+        request("debug_traceCall", &format!("[{endless},\"latest\"]")),
+        request(
+            "trace_call",
+            &format!("[{endless},[\"trace\",\"vmTrace\"]]"),
+        ),
+    ];
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
+    let is_over = std::sync::atomic::AtomicBool::new(false);
+    let (mut worst, mut memory) = (Duration::ZERO, None);
+    std::thread::scope(|scope| {
+        for i in 0..48 {
+            let (address, questions, is_over) = (client.rpc.clone(), &questions, &is_over);
+            scope.spawn(move || {
+                let mut turn = i;
+                while !is_over.load(Ordering::SeqCst) {
+                    let body = &questions[turn % questions.len()];
+                    let text = format!(
+                        "POST / HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\
+                         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    // The client ends before the last of them has an answer.
+                    if let Ok(mut stream) = TcpStream::connect(&address) {
+                        let _ = stream.write_all(text.as_bytes());
+                        let _ = stream.read_to_end(&mut Vec::new());
+                    }
+                    turn += 1;
+                }
+            });
+        }
+        std::thread::sleep(Duration::from_millis(500));
+        let start = Instant::now();
+        let mut slot = 1;
+        while start.elapsed() < Duration::from_secs(9) {
+            // Each of these is a few requests.
+            let step = Instant::now();
+            let made = client.make(&parent, slot);
+            worst = std::cmp::max(worst, step.elapsed());
+            let step = Instant::now();
+            assert_eq!(status(&client.insert(&made)), "VALID");
+            parent = hash_of(&made);
+            client.choose(&parent, "null");
+            worst = std::cmp::max(worst, step.elapsed());
+            slot += 1;
+            // Each request stops the calls, which need some time to use much memory.
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+        is_over.store(true, Ordering::SeqCst);
+        memory = most_memory(client.process.id());
+        client.stop();
+    });
+    println!("{worst:?}, {memory:?} MB");
+    assert!(worst < Duration::from_secs(1), "{worst:?}");
+    assert!(memory.is_none_or(|size| size < 1024), "{memory:?} MB");
+}

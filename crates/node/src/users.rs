@@ -2,9 +2,9 @@
 
 use std::time::Instant;
 
-use chain::{Body, Built, Header, Rules, decode_block};
-use chain::{encode_unsigned, next_base_fee, transaction_hash};
-use evm::{Address, Fork, Hash, Witness};
+use chain::{Body, Built, Config, Header, Rules, decode_block};
+use chain::{Transaction, encode_unsigned, next_base_fee, transaction_hash};
+use evm::{Address, Fork, Hash, Stop, Witness};
 use hashes::keccak256;
 use json::{Json, to_hex};
 use rlp::{put_bytes, put_list};
@@ -24,9 +24,8 @@ use crate::pages::{Page, Plan, good_tip};
 use crate::parity::answer_traces;
 use crate::show;
 use crate::show::{View, data, object, quantity, text, wide};
-use crate::simulate::simulate;
-use crate::trace::{trace_call, trace_transaction, trace_whole_block};
-use crate::visit::ask;
+use crate::trace::{trace_transaction, trace_whole_block};
+use crate::visit::{Question, ask};
 
 /// How many addresses somebody can search for, and how many topics at each place, as in geth.
 const MOST_WANTED: usize = 1000;
@@ -282,7 +281,10 @@ fn bad_blocks(node: &Node) -> Answer {
 }
 
 pub fn rules(node: &Node, header: &Header) -> Result<Rules, Failure> {
-    let config = &node.config;
+    rules_of(&node.config, header)
+}
+
+pub fn rules_of(config: &Config, header: &Header) -> Result<Rules, Failure> {
     match config.rules_of(header.number, header.timestamp, &header.difficulty) {
         Some(rules) => Ok(rules),
         None => Err(fail(-32000, "no fork is known for this block")),
@@ -509,7 +511,7 @@ fn newest(node: &mut Node) -> Result<Vec<Page>, Failure> {
 }
 
 /// A transaction to sign, with everything that its sender has left out.
-fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
+fn fill(node: &mut Node, parameters: &[Json]) -> Result<Plan, Failure> {
     let wanted = parameter(parameters, 0, "the transaction")?;
     let (call, at, _, fork) = read_request(node, &parameters[..1])?;
     let mut transaction = call.transaction;
@@ -521,18 +523,17 @@ fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
             None => node.state(&at).ok_or(no_state())?.nonce(&sender),
         },
     };
-    if transaction.kind == 3 && wanted.get("maxFeePerBlobGas").is_none() {
+    if transaction.kind == 3 && given(wanted, "maxFeePerBlobGas").is_none() {
         let price = next_blob_base_fee(node, &node.head_header().clone())?;
         transaction.max_blob_fee = price.wrapping_add(&price);
     }
-    let has_price = wanted.get("gasPrice").is_some();
-    if !has_price {
-        let tip = match wanted.get("maxPriorityFeePerGas") {
+    if given(wanted, "gasPrice").is_none() {
+        let tip = match given(wanted, "maxPriorityFeePerGas") {
             Some(tip) => to_wide(tip, "maxPriorityFeePerGas")?,
             None => good_tip(&newest(node)?, Instant::now() + node.patience)?,
         };
         transaction.max_priority_fee = tip;
-        if wanted.get("maxFeePerGas").is_none() {
+        if given(wanted, "maxFeePerGas").is_none() {
             let base_fee = next_base_fee(node.head_header()).unwrap_or(u256::ZERO);
             let twice = base_fee.wrapping_add(&base_fee);
             transaction.max_fee = twice.wrapping_add(&tip);
@@ -543,15 +544,45 @@ fn fill(node: &mut Node, parameters: &[Json]) -> Answer {
             ));
         }
     }
-    if call.gas.is_none() {
-        let question = ask(node, "eth_estimateGas", &parameters[..1]).ok_or(no_state())??;
-        match question.answer() {
-            Ok(answer) => transaction.gas = to_number(&answer?)?,
-            Err(stop) => {
-                node.stop_question(stop);
-                return Err(stopped());
-            }
-        }
+    let gas = match call.gas {
+        Some(_) => None,
+        None => Some(ask(node, "eth_estimateGas", &parameters[..1]).ok_or(no_state())??),
+    };
+    Ok(Plan::Filled(Box::new(Filled {
+        transaction,
+        fork,
+        gas,
+    })))
+}
+
+/// A transaction that only wants its gas, if it does.
+pub struct Filled {
+    transaction: Transaction,
+    fork: Fork,
+    /// The question how much.
+    gas: Option<Question>,
+}
+
+impl Filled {
+    pub fn answer(self) -> Result<Answer, Stop> {
+        let gas = match self.gas {
+            Some(question) => match question.answer()? {
+                Ok(gas) => Some(to_number(&gas)),
+                Err(failure) => return Ok(Err(failure)),
+            },
+            None => None,
+        };
+        Ok(show_filled(self.transaction, self.fork, gas))
+    }
+}
+
+fn show_filled(
+    mut transaction: Transaction,
+    fork: Fork,
+    gas: Option<Result<u64, Failure>>,
+) -> Answer {
+    if let Some(gas) = gas {
+        transaction.gas = gas?;
     }
     let raw = encode_unsigned(&transaction);
     let hash = transaction_hash(&raw, fork);
@@ -967,6 +998,7 @@ pub fn plan(node: &mut Node, method: &str, parameters: &[Json]) -> Option<Result
             Err(failure) => Err(failure),
         },
         "eth_feeHistory" => plan_fees(node, parameters),
+        "eth_fillTransaction" => fill(node, parameters),
         "eth_gasPrice" => {
             let base_fee = next_base_fee(node.head_header()).unwrap_or(u256::ZERO);
             plan_price(node, base_fee)
@@ -1132,8 +1164,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
             Err(fail(-32601, "only a WebSocket can have subscriptions"))
         }
         "eth_getTransactionCount" => pending_nonce(node, parameters),
-        "eth_simulateV1" => simulate(node, parameters),
-        "eth_fillTransaction" => fill(node, parameters),
         "eth_getBlockAccessList" => {
             // The pending block's isn't known yet.
             let name = parameter(parameters, 0, "the block")?;
@@ -1194,7 +1224,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
                 None => Json::Null,
             })
         }
-        "debug_traceCall" => trace_call(node, parameters),
         "debug_traceTransaction" => trace_transaction(node, parameters),
         "debug_traceBlockByNumber" | "debug_traceBlockByHash" => {
             trace_whole_block(node, method, parameters)
@@ -1203,9 +1232,6 @@ pub fn for_users(node: &mut Node, method: &str, parameters: &[Json]) -> Answer {
         | "trace_transaction"
         | "trace_get"
         | "trace_filter"
-        | "trace_call"
-        | "trace_callMany"
-        | "trace_rawTransaction"
         | "trace_replayTransaction"
         | "trace_replayBlockTransactions" => answer_traces(node, method, parameters),
         "debug_getRawHeader" | "debug_getRawBlock" | "debug_getRawReceipts" => {

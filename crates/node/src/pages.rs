@@ -23,7 +23,7 @@ use crate::node::Node;
 use crate::show;
 use crate::show::{LogPlace, Prices, View, wide};
 use crate::store::{Extras, Place, Shelf};
-use crate::users::{LogFilter, no_receipts, rewards, rules};
+use crate::users::{Filled, LogFilter, no_receipts, rewards, rules};
 use crate::visit::{Question, stopped};
 
 /// How many bytes of answers stay. A whole block takes about 250 kB as text, so this is more
@@ -698,6 +698,7 @@ pub enum Plan {
     },
     /// Something about the state.
     Question(Box<Question>),
+    Filled(Box<Filled>),
     /// The price that is good for a new transaction: this and a good tip.
     Price {
         base_fee: U256,
@@ -728,6 +729,7 @@ impl Plan {
     pub fn finish(self) -> Result<Answer, Stop> {
         match self {
             Plan::Question(question) => question.answer(),
+            Plan::Filled(filled) => filled.answer(),
             plan => Ok(plan.read()),
         }
     }
@@ -736,6 +738,7 @@ impl Plan {
         match self {
             Plan::Ready(answer) => Ok(answer),
             Plan::Question(question) => question.answer().unwrap_or_else(|stop| Err(stopped(stop))),
+            Plan::Filled(filled) => filled.answer().unwrap_or_else(|stop| Err(stopped(stop))),
             Plan::Block { page, is_whole } => Ok(Json::Written(page.block(is_whole)?)),
             Plan::Receipts(page) => Ok(Json::Written(page.all_receipts()?)),
             Plan::Transaction { page, index } => {
