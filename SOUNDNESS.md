@@ -118,6 +118,55 @@ index, its persistence or concurrent updates, or that the implementation
 of trie traversal and updates realizes the map. The deep database check
 still compares the two stored representations at runtime.
 
+### Traversal and incremental state roots
+
+For a single state or storage trie, keys are 32 bytes, entries are ordered
+and distinct, and no stored value is empty. An empty write deletes the key.
+The [reference function](crates/trie/specs/State.antt) takes RLP and the
+digest as parameters. The proofs use no assumption of hash injectivity.
+
+- [Point reads](crates/trie/proofs/Walk.antt) follow the selected nibble
+  at each depth, including the digits in an extension. Checking the suffix
+  at a leaf gives exactly the map lookup. Distinct keys cannot still share
+  a path after 64 steps. [Ordered traversal](crates/trie/proofs/Scan.antt)
+  visits each entry once in key order. A prefix below the lower bound can
+  be skipped safely.
+- [Partitioning](crates/trie/proofs/Runs.antt) proves that on paths sorted
+  by the current digit, each run consumes exactly one child's changes.
+  Its remainder is the input for the next digit. The argument allows
+  tombstones. [Distribution](crates/trie/proofs/Buckets.antt) proves that
+  applying the edits before or after partitioning gives the same entries
+  for each child, including when writes repeat.
+- [Incremental encoding](crates/trie/proofs/Roots.antt) reuses clean
+  subtrees and recursively encodes changed ones. The logical post-state
+  determines which paths collapse and where the next branch is. Assuming
+  that each reused encoding is correct at its depth and prefix, the
+  resulting bytes agree with rebuilding from all entries. The
+  [link lemmas](crates/trie/proofs/Links.antt) cover child references,
+  the branch payload with the RLP empty final field, and hashing even a
+  short root. [Batch.update](crates/trie/proofs/Batch.antt) relates this
+  root to the original batch whenever sorting and deduplication preserve
+  the last write at every key.
+
+The distinction between a logical set of entries and a cached subtree,
+and the argument from equal reads to equal roots, follow
+[evm-rattle's Trie proofs](https://github.com/alt-research/evm-rattle/tree/e917654463e1754c625f648e96a56879e480676c/trie).
+Here the entries are ordered and the client updates whole batches.
+
+The [executable helpers](crates/trie/src/codec.rt) have total contracts
+for key width and routing, prefix length and comparison, path joining
+and packing, partition lengths, child counts and branch payloads.
+[Steps](crates/trie/proofs/Steps.antt) relates path decisions and reads
+after edits to the model. The client rejects mixed widths and changes
+sent to the wrong partition.
+
+The recursive theorems concern the model. They do not establish that
+the actual work stack, cache, sorting container, disk reads, parallel
+scheduling or every compressed-node rewrite realizes that model.
+[Whole-trie comparisons](crates/trie/src/consistency.rs) exercise those
+boundaries together with the existing parallel and range tests. These
+results do not prove the state transition for an Ethereum block.
+
 For stable Rust, the disk, flat and trie build scripts strip the single-line
 contract annotations from the same sources. Rattle reads the sources directly.
 Only the Rattle build is covered by the proofs.

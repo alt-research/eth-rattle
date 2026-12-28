@@ -3,6 +3,7 @@
 -- not assume that different inputs always give different hashes.
 from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
 from Rattle.trie.specs use child, compact, nibbles
+pub from Rattle.trie.specs use before
 from native.Bool use eqb, ltb
 from native.List use drop, get_or, length
 from std.Bool use Bool, true, false, cond, ◌&&◌
@@ -27,12 +28,6 @@ pub record Binding : Type 0 where
 abbrev pub bytes : Bytes → Type 0
 bytes [] = ⊤
 bytes (b ∷ rest) = b < 256 × bytes rest
-
-abbrev pub before : Bytes → Bytes → Bool
-before [] [] = false
-before [] (_ ∷ _) = true
-before (_ ∷ _) [] = false
-before (x ∷ xs) (y ∷ ys) = cond (eqb x y) (before xs ys) (ltb x y)
 
 abbrev pub ordered : Bytes → List Binding → Type 0
 ordered _ [] = ⊤

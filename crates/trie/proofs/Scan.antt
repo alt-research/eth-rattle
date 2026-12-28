@@ -1,0 +1,123 @@
+-- At a branch, the LIFO walk pushes children from 15 down to 0. The
+-- resulting visitation order must recover exactly the ordered input.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use ltb, eqb
+from native.List use length, take, get_or
+from Rattle.trie.specs use nibbles
+from Rattle.trie.specs use before
+from Rattle.trie.specs.State use Binding, Bytes, bytes, digit, group, ordered
+from Rattle.trie.crate.proofs.Paths use earlier, digits, full-prefix, irreflexive, valid-path
+from Rattle.trie.crate.proofs.Walk use follows, start, descend, way
+from Rattle.trie.crate.proofs.Buckets use sorted
+from RattleGenerated.Prelude use ⊤
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, ◌∙◌
+
+pub key-order : (a b : Bytes) → before (nibbles a) (nibbles b) ≡ before a b
+key-order [] [] = refl
+key-order [] (_ ∷ _) = refl
+key-order (_ ∷ _) [] = refl
+key-order (x ∷ xs) (y ∷ ys) = grind (key-order xs ys)
+
+monotone : (depth : ℕ) (a b : Bytes) → before a b ≡ true →
+  take depth a ≡ take depth b → get_or a depth 0 ≤ get_or b depth 0
+monotone _ [] [] bad _ = absurd (grind bad)
+monotone _ [] (_ ∷ _) _ _ = omega
+monotone _ (_ ∷ _) [] bad _ = absurd (grind bad)
+monotone zero (x ∷ xs) (y ∷ ys) lt _ = grind lt
+monotone (suc depth) (x ∷ xs) (y ∷ ys) lt same =
+  monotone depth xs ys (grind (lt, same)) (grind same)
+
+pub bounded : (depth : ℕ) (path : Bytes) → digits path → get_or path depth 0 < 16
+bounded _ [] _ = omega
+bounded zero (_ ∷ _) good = good.0
+bounded (suc depth) (_ ∷ xs) good = bounded depth xs good.1
+
+abbrev pub lower : ℕ → ℕ → List Binding → Type 0
+lower _ _ [] = ⊤
+lower depth d (x ∷ xs) = (d ≤ digit x depth) × lower depth d xs
+
+pub after : (depth : ℕ) (prev prefix : Bytes) (xs : List Binding) → ordered prev xs →
+  take depth (nibbles prev) ≡ prefix → follows depth prefix xs → lower depth (way prev depth) xs
+after _ _ _ [] _ _ _ = tt
+after depth prev prefix (x ∷ xs) ok first path =
+  let lt : before (nibbles prev) (nibbles x.key) ≡ true = key-order prev x.key ∙ ok.4 in
+  (monotone depth (nibbles prev) (nibbles x.key) lt (first ∙ sym path.0),
+   after depth prev prefix xs (earlier prev x.key xs ok.4 ok.5) first path.1)
+
+abbrev upto : ℕ → ℕ → List Binding → List Binding
+upto _ _ [] = []
+upto depth n (x ∷ xs) = cond (ltb (digit x depth) n) [ x ] [] ++ upto depth n xs
+
+empty : (depth n : ℕ) (xs : List Binding) → lower depth n xs → upto depth n xs ≡ []
+empty _ _ [] _ = refl
+empty depth n (x ∷ xs) bound = grind (empty depth n xs bound.1, bound.0)
+
+split : (depth n : ℕ) (prev prefix : Bytes) (xs : List Binding) → ordered prev xs →
+  follows depth prefix xs → upto depth (suc n) xs ≡ upto depth n xs ++ group depth n xs
+split _ _ _ _ [] _ _ = refl
+split depth n prev prefix (x ∷ xs) ok path =
+  let rest = split depth n x.key prefix xs ok.5 path.1 in
+  let later = empty depth (digit x depth) xs (after depth x.key prefix xs ok.5 path.0 path.1) in
+  grind (rest, later)
+
+all : (depth : ℕ) (prev : Bytes) (xs : List Binding) → ordered prev xs → upto depth 16 xs ≡ xs
+all _ _ [] _ = refl
+all depth prev (x ∷ xs) ok =
+  grind (bounded depth (nibbles x.key) (valid-path x.key ok.1), all depth x.key xs ok.5)
+
+zero-parts : (depth : ℕ) (xs : List Binding) → upto depth 0 xs ≡ []
+zero-parts _ [] = refl
+zero-parts depth (_ ∷ xs) = grind (zero-parts depth xs)
+
+abbrev concat : ℕ → (ℕ → List Binding) → List Binding
+concat zero _ = []
+concat (suc n) f = concat n f ++ f n
+
+parts : (depth n : ℕ) (prefix : Bytes) (xs : List Binding) (f : ℕ → List Binding) →
+  ordered [] xs → follows depth prefix xs → ((d : ℕ) → f d ≡ group depth d xs) →
+  concat n f ≡ upto depth n xs
+parts depth zero _ xs _ _ _ _ = sym (zero-parts depth xs)
+parts depth (suc n) prefix xs f ok path same =
+  ap₂ (λ a b. a ++ b) (parts depth n prefix xs f ok path same) (same n)
+    ∙ sym (split depth n [] prefix xs ok path)
+
+abbrev pub visit : ℕ → ℕ → List Binding → List Binding
+visit _ _ [] = []
+visit _ _ (x ∷ []) = [ x ]
+visit zero _ (_ ∷ _ ∷ _) = []
+visit (suc fuel) depth (x ∷ y ∷ xs) =
+  concat 16 (λ d. visit fuel (suc depth) (group depth d (x ∷ y ∷ xs)))
+
+pub complete : (fuel depth : ℕ) (prefix : Bytes) (xs : List Binding) → fuel + depth ≡ 64 →
+  ordered [] xs → follows depth prefix xs → visit fuel depth xs ≡ xs
+complete _ _ _ [] _ _ _ = refl
+complete _ _ _ (_ ∷ []) _ _ _ = refl
+complete zero depth prefix (x ∷ y ∷ xs) budget ok path =
+  let equal = full-prefix x.key y.key ok.1 ok.5.1 ok.0 ok.5.0 (grind (budget, path.0, path.1.0)) in
+  absurd (grind (equal, ok.5.4, irreflexive x.key))
+complete (suc fuel) depth prefix (x ∷ y ∷ tail) budget ok path =
+  let xs = x ∷ y ∷ tail in
+  let f = λ (d : ℕ). visit fuel (suc depth) (group depth d xs) in
+  parts depth 16 prefix xs f ok path (λ d.
+    complete fuel (suc depth) (prefix ++ [ d ]) (group depth d xs) (omega budget)
+      (sorted depth d [] xs ok) (descend depth d [] prefix xs (omega budget) ok path))
+    ∙ all depth [] xs ok
+
+pub walk : (xs : List Binding) → ordered [] xs → visit 64 0 xs ≡ xs
+walk xs ok = complete 64 0 [] xs refl ok (start xs)
+
+-- Walk::push can discard a subtree only if every completion of its
+-- prefix is below the requested lower bound.
+strict-prefix : (n : ℕ) (a b : Bytes) → before (take n a) (take n b) ≡ true → before a b ≡ true
+strict-prefix zero _ _ bad = absurd (grind bad)
+strict-prefix (suc _) [] [] bad = absurd (grind bad)
+strict-prefix (suc _) [] (_ ∷ _) _ = refl
+strict-prefix (suc _) (_ ∷ _) [] bad = absurd (grind bad)
+strict-prefix (suc n) (x ∷ xs) (y ∷ ys) lt = grind (strict-prefix n xs ys, lt)
+
+pub prune : (depth : ℕ) (prefix key start-key : Bytes) → take depth (nibbles key) ≡ prefix →
+  before prefix (take depth (nibbles start-key)) ≡ true → before key start-key ≡ true
+prune depth prefix key start-key path lt =
+  sym (key-order key start-key) ∙ strict-prefix depth (nibbles key) (nibbles start-key) (rw path lt)

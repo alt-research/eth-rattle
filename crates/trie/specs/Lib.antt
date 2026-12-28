@@ -79,3 +79,55 @@ words (p ∷ ps) = little_endian 8 p ++ words ps
 
 abbrev pub placed : List ℕ → List ℕ → List ℕ
 placed raw ps = raw ++ cond (any_place ps) (words ps) []
+
+abbrev pub common : List ℕ → List ℕ → ℕ
+common [] _ = 0
+common (_ ∷ _) [] = 0
+common (a ∷ xs) (b ∷ ys) = cond (eqb a b) (1 + common xs ys) 0
+
+-- Runtime entries have already expanded the key to a nibble path.
+pub record Row : Type 0 where
+  pub path : List ℕ
+  pub value : List ℕ
+
+abbrev pub span : ℕ → ℕ → List Row → ℕ
+span _ _ [] = 0
+span depth d (x ∷ xs) =
+  cond (ltb depth (length x.path) && eqb (get_or x.path depth 0) d) (1 + span depth d xs) 0
+
+abbrev pub before : List ℕ → List ℕ → Bool
+before [] [] = false
+before [] (_ ∷ _) = true
+before (_ ∷ _) [] = false
+before (x ∷ xs) (y ∷ ys) = cond (eqb x y) (before xs ys) (ltb x y)
+
+-- A position is deliberately absent from the logical child reference.
+abbrev pub Reference : Type 0
+Reference = Option (Bool × List ℕ)
+
+abbrev pub empty : Reference
+empty = none
+
+abbrev pub hashed : List ℕ → Reference
+hashed hash = some (true, hash)
+
+abbrev pub small : List ℕ → Reference
+small raw = some (false, raw)
+
+abbrev pub field : Reference → List ℕ
+field none = [ 128 ]
+field (some (is-hash, raw)) = cond is-hash (reference raw) raw
+
+abbrev pub fields : List Reference → List ℕ
+fields [] = []
+fields (r ∷ rs) = field r ++ fields rs
+
+abbrev pub occupied : ℕ → ℕ → ℕ → List Reference → ℕ × ℕ
+occupied _ count last [] = (count, last)
+occupied i count last (none ∷ rs) = occupied (i + 1) count last rs
+occupied i count _ (some _ ∷ rs) = occupied (i + 1) (count + 1) i rs
+
+abbrev pub fits : List ℕ → ℕ → Option ℕ → Bool
+fits key size none = eqb (length key) size
+fits key size (some d) =
+  eqb (length key) size && ltb 0 (length key) && eqb (get_or key 0 0 / 16) d
