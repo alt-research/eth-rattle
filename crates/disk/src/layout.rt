@@ -134,6 +134,22 @@ pub fn encode(fields: (u64, u64, u64, u64, u64, u64, u64, u64), label: &[u8]) ->
     out
 }
 
+/// Only the aligned, committed part of a pieces file may survive a restart.
+/// The table covers the prefix, and the rest has to be read before cleanup.
+#[total]
+pub fn recovery_end(merged: u64, end: u64, available: u64) -> Option<u64>
+    ensures { result ≡ specs.recovery_end merged end available }
+    ensures bounds { (keep : ℕ) → result ≡ Some keep → (merged ≤ keep) × (keep ≤ available) }
+{
+    if merged >= 16 && merged <= end && end <= available
+        && merged.is_multiple_of(16) && end.is_multiple_of(16)
+    {
+        Some(end)
+    } else {
+        None
+    }
+}
+
 /// A piece has a 36-byte prefix and ends at the next 16-byte boundary.
 #[total]
 pub fn piece_end(at: u64, size: u32, end: u64) -> Option<u64>

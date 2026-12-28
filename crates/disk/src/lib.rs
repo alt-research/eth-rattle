@@ -162,12 +162,8 @@ fn put_u64(bytes: &mut [u8], at: usize, number: u64) {
 }
 
 fn open(path: &str) -> Result<File, Error> {
-    OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
+    // Only constructors create files. A missing committed file is an error.
+    OpenOptions::new().read(true).write(true).open(path)
 }
 
 fn size_of(file: &File) -> Result<u64, Error> {
@@ -587,6 +583,8 @@ pub struct Disk {
     /// What has come since the last `commit`: where the next piece goes, where each new
     /// one is, and the last ones, which aren't in the file yet.
     end: u64,
+    // need_all can name pieces that the next commit may still discard.
+    pending_base: Option<u64>,
     fresh: HashMap<Hash, u64>,
     buffer: Vec<u8>,
     /// What wide views have read as a whole.
@@ -793,7 +791,9 @@ impl Merge {
             new.add(&entries)?;
             entries.clear();
         }
-        new.file.sync_all()
+        new.file.sync_all()?;
+        // The name must be durable before a new head can refer to it.
+        File::open(&self.folder)?.sync_all()
     }
 }
 
@@ -933,20 +933,21 @@ impl Disk {
         let table =
             Table::open(&table_path(folder, summary.table), summary.buckets).map_err(fail)?;
         let size = size_of(&pieces).map_err(fail)?;
-        if size < summary.end
-            || Some(size_of(&table.file).map_err(fail)?) != layout::table_size(summary.buckets)
-        {
-            return Err(format!("{folder}: a file is too short"));
+        let end = layout::recovery_end(summary.merged, summary.end, size)
+            .ok_or_else(|| format!("{folder}: invalid committed piece range"))?;
+        if Some(size_of(&table.file).map_err(fail)?) != layout::table_size(summary.buckets) {
+            return Err(format!("{folder}: wrong table length"));
         }
-        // What a crash has left.
-        if size > summary.end {
-            pieces.set_len(summary.end).map_err(fail)?;
+        // Parse the pending index before changing either generation. If the
+        // committed records are damaged, keep all the evidence for recovery.
+        let mut recent = Lists::default();
+        if summary.merged < end {
+            recent.add(places_in(&pieces, summary.merged, end).map_err(fail)?);
+        }
+        if size > end {
+            pieces.set_len(end).map_err(fail)?;
         }
         remove_others(folder, &summary).map_err(fail)?;
-        let mut recent = Lists::default();
-        if summary.merged < summary.end {
-            recent.add(places_in(&pieces, summary.merged, summary.end).map_err(fail)?);
-        }
         let disk = Disk {
             folder: String::from(folder),
             pieces: Arc::new(pieces),
@@ -957,6 +958,7 @@ impl Disk {
             recent,
             runs: Vec::new(),
             merging: None,
+            pending_base: None,
             fresh: HashMap::new(),
             buffer: Vec::new(),
             fetched: None,
@@ -983,16 +985,20 @@ impl Disk {
             end: STEP,
             base: STEP,
         };
+        let table = Table::new(&table_path(folder, table), FIRST_BUCKETS)?;
+        // As for a merge, persist both new names before publishing them.
+        File::open(folder)?.sync_all()?;
         Ok(Disk {
             folder: String::from(folder),
             pieces: Arc::new(open(&path)?),
-            table: Table::new(&table_path(folder, table), FIRST_BUCKETS)?,
+            table,
             end: summary.end,
             summary,
             label: Vec::new(),
             recent: Lists::default(),
             runs: Vec::new(),
             merging: None,
+            pending_base: None,
             fresh: HashMap::new(),
             buffer: Vec::new(),
             fetched: None,
@@ -1026,7 +1032,7 @@ impl Disk {
     /// Takes all that is here for something that is still needed, so that the files count
     /// as large only once they have grown from here.
     pub fn need_all(&mut self) {
-        self.summary.base = self.end;
+        self.pending_base = Some(self.end);
     }
 
     /// Whether the files have become much larger than when they were last copied. Then
@@ -1317,6 +1323,7 @@ impl Disk {
 
     /// Forgets what has come since the last `commit`.
     pub fn forget(&mut self) {
+        self.pending_base = None;
         self.end = self.summary.end;
         self.fresh.clear();
         self.buffer.clear();
@@ -1328,31 +1335,52 @@ impl Disk {
         if self.is_saving {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
-        if let Err(error) = self.try_commit(label) {
+        let result = self.try_commit(label);
+        if result.is_err() {
             self.forget();
-            return Err(self.fail(error));
         }
-        // Nobody else does this.
-        let is_full = self.recent.count >= 2 * self.most_recent();
-        if is_full && self.merging.is_none() && !self.is_apart {
-            return self.settle();
-        }
-        Ok(())
+        result
     }
 
-    fn try_commit(&mut self, label: &[u8]) -> Result<(), Error> {
-        let start = self.end - self.buffer.len() as u64;
-        write_at(&self.pieces, start, &self.buffer)?;
-        // These have to be there before something names them.
-        self.pieces.sync_all()?;
+    fn try_commit(&mut self, label: &[u8]) -> Result<(), String> {
+        self.flush()?;
+        // A failed background save may have written more than this retry.
+        let size = size_of(&self.pieces).map_err(|e| self.fail(e))?;
+        if layout::recovery_end(self.summary.merged, self.end, size).is_none() {
+            return Err(format!(
+                "{}: invalid piece range before commit",
+                self.folder
+            ));
+        }
+        if size > self.end {
+            self.pieces.set_len(self.end).map_err(|e| self.fail(e))?;
+        }
+        self.pieces.sync_all().map_err(|e| self.fail(e))?;
         let mut summary = self.summary.clone();
         summary.end = self.end;
-        write_head(&self.folder, &summary, label)?;
-        self.buffer.clear();
-        self.summary = summary;
-        self.label = label.to_vec();
-        self.is_copy = false;
-        self.freeze();
+        if let Some(base) = self.pending_base.take() {
+            summary.base = base;
+        }
+        let full = self.recent.count + self.fresh.len() >= 2 * self.most_recent();
+        if full && self.merging.is_none() && !self.is_apart {
+            // Build the table on a private view. settle publishes the new
+            // table and the label together. If it fails the old head and
+            // its in-memory index still agree.
+            let mut next = self.view().disk;
+            next.summary = summary;
+            next.end = self.end;
+            next.label = label.to_vec();
+            next.fresh = std::mem::take(&mut self.fresh);
+            next.freeze();
+            next.settle()?;
+            *self = next;
+        } else {
+            write_head(&self.folder, &summary, label).map_err(|e| self.fail(e))?;
+            self.summary = summary;
+            self.label = label.to_vec();
+            self.is_copy = false;
+            self.freeze();
+        }
         Ok(())
     }
 
@@ -1367,6 +1395,7 @@ impl Disk {
         let mut other = self.view().disk;
         other.label = self.label.clone();
         other.fresh = self.fresh.clone();
+        other.pending_base = self.pending_base;
         other.end = self.end;
         other.is_copy = self.is_copy;
         other.is_apart = true;
@@ -1384,6 +1413,7 @@ impl Disk {
         };
         self.fresh.clear();
         self.end = other.end;
+        self.pending_base = None;
         self.summary = other.summary;
         self.label = other.label;
         self.recent = other.recent;
@@ -1533,6 +1563,7 @@ impl Disk {
             recent: self.recent.clone(),
             runs: self.runs.clone(),
             merging: self.merging.clone(),
+            pending_base: None,
             fresh: HashMap::new(),
             buffer: Vec::new(),
             fetched: self.fetched.clone(),
@@ -1603,6 +1634,8 @@ impl Disk {
 
 #[cfg(test)]
 mod tests {
+    mod cuts;
+
     use super::*;
 
     fn folder(name: &str) -> String {

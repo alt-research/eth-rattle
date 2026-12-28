@@ -2,6 +2,9 @@
 // of each: whatever has happened, a node with a flat state says the same of each state as a chain
 // that never forgets anything and never uses a disk.
 
+#[path = "chains/cuts.rs"]
+mod cuts;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
@@ -411,13 +414,13 @@ fn copy_folder(from: &Path, to: &Path) {
     }
 }
 
+fn test_dir(seed: u64, has_lists: bool, pid: u32) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("eth-rattle-random-{seed}-{has_lists}-{pid}"))
+}
+
 impl Tester {
     fn new(seed: u64, has_lists: bool) -> Tester {
-        let name = format!(
-            "eth-rattle-random-{seed}-{has_lists}-{}",
-            std::process::id()
-        );
-        let folder = std::env::temp_dir().join(name);
+        let folder = test_dir(seed, has_lists, std::process::id());
         let _ = std::fs::remove_dir_all(&folder);
         let folder = String::from(folder.to_str().unwrap());
         Tester {

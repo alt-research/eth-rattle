@@ -1549,6 +1549,46 @@ them so. All were also run without the fixes, and failed.
 No machine has really lost its power, and these cuts can't show what a drive does that loses data
 which it has called written.
 
+### Repeating storage interruptions
+
+The disk and node tests use fresh folders. Run these from the repository root.
+
+```sh
+cargo test --release -p disk --lib cuts::
+cargo test --release -p node --test chains restart_at_storage_boundaries -- --nocapture
+bazel test //crates/disk:disk_test
+```
+
+- [Disk tests](../crates/disk/src/tests/cuts.rs) reopen 19 images of a save,
+  a merge with a newer tail, or a copy with sorted runs and an old reader.
+  These include a partial append, a torn candidate head, a partial table
+  and an interrupted removal. They check which files the head names, read
+  the surviving keys, commit again and reopen. Separate failure tests cover
+  short writes, missing files, bad boundaries and a forced merge that fails.
+- [Node tests](../crates/node/tests/chains/cuts.rs) stop only their own child
+  with SIGKILL at nine barriers. They use real block execution, a flat index
+  and, for the two table switches, enough pieces to trigger the production
+  merge threshold. The parent compares the recovered state with an in-memory
+  chain, continues through block 192, re-executes that block from its witness
+  alone, saves and restarts again.
+
+On Linux with a recent `strace`, also run the optional syscall tests.
+
+```sh
+cargo build --release -p disk --example power_cut
+python3 tools/power_cuts/faults.py target/release/examples/power_cut
+```
+
+The [driver](../tools/power_cuts/faults.py) creates its own test folders
+under the temporary directory. For each of the three operations it traces
+one successful run, then injects EIO or SIGKILL at each fsync and at the
+head rename, and ENOSPC at the first positional write. It expects a failed
+rename to leave the previous head. A failed directory sync **after** the
+rename must stop the writer and preserve both generations. The new name
+is visible to a restarted process, but an actual power loss before that
+sync could leave either name. A process kill does not discard the kernel's
+page cache. The image tests model selected lost writes separately.
+
 ### A second review
 
 On 27 December 2026, six reviews went through one part each: the EVM, the rules for blocks, the
