@@ -17,6 +17,7 @@ use rlp::{put_bytes, put_list, put_u64};
 
 mod snap;
 mod trouble;
+mod witnesses;
 
 const GENESIS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/genesis.json");
 /// The same with the contracts of hegota-devnet-1, and so with its rules.
@@ -326,7 +327,7 @@ fn says_how_it_is_started() {
     assert_eq!(
         lines[..2],
         [
-            "usage: client check-db --genesis GENESIS.json --data FOLDER",
+            "usage: client check-db [--deep] [--json] --genesis GENESIS.json --data FOLDER",
             "   or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]",
         ]
     );

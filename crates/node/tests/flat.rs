@@ -95,6 +95,25 @@ fn latest(node: &mut Node) -> Json {
     ask(node, "eth_getBlockByNumber", "[\"latest\",true]")
 }
 
+fn witness(node: &mut Node) -> Vec<Vec<Vec<u8>>> {
+    let found = ask(node, "debug_executionWitness", "[\"0x5\"]");
+    let mut fields = Vec::new();
+    for name in ["headers", "codes", "state", "keys"] {
+        let mut values: Vec<_> = found
+            .get(name)
+            .unwrap()
+            .items()
+            .iter()
+            .map(|value| value.bytes().unwrap())
+            .collect();
+        if name != "headers" {
+            values.sort();
+        }
+        fields.push(values);
+    }
+    fields
+}
+
 #[test]
 fn a_wrong_one_is_given_up_with_a_reason() {
     let folder = |name: &str| {
@@ -120,12 +139,15 @@ fn a_wrong_one_is_given_up_with_a_reason() {
     }
     let wanted = latest(&mut node);
     assert_eq!(wanted.get("number").unwrap().text(), Some("0x5"));
+    let expected = witness(&mut node);
+    assert!(!expected[2].is_empty());
     drop(node);
 
     // It is fine after a restart.
     let (mut node, is_new) = open(&own, true);
     assert!(!is_new && node.flat().is_some());
     assert!(latest(&mut node) == wanted);
+    assert!(witness(&mut node) == expected);
     assert!(node.take_problems().is_empty());
     drop(node);
 
@@ -138,6 +160,7 @@ fn a_wrong_one_is_given_up_with_a_reason() {
     let (mut node, is_new) = open(&own, true);
     assert!(!is_new && node.flat().is_none());
     assert!(latest(&mut node) == wanted);
+    assert!(witness(&mut node) == expected);
     let problems = node.take_problems();
     let reason = "doesn't use the flat state any more: only with it, a block had an error";
     assert!(
@@ -151,6 +174,7 @@ fn a_wrong_one_is_given_up_with_a_reason() {
     let (mut node, is_new) = open(&own, true);
     assert!(is_new && node.flat().is_some());
     assert!(latest(&mut node) == wanted);
+    assert!(witness(&mut node) == expected);
     assert!(node.take_problems().is_empty());
     drop(node);
     for folder in [own, other] {

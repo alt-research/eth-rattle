@@ -280,6 +280,64 @@ pub fn parts_below(raw: &[u8]) -> Result<(Vec<(Hash, u64)>, Vec<(Vec<u8>, u64)>)
     Ok((hashes, values))
 }
 
+/// One stored state node and its inline descendants. Hashed children
+/// carry their position hint, depth and whether an extension requires a branch.
+#[derive(Default)]
+pub struct StateLinks {
+    pub hashes: Vec<(Hash, u64, usize, bool)>,
+    pub values: Vec<(Vec<u8>, u64)>,
+    pub branch: bool,
+}
+
+/// Check the shape of a secure account or storage trie (64 nibbles per
+/// key). A short encoded child must be inline, except at a trie root.
+pub fn state_links(raw: &[u8], depth: usize, branch: bool) -> Result<StateLinks, TrieError> {
+    let (root, size) = decode_with_size(raw)?;
+    if depth > 64 || (depth != 0 && size < 32) {
+        return Err(TrieError::Node);
+    }
+    let mut out = StateLinks {
+        hashes: Vec::new(),
+        values: Vec::new(),
+        branch: matches!(root, Node::Branch(_)),
+    };
+    let mut inside = vec![(root, depth, branch)];
+    while let Some((node, at, needs_branch)) = inside.pop() {
+        if needs_branch && !matches!(node, Node::Branch(_)) {
+            return Err(TrieError::Node);
+        }
+        let (links, next, extension) = match node {
+            Node::Leaf(path, value, near) => {
+                if path.len() != 64 - at {
+                    return Err(TrieError::Node);
+                }
+                out.values.push((value, near.0));
+                continue;
+            }
+            Node::Extension(path, link) => {
+                if path.len() >= 64 - at {
+                    return Err(TrieError::Node);
+                }
+                (vec![link], at + path.len(), true)
+            }
+            Node::Branch(links) => {
+                if at == 64 || links.iter().filter(|link| **link != Link::Empty).count() < 2 {
+                    return Err(TrieError::Node);
+                }
+                (links, at + 1, false)
+            }
+        };
+        for link in links {
+            match link {
+                Link::Empty => (),
+                Link::Hash(hash, near) => out.hashes.push((hash, near.0, next, extension)),
+                Link::Inline(raw) => inside.push((decode_node(&raw)?, next, extension)),
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// Whether some bytes are the encoding of a node.
 pub fn is_node(raw: &[u8]) -> bool {
     decode_node(raw).is_ok()

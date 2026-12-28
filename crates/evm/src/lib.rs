@@ -35,6 +35,7 @@ pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
 pub use fill::Filler;
 pub use flat::Flat;
+pub use flats::{flat_account, flat_slot};
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
     PROOF, SENDER, TransactionFrame, VERIFY, claim_size, is_signature_verifier, run_frames,
@@ -52,7 +53,9 @@ pub use state::{
     Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Keeping, Lead, Left, Log, Saved, Saving,
     State, Unknown, Uses, Witness,
 };
-pub use state::{has_code, parts_of, storage_of, view_has_code, write_code};
+pub use state::{
+    has_code, other_name as alternate_code_name, parts_of, storage_of, view_has_code, write_code,
+};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,

@@ -359,7 +359,7 @@ pub fn storage_of(account: &[u8]) -> Result<Hash, TrieError> {
 
 /// The name on disk for code that could also be a node of a trie. Anyone can make such
 /// code. Under its hash it would count as that node, with all that is below it.
-pub(crate) fn other_name(hash: &Hash) -> Hash {
+pub fn other_name(hash: &Hash) -> Hash {
     let mut name = *hash;
     for byte in &mut name {
         *byte = !*byte;
