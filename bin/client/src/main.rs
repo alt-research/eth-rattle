@@ -1303,8 +1303,8 @@ fn main() {
         Some(options) if !check || args.len() == 5 => options,
         _ => {
             eprintln!(
-                "usage: client check-db --genesis GENESIS.json --data FOLDER\n\\
-                 or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
+                "usage: client check-db --genesis GENESIS.json --data FOLDER\n\
+                 \x20  or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
