@@ -1,0 +1,81 @@
+pub mod State
+
+-- MPT encodings. A root is always a hash, regardless of the size of its node.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
+from native.Bool use ltb, leb, eqb
+from native.List use length, drop, get_or, take
+from std.Option use none, some, Option
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+
+abbrev pub inline : ℕ → Bool
+inline size = ltb size 32
+
+abbrev pub reference : List ℕ → List ℕ
+reference hash = 160 ∷ hash
+
+abbrev pub nibbles : List ℕ → List ℕ
+nibbles [] = []
+nibbles (b ∷ bs) = (b / 16) ∷ (b % 16) ∷ nibbles bs
+
+-- A pending nibble is the high half of the next byte.
+abbrev pub pack : Option ℕ → List ℕ → List ℕ
+pack _ [] = []
+pack none (lo ∷ rest) = pack (some lo) rest
+pack (some hi) (lo ∷ rest) = ((hi * 16 + lo) % 256) ∷ pack none rest
+
+abbrev pub compact : List ℕ → Bool → List ℕ
+compact path leaf =
+  let flag = cond leaf 2 0 in
+  cond (eqb (length path % 2) 0)
+    ((16 * flag) ∷ pack none path)
+    (pack (some (flag + 1)) path)
+
+abbrev pub header : ℕ → Option (Bool × ℕ)
+header first =
+  cond (ltb first 64)
+    (cond (ltb (first % 32) 16)
+      (cond (eqb (first % 16) 0) (some (leb 32 first, 2)) none)
+      (some (leb 32 first, 1)))
+    none
+
+abbrev pub child : (List ℕ → List ℕ) → List ℕ → List ℕ
+child digest encoded =
+  cond (inline (length encoded)) encoded (reference (digest encoded))
+
+abbrev pub skip : Option (Bool × ℕ) → List ℕ → Option (Bool × List ℕ)
+skip none _ = none
+skip (some (leaf, i)) path = some (leaf, drop i path)
+
+abbrev pub decode : List ℕ → Option (Bool × List ℕ)
+decode [] = none
+decode (b ∷ rest) = skip (header b) (nibbles (b ∷ rest))
+
+abbrev pub announced : ℕ → ℕ → ℕ → ℕ → ℕ
+announced tag a b c =
+  cond (ltb tag 192) 0
+    (cond (ltb tag 248) (tag - 191)
+      (cond (eqb tag 248 && leb 56 a) (2 + a)
+        (cond (eqb tag 249 && leb 1 a) (3 + a * 256 + b)
+          (cond (eqb tag 250 && leb 1 a) (4 + a * 65536 + b * 256 + c) 0))))
+
+abbrev pub byte : List ℕ → ℕ → ℕ
+byte raw i = get_or raw i 0
+
+abbrev pub extent : List ℕ → ℕ
+extent raw = announced (byte raw 0) (byte raw 1) (byte raw 2) (byte raw 3)
+
+abbrev pub canonical : List ℕ → List ℕ
+canonical raw = cond (leb 1 (extent raw) && leb (extent raw) (length raw)) (take (extent raw) raw) raw
+
+abbrev pub any_place : List ℕ → Bool
+any_place [] = false
+any_place (p ∷ ps) = cond (eqb p 0) (any_place ps) true
+
+abbrev pub words : List ℕ → List ℕ
+words [] = []
+words (p ∷ ps) = little_endian 8 p ++ words ps
+
+abbrev pub placed : List ℕ → List ℕ → List ℕ
+placed raw ps = raw ++ cond (any_place ps) (words ps) []

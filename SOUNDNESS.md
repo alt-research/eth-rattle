@@ -76,9 +76,47 @@ file selection, I/O, crash recovery, RLP extraction, the complete scanner or the
 absence of writes. [Offline inspection](docs/OPERATING.md#offline-inspection)
 describes the operational checks. A label is treated as bytes in the proofs.
 
-For stable Rust, `crates/disk/build.rs` removes the single-line contract annotations
-from the same source. Rattle reads that source directly. Only the Rattle build is
-covered by the proofs.
+### Trie nodes and flat reads
+
+The [trie codec](crates/trie/src/codec.rt) has total contracts for splitting
+keys into nibbles, packing and decoding paths, and choosing the child
+reference. The [path lemmas](crates/trie/proofs/Paths.antt) prove the path
+round trip for valid digits and the 64-digit depth for a 32-byte key.
+A child shorter than 32 bytes goes inline. A root is always hashed.
+
+A v4 disk piece can hold a list followed by position hints. The list fits
+in a piece, so its payload length takes at most three bytes. For a complete
+list whose announced extent matches its length, the
+[position lemmas](crates/trie/proofs/Positions.antt) prove that appending,
+replacing or omitting the hints preserves the exact list bytes. This
+preserves the input to any digest, the child reference and, given the same
+nodes in the same order, the exported proof or witness. No injectivity
+assumption on hashes is needed. This does not prove that a disk read finds
+the right piece, that the contents of the list are valid, or that traversal
+visits the right nodes. Code stored under its own hash can resemble a list
+with a suffix. The guard that keeps such code intact is tested separately.
+
+The [flat read functions](crates/flat/src/visible.rt) have total contracts
+for selecting the last visible version, distinguishing a deletion from a
+miss, and deciding when to bypass the trie. The
+[read lemmas](crates/trie/proofs/Reads.antt) relate them to
+[an ordered map](crates/trie/specs/State.antt) for one account or storage
+trie. Start with the same base, apply the same history of valid changes,
+and project the changes for one key into its flat versions. At any cutoff,
+the flat answer equals the encoded map lookup. A later deletion hides the
+base. Keeping only the last write at the same height preserves the answer.
+If the decoder agrees at this lookup, the decoded read agrees too. A miss
+in the fast path or a checked read takes its result from the trie.
+
+These statements assume matching snapshots, key identities and histories.
+They do not prove the account and slot codecs, the projection into the
+index, its persistence or concurrent updates, or that the implementation
+of trie traversal and updates realizes the map. The deep database check
+still compares the two stored representations at runtime.
+
+For stable Rust, the disk, flat and trie build scripts strip the single-line
+contract annotations from the same sources. Rattle reads the sources directly.
+Only the Rattle build is covered by the proofs.
 
 ### What is not covered
 
