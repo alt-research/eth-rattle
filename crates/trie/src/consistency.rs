@@ -132,3 +132,50 @@ fn all_children_on_disk_and_one_survivor() {
     drop(nodes);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Insert into the middle of a persisted extension, then remove the
+/// intruder. The surviving child is a branch or another extension.
+#[test]
+fn disk_extension_splits_and_rejoins_at_each_digit() {
+    let dir = std::env::temp_dir().join(format!("trie-split-{}", std::process::id()));
+    let folder = dir.to_str().unwrap();
+    let mut maker = Nodes::new();
+    let mut base = Map::new();
+    let left = vec![0; 32];
+    let mut right = left.clone();
+    right[31] = 15;
+    let old = edit(
+        &mut maker,
+        EMPTY_ROOT,
+        &mut base,
+        vec![(left.clone(), vec![1]), (right.clone(), vec![2; 40])],
+    );
+    let (mut disk, _) = Disk::open(folder).unwrap();
+    maker.write(&mut disk, &old, None).unwrap();
+    disk.commit(&old).unwrap();
+    drop((maker, disk));
+    let (disk, _) = Disk::open(folder).unwrap();
+    let mut nodes = Nodes::on(disk);
+    for depth in 0..63 {
+        let mut state = base.clone();
+        let mut outsider = left.clone();
+        outsider[depth / 2] = if depth % 2 == 0 { 0xe0 } else { 0x0e };
+        let mut absent = outsider.clone();
+        absent[0] |= 0x80;
+        absent[31] = 5;
+        let changes = vec![(absent, Vec::new()), (outsider.clone(), vec![3; 32])];
+        nodes.start_uses();
+        let split = edit(&mut nodes, old, &mut state, changes.clone());
+        let mut replay = Nodes::new();
+        for raw in nodes.take_uses().unwrap() {
+            replay.add(raw);
+        }
+        assert_eq!(replay.update(&old, changes), Ok(split));
+        check(&mut nodes, &split, &state, &outsider);
+        let joined = edit(&mut nodes, split, &mut state, vec![(outsider, Vec::new())]);
+        assert_eq!(joined, old);
+        check(&mut nodes, &joined, &base, &left);
+    }
+    drop(nodes);
+    std::fs::remove_dir_all(dir).unwrap();
+}

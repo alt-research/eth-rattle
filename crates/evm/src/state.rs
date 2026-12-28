@@ -3211,6 +3211,42 @@ impl State {
 mod tests {
     use super::*;
 
+    #[test]
+    fn disk_identity_of_code_that_is_also_a_node() {
+        let dir = std::env::temp_dir().join(format!("code-name-{}", std::process::id()));
+        let folder = dir.to_str().unwrap();
+        let raw = vec![0xc2, 0x20, 1];
+        assert!(trie::is_node(&raw));
+        let hash = keccak256(&raw);
+        let (mut disk, _) = Disk::open(folder).unwrap();
+        write_code(&mut disk, &hash, &raw).unwrap();
+        let bad = [11; 32];
+        disk.add(&other_name(&bad), &raw).unwrap();
+        disk.commit(b"code").unwrap();
+        drop(disk);
+        let (disk, _) = Disk::open(folder).unwrap();
+        assert!(!disk.has(&hash).unwrap());
+        assert!(disk.has(&other_name(&hash)).unwrap());
+        let nodes = Nodes::on(disk);
+        assert_eq!(read_code(&nodes, &hash), Ok(raw.clone()));
+        assert_eq!(read_code(&nodes, &bad), Err(TrieError::Disk));
+        // A missing record is reported under the code hash, not its disk name.
+        let missing = [12; 32];
+        assert_eq!(
+            nodes.read_code_at(&other_name(&missing), &missing),
+            Err(TrieError::Missing(missing))
+        );
+        assert_eq!(
+            read_code(&nodes, &missing),
+            Err(TrieError::Missing(missing))
+        );
+        let state = State::at_root(EMPTY_ROOT, nodes, Vec::new());
+        assert_eq!(state.find_code(&hash), Some(raw));
+        assert_eq!(state.find_code(&bad), None);
+        drop(state);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// Another encoding of the same value would be another trie.
     #[test]
     fn slots_have_one_encoding() {

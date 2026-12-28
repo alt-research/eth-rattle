@@ -5,9 +5,11 @@ from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌
 from Rattle.trie.crate.given use
   codec-nibbles-given, codec-pack_into-given, codec-any_place-given, codec-put_words-given,
   codec-shared-given, codec-span-given, codec-earlier-given, codec-put_branch-given, codec-occupied-given
+from Rattle.trie.crate.given use rewrite-partition-given
+from Rattle.trie.specs use partition
 from Rattle.trie.specs use nibbles, pack, any_place, words, common, span, before, fields, occupied
 from native.List use length
-from std.List use ◌++◌
+from std.List use [], ◌++◌
 from std.Path use ◌≡◌
 
 abbrev pub codec-nibbles {𝓁} : codec-nibbles-given {𝓁, _}
@@ -61,4 +63,10 @@ codec-occupied = record {
   loop-link = λ now. (now.at + length now.link-iterator ≡ length now.args.links.now)
     × (now.count ≤ now.at) × (now.count ≡ 1 → now.last < now.at)
     × (occupied now.at now.count now.last now.link-iterator ≡ occupied 0 0 0 now.args.links.now);
+}
+
+abbrev pub rewrite-partition {𝓁} : rewrite-partition-given {𝓁, _}
+rewrite-partition = record {
+  loop-edit = λ now. partition now.path.now now.depth now.edit-iterator now.kept now.agreed
+    ≡ partition now.args.path.now now.args.depth now.args.edits.now [] (length now.args.path.now);
 }

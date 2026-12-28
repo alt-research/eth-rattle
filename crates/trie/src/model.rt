@@ -12,3 +12,15 @@ impl Model for super::nodes::Link {
     ghost Hash = { λ hash _. specs.hashed hash };
     ghost Inline = { λ raw. specs.small raw };
 }
+
+impl Model for super::nodes::Cached {
+    ghost Value = { specs.Cached };
+    ghost Cached = { λ hash moves raw. specs.entry hash moves raw };
+}
+
+impl Model for super::nodes::Node {
+    ghost Value = { specs.Form };
+    ghost Leaf = { λ path value _. specs.leaf path value };
+    ghost Extension = { λ path link. specs.extension path link };
+    ghost Branch = { λ children. specs.branch children };
+}

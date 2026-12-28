@@ -30,6 +30,7 @@ pub(crate) use crate::codec::{joined, shared};
 use crate::codec::{put_link, put_places};
 use crate::map::{AllNodes, Layers, NodeMap};
 use crate::{Entry, codec, compact, listed, nibbles};
+use crate::{access, rewrite};
 
 type Hash = [u8; 32];
 
@@ -478,13 +479,13 @@ pub struct Nodes {
     crew: Option<Arc<Crew>>,
 }
 
-/// A node from the disk.
+/// A node authenticated on the way in from disk.
 #[derive(Clone, Debug)]
-struct Cached {
-    hash: Hash,
-    /// What `moves` was then. If it has changed, the places after the node are out of date.
-    moves: u32,
-    raw: Vec<u8>,
+pub(super) struct Cached {
+    pub(super) hash: [u8; 32],
+    /// The disk generation at which these position hints were valid.
+    pub(super) moves: u32,
+    pub(super) raw: Vec<u8>,
 }
 
 /// The nodes in memory at one time, before the disk makes way for a copy.
@@ -1050,23 +1051,35 @@ impl Nodes {
 
     // The disk.
 
-    /// Something from the disk with this hash, which can also be a contract's code.
+    /// Either code under its full hash, or a trie node under its canonical hash.
     pub fn read(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
-        Ok(without_places(hash, self.load(hash, Near::default())?))
-    }
-
-    /// Code with this hash that is on the disk under another name.
-    pub fn read_code_at(&self, name: &Hash, hash: &Hash) -> Result<Vec<u8>, TrieError> {
-        let raw = self.piece(name, Near::default())?;
-        let raw = raw.ok_or(TrieError::Missing(*hash))?;
-        if keccak256(&raw) == *hash {
-            Ok(raw)
-        } else {
-            Err(TrieError::Disk)
+        let mut raw = self
+            .piece(hash, Near::default())?
+            .ok_or(TrieError::Missing(*hash))?;
+        let full = keccak256(&raw);
+        if full == *hash {
+            return Ok(raw);
         }
+        let node = codec::canonical(&raw);
+        if node.len() == raw.len() {
+            return Err(TrieError::Disk);
+        }
+        raw.truncate(node.len());
+        let actual = keccak256(&raw);
+        access::checked(raw, hash, &actual).ok_or(TrieError::Disk)
     }
 
-    /// What the disk has under this name.
+    /// Code stored under another name must still match its original hash.
+    pub fn read_code_at(&self, name: &Hash, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        let raw = self
+            .piece(name, Near::default())?
+            .ok_or(TrieError::Missing(*hash))?;
+        let actual = keccak256(&raw);
+        access::checked(raw, hash, &actual).ok_or(TrieError::Disk)
+    }
+
+    /// Fetch by storage name. Callers authenticate the bytes and report
+    /// missing records under the requested content hash.
     fn piece(&self, name: &Hash, near: Near) -> Result<Option<Vec<u8>>, TrieError> {
         let found = match (&self.disk, &self.view) {
             (Some(disk), _) => disk.get_near(name, near.0),
@@ -1076,14 +1089,12 @@ impl Nodes {
         found.map_err(|_| TrieError::Disk)
     }
 
-    /// The same as it is there, so maybe with places after it.
-    fn load(&self, hash: &Hash, near: Near) -> Result<Vec<u8>, TrieError> {
-        match self.piece(hash, near) {
-            // The files have no sums of their own. Code can look like a node with places after it.
-            Ok(Some(raw)) if keccak256(plain(&raw)) == *hash || keccak256(&raw) == *hash => Ok(raw),
-            Ok(None) => Err(TrieError::Missing(*hash)),
-            _ => Err(TrieError::Disk),
-        }
+    /// A node is addressed by its list alone. A match on the full piece
+    /// would let code with a position-shaped suffix enter the node cache.
+    fn candidate(&self, hash: &Hash, near: Near) -> Result<(Vec<u8>, Hash), TrieError> {
+        let raw = self.piece(hash, near)?.ok_or(TrieError::Missing(*hash))?;
+        let actual = keccak256(codec::canonical(&raw));
+        Ok((raw, actual))
     }
 
     /// A node in its encoded form, maybe with places after it.
@@ -1103,25 +1114,12 @@ impl Nodes {
         if self.cache.is_empty() {
             self.cache = vec![None; SMALL_CACHE_SIZE];
         }
-        let place = (hash[0] as usize | (hash[1] as usize) << 8 | (hash[2] as usize) << 16)
-            % self.cache.len();
-        let is_there = match &mut self.cache[place] {
-            Some(cached) if cached.hash == *hash => {
-                if cached.moves != self.moves {
-                    let size = plain(&cached.raw).len();
-                    cached.raw.truncate(size);
-                    cached.moves = self.moves;
-                }
-                true
+        let place = access::index(hash, self.cache.len()).ok_or(TrieError::Disk)?;
+        if !access::hit(&mut self.cache[place], hash, self.moves) {
+            let (raw, actual) = self.candidate(hash, near)?;
+            if !access::fill(&mut self.cache[place], *hash, self.moves, raw, &actual) {
+                return Err(TrieError::Disk);
             }
-            _ => false,
-        };
-        if !is_there {
-            self.cache[place] = Some(Cached {
-                hash: *hash,
-                moves: self.moves,
-                raw: self.load(hash, near)?,
-            });
         }
         match &self.cache[place] {
             Some(cached) => Ok(&cached.raw),
@@ -1134,7 +1132,10 @@ impl Nodes {
     pub(crate) fn raw_once(&self, hash: &Hash, near: Near) -> Result<Vec<u8>, TrieError> {
         match self.held(hash) {
             Some(raw) => Ok(raw.clone()),
-            None => self.load(hash, near),
+            None => {
+                let (raw, actual) = self.candidate(hash, near)?;
+                access::checked(raw, hash, &actual).ok_or(TrieError::Disk)
+            }
         }
     }
 
@@ -1414,12 +1415,7 @@ impl Nodes {
                 node
             }
         };
-        let fits = match &node {
-            Node::Leaf(rest, _, _) => depth + rest.len() == length,
-            Node::Extension(path, _) => depth + path.len() < length,
-            Node::Branch(_) => depth < length,
-        };
-        if fits {
+        if rewrite::fits(&node, depth, length) {
             Ok(Some(node))
         } else {
             Err(TrieError::Node)
@@ -1773,19 +1769,8 @@ impl Nodes {
                 Ok(self.build(&entries, depth))
             }
             Some(Node::Extension(path, next)) => {
-                let mut kept = Vec::new();
-                let mut agreed = path.len();
-                for change in changes {
-                    let count = shared(&path, &change.path[depth..]);
-                    if count < path.len() && change.value.is_empty() {
-                        // What it removes isn't there.
-                        continue;
-                    }
-                    if count < agreed {
-                        agreed = count;
-                    }
-                    kept.push(change.clone());
-                }
+                let (kept, agreed) =
+                    rewrite::partition(&path, depth, changes).ok_or(TrieError::Node)?;
                 if kept.is_empty() {
                     return Ok(link.clone());
                 }
@@ -1798,14 +1783,15 @@ impl Nodes {
                     return self.prefixed(&path, &new);
                 }
                 // Some key leaves the path halfway, so a branch goes there.
+                let (prefix, digit, tail) = rewrite::split(&path, agreed).ok_or(TrieError::Node)?;
                 let mut links = vec![Link::Empty; 16];
-                links[path[agreed] as usize] = if agreed + 1 == path.len() {
+                links[digit as usize] = if tail.is_empty() {
                     next
                 } else {
-                    self.store(&Node::Extension(path[agreed + 1..].to_vec(), next))
+                    self.store(&Node::Extension(tail.to_vec(), next))
                 };
                 let branch = self.change_branch(None, links, &kept, depth + agreed)?;
-                self.prefixed(&path[..agreed], &branch)
+                self.prefixed(prefix, &branch)
             }
             Some(Node::Branch(links)) => self.change_branch(Some(link), links, changes, depth),
         }
@@ -1869,15 +1855,9 @@ impl Nodes {
         if path.is_empty() {
             return Ok(link.clone());
         }
-        match self.node(link)? {
+        match rewrite::prepend(path, self.node(link)?, link) {
             None => Ok(Link::Empty),
-            Some(Node::Leaf(rest, value, near)) => {
-                Ok(self.store(&Node::Leaf(joined(path, &rest), value, near)))
-            }
-            Some(Node::Extension(rest, next)) => {
-                Ok(self.store(&Node::Extension(joined(path, &rest), next)))
-            }
-            Some(Node::Branch(_)) => Ok(self.store(&Node::Extension(path.to_vec(), link.clone()))),
+            Some(node) => Ok(self.store(&node)),
         }
     }
 
@@ -1920,6 +1900,97 @@ impl Nodes {
 mod tests {
     use super::*;
     use crate::whole::Trie;
+
+    #[test]
+    fn cache_rechecks_only_the_key_and_forgets_stale_hints() {
+        let dir = std::env::temp_dir().join(format!("trie-cache-{}", std::process::id()));
+        let (mut disk, _) = Disk::open(dir.to_str().unwrap()).unwrap();
+        let first = leaf(&[1, 2], 40);
+        let second = leaf(&[2, 3], 41);
+        let a = keccak256(&first);
+        let b = keccak256(&second);
+        let mut wrong = a;
+        wrong[31] ^= 1;
+        let stored = with_places(&first, &[123]);
+        let here = disk.add(&a, &stored).unwrap();
+        let there = disk.add(&b, &second).unwrap();
+        disk.add(&wrong, &stored).unwrap();
+        disk.commit(b"cache").unwrap();
+
+        // Force replacements deterministically, without depending on
+        // finding any two particular digests.
+        let mut nodes = Nodes::seen(disk.view());
+        nodes.cache = vec![None];
+        assert_eq!(access::index(&a, 0), None);
+        assert_eq!(
+            access::index(&a, CACHE_SIZE),
+            access::index(&wrong, CACHE_SIZE)
+        );
+        assert_eq!(nodes.raw(&a, Near(there)), Ok(&stored));
+        assert_eq!(nodes.raw(&wrong, Near(here)), Err(TrieError::Disk));
+        let absent = [99; 32];
+        assert_eq!(
+            nodes.raw(&absent, Near(here)),
+            Err(TrieError::Missing(absent))
+        );
+        assert_eq!(nodes.raw_once(&b, Near(here + 1)), Ok(second.clone()));
+        assert_eq!(nodes.cache[0].as_ref().unwrap().hash, a);
+        assert_eq!(nodes.raw(&a, Near(0)), Ok(&stored));
+
+        let mut moved = nodes.start_moving().run().unwrap();
+        nodes.forget_places(&mut moved);
+        assert_eq!(nodes.raw(&a, Near(here)), Ok(&first));
+        assert_eq!(nodes.cache[0].as_ref().unwrap().moves, nodes.moves);
+        assert_eq!(nodes.raw(&b, Near(here)), Ok(&second));
+        assert_eq!(nodes.cache[0].as_ref().unwrap().hash, b);
+        assert_eq!(nodes.raw(&a, Near(here)), Ok(&stored));
+        assert_eq!(nodes.proof(&a, &[0x12]), Ok(vec![first]));
+        drop((nodes, disk));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn prefixing_a_leaf_keeps_the_storage_hint() {
+        let child = Node::Leaf(vec![3, 4], vec![7; 40], Near(54321));
+        let fused = rewrite::prepend(&[1, 2], Some(child), &Link::Empty);
+        let Some(Node::Leaf(path, value, place)) = fused else {
+            panic!("expected a leaf");
+        };
+        assert_eq!(path, vec![1, 2, 3, 4]);
+        assert_eq!(value, vec![7; 40]);
+        // Near's equality ignores the place, so compare the word itself.
+        assert_eq!(place.0, 54321);
+        assert_eq!(rewrite::split(&[1, 16], 1), None);
+        assert_eq!(rewrite::split(&[1, 2], 2), None);
+        assert_eq!(rewrite::split(&[], usize::MAX), None);
+        let ext = Node::Extension(vec![1], Link::Empty);
+        assert!(!rewrite::fits(&ext, usize::MAX, usize::MAX));
+        assert!(!rewrite::fits(&ext, 63, 64));
+        assert!(rewrite::fits(&ext, 62, 64));
+    }
+
+    #[test]
+    fn disk_identity_of_a_node_excludes_its_hints() {
+        let dir = std::env::temp_dir().join(format!("trie-name-{}", std::process::id()));
+        let (mut disk, _) = Disk::open(dir.to_str().unwrap()).unwrap();
+        let raw = leaf(&[1, 2], 40);
+        let stored = with_places(&raw, &[37]);
+        let key = keccak256(&raw);
+        let code = keccak256(&stored);
+        disk.add(&key, &stored).unwrap();
+        disk.add(&code, &stored).unwrap();
+        disk.commit(b"both").unwrap();
+        let mut nodes = Nodes::on(disk);
+        assert_eq!(nodes.get(&key, &[0x12]), Ok(Some(vec![7; 40])));
+        assert_eq!(nodes.read(&key), Ok(raw));
+        assert_eq!(nodes.read(&code), Ok(stored.clone()));
+        // Code under its own digest cannot authenticate a different node.
+        assert_eq!(nodes.get(&code, &[0x12]), Err(TrieError::Disk));
+        assert_eq!(nodes.raw_once(&code, Near::default()), Err(TrieError::Disk));
+        assert_eq!(nodes.read(&code), Ok(stored));
+        drop(nodes);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn list_prefix_matches_the_rlp_reader() {
