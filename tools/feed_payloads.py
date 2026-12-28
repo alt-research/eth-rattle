@@ -173,7 +173,11 @@ def from_folder(folder, slot):
 
 
 def fetch(url):
-    """The answer to a request, or nothing if there is no such thing."""
+    """The answer to a request, or nothing if there is no such thing.
+
+    Behind one address there can be many nodes, and one of them may lack what others
+    have. So this asks three times before it believes that.
+    """
     headers = {
         "User-Agent": "json-client/1.0",
         "Accept": "application/json",
@@ -188,7 +192,10 @@ def fetch(url):
                 return gzip.decompress(raw) if is_packed else raw
         except urllib.error.HTTPError as error:
             if error.code == 404:
-                return None
+                if attempt == 2:
+                    return None
+                time.sleep(0.2)
+                continue
         except OSError:
             pass
         time.sleep(3 * (attempt + 1))

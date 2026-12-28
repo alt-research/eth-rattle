@@ -3,7 +3,6 @@
 // of the tests that geth has for this.
 
 use std::collections::BTreeMap;
-use std::net::TcpListener;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
@@ -11,6 +10,7 @@ use std::sync::atomic::AtomicUsize;
 use p2p::eth::{Hello, read_enode};
 use p2p::snap::{self, AccountRequest, Entries, NodeRequest, SlotRequest};
 use p2p::{FRAME_START, Key, Opening, Random};
+use rlp::Reader;
 use trie::{EMPTY_ROOT, check_range, read_path, write_path};
 
 use super::*;
@@ -989,6 +989,18 @@ fn goes_on_with_a_newer_state() {
     }
 }
 
+/// How many blocks are in a folder, with the first one of the chain. A client that was
+/// stopped may have left a part of a line at the end.
+fn saved_blocks(folder: &Path) -> usize {
+    let lines = std::fs::read(folder.join("blocks/index")).unwrap_or_default();
+    let mut reader = Reader::new(&lines);
+    let mut count = 0;
+    while reader.raw().is_ok() {
+        count += 1;
+    }
+    count
+}
+
 /// It stops in the middle, again and again, and then starts from the same folder.
 #[test]
 fn starts_again_after_a_crash() {
@@ -997,14 +1009,12 @@ fn starts_again_after_a_crash() {
     let maker = Client::start_with(folder("crash-maker"), &genesis, &options);
     let last = grow(&maker, 1..=200, 100);
     let place = folder("crash");
-    let has_blocks =
-        || std::fs::metadata(place.join("blocks/all")).is_ok_and(|about| about.len() > 0);
     let (mut rounds, mut bodies) = (0, 0);
     let first = [1, 5, 20, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70];
     // Blocks are kept in order, but the client may ask for later ones first. Then none of
     // them are kept, and there is another round.
     for most in first.into_iter().chain([70; 20]) {
-        if rounds >= first.len() && has_blocks() {
+        if rounds >= first.len() && saved_blocks(&place) > 1 {
             break;
         }
         rounds += 1;
