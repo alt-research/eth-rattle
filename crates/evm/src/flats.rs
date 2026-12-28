@@ -116,6 +116,16 @@ pub(crate) fn encode_slot(value: &U256) -> Option<Vec<u8>> {
     }
 }
 
+/// The exact same conversions as when filling a flat state from the tries.
+pub fn flat_account(raw: &[u8]) -> Result<(Vec<u8>, Hash), TrieError> {
+    let account = crate::state::decode_account(raw)?;
+    Ok((encode_account(&account), account.storage_root))
+}
+
+pub fn flat_slot(raw: &[u8]) -> Result<Vec<u8>, TrieError> {
+    encode_slot(&crate::state::decode_slot(raw)?).ok_or(TrieError::Node)
+}
+
 /// An account in the state with this root, unless only the tries can say what it has.
 pub(crate) fn find_account(
     nodes: &mut Nodes,

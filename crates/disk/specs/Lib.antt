@@ -67,3 +67,22 @@ abbrev pub piece_end : ℕ → ℕ → ℕ → Option ℕ
 piece_end at size end =
   let next = at + ((size + 51) / 16) * 16 in
   cond (leb size 16777215 && leb next end) (Some next) None
+
+-- A slot's complete byte range, using unbounded natural numbers.
+abbrev pub fits_piece : ℕ → ℕ → ℕ → Bool
+fits_piece start size end = leb 16 start && leb (start + 36 + size) end
+
+-- A search cannot cross a non-full bucket. Lift the destination through
+-- one turn of the ring when the home bucket is after the destination.
+abbrev pub probe_reaches : ℕ → ℕ → ℕ → ℕ → Bool
+probe_reaches home bucket buckets full =
+  leb (home + 1) buckets && leb (bucket + 1) buckets &&
+    leb (cond (leb home bucket) bucket (buckets + bucket)) (home + full)
+
+abbrev pub hint_start : ℕ → ℕ → Option ℕ
+hint_start place end =
+  let at = (place / 16777216) * 16 in
+  cond (fits_piece at (place % 16777216) end) (Some at) None
+
+abbrev pub hint_length : ℕ → ℕ → Bool
+hint_length place stored = eqb (place % 16777216) stored

@@ -94,11 +94,29 @@ impl Walk {
 
     /// The same, and where the trie is whose root the value has, or zero.
     pub fn next_near(&mut self, nodes: &Nodes) -> Result<Option<Placed>, TrieError> {
+        self.next_with(|hash, near| nodes.raw_once(hash, Near(near)))
+    }
+
+    /// Reuse the normal key walk without opening the files for recovery.
+    pub fn next_inspected(&mut self, index: &disk::ReadIndex) -> Result<Option<Placed>, TrieError> {
+        self.next_with(|hash, near| {
+            let at = index
+                .locate(hash, near)
+                .map_err(|_| TrieError::Disk)?
+                .ok_or(TrieError::Missing(*hash))?;
+            Ok(index.piece(at).map_err(|_| TrieError::Disk)?.bytes)
+        })
+    }
+
+    fn next_with(
+        &mut self,
+        load: impl Fn(&Hash, u64) -> Result<Vec<u8>, TrieError>,
+    ) -> Result<Option<Placed>, TrieError> {
         while let Some((path, link)) = self.left.pop() {
             let node = match &link {
                 Link::Empty => continue,
                 Link::Inline(raw) => decode_node(raw)?,
-                Link::Hash(hash, near) => decode_held(&nodes.raw_once(hash, *near)?)?,
+                Link::Hash(hash, near) => decode_held(&load(hash, near.0)?)?,
             };
             match node {
                 Node::Leaf(rest, value, near) => {

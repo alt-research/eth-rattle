@@ -137,6 +137,7 @@ dependencies = [
  "disk",
  "engine",
  "evm",
+ "flat",
  "genesis",
  "hashes",
  "json",

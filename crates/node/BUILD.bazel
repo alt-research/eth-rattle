@@ -10,6 +10,7 @@ rattle_library(
         "//crates/disk",
         "//crates/engine",
         "//crates/evm",
+        "//crates/flat",
         "//crates/hashes",
         "//crates/json",
         "//crates/p2p",
