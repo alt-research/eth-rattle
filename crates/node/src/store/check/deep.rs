@@ -1,7 +1,9 @@
 // The pieces file also contains old nodes, duplicate copies and arbitrary
 // bytecode. Audit every committed record, but require children only where
 // the saved state actually needs them.
-use disk::{Hash, Inspection, Piece, ReadIndex};
+use super::CheckReport;
+use crate::show::{data, object, text};
+use disk::{Hash, Hint, Inspection, Piece, ReadIndex};
 use evm::{EMPTY_CODE_HASH, alternate_code_name};
 use hashes::keccak256;
 use json::to_hex;
@@ -13,7 +15,8 @@ struct Hints {
     total: u64,
     stale: u64,
     absent: u64,
-    first: String,
+    wrong_length: u64,
+    first: Option<(u64, u64, Hash, bool, bool)>,
 }
 
 impl Hints {
@@ -22,18 +25,21 @@ impl Hints {
             return Ok(());
         }
         self.total += 1;
-        if table.hinted(hash, near)?.is_none() {
-            self.stale += 1;
-            let found = table.find(hash)?.is_some();
-            if !found {
-                self.absent += 1;
-            }
-            if self.first.is_empty() {
-                self.first = format!(
-                    "\nfirst stale hint at byte {at}: place {near}, target {}, fallback found: {found}",
-                    to_hex(hash)
-                );
-            }
+        let length = match table.hint(hash, near)? {
+            Hint::Hit(_) => return Ok(()),
+            Hint::WrongLength => true,
+            Hint::Miss => false,
+        };
+        self.stale += 1;
+        if length {
+            self.wrong_length += 1;
+        }
+        let found = table.find(hash)?.is_some();
+        if !found {
+            self.absent += 1;
+        }
+        if self.first.is_none() {
+            self.first = Some((at, near, *hash, found, length));
         }
         Ok(())
     }
@@ -138,15 +144,12 @@ fn walk(table: &ReadIndex, reached: &mut Reached, root: &Hash) -> Result<(), Str
     }) = pending.pop()
     {
         let kind = if storage { "storage" } else { "account" };
-        let at = match table.hinted(&hash, near)? {
-            Some(at) => at,
-            None => table.find(&hash)?.ok_or_else(|| {
-                format!(
-                    "missing {kind} node {} at depth {depth} (place {near})",
-                    to_hex(&hash)
-                )
-            })?,
-        };
+        let at = table.locate(&hash, near)?.ok_or_else(|| {
+            format!(
+                "missing {kind} node {} at depth {depth} (place {near})",
+                to_hex(&hash)
+            )
+        })?;
         let index = table.ordinal(at)?;
         let tag = 1 + depth as u16 + if storage { STORAGE } else { 0 };
         if reached.seen[index] & 255 != 0 {
@@ -216,7 +219,10 @@ pub(super) fn check(
     number: u64,
     root: &Hash,
     older: &[(u64, Hash)],
+    report: &mut CheckReport,
 ) -> Result<String, String> {
+    use super::number as count;
+    report.stage = "pieces";
     let mut at = table.first();
     let mut hints = Hints::default();
     while at < state.end {
@@ -226,9 +232,34 @@ pub(super) fn check(
             .map_err(|e| format!("pieces at byte {at}: {e}"))?;
         at = piece.next;
     }
+    let (first, detail) = match hints.first {
+        Some((at, place, target, found, length)) => (
+            object(vec![
+                ("offset", count(at)),
+                ("place", text(&place.to_string())),
+                ("target", data(&target)),
+                ("fallback", json::Json::Bool(found)),
+                ("reason", text(if length { "length" } else { "position" })),
+            ]),
+            format!(
+                "\nfirst stale hint at byte {at}: place {place}, target {}, fallback found: {found}",
+                to_hex(&target)
+            ),
+        ),
+        None => (json::Json::Null, String::new()),
+    };
+    report.hints = object(vec![
+        ("nonzero", count(hints.total)),
+        ("stale", count(hints.stale)),
+        ("wrong_length", count(hints.wrong_length)),
+        ("recovered", count(hints.stale - hints.absent)),
+        ("without_fallback", count(hints.absent)),
+        ("first", first),
+    ]);
+    report.stage = "state";
     let scan = format!(
         "table: {} slots scanned, {} live slots, {} stale slots, {} unindexed copies, {} pending pieces\n\
-         pieces: {} hashes checked, {} nonzero hints, {} stale hints ({} without fallback){}",
+         pieces: {} hashes checked, {} nonzero hints, {} stale hints ({} without fallback), {} wrong-length hints{detail}",
         table.total_slots(),
         table.slots,
         table.stale,
@@ -238,7 +269,7 @@ pub(super) fn check(
         hints.total,
         hints.stale,
         hints.absent,
-        hints.first
+        hints.wrong_length
     );
     if state.progress_bytes != 0 {
         return Err(format!(
@@ -266,11 +297,20 @@ pub(super) fn check(
     }
     let outside = reached.seen.iter().filter(|tag| **tag == 0).count();
     let unknown = number.min(crate::node::KEPT_STATES) - older.len() as u64;
+    report.state = object(vec![
+        ("ancestors", count(older.len() as u64 - absent as u64)),
+        ("absent", count(absent as u64)),
+        ("unknown", count(unknown)),
+        ("nodes", count(reached.nodes)),
+        ("accounts", count(reached.accounts)),
+        ("storage_leaves", count(reached.values)),
+        ("code_references", count(reached.code)),
+        ("outside_walk", count(outside as u64)),
+    ]);
     Ok(format!(
         "{scan}\n{anchor} reachable\n\
          ancestors: {} reachable, {absent} roots absent (possibly pruned), {unknown} outside executed ancestry\n\
-         union: {} stored nodes, {} account leaves, {} storage leaves, {} code references, {outside} pieces outside walk\n\
-         not checked: older history, flat state, sender identities or execution",
+         union: {} stored nodes, {} account leaves, {} storage leaves, {} code references, {outside} pieces outside walk",
         older.len() - absent,
         reached.nodes,
         reached.accounts,

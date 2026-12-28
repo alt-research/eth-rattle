@@ -31,7 +31,7 @@ mod layout {
 
 mod inspect;
 
-pub use inspect::{Inspection, Piece, ReadIndex, inspect, inspect_with_index};
+pub use inspect::{Hint, Inspection, Piece, ReadIndex, inspect, inspect_with_index};
 pub use layout::{extras_fit, record_end};
 
 use std::collections::HashMap;
@@ -2330,12 +2330,12 @@ mod tests {
         }
         assert_eq!(index.find(&a).unwrap(), Some(STEP));
         assert_eq!(index.find(&b).unwrap(), index.hinted(&b, pending).unwrap());
-        assert_eq!(
-            disk.get_near(&a, original - 1).unwrap(),
-            Some(b"firs".to_vec())
-        );
-        assert!(index.hinted(&a, original - 1).is_err());
-        assert!(index.hinted(&a, original + 1).is_err());
+        for wrong in [original - 1, original + 1, copy - 1, original | 0xff_ffff] {
+            assert!(matches!(index.hint(&a, wrong).unwrap(), Hint::WrongLength));
+            let at = index.locate(&a, wrong).unwrap().unwrap();
+            assert_eq!(at, STEP);
+            assert_eq!(index.piece(at).unwrap().bytes, b"first");
+        }
         for wrong in [0, pending, original + (1 << 24), u64::MAX] {
             assert_eq!(index.hinted(&a, wrong).unwrap(), None);
         }

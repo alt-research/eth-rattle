@@ -177,7 +177,7 @@ For a packed block with N transactions, the fourth part can be empty, contain
 20N bytes of sender addresses, 32N bytes of transaction hashes, or both arrays
 in that order. The checker counts transactions in the block and compares their
 fork-specific hashes with the index prefixes and any hashes in that part.
-It leaves the optional `flat` directory alone, including when that index is stale.
+The default mode never opens the optional `flat` directory.
 
 In the default mode, exit status 0 means the structural checks passed. The
 report counts records without checksums. Merged pieces can outnumber live slots
@@ -190,7 +190,7 @@ the lower bound on that count and leaves the identity of copies to deep mode.
 client check-db --deep --genesis GENESIS.json --data FOLDER
 ```
 
-This uses the same lock and adds three checks to the structural scan.
+This uses the same lock and adds four checks to the structural scan.
 
 1. The checker reads every slot in the table named by the head. It verifies
    empty slots, probe paths including wraparound, exact merged piece boundaries,
@@ -203,9 +203,11 @@ This uses the same lock and adds three checks to the structural scan.
    suffix of positions outside its logical hash. Code can resemble a node
    or carry bytes resembling positions. For each nonzero hint the checker
    verifies the position, size and full target hash. A stale hint can fall
-   back to an indexed copy. A matching hash with the wrong extent is an
-   error because the reader could consume the wrong bytes without falling
-   back. A read error also stops the scan.
+   back to an indexed copy. Even at the correct offset, a hint with the
+   wrong length counts as stale. The checker reports these separately and
+   follows the complete indexed copy, as in the reader fixed by #54.
+   Earlier clients may still return truncated or padded bytes. An invalid
+   table slot, a read error or a missing required target fails the check.
 3. The block named by the head supplies the required state root, even if
    newer blocks are in the index. Following parent hashes over at most 256
    executed ancestors, the checker also walks each older root still present.
@@ -213,6 +215,14 @@ This uses the same lock and adds three checks to the structural scan.
    contract code. Shared pieces contribute once to the union of visited
    pieces. Counts of leaves describe traversed data, not a balance or a
    count of unique addresses.
+4. If `flat/head` exists, the checker selects the base and walks committed
+   logs back from the **saved** state root. It observes the in-progress
+   merge marker, applies the newest change for each key, and accounts for
+   deletions. It validates base pages and filter checksums, then compares
+   the flat encoding of every account and nonzero storage slot with the
+   corresponding trie value. This second walk follows shared storage once
+   per account. The effective entry count also catches surplus keys. It
+   stops at the first discrepancy. Older roots have no such comparison.
 
 Exit status 1 covers missing required state, unavailable files and integrity
 errors. Snap progress also gives status 1 in deep mode because completeness
@@ -229,9 +239,49 @@ record starts and another bitmap during table checking, plus 16 bytes per
 pending record, two bytes per physical piece for traversal and buffer space.
 The checker can consume substantial memory on a large database.
 
-Neither mode verifies the optional flat state, sender identities or block
-execution. Keep older binaries away from folders a newer client has written.
+Flat checks require additional space for the log overlay, a log file being
+decoded and the distinct keys in a run of overflow pages. A single log
+over 1 GiB or an incomplete record fails inspection. A complete record
+ahead of the saved root is allowed. Inspection never repairs a torn tail,
+removes old generations, creates a writer or calls startup recovery.
+
+Neither mode verifies sender identities or block execution. Keep older
+binaries away from folders a newer client has written.
 See [SOUNDNESS.md](../SOUNDNESS.md#disk-layout) for the proof boundary.
+
+### Machine-readable inspection
+
+```sh
+client check-db --json --genesis GENESIS.json --data FOLDER
+client check-db --deep --json --genesis GENESIS.json --data FOLDER
+```
+
+With `--json` the client writes exactly one JSON object on stdout, including
+on errors. Exit codes are 0 for success, 1 for a failed inspection and 2 for
+invalid arguments. The report has `schema_version: 1`, `mode` (`basic` or
+`deep`), a boolean `ok` and an `error` which is null or contains `stage` and
+`message`. A null section means it did not complete. Earlier results remain
+available after a later failure.
+
+| Section | Contents |
+|---|---|
+| `structure` | Block and piece counts, saved block hash, state root and Snap progress length |
+| `table` | Total, live and stale slots, copies and pending records |
+| `hints` | Nonzero, stale, wrong-length, recovered and unresolved hints. The first stale position is a decimal string to preserve all 64 bits |
+| `state` | Reachable, absent and unknown ancestors and counts for the union of visited pieces |
+| `flat` | Status and, when comparable, base and log generation, effective entry count, matched accounts and slots, and the first difference |
+
+Check `flat.status` before relying on a comparison. Only `match` means the
+saved trie and flat entries were compared successfully.
+
+| Status | Meaning |
+|---|---|
+| `not_checked` | Basic mode or an earlier step stopped the inspection |
+| `absent`, `no_head` | Optional index absent or no generation published. The trie checks can still pass |
+| `stale` | The selected history cannot supply the saved root. No values were compared |
+| `error` | Corrupt or unreadable data, or a failed walk |
+| `mismatch` | Missing key, different value or different live entry count. Counts refer to matches before the first difference |
+| `match` | All account and storage keys, values and the live count agree at the saved root |
 
 ## After a crash
 

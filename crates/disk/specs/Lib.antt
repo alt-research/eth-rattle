@@ -83,3 +83,6 @@ abbrev pub hint_start : ℕ → ℕ → Option ℕ
 hint_start place end =
   let at = (place / 16777216) * 16 in
   cond (fits_piece at (place % 16777216) end) (Some at) None
+
+abbrev pub hint_length : ℕ → ℕ → Bool
+hint_length place stored = eqb (place % 16777216) stored

@@ -58,14 +58,18 @@ transaction count N up to 2^30, the extras length predicate accepts exactly 0,
 20N, 32N or 52N bytes. The contract covers this length calculation. Counting
 transactions and checking their hashes are separate operations.
 
-Three total contracts support deep inspection. `fits_piece` checks a committed
+Four total contracts support deep inspection. `fits_piece` checks a committed
 prefix and payload against an end offset using unbounded addition in its
 specification. `hint_start` decodes a packed position and proves that an accepted
 prefix starts at or after byte 16 and ends inside the committed file.
+`hint_length` compares the low 24 bits of the position with the full
+32-bit stored size.
 `probe_reaches` checks the circular distance from a key's home bucket against
 the supplied number of preceding full buckets. The proof assumes the inputs
 to these predicates. It does not establish how a scan computed the run length,
-that the target is a real record boundary, or that all required trie edges exist.
+that the target is a real record boundary, that all required trie edges
+exist, or that the flat index and trie agree. The latter is a runtime
+comparison against the saved root.
 
 These statements apply to the pure functions. They do not establish correctness of
 file selection, I/O, crash recovery, RLP extraction, the complete scanner or the

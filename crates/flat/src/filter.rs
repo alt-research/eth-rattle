@@ -71,11 +71,20 @@ impl Filter {
     /// A new file. Until its blocks have been written, they say nothing.
     pub(crate) fn new(path: &str, blocks: u64, secret: Secret) -> Result<Filter, Error> {
         File::create(path)?.set_len(blocks * BLOCK_SIZE as u64)?;
-        Filter::open(path, blocks, secret)
+        Filter::open(path, blocks, secret, false)
     }
 
-    pub(crate) fn open(path: &str, blocks: u64, secret: Secret) -> Result<Filter, Error> {
-        let file = OpenOptions::new().read(true).write(true).open(path)?;
+    pub(crate) fn open(
+        path: &str,
+        blocks: u64,
+        secret: Secret,
+        read_only: bool,
+    ) -> Result<Filter, Error> {
+        let file = if read_only {
+            File::open(path)?
+        } else {
+            OpenOptions::new().read(true).write(true).open(path)?
+        };
         if file.metadata()?.len() != blocks * BLOCK_SIZE as u64 {
             return Err(Error::from(ErrorKind::InvalidData));
         }
@@ -84,6 +93,16 @@ impl Filter {
             blocks,
             secret,
         })
+    }
+
+    pub(crate) fn check_block(&self, at: u64) -> Result<(), Error> {
+        let mut block = [0; BLOCK_SIZE];
+        self.file
+            .read_exact_at(&mut block, at * BLOCK_SIZE as u64)?;
+        if !is_whole(&block, &self.secret, at) {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        Ok(())
     }
 
     /// Whether the base may have a key whose place is on this page.

@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod inspection;
+
 fn first_of(client: &Client) -> String {
     let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
     String::from(at(&first, &["result", "hash"]).text().unwrap())
@@ -309,9 +311,11 @@ fn database_files(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
             let name = entry.file_name().unwrap().to_str().unwrap();
             let stored = matches!(
                 name,
-                "head" | "blocks" | "index" | "all" | "lock" | "base-7"
+                "head" | "head.new" | "blocks" | "index" | "all" | "lock"
             ) || name.starts_with("pieces-")
-                || name.starts_with("table-");
+                || name.starts_with("table-")
+                || name.starts_with("base-")
+                || name.starts_with("log-");
             let bytes = if stored && entry.is_file() {
                 std::fs::read(&entry).unwrap()
             } else {
@@ -567,6 +571,9 @@ fn check_db_rejects_incomplete_heads_and_reports_snap_progress() {
     std::fs::write(&path, &progress).unwrap();
     inspect(dir, GENESIS, "13 Snap progress bytes", true);
     inspect_mode(dir, GENESIS, "reachability not checked", false, true);
+    let report = inspection::run(dir, GENESIS, &["--deep"], 1);
+    assert_eq!(at(&report, &["error", "stage"]).text(), Some("state"));
+    assert_eq!(at(&report, &["flat", "status"]).text(), Some("not_checked"));
 }
 
 #[test]
@@ -627,6 +634,8 @@ fn check_db_deep_distinguishes_stale_hints_from_missing_state() {
         true,
     );
     deep("1 nonzero hints, 0 stale hints", true);
+    let report = inspection::run(&dir, path, &["--deep"], 0);
+    assert_eq!(at(&report, &["flat", "status"]).text(), Some("absent"));
 
     let head = std::fs::read(dir.join("tries/head")).unwrap();
     let id = u64::from_le_bytes(head[8..16].try_into().unwrap());
@@ -658,13 +667,30 @@ fn check_db_deep_distinguishes_stale_hints_from_missing_state() {
         std::fs::write(&file, stale).unwrap();
         deep("1 stale hints (0 without fallback)", true);
     }
-    // Disk::piece_at accepts the prefix hash and reads exactly the hinted
-    // length. With the correct hash, lookup will not try another position.
-    let mut short = original.clone();
-    let place = u64::from_le_bytes(short[hint.clone()].try_into().unwrap());
-    short[hint.clone()].copy_from_slice(&(place - 1).to_le_bytes());
-    std::fs::write(&file, short).unwrap();
-    deep("matching hash but invalid piece extent", false);
+    // A stale length can be recovered using the complete indexed copy.
+    let place = u64::from_le_bytes(original[hint.clone()].try_into().unwrap());
+    for wrong in [
+        place - 1,
+        place + 1,
+        place - storage.len() as u64,
+        place | 0xff_ffff,
+    ] {
+        let mut stale = original.clone();
+        stale[hint.clone()].copy_from_slice(&wrong.to_le_bytes());
+        std::fs::write(&file, stale).unwrap();
+        deep("1 wrong-length hints", true);
+        let report = inspection::run(&dir, path, &["--deep"], 0);
+        for field in ["stale", "wrong_length", "recovered"] {
+            assert_eq!(
+                at(&report, &["hints", field]),
+                &Json::Number(String::from("1"))
+            );
+        }
+        assert_eq!(
+            at(&report, &["hints", "first", "reason"]).text(),
+            Some("length")
+        );
+    }
 
     let mut zero = original.clone();
     zero[hint].fill(0);
@@ -690,7 +716,10 @@ fn check_db_deep_distinguishes_stale_hints_from_missing_state() {
 
 #[test]
 fn check_db_deep_follows_retained_parents_of_a_finalized_block() {
-    let mut client = Client::start("check-ancestors");
+    let mut client = Client::start_with(folder("check-ancestors"), GENESIS, &["--flat", "on"]);
+    wait_until("flat genesis not saved", &|| {
+        client.folder.join("flat/head").is_file()
+    });
     let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let genesis_root = hex(at(&first, &["result", "stateRoot"]).text().unwrap()).unwrap();
     client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
@@ -717,6 +746,14 @@ fn check_db_deep_follows_retained_parents_of_a_finalized_block() {
         true,
     );
     deep("ancestors: 1 reachable, 63 roots absent", true);
+    let report = inspection::run(dir, GENESIS, &["--deep"], 0);
+    assert_eq!(at(&report, &["flat", "status"]).text(), Some("match"));
+    assert_eq!(
+        at(&report, &["flat", "base_root"]).bytes().unwrap(),
+        genesis_root
+    );
+    assert_ne!(at(&report, &["flat", "last_log"]), &Json::Null);
+    assert_eq!(at(&report, &["structure", "state_root"]).text(), Some(root));
 
     // The genesis root can be pruned. While it is present, the checker
     // must still follow its children, even those no longer in block 64.

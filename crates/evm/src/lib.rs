@@ -35,6 +35,7 @@ pub use early::{Made, Making};
 pub use env::{Block, Fork, Transaction};
 pub use fill::Filler;
 pub use flat::Flat;
+pub use flats::{flat_account, flat_slot};
 pub use frames::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, FrameError, FrameReceipt, FrameTransaction,
     PROOF, SENDER, TransactionFrame, VERIFY, claim_size, is_signature_verifier, run_frames,

@@ -186,6 +186,14 @@ pub struct ReadIndex {
     pub pending: u64,
 }
 
+/// A bad length is recoverable when an indexed copy exists. Distinguish
+/// this from an offset which no longer names this hash.
+pub enum Hint {
+    Hit(u64),
+    WrongLength,
+    Miss,
+}
+
 impl ReadIndex {
     fn prefix(&self, at: u64) -> Result<(Hash, u32), String> {
         let mut bytes = [0; PREFIX];
@@ -279,22 +287,42 @@ impl ReadIndex {
 
     /// A hint is advisory, but must identify the whole piece, even for
     /// different hashes with the same table key.
-    pub fn hinted(&self, hash: &Hash, place: u64) -> Result<Option<u64>, String> {
-        let Some(at) = layout::hint_start(place, self.end) else {
-            return Ok(None);
-        };
+    pub fn hint(&self, hash: &Hash, place: u64) -> Result<Hint, String> {
+        // Read only the prefix when a real offset has a length extending
+        // beyond the file. That is still a wrong length, not a bad offset.
+        let at = near_slot(hash, place).start();
+        let boundary = self.starts.has(at);
+        if !boundary && layout::hint_start(place, self.end).is_none() {
+            return Ok(Hint::Miss);
+        }
         let (name, size) = self.prefix(at)?;
         if name != *hash {
-            return Ok(None);
+            return Ok(Hint::Miss);
         }
-        // get_near returns immediately on a hash match, even for a
-        // truncated length. An indexed copy cannot rescue that read.
-        if !self.starts.has(at) || size as usize != near_slot(hash, place).size() {
+        if !layout::hint_length(place, size) {
+            return Ok(Hint::WrongLength);
+        }
+        if !boundary {
             return Err(format!(
-                "place {place} at byte {at}: matching hash but invalid piece extent"
+                "place {place} at byte {at}: matching prefix inside a piece"
             ));
         }
-        Ok(Some(at))
+        Ok(Hint::Hit(at))
+    }
+
+    pub fn hinted(&self, hash: &Hash, place: u64) -> Result<Option<u64>, String> {
+        match self.hint(hash, place)? {
+            Hint::Hit(at) => Ok(Some(at)),
+            Hint::WrongLength | Hint::Miss => Ok(None),
+        }
+    }
+
+    /// Use the hint only for a complete match. Never mask a read error.
+    pub fn locate(&self, hash: &Hash, near: u64) -> Result<Option<u64>, String> {
+        match self.hinted(hash, near)? {
+            Some(at) => Ok(Some(at)),
+            None => self.find(hash),
+        }
     }
 
     /// Mirror lookup after restart, including the not-yet-merged log.

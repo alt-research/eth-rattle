@@ -18,6 +18,8 @@
 
 mod base;
 mod filter;
+mod inspect;
+pub use inspect::{Inspection, Snapshot, inspect};
 mod key;
 mod log;
 mod maker;
@@ -350,6 +352,52 @@ impl Chain {
     }
 }
 
+struct History {
+    newest: HashMap<Key, Option<Vec<u8>>>,
+    last: Option<(u64, u64)>,
+}
+
+// Inspection and recovery select the same committed history. Only recovery
+// may truncate logs, remove old files or open a writer.
+fn history(
+    folder: &str,
+    head: &Head,
+    root: &Hash,
+    read: impl Fn(&str, &Secret) -> Result<Vec<log::Record>, Error>,
+) -> Result<Option<History>, Error> {
+    // Some records lead from the base's state to the one with this root. This goes through
+    // them from the last one on, so what a key has there first is the newest.
+    let mut next = head.log;
+    while std::fs::exists(log_path(folder, next))? {
+        next = next
+            .checked_add(1)
+            .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+    }
+    let mut newest: HashMap<Key, Option<Vec<u8>>> = HashMap::new();
+    let mut at = *root;
+    let is_toward = |root: &Hash| head.toward.as_ref().is_none_or(|toward| toward == root);
+    let mut is_new_enough = is_toward(&at);
+    let mut last = None;
+    for number in (head.log..next).rev() {
+        let path = log_path(folder, number);
+        let mut records = read(&path, &head.secret)?;
+        while let Some(record) = records.pop() {
+            if record.root == at {
+                last.get_or_insert((number, record.end));
+                at = record.from;
+                is_new_enough |= is_toward(&at);
+                for change in record.changes {
+                    newest.entry(change.key).or_insert(change.value);
+                }
+            }
+        }
+    }
+    if at != head.root || !is_new_enough {
+        return Ok(None);
+    }
+    Ok(Some(History { newest, last }))
+}
+
 impl Flat {
     fn with(folder: &str, secret: Secret, root: Hash, writer: Writer) -> Flat {
         let mut parts = Vec::with_capacity(PARTS);
@@ -399,33 +447,9 @@ impl Flat {
         let Some(head) = Head::read(folder)? else {
             return Ok(None);
         };
-        // Some records lead from the base's state to the one with this root. This goes through
-        // them from the last one on, so what a key has there first is the newest.
-        let mut next = head.log;
-        while std::fs::exists(log_path(folder, next))? {
-            next += 1;
-        }
-        let mut newest: HashMap<Key, Option<Vec<u8>>> = HashMap::new();
-        let mut at = *root;
-        let is_toward = |root: &Hash| head.toward.as_ref().is_none_or(|toward| toward == root);
-        let mut is_new_enough = is_toward(&at);
-        let mut last = None;
-        for number in (head.log..next).rev() {
-            let mut records = log::read(&log_path(folder, number), &head.secret)?;
-            while let Some(record) = records.pop() {
-                if record.root == at {
-                    last.get_or_insert((number, record.end));
-                    at = record.from;
-                    is_new_enough |= is_toward(&at);
-                    for change in record.changes {
-                        newest.entry(change.key).or_insert(change.value);
-                    }
-                }
-            }
-        }
-        if at != head.root || !is_new_enough {
+        let Some(History { newest, last }) = history(folder, &head, root, log::read)? else {
             return Ok(None);
-        }
+        };
         let (number, end) = last.unwrap_or((head.log, 0));
         let path = base_path(folder, head.base);
         let base = match Base::open(&path, head.pages, head.secret) {
@@ -1156,6 +1180,64 @@ mod tests {
         }
     }
 
+    #[test]
+    fn inspection_selects_one_history_without_truncating_it() {
+        let dir = folder("inspect-log");
+        let a = [7; 32];
+        let b = [8; 32];
+        let c = [9; 32];
+        let (flat, filling) = Flat::start(&dir, &a, [3; 16]).unwrap();
+        let key = flat.account(&a);
+        let slot = flat.slot(&a, &b);
+        filling.add(&key, &[1]).unwrap();
+        filling.add(&slot, &[2]).unwrap();
+        flat.finish(filling).unwrap();
+        flat.add(
+            &a,
+            &b,
+            vec![
+                Change {
+                    key,
+                    value: Some(vec![3]),
+                },
+                Change {
+                    key: slot,
+                    value: None,
+                },
+            ],
+        );
+        flat.save(&b).unwrap();
+        flat.has_saved(&b);
+        flat.add(
+            &b,
+            &c,
+            vec![Change {
+                key,
+                value: Some(vec![4]),
+            }],
+        );
+        flat.save(&c).unwrap();
+        let head = Head::read(&dir).unwrap().unwrap();
+        let path = log_path(&dir, head.log);
+        let mut log = std::fs::read(&path).unwrap();
+        let Inspection::Ready(snapshot) = inspect(&dir, &b).unwrap() else {
+            panic!("missing root");
+        };
+        assert_eq!(snapshot.entries, 1);
+        assert_eq!(snapshot.account(&a).unwrap(), Some(vec![3]));
+        assert_eq!(snapshot.slot(&a, &b).unwrap(), None);
+        assert_eq!(std::fs::read(&path).unwrap(), log);
+        assert!(matches!(
+            inspect(&dir, &[0; 32]).unwrap(),
+            Inspection::Stale { .. }
+        ));
+        log.push(0);
+        std::fs::write(&path, &log).unwrap();
+        assert!(inspect(&dir, &b).is_err());
+        assert_eq!(std::fs::read(path).unwrap(), log);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// If the client ends while pages of the base change, some are newer than the head's root. Then
     /// the base is of no use for a state before the one that they change to, which can come from a
     /// backup of the tries.
@@ -1192,6 +1274,15 @@ mod tests {
         assert!(Head::read(&top).unwrap().unwrap().toward.is_none());
         for (index, root) in roots.iter().enumerate() {
             copy(&crashed, &again, |_| true);
+            match inspect(&again, root).unwrap() {
+                Inspection::Ready(snapshot) => {
+                    assert_eq!(index, 2);
+                    assert_eq!(snapshot.entries, 200);
+                    assert_eq!(snapshot.account(&account(2)).unwrap(), Some(vec![12]));
+                }
+                Inspection::Stale { .. } => assert!(index < 2),
+                _ => panic!("expected a head"),
+            }
             let found = Flat::open(&again, root).unwrap();
             assert_eq!(found.is_some(), index == 2, "state {index}");
             let Some(found) = found else {

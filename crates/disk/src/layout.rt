@@ -190,3 +190,12 @@ pub fn hint_start(place: u64, end: u64) -> Option<u64>
         None
     }
 }
+
+/// The length field in an advisory position is only 24 bits. Compare
+/// against all four bytes of the prefix, including its high byte.
+#[total]
+pub fn hint_length(place: u64, stored: u32) -> bool
+    ensures { result ≡ specs.hint_length place stored }
+{
+    place % 16777216 == stored as u64
+}
