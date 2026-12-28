@@ -18,7 +18,7 @@
 //   the reason.
 
 mod check;
-pub use check::check_db;
+pub use check::{check_db, inspect_db};
 
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};

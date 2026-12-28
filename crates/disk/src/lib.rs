@@ -31,7 +31,7 @@ mod layout {
 
 mod inspect;
 
-pub use inspect::{Inspection, inspect};
+pub use inspect::{Inspection, Piece, ReadIndex, inspect, inspect_with_index};
 pub use layout::{extras_fit, record_end};
 
 use std::collections::HashMap;
@@ -852,7 +852,7 @@ fn remove_others(folder: &str, summary: &Summary) -> Result<(), Error> {
 fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
     let mut at = start;
     let mut slots = Vec::new();
-    read_pieces(pieces, &mut at, end, Some(&mut slots))?;
+    read_pieces(pieces, &mut at, end, Some(&mut slots), None)?;
     slots.sort();
     Ok(slots)
 }
@@ -864,6 +864,7 @@ fn read_pieces(
     at: &mut u64,
     end: u64,
     mut slots: Option<&mut Vec<Slot>>,
+    mut marks: Option<&mut inspect::Marks>,
 ) -> Result<u64, Error> {
     let mut bytes = Vec::new();
     let mut first = *at;
@@ -881,6 +882,9 @@ fn read_pieces(
         let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
         let next =
             layout::piece_end(*at, size, end).ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        if let Some(starts) = &mut marks {
+            starts.insert(*at);
+        }
         if let Some(items) = &mut slots {
             let mut hash = [0; 32];
             hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
@@ -2213,6 +2217,7 @@ mod tests {
             assert_eq!(report.version, version);
             assert_eq!(report.anchor, [5; 32]);
             assert_eq!(report.pieces, 300);
+            assert_eq!(deep(&folder).unwrap().slots, 300);
             assert_eq!(report.progress_bytes, 13);
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }
@@ -2251,6 +2256,12 @@ mod tests {
                 if n == 768 {
                     let report = inspect(&folder).unwrap();
                     assert_eq!(report.pieces, 94);
+                    let index = deep(&folder).unwrap();
+                    assert_eq!(index.slots, 80);
+                    for i in 0..94 {
+                        let at = index.find(&hash(i)).unwrap().unwrap();
+                        assert_eq!(index.ordinal(at).unwrap(), i as usize);
+                    }
                     assert_eq!(report.buckets, n);
                 } else {
                     assert!(inspect(&folder).is_err());
@@ -2275,6 +2286,126 @@ mod tests {
         assert_eq!(disk.summary.buckets, 64);
         check(&disk, 0, 95);
         assert_eq!(inspect(&folder).unwrap().version, 4);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn position_bounds_and_probe_distance() {
+        assert_eq!(layout::hint_start(0, u64::MAX), None);
+        assert_eq!(layout::hint_start(1 << 24, 51), None);
+        assert_eq!(layout::hint_start(1 << 24, 52), Some(16));
+        assert_eq!(layout::hint_start(u64::MAX, u64::MAX), Some((1 << 44) - 16));
+        assert!(!layout::fits_piece(u64::MAX, 0, u64::MAX));
+        assert!(!layout::fits_piece(16, u64::MAX, u64::MAX));
+        for n in [64, 768, 1 << 40] {
+            assert!(layout::probe_reaches(n - 1, 1, n, 2));
+            assert!(!layout::probe_reaches(n - 1, 1, n, 1));
+            assert!(!layout::probe_reaches(n, 1, n, n));
+        }
+    }
+
+    fn deep(folder: &str) -> Result<ReadIndex, String> {
+        Ok(inspect_with_index(folder, true)?.1.unwrap())
+    }
+
+    #[test]
+    fn deep_checks_copies_and_pending_pieces_by_their_whole_hash() {
+        let folder = folder("deep-copies");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        let a = [3; 32];
+        let mut b = a;
+        b[31] = 9;
+        let original = disk.add(&a, b"first").unwrap();
+        let copy = disk.add_again(&a, b"first").unwrap();
+        disk.commit(&[4; 32]).unwrap();
+        disk.settle().unwrap();
+        let pending = disk.add(&b, b"other").unwrap();
+        disk.commit(&[4; 32]).unwrap();
+        let index = deep(&folder).unwrap();
+        assert_eq!((index.slots, index.copies), (1, 1));
+        for (i, (name, place)) in [(a, original), (a, copy), (b, pending)].iter().enumerate() {
+            let at = index.hinted(name, *place).unwrap().unwrap();
+            assert_eq!(index.ordinal(at).unwrap(), i);
+            assert_eq!(index.piece(at).unwrap().hash, *name);
+        }
+        assert_eq!(index.find(&a).unwrap(), Some(STEP));
+        assert_eq!(index.find(&b).unwrap(), index.hinted(&b, pending).unwrap());
+        assert_eq!(
+            disk.get_near(&a, original - 1).unwrap(),
+            Some(b"firs".to_vec())
+        );
+        assert!(index.hinted(&a, original - 1).is_err());
+        assert!(index.hinted(&a, original + 1).is_err());
+        for wrong in [0, pending, original + (1 << 24), u64::MAX] {
+            assert_eq!(index.hinted(&a, wrong).unwrap(), None);
+        }
+        disk.add_again(&[99; 32], b"alone").unwrap();
+        disk.commit(&[4; 32]).unwrap();
+        disk.settle().unwrap();
+        assert!(deep(&folder).err().unwrap().contains("no indexed copy"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn deep_follows_overflow_across_zero_and_rejects_a_gap() {
+        let folder = folder("deep-wrap");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        for i in 0..=SLOTS {
+            let mut name = [255; 32];
+            name[8..16].copy_from_slice(&(i as u64).to_le_bytes());
+            disk.add(&name, b"x").unwrap();
+        }
+        disk.commit(&[4; 32]).unwrap();
+        disk.settle().unwrap();
+        let index = deep(&folder).unwrap();
+        assert_eq!(index.slots, SLOTS as u64 + 1);
+        let mut bytes = vec![0; BUCKET_SIZE];
+        disk.table.read(0, &mut bytes).unwrap();
+        assert_eq!(used_slots(&bytes), 1);
+        let at = slot_at(&bytes, 0).start();
+        let name = index.piece(at).unwrap().hash;
+        assert_eq!(index.find(&name).unwrap(), Some(at));
+        assert!(index.ordinal(at).unwrap() <= SLOTS);
+        disk.table.write(1, &bytes).unwrap();
+        disk.table.write(0, &vec![0; BUCKET_SIZE]).unwrap();
+        assert!(deep(&folder).err().unwrap().contains("lookup stops"));
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn deep_rejects_bad_slots_and_counts_legacy_crash_residue() {
+        let folder = folder("deep-slots");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        let name = [0; 32];
+        let place = disk.add(&name, &[0; 64]).unwrap();
+        disk.commit(&[4; 32]).unwrap();
+        disk.settle().unwrap();
+        let mut bytes = vec![0; BUCKET_SIZE];
+        let write = |bytes: &mut [u8], i, key, place| {
+            put_slot(bytes, i, &Slot { key, place });
+            disk.table.write(0, bytes).unwrap();
+        };
+        for (key, target, error) in [
+            (1, place, "prefix mismatch"),
+            (0, place - 1, "size or hash"),
+            (0, place + (1 << 24) - 32, "boundary"),
+            (0, 64, "boundary"),
+            (0, 0, "live slots"),
+        ] {
+            write(&mut bytes, 0, key, target);
+            assert!(deep(&folder).err().unwrap().contains(error));
+        }
+        write(&mut bytes, 0, 0, place);
+        write(&mut bytes, 1, 0, place);
+        assert!(deep(&folder).err().unwrap().contains("duplicate"));
+        write(&mut bytes, 1, 0, 0);
+        write(&mut bytes, 2, 0, place);
+        assert!(deep(&folder).err().unwrap().contains("empty slot"));
+        write(&mut bytes, 2, 0, 0);
+        write(&mut bytes, 1, 0, u64::MAX);
+        assert_eq!(deep(&folder).unwrap().stale, 1);
+        write(&mut bytes, 0, 0, u64::MAX);
+        assert!(deep(&folder).err().unwrap().contains("live slots"));
         std::fs::remove_dir_all(folder).unwrap();
     }
 

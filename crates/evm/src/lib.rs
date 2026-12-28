@@ -52,7 +52,9 @@ pub use state::{
     Code, Commit, EMPTY_CODE, EMPTY_CODE_HASH, Encoded, Keeping, Lead, Left, Log, Saved, Saving,
     State, Unknown, Uses, Witness,
 };
-pub use state::{has_code, parts_of, storage_of, view_has_code, write_code};
+pub use state::{
+    has_code, other_name as alternate_code_name, parts_of, storage_of, view_has_code, write_code,
+};
 pub use trace::{
     Effects, REVERTED, Step, TRACE_SIZE, Trace, TraceOptions, TracedAccount, TracedAccounts,
     TracedCall, TracedGas, TracedLog, instruction_name, is_known, unknown_name,

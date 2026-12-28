@@ -179,11 +179,59 @@ in that order. The checker counts transactions in the block and compares their
 fork-specific hashes with the index prefixes and any hashes in that part.
 It leaves the optional `flat` directory alone, including when that index is stale.
 
-Exit status 0 means that the structural checks passed. The report counts records
-without checksums. It does not verify the flat state, table entries, trie contents, position hints,
-state roots, sender identities or block execution. It cannot establish sync progress
-or decide which files to repair. Use the current binary for inspection and keep
-older binaries away from folders a newer client has written.
+In the default mode, exit status 0 means the structural checks passed. The
+report counts records without checksums. Merged pieces can outnumber live slots
+because copying can put the same node near multiple parents. This mode checks
+the lower bound on that count and leaves the identity of copies to deep mode.
+
+### Deep inspection
+
+```sh
+client check-db --deep --genesis GENESIS.json --data FOLDER
+```
+
+This uses the same lock and adds three checks to the structural scan.
+
+1. The checker reads every slot in the table named by the head. It verifies
+   empty slots, probe paths including wraparound, exact merged piece boundaries,
+   sizes, key prefixes, unique locations and the live count. Extra merged
+   copies need an indexed record with the same full hash. Entries from an
+   older crash beyond the committed end are counted separately. The pending
+   log supplies a separate in-memory index, as on restart. Old tables and
+   temporary runs never contribute to a lookup.
+2. Every piece is checked against its content hash. A trie node can carry a
+   suffix of positions outside its logical hash. Code can resemble a node
+   or carry bytes resembling positions. For each nonzero hint the checker
+   verifies the position, size and full target hash. A stale hint can fall
+   back to an indexed copy. A matching hash with the wrong extent is an
+   error because the reader could consume the wrong bytes without falling
+   back. A read error also stops the scan.
+3. The block named by the head supplies the required state root, even if
+   newer blocks are in the index. Following parent hashes over at most 256
+   executed ancestors, the checker also walks each older root still present.
+   It verifies account and storage paths, including inline children, and
+   contract code. Shared pieces contribute once to the union of visited
+   pieces. Counts of leaves describe traversed data, not a balance or a
+   count of unique addresses.
+
+Exit status 1 covers missing required state, unavailable files and integrity
+errors. Snap progress also gives status 1 in deep mode because completeness
+cannot be established. The default mode can still inspect the framing.
+A missing ancestor root alone cannot distinguish pruning from loss, so it
+appears as absent. A missing descendant below a retained root fails the check.
+Extra stale slots, stale hints outside required paths and pieces outside the
+walk are reported and left in place. A successful deep scan does not establish
+that every historical root was retained.
+
+Allow time for a second block index pass on non-genesis states, full hashing
+and random reads. Budget about one bit per 16 bytes of the pieces file for
+record starts and another bitmap during table checking, plus 16 bytes per
+pending record, two bytes per physical piece for traversal and buffer space.
+The checker can consume substantial memory on a large database.
+
+Neither mode verifies the optional flat state, sender identities or block
+execution. Keep older binaries away from folders a newer client has written.
+See [SOUNDNESS.md](../SOUNDNESS.md#disk-layout) for the proof boundary.
 
 ## After a crash
 

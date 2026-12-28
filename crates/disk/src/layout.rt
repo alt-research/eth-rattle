@@ -149,3 +149,44 @@ pub fn piece_end(at: u64, size: u32, end: u64) -> Option<u64>
     }
     Some(at + width)
 }
+
+/// A slot names a whole committed prefix and payload. Neither the reserved
+/// first step nor a partially written piece is a valid target.
+#[total]
+pub fn fits_piece(start: u64, size: u64, end: u64) -> bool
+    ensures { result ≡ specs.fits_piece start size end }
+{
+    start >= 16 && start <= end && end - start >= 36 && size <= end - start - 36
+}
+
+/// Can a lookup reach this bucket from home across the preceding run of
+/// full buckets? Subtract before adding, even when the run wraps at zero.
+#[total]
+pub fn probe_reaches(home: u64, bucket: u64, buckets: u64, full: u64) -> bool
+    ensures { result ≡ specs.probe_reaches home bucket buckets full }
+{
+    if home >= buckets || bucket >= buckets {
+        return false;
+    }
+    if home <= bucket {
+        bucket - home <= full
+    } else {
+        buckets - home + bucket <= full
+    }
+}
+
+/// Decode the 40-bit offset in steps and the 24-bit length. A zero
+/// position and a reference outside the committed file cannot be used.
+#[total]
+pub fn hint_start(place: u64, end: u64) -> Option<u64>
+    ensures { result ≡ specs.hint_start place end }
+    ensures bounded { (at : ℕ) → result ≡ Some at → (16 ≤ at) × (at + 36 ≤ end) }
+{
+    let at = (place / 16777216) * 16;
+    let size = place % 16777216;
+    if fits_piece(at, size, end) {
+        Some(at)
+    } else {
+        None
+    }
+}

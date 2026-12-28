@@ -110,6 +110,7 @@ enum Wish {
 }
 
 struct Options {
+    deep: bool,
     genesis: String,
     data: String,
     jwt: String,
@@ -875,8 +876,9 @@ fn save_apart(shared: &Shared, save: Save) -> Result<(), String> {
     Ok(())
 }
 
-fn options(arguments: &[String]) -> Option<Options> {
+fn options(arguments: &[String], check: bool) -> Option<Options> {
     let mut options = Options {
+        deep: false,
         genesis: String::new(),
         data: String::new(),
         jwt: String::new(),
@@ -894,6 +896,11 @@ fn options(arguments: &[String]) -> Option<Options> {
     };
     let mut i = 1;
     while i < arguments.len() {
+        if check && !options.deep && arguments[i] == "--deep" {
+            options.deep = true;
+            i += 1;
+            continue;
+        }
         let value = arguments.get(i + 1)?.clone();
         match arguments[i].as_str() {
             "--genesis" => options.genesis = value,
@@ -1145,7 +1152,10 @@ fn run(options: &Options, check: bool) -> Result<(), String> {
         .map_err(|error| format!("{path}: not valid JSON at byte {}", error.0))?;
     let (config, first) = genesis::read(&file).map_err(|error| format!("{path}: {error}"))?;
     if check {
-        println!("{}", node::check_db(&config, &first.header, &options.data)?);
+        println!(
+            "{}",
+            node::inspect_db(&config, &first.header, &options.data, options.deep)?
+        );
         return Ok(());
     }
     tell(&[format!(
@@ -1273,11 +1283,11 @@ fn main() {
     } else {
         &arguments[..]
     };
-    let options = match options(args) {
-        Some(options) if !check || args.len() == 5 => options,
+    let options = match options(args, check) {
+        Some(options) if !check || args.len() == 5 + options.deep as usize => options,
         _ => {
             eprintln!(
-                "usage: client check-db --genesis GENESIS.json --data FOLDER\n\\
+                "usage: client check-db [--deep] --genesis GENESIS.json --data FOLDER\n\\
                  or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\

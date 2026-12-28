@@ -19,7 +19,10 @@ pub use nodes::{
     Changes, Drafted, Drafter, EMPTY_ROOT, IsOver, Moved, Moving, Nodes, Opened, Part, Reach,
     Reached, Roots, TrieError,
 };
-pub use nodes::{RootOf, is_node, parts_below, with_known_places, with_places, without_places};
+pub use nodes::{
+    RootOf, StateLinks, is_node, parts_below, state_links, with_known_places, with_places,
+    without_places,
+};
 pub use range::{Below, Checked, Walk, WrongRange, below, check_range, read_path, write_path};
 
 /// One entry: the key's nibbles, and the value.

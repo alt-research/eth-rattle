@@ -190,6 +190,8 @@ target/release/conformance blockchain PATH...    # official tests
 
 # Check a stopped client or a consistent snapshot without running recovery.
 target/release/client check-db --genesis GENESIS.json --data FOLDER
+# Also scan the complete table, validate position hints and walk retained states.
+target/release/client check-db --deep --genesis GENESIS.json --data FOLDER
 
 # A client for a test network. See skills/run-client and docs/OPERATING.md for the rest.
 target/release/client --genesis GENESIS.json --data FOLDER

@@ -1,13 +1,16 @@
 // Inspect a stopped node or a consistent snapshot. Do not use Store::open
 // or Disk::open here: opening for recovery changes the files.
+mod deep;
+
 use super::{
     Extras, HEAD_SIZE, MOST_LINE, MOST_PART, Record, START_SIZE, SUM_SIZE, parse_record, sizes_of,
     unpack,
 };
 use chain::{Config, Header, decode_block, transaction_hash};
-use evm::Fork;
+use evm::{Fork, Hash};
 use hashes::Keccak;
 use rlp::Reader;
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Error, Read, Seek, SeekFrom};
 
@@ -172,8 +175,74 @@ fn check_body(
     check_transactions(item, &block, extras, fork, first)
 }
 
+/// Match Node::find_older_states. The anchor can precede the tip and
+/// index order need not follow parents. Only keep headers in the retention
+/// window, then follow exact parent hashes, stopping at an unexecuted block.
+fn ancestors(
+    index: &mut BufReader<File>,
+    size: u64,
+    config: &Config,
+    anchor: &Header,
+) -> Result<Vec<(u64, Hash)>, String> {
+    let mut roots = Vec::new();
+    if anchor.number == 0 {
+        return Ok(roots);
+    }
+    let least = anchor.number.saturating_sub(crate::node::KEPT_STATES);
+    let mut window = BTreeMap::new();
+    index
+        .seek(SeekFrom::Start(0))
+        .map_err(|e| format!("index: {e}"))?;
+    let mut data = Vec::new();
+    let mut line = 0;
+    while line < size {
+        read_line(index, size - line, &mut data)
+            .map_err(|e| format!("index at byte {line}: {e}"))?;
+        let item = parse_record(&mut Reader::new(&data), line, true)
+            .map_err(|e| format!("index at byte {line}: {e:?}"))?;
+        let (header, _) = Header::decode(&item.header, config)
+            .map_err(|e| format!("index at byte {line}: invalid header: {e:?}"))?;
+        if header.number >= least
+            && header.number < anchor.number
+            && (line == 0 || item.place.has_receipts())
+        {
+            window.insert(
+                header.hash,
+                (header.number, header.parent_hash, header.state_root),
+            );
+        }
+        line += data.len() as u64;
+    }
+    let mut number = anchor.number;
+    let mut parent = anchor.parent_hash;
+    while number > least {
+        let Some(&(height, next, root)) = window.get(&parent) else {
+            break;
+        };
+        if height != number - 1 {
+            return Err(format!(
+                "index: unexpected parent height {height} below {number}"
+            ));
+        }
+        roots.push((height, root));
+        number = height;
+        parent = next;
+    }
+    Ok(roots)
+}
+
 /// Verify file structure and report data that could not be checked.
 pub fn check_db(config: &Config, first: &Header, folder: &str) -> Result<String, String> {
+    inspect_db(config, first, folder, false)
+}
+
+/// Hold the same lock across structural checks and the optional state walk.
+pub fn inspect_db(
+    config: &Config,
+    first: &Header,
+    folder: &str,
+    deep: bool,
+) -> Result<String, String> {
     let path = format!("{folder}/lock");
     let lock = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
     if lock.try_lock().is_err() {
@@ -181,7 +250,7 @@ pub fn check_db(config: &Config, first: &Header, folder: &str) -> Result<String,
             "{path}: cannot lock a live or unavailable database"
         ));
     }
-    let state = disk::inspect(&format!("{folder}/tries"))?;
+    let (state, table) = disk::inspect_with_index(&format!("{folder}/tries"), deep)?;
     let moving = format!("{folder}/blocks.new");
     if std::fs::exists(&moving).map_err(|e| format!("{moving}: {e}"))? {
         return Err(format!("{moving}: unfinished directory migration"));
@@ -203,7 +272,7 @@ pub fn check_db(config: &Config, first: &Header, folder: &str) -> Result<String,
     let mut packed = 0u64;
     let mut line = 0;
     let mut end = 0;
-    let mut anchor = false;
+    let mut anchor = None;
     while line < size {
         read_line(&mut index, size - line, &mut data)
             .map_err(|e| format!("index at byte {line}: {e}"))?;
@@ -215,7 +284,7 @@ pub fn check_db(config: &Config, first: &Header, folder: &str) -> Result<String,
         let (header, rules) = Header::decode(&item.header, config)
             .map_err(|e| format!("index at byte {line}: invalid header: {e:?}"))?;
         if header.hash == state.anchor {
-            anchor = true;
+            anchor = Some(header);
         }
         let next =
             disk::record_end(item.place.start, end, item.size, 0, 0, limit).ok_or_else(|| {
@@ -242,15 +311,28 @@ pub fn check_db(config: &Config, first: &Header, folder: &str) -> Result<String,
             limit - end
         ));
     }
-    if !anchor {
+    let Some(anchor) = anchor else {
         return Err(String::from(
             "tries/head: saved block is missing from the index",
         ));
-    }
+    };
+    let details = match table {
+        Some(table) => {
+            let older = if state.progress_bytes == 0 {
+                ancestors(&mut index, size, config, &anchor)?
+            } else {
+                Vec::new()
+            };
+            deep::check(&table, &state, anchor.number, &anchor.state_root, &older)?
+        }
+        None => String::from(
+            "not checked: flat state, trie contents, table entries, state roots, sender identities or execution",
+        ),
+    };
     Ok(format!(
         "structure OK: {} records ({} packed), {} index bytes, {} blocks bytes, {} records without checksums\n\
          tries: v{}, {} buckets, {} pieces, committed end {}, {} Snap progress bytes\n\
-         not checked: flat state, trie contents, table entries, state roots, sender identities or execution",
+         {details}",
         count,
         packed,
         size,
