@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "trie",
@@ -12,4 +12,10 @@ rattle_library(
         "//crates/rlp",
         "//crates/threads",
     ],
+)
+
+rattle_test(
+    name = "trie_test",
+    size = "medium",
+    crate = ":trie",
 )

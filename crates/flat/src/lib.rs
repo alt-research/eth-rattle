@@ -16,6 +16,17 @@
 // Geth's path database and ethrex have the same split between tries and values, and ethrex
 // also changes to the branch of the block that runs.
 
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod visible;
+#[cfg(cargo_build)]
+mod visible {
+    include!(concat!(env!("OUT_DIR"), "/visible.rs"));
+}
+
 mod base;
 mod filter;
 mod inspect;
@@ -39,6 +50,7 @@ use threads::share_out;
 
 pub use base::Change;
 pub use key::Key;
+pub use visible::fast;
 
 pub type Hash = [u8; 32];
 
@@ -713,13 +725,11 @@ impl Flat {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(versions) = part.get(key) {
-            for version in versions.iter().rev() {
-                if version.number <= number {
-                    return match &version.value {
-                        Some(value) => Answer::Value(value.clone()),
-                        None => Answer::Absent,
-                    };
-                }
+            if let Some(value) = visible::overlay(versions, number) {
+                return match value {
+                    Some(value) => Answer::Value(value.clone()),
+                    None => Answer::Absent,
+                };
             }
         }
         drop(part);
@@ -848,10 +858,7 @@ impl Flat {
                     .read()
                     .unwrap_or_else(PoisonError::into_inner);
                 let versions = part.get(&key).map_or(&[][..], Vec::as_slice);
-                let newest = versions
-                    .iter()
-                    .rev()
-                    .find(|version| version.number <= number);
+                let newest = visible::newest(versions, number);
                 if let Some(version) = newest {
                     changes.push(Change {
                         key,
@@ -955,10 +962,7 @@ impl Flat {
         for part in &self.parts {
             let part = part.read().unwrap_or_else(PoisonError::into_inner);
             for (key, versions) in part.iter() {
-                let newest = versions
-                    .iter()
-                    .rev()
-                    .find(|version| version.number <= number);
+                let newest = visible::newest(versions, number);
                 if let Some(version) = newest {
                     changes.push(Change {
                         key: *key,
@@ -1178,6 +1182,44 @@ mod tests {
                 std::fs::copy(entry.path(), format!("{to}/{name}")).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn latest_visible_write_includes_deletions() {
+        let history = [
+            Version {
+                number: 2,
+                value: Some(vec![1]),
+            },
+            Version {
+                number: 2,
+                value: Some(vec![2]),
+            },
+            Version {
+                number: 4,
+                value: None,
+            },
+            Version {
+                number: 7,
+                value: Some(vec![3]),
+            },
+        ];
+        for end in 0..=history.len() {
+            let versions = &history[..end];
+            for number in [0, 1, 2, 3, 4, 5, 6, 7, u64::MAX] {
+                let mut expected = None;
+                for v in versions {
+                    if v.number <= number {
+                        expected = Some(&v.value);
+                    }
+                }
+                assert_eq!(visible::overlay(versions, number), expected);
+            }
+        }
+        let absent: Option<Option<u8>> = Some(None);
+        assert_eq!(fast(false, &absent), Some(&None));
+        assert_eq!(fast(true, &absent), None);
+        assert_eq!(fast(false, &None::<u8>), None);
     }
 
     #[test]

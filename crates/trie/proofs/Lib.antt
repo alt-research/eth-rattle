@@ -1,0 +1,12 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+
+pub mod Paths
+pub mod Positions
+pub mod Reads
+
+pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)

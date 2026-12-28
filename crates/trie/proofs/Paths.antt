@@ -1,0 +1,197 @@
+-- The ideal decoder takes the very header and nibbles specified for the executable.
+from Prim.Native.Nat use ℕ, ◌<◌, ◌/◌, ◌%◌, ◌*◌, ◌+◌
+from Rattle.trie.specs use compact, header, nibbles, pack, decode
+from Rattle.trie.specs.State use bytes, root, before, ordered, write, apply, lookup, emit, Bytes, Binding, Encoding
+from native.List use length, take, take_of_length-le, length-eq-zero_iff
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use none, some
+from std.Logic use ◌⊎◌, inl, inr
+from std.Path use refl, ap, sym, ◌∙◌, ◌≡◌
+from RattleGenerated.Prelude use ⊤
+
+abbrev pub digits : List ℕ → Type 0
+digits [] = ⊤
+digits (d ∷ rest) = d < 16 × digits rest
+
+-- A complete sequence of pairs unpacks without dropping the last nibble.
+pairs : (ds : List ℕ) → digits ds → length ds % 2 ≡ 0 → nibbles (pack none ds) ≡ ds
+pairs [] _ _ = refl
+pairs (_ ∷ []) _ bad = absurd (omega bad)
+pairs (a ∷ b ∷ rest) (x, (y, more)) even =
+  let hi : ((a * 16 + b) % 256) / 16 ≡ a = omega (x, y) in
+  let lo : ((a * 16 + b) % 256) % 16 ≡ b = omega (x, y) in
+  let tail : length rest % 2 ≡ 0 = omega even in
+  rw (hi, lo, pairs rest more tail) refl
+
+even_path : (ds : List ℕ) (leaf : Bool) → digits ds → length ds % 2 ≡ 0 →
+  decode (compact ds leaf) ≡ some (leaf, ds)
+even_path ds true good even = rw (even, pairs ds good even) refl
+even_path ds false good even = rw (even, pairs ds good even) refl
+
+odd_path : (d : ℕ) (ds : List ℕ) (leaf : Bool) → d < 16 → digits ds → length (d ∷ ds) % 2 ≡ 1 →
+  decode (compact (d ∷ ds) leaf) ≡ some (leaf, d ∷ ds)
+odd_path d ds true small good odd =
+  let h : header ((3 * 16 + d) % 256) ≡ some (true, 1) = grind in
+  let digit : ((3 * 16 + d) % 256) % 16 ≡ d = omega in
+  let even : length ds % 2 ≡ 0 = omega odd in
+  rw (odd, h, digit, pairs ds good even) refl
+odd_path d ds false small good odd =
+  let h : header ((1 * 16 + d) % 256) ≡ some (false, 1) = grind in
+  let digit : ((1 * 16 + d) % 256) % 16 ≡ d = omega in
+  let even : length ds % 2 ≡ 0 = omega odd in
+  rw (odd, h, digit, pairs ds good even) refl
+
+pub roundtrip : (ds : List ℕ) (leaf : Bool) → digits ds →
+  decode (compact ds leaf) ≡ some (leaf, ds)
+roundtrip [] leaf good = even_path [] leaf good refl
+roundtrip (d ∷ ds) leaf good =
+  let p = length (d ∷ ds) % 2 in
+  let parity : (p ≡ 0) ⊎ (p ≡ 1) = omega in
+  elim parity [
+    inl even ↦ even_path (d ∷ ds) leaf good even
+    | inr odd ↦ odd_path d ds leaf good.0 good.1 odd
+  ]
+
+-- Storage and account keys arrive as 32 bytes; no bit is dropped in the path.
+pub nibbles-length : (key : List ℕ) → length (nibbles key) ≡ length key * 2
+nibbles-length [] = refl
+nibbles-length (b ∷ bs) = omega (nibbles-length bs)
+
+pub state-depth : (key : List ℕ) → length key ≡ 32 → length (nibbles key) ≡ 64
+state-depth key full = omega (nibbles-length key, full)
+
+pub valid-path : (key : List ℕ) → bytes key → digits (nibbles key)
+valid-path [] good = good
+valid-path (b ∷ bs) (bound, rest) = (omega, (omega, valid-path bs rest))
+
+pub key-back : (key : List ℕ) → bytes key → pack none (nibbles key) ≡ key
+key-back [] _ = refl
+key-back (b ∷ bs) (bound, rest) =
+  let byte : ((b / 16) * 16 + b % 16) % 256 ≡ b = omega in
+  rw (byte, key-back bs rest) refl
+
+-- Two distinct state keys cannot share a 64-nibble prefix. A branch or
+-- extension consumes at least one nibble, so this bounds the reference depth.
+pub full-prefix : (x y : List ℕ) → bytes x → bytes y → length x ≡ 32 → length y ≡ 32 →
+  take 64 (nibbles x) ≡ take 64 (nibbles y) → x ≡ y
+full-prefix x y bx by lx ly same =
+  let left : take 64 (nibbles x) ≡ nibbles x =
+    take_of_length-le (nibbles x) {i = 64} (omega (state-depth x lx)) in
+  let right : take 64 (nibbles y) ≡ nibbles y =
+    take_of_length-le (nibbles y) {i = 64} (omega (state-depth y ly)) in
+  sym (key-back x bx) ∙ ap (pack none) (sym left ∙ same ∙ right) ∙ key-back y by
+
+pub compact-key : (key : List ℕ) (leaf : Bool) → bytes key →
+  decode (compact (nibbles key) leaf) ≡ some (leaf, nibbles key)
+compact-key key leaf good = roundtrip (nibbles key) leaf (valid-path key good)
+
+pub empty-root : (enc : Encoding) → root enc [] ≡ enc.digest (enc.string [])
+empty-root _ = refl
+
+-- Ordered finite-map updates preserve key order, change the intended binding
+-- and leave every other lookup unchanged.
+pub irreflexive : (x : Bytes) → before x x ≡ false
+irreflexive [] = refl
+irreflexive (d ∷ ds) = grind (irreflexive ds)
+
+pub tied : (x y : Bytes) → before x y ≡ false → before y x ≡ false → x ≡ y
+tied [] [] _ _ = refl
+tied (_ ∷ _) [] _ bad = absurd (grind bad)
+tied [] (_ ∷ _) bad _ = absurd (grind bad)
+tied (a ∷ xs) (b ∷ ys) left right =
+  let same : a ≡ b = grind in
+  let smaller : before xs ys ≡ false = grind in
+  let larger : before ys xs ≡ false = grind in
+  rw (same, tied xs ys smaller larger) refl
+
+no-earlier : (k : Bytes) (xs : List Binding) → ordered k xs → lookup k xs ≡ []
+no-earlier _ [] _ = refl
+no-earlier k (x ∷ xs) ok = grind ok.4
+
+written : (b : Binding) (xs : List Binding) → lookup b.key xs ≡ [] →
+  lookup b.key (emit b xs) ≡ b.value
+written b xs empty = grind (irreflexive b.key, length-eq-zero_iff b.value)
+
+pub last-write : (prev : Bytes) (b : Binding) (xs : List Binding) →
+  ordered prev xs → lookup b.key (write b xs) ≡ b.value
+last-write _ b [] _ = written b [] refl
+last-write prev b (x ∷ xs) ok =
+  let after : lookup x.key xs ≡ [] = no-earlier x.key xs ok.5 in
+  let ih = last-write x.key b xs ok.5 in
+  grind (written b (x ∷ xs), written b xs, tied b.key x.key, ih, after)
+
+transitive : (x y z : Bytes) → before x y ≡ true → before y z ≡ true → before x z ≡ true
+transitive [] [] _ bad _ = absurd (grind bad)
+transitive [] (_ ∷ _) [] _ bad = absurd (grind bad)
+transitive [] (_ ∷ _) (_ ∷ _) _ _ = refl
+transitive (_ ∷ _) [] _ bad _ = absurd (grind bad)
+transitive (_ ∷ _) (_ ∷ _) [] _ bad = absurd (grind bad)
+transitive (a ∷ xs) (b ∷ ys) (c ∷ zs) first second = grind (transitive xs ys zs)
+
+earlier : (x y : Bytes) (xs : List Binding) → before x y ≡ true → ordered y xs → ordered x xs
+earlier _ _ [] _ ok = ok
+earlier x y (b ∷ xs) lt ok =
+  (ok.0, ok.1, ok.2, ok.3, transitive x y b.key lt ok.4, ok.5)
+
+abbrev pub change : Binding → Type 0
+change b = (length b.key ≡ 32) × bytes b.key × bytes b.value
+
+kept : (prev : Bytes) (b : Binding) (xs : List Binding) → before prev b.key ≡ true →
+  change b → ordered b.key xs → ordered prev (emit b xs)
+kept prev b xs lt item good =
+  let cases : (length b.value ≡ 0) ⊎ (0 < length b.value) = omega in
+  elim cases [
+    inl empty ↦ grind (earlier prev b.key xs lt good)
+    | inr full ↦
+      let ins : ordered prev (b ∷ xs) = (item.0, item.1, full, item.2, lt, good) in
+      grind (ins, full)
+  ]
+
+pub ordered-write : (prev : Bytes) (b : Binding) (xs : List Binding) →
+  before prev b.key ≡ true → change b → ordered prev xs → ordered prev (write b xs)
+ordered-write prev b [] lt item ok = kept prev b [] lt item ok
+ordered-write prev b (x ∷ xs) lt item ok =
+  let front : before b.key x.key ≡ true → ordered prev (emit b (x ∷ xs)) = λ yes.
+    kept prev b (x ∷ xs) lt item (ok.0, ok.1, ok.2, ok.3, yes, ok.5) in
+  let later : before x.key b.key ≡ true → ordered prev (x ∷ write b xs) = λ yes.
+    (ok.0, ok.1, ok.2, ok.3, ok.4, ordered-write x.key b xs yes item ok.5) in
+  let same : b.key ≡ x.key → ordered prev (emit b xs) = λ eq.
+    kept prev b xs lt item (rw eq ok.5) in
+  grind (front, later, same, tied b.key x.key)
+
+abbrev pub changes : List Binding → Type 0
+changes [] = ⊤
+changes (b ∷ xs) = change b × changes xs
+
+pub nonempty : (key : Bytes) → length key ≡ 32 → before [] key ≡ true
+nonempty [] bad = absurd (omega bad)
+nonempty (_ ∷ _) _ = refl
+
+pub normalized : (state edits : List Binding) → ordered [] state → changes edits →
+  ordered [] (apply state edits)
+normalized _ [] good _ = good
+normalized state (b ∷ xs) good edits =
+  normalized (write b state) xs
+    (ordered-write [] b state (nonempty b.key edits.0.0) edits.0 good)
+    edits.1
+
+skip-other : (k : Bytes) (b : Binding) (xs : List Binding) → ordered b.key xs →
+  ¬ (k ≡ b.key) → lookup k (emit b xs) ≡ lookup k xs
+skip-other k b xs good different =
+  let earlier-key : before k b.key ≡ true → lookup k xs ≡ [] = λ lt.
+    no-earlier k xs (earlier k b.key xs lt good) in
+  grind (earlier-key, tied k b.key)
+
+pub untouched : (prev k : Bytes) (b : Binding) (xs : List Binding) →
+  ordered prev xs → ¬ (k ≡ b.key) → lookup k (write b xs) ≡ lookup k xs
+untouched _ k b [] _ diff = skip-other k b [] tt diff
+untouched prev k b (x ∷ xs) good diff =
+  let ins : before b.key x.key ≡ true → lookup k (emit b (x ∷ xs)) ≡ lookup k (x ∷ xs) =
+    λ front. skip-other k b (x ∷ xs) (good.0, good.1, good.2, good.3, front, good.5) diff in
+  let replacing : b.key ≡ x.key → lookup k (emit b xs) ≡ lookup k (x ∷ xs) = λ eq.
+    let ok : ordered b.key xs = rw eq good.5 in
+    let absent : before k b.key ≡ true → lookup k xs ≡ [] = λ lt.
+      no-earlier k xs (earlier k b.key xs lt ok) in
+    grind (skip-other k b xs ok diff, absent, tied k b.key) in
+  grind (ins, replacing, tied b.key x.key, untouched x.key k b xs good.5 diff)
