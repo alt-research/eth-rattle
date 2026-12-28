@@ -510,7 +510,7 @@ network disk.
 | The state from other nodes | 439,383,126 accounts and 1,685,764,631 slots in 3.1 hours |
 | What was missing at the end, since the state had changed meanwhile | An earlier version looked for it for 5.5 hours without an end. Then the threads that look for it no longer waited for each other, and the rest took 10 minutes. |
 | Files | 513 GB, of which 137 GB for finding the data, or 59 GB in the form of [a newer version](#a-smaller-table) |
-| Memory | 1.0 to 1.6 GB, besides what the system keeps files in |
+| Memory | 1.0 to 1.6 GB, besides what the system keeps files in. [Newer versions need more](OPERATING.md#what-it-needs) |
 | Blocks that it ran while it followed the chain | 1,763, all valid. Cargo built the programs for a part of them. |
 
 Mainnet has no access lists yet. The version measured here ran transactions one after another, and

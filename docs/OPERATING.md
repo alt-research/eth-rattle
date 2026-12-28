@@ -15,8 +15,10 @@ nobody has made blocks with it for a live network. Don't let a validator with re
 | Disk | 55 to 81 GB | It grows by what blocks change until the old states are removed. **Keep twice the size free**, see below. An SSD, since the state is read in small pieces all over the files. |
 | Blocks | 16 kB each on average, so about 0.1 GB a day | They are never removed. |
 
-Mainnet's state is several times as large: [513 GB of files, and 1.0 to 1.6 GB of
-memory](TESTS.md#mainnet).
+Mainnet's state is several times as large: [513 GB of files](TESTS.md#mainnet). There, the client needs
+much more memory too. Version 0.3.0 with a flat state had 9 GB one hour after it had caught up, and
+10 GB a day later. It still went up by 1 to 2 GB a day, and we don't know yet where that ends. So use a
+machine with at least 32 GB, watch `memory_bytes`, and start the client again if it takes too much.
 
 ## A flat state
 
@@ -115,7 +117,7 @@ the signs below. `promtool test rules alerts_test.yaml` checks those.
 | `invalid_blocks_total` grows | On a public network this is most likely a bug here. Keep the folder and the log, and please [report it](../SECURITY.md). The folder `bad` in the data has the last 100 such blocks with the reasons, and `debug_getBadBlocks` gives some of them. |
 | `block_seconds` grows | Blocks take longer to run. The consensus client needs them within a few seconds, so the buckets over 2 seconds should stay empty. The log has the gas and the time of each block. |
 | `reorgs_total` grows quickly | Other nodes disagree about the newest block, or this one gets blocks late. |
-| `memory_bytes` grows for days | It should level off within hours. |
+| `memory_bytes` grows for days | On Hoodi and smaller networks it should level off within hours. On mainnet [it doesn't yet](#what-it-needs). |
 | `failed_builds_total` grows | The client couldn't make a block for a validator. It gives an older or an empty one instead. The log says why, and it is a bug here. |
 | `saved_block` stays far behind `head_block` | The state can't be written. The log says why. |
 | `peers` is 0 for some minutes | The port is closed, or none of the names in `--peers` answers. |
