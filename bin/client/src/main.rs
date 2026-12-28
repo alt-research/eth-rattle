@@ -86,8 +86,9 @@ const MOST_BYTES: [usize; 2] = [256_000_000, 4_000_000];
 /// How many values of JSON there can be in a request of a user, which is twice as many as the
 /// changes to the state that a call can have.
 const MOST_VALUES: usize = 200_000;
-/// How long the answers to a list of requests can get before there are no more.
-const MOST_ANSWERED: usize = 256_000_000;
+/// How long the answers to a list of requests can get before there are no more: to the consensus
+/// layer, and to users.
+const MOST_ANSWERED: [usize; 2] = [256_000_000, 64_000_000];
 /// How long blocks wait for requests, in milliseconds.
 const MOST_WAIT: u64 = 50;
 /// How long the thread that rehearses may sleep although it knows when there is more to do.
@@ -405,11 +406,12 @@ fn serve(shared: &Shared, door: &Door, guest: &Guest, is_engine: bool) -> std::i
         let answer = match json::parse_short(&body, most_values) {
             Ok(request) => {
                 let request = Arc::new(request);
+                let caller = (!is_engine).then_some(guest);
                 let payload = match is_engine {
                     true => shared.readers.read(&shared.config, &request),
                     false => None,
                 };
-                respond(shared, &request, is_engine, payload, None, &mut news)
+                respond(shared, &request, caller, payload, None, &mut news)
             }
             Err(_) => problem("-32700", "not valid JSON, or too many values"),
         };
@@ -449,7 +451,14 @@ fn talk(shared: &Shared, guest: &Guest, mut socket: Socket) -> std::io::Result<(
                     Ok(request) => {
                         let mut news = Vec::new();
                         let subscriptions = Some(&mut subscriptions);
-                        respond(shared, &request, false, None, subscriptions, &mut news)
+                        respond(
+                            shared,
+                            &request,
+                            Some(guest),
+                            None,
+                            subscriptions,
+                            &mut news,
+                        )
                     }
                     Err(_) => problem("-32700", "not valid JSON, or too many values"),
                 };
@@ -481,15 +490,16 @@ fn talk(shared: &Shared, guest: &Guest, mut socket: Socket) -> std::io::Result<(
 }
 
 /// Answers a request or a list of them. Between two of a list others get their
-/// turn. `ahead` is what has been read of a payload.
+/// turn. The consensus layer is no `caller`. `payload` is what has been read of a payload.
 fn respond(
     shared: &Shared,
     request: &Json,
-    is_engine: bool,
+    caller: Option<&Guest>,
     mut payload: Option<Underway>,
     mut subscriptions: Option<&mut Subscriptions>,
     news: &mut Vec<String>,
 ) -> Json {
+    let is_engine = caller.is_none();
     let mut one = |request: &Json| {
         if is_engine {
             wait_for_build(shared, request);
@@ -509,10 +519,18 @@ fn respond(
     match request {
         Json::List(requests) if !requests.is_empty() && requests.len() <= node::MOST_IN_BATCH => {
             let mut out = Vec::with_capacity(requests.len());
-            let mut size = 0;
+            let (mut size, mut held) = (0, shared.outbox.hold());
+            let most = MOST_ANSWERED[!is_engine as usize];
             for request in requests {
-                if size > MOST_ANSWERED {
+                if size > most {
                     return problem("-32003", "the answers are too long together");
+                }
+                if !is_engine && !held.grow(size) {
+                    return door::too_many();
+                }
+                // Nobody reads the rest then.
+                if !out.is_empty() && caller.is_some_and(Guest::has_left) {
+                    return problem("-32003", "the connection has ended");
                 }
                 // As text they take less memory.
                 let text = json::write(&one(request));
@@ -553,7 +571,7 @@ fn send_and_wait(shared: &Shared, request: &Json) -> Json {
             (String::from("method"), Json::Text(String::from(method))),
             (String::from("params"), Json::List(parameters)),
         ]);
-        respond(shared, &request, false, None, None, &mut Vec::new())
+        shared.answer(&request, None)
     };
     let given = request.get("params").map_or(&[][..], Json::items);
     let wanted = match given.get(1) {

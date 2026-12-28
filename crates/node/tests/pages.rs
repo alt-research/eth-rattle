@@ -15,6 +15,7 @@ const SENDER: &str = "0x7e5f4552091a69125d5dfcb7b8c2659029395bdf";
 const CONTRACT: &str = "0xcccccccccccccccccccccccccccccccccccccccc";
 const ONLY_CONTRACT: &str = "[{\"fromBlock\":\"0x0\",\"toBlock\":\"0x1\",\
     \"address\":\"0xcccccccccccccccccccccccccccccccccccccccc\"}]";
+const GAS_LIMIT: &str = "0xee6b280";
 /// Enough for several threads.
 const COUNT: u64 = 40;
 
@@ -44,12 +45,21 @@ fn open(folder: &str) -> Node {
     let mut genesis = parse(GENESIS).unwrap();
     if let Json::Object(members) = &mut genesis {
         for (name, value) in members {
+            if name == "gasLimit" {
+                *value = Json::Text(String::from(GAS_LIMIT));
+                continue;
+            }
             if let ("alloc", Json::Object(all)) = (name.as_str(), value) {
                 all.retain(|(address, _)| address != SENDER);
                 let account = parse(br#"{"balance":"0xde0b6b3a7640000"}"#).unwrap();
                 all.push((String::from(SENDER), account));
                 let account = parse(br#"{"balance":"0x0","code":"0x60006000a000"}"#).unwrap();
                 all.push((String::from(CONTRACT), account));
+                // Writes 19 logs with 100,000 bytes each.
+                let code = "620186a05fa0".repeat(19);
+                let account = format!("{{\"balance\":\"0x0\",\"code\":\"0x{code}\"}}");
+                let account = parse(account.as_bytes()).unwrap();
+                all.push((format!("0x{}", "dd".repeat(20)), account));
             }
         }
     }
@@ -61,11 +71,16 @@ fn open(folder: &str) -> Node {
 
 /// A transaction that sends 1 wei. Every third one goes to the contract.
 fn transfer(nonce: u64) -> Vec<u8> {
+    signed(nonce, if nonce % 3 == 0 { 0xcc } else { 0xaa }, 1_000_000)
+}
+
+/// One to an account whose address has only this byte.
+fn signed(nonce: u64, to: u8, gas: u64) -> Vec<u8> {
     let mut fields = Vec::new();
-    for number in [1337, nonce, 1, 2_000_000_000, 1_000_000] {
+    for number in [1337, nonce, 1, 2_000_000_000, gas] {
         put_u64(&mut fields, number);
     }
-    put_bytes(&mut fields, &[if nonce % 3 == 0 { 0xcc } else { 0xaa }; 20]);
+    put_bytes(&mut fields, &[to; 20]);
     put_u64(&mut fields, 1);
     put_bytes(&mut fields, &[]);
     put_list(&mut fields, &[]);
@@ -93,17 +108,20 @@ fn text(value: &Json, name: &str) -> String {
 
 /// Makes a block of transfers after the last one.
 fn commit(node: &mut Node, number: u64) {
-    let mut raw = Vec::new();
-    for index in 0..COUNT {
-        let bytes = transfer((number - 1) * COUNT + index);
-        raw.push(format!("\"{}\"", to_hex(&bytes)));
-    }
+    let own = |index| transfer((number - 1) * COUNT + index);
+    commit_all(node, number, (0..COUNT).map(own).collect());
+}
+
+/// Makes a block of these transactions.
+fn commit_all(node: &mut Node, number: u64, all: Vec<Vec<u8>>) {
+    let raw = all.iter().map(|bytes| format!("\"{}\"", to_hex(bytes)));
+    let raw: Vec<String> = raw.collect();
     let time = 1_800_000_000 + 12 * number;
     let parameters = format!(
         "[{{\"timestamp\":\"{time:#x}\",\"prevRandao\":\"{NO_BLOCK}\",\
          \"suggestedFeeRecipient\":\"0x{}\",\"withdrawals\":[],\
          \"parentBeaconBlockRoot\":\"{NO_BLOCK}\",\"slotNumber\":\"{number:#x}\",\
-         \"targetGasLimit\":\"0x3938700\"}},[{}]]",
+         \"targetGasLimit\":\"{GAS_LIMIT}\"}},[{}]]",
         "fe".repeat(20),
         raw.join(","),
     );
@@ -251,4 +269,35 @@ fn many_ask_while_the_node_goes_on() {
     });
     drop(node);
     let _ = std::fs::remove_dir_all(folder);
+}
+
+/// A few logs can be as long as thousands of others.
+#[test]
+fn long_logs_are_limited_too() {
+    let folder = std::env::temp_dir().join(format!("eth-rattle-logs-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let mut node = open(folder.to_str().unwrap());
+    // The first block has 11.4 MB of them as text, and the second one 45.6 MB.
+    let mut nonces = 0..15;
+    for (number, count) in [(1, 3), (2, 12)] {
+        let all = nonces.by_ref().take(count);
+        let all = all.map(|nonce| signed(nonce, 0xdd, 16_000_000));
+        commit_all(&mut node, number, all.collect());
+    }
+    let address = format!("\"address\":\"0x{}\"", "dd".repeat(20));
+    let range = |from: u64, to: u64| {
+        format!("[{{\"fromBlock\":\"{from:#x}\",\"toBlock\":\"{to:#x}\",{address}}}]")
+    };
+    // A block by itself always has an answer.
+    for (number, count) in [(1, 57), (2, 228)] {
+        let logs = ask(&mut node, "eth_getLogs", &range(number, number));
+        let logs = logs.items();
+        assert_eq!(logs.len(), count);
+        assert!(logs.iter().all(|log| text(log, "data").len() == 200_002));
+    }
+    let answer = begin(&mut node, &request("eth_getLogs", &range(1, 2)), None).finish();
+    let answer = answer.unwrap();
+    let error = answer.get("error").unwrap();
+    assert_eq!(text(error, "message"), "more than 32 MiB of logs");
+    std::fs::remove_dir_all(&folder).unwrap();
 }

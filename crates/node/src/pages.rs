@@ -50,6 +50,9 @@ const READERS: usize = 24;
 const AT_ONCE: usize = 64;
 /// How many logs one answer can have.
 const MOST_LOGS: usize = 10_000;
+/// And how many bytes of text. A single log can have megabytes of data. A block by itself can have
+/// more, so that users can get all of its logs. Its gas limits them.
+const MOST_OF_LOGS: usize = 32 << 20;
 /// How many of the lowest tips of a block show which one is enough.
 const TIPS_OF_BLOCK: usize = 3;
 /// Which tip to offer when there is nothing to go by.
@@ -592,6 +595,16 @@ struct Search {
     filter: Arc<LogFilter>,
     /// How many logs all have found so far.
     found: Arc<AtomicUsize>,
+    /// How many bytes these take as text, and how many they may.
+    size: Arc<AtomicUsize>,
+    most: usize,
+}
+
+impl Search {
+    fn is_full(&self) -> bool {
+        self.found.load(Ordering::Relaxed) > MOST_LOGS
+            || self.size.load(Ordering::Relaxed) > self.most
+    }
 }
 
 /// The logs of a block as text, with a comma after each, and how many there are.
@@ -606,13 +619,16 @@ impl Work for Search {
     fn piece(&self, _: &mut (), index: usize) -> Result<Logs, Failure> {
         let (mut out, mut count) = (Vec::new(), 0);
         // One block can have more logs than there is room for.
-        if self.found.load(Ordering::Relaxed) > MOST_LOGS {
+        if self.is_full() {
             return Ok((out, count));
         }
         self.pages[index].each_log(&self.filter, |log, place, at| {
-            if self.found.fetch_add(1, Ordering::Relaxed) < MOST_LOGS {
+            let is_full = self.size.load(Ordering::Relaxed) > self.most;
+            if !is_full && self.found.fetch_add(1, Ordering::Relaxed) < MOST_LOGS {
+                let before = out.len();
                 show::put_log(&mut out, log, place, at, false);
                 out.push(b',');
+                self.size.fetch_add(out.len() - before, Ordering::Relaxed);
                 count += 1;
             }
         })?;
@@ -788,6 +804,11 @@ impl Plan {
             } => {
                 let filter = Arc::new(filter);
                 let found = Arc::new(AtomicUsize::new(0));
+                let all = Arc::new(AtomicUsize::new(0));
+                let most = match pages.len() {
+                    1 => usize::MAX,
+                    _ => MOST_OF_LOGS,
+                };
                 let (mut parts, mut size, mut count) = (Vec::new(), 2, 0);
                 for some in pages.chunks(AT_ONCE) {
                     in_time(until)?;
@@ -795,6 +816,8 @@ impl Plan {
                         pages: some.to_vec(),
                         filter: Arc::clone(&filter),
                         found: Arc::clone(&found),
+                        size: Arc::clone(&all),
+                        most,
                     };
                     let desk = &some[0].desk;
                     let threads = desk.readers(some, Kind::Outcomes);
@@ -807,11 +830,15 @@ impl Plan {
                     if found.load(Ordering::Relaxed) > MOST_LOGS {
                         return Err(fail(-32005, "more than 10000 logs"));
                     }
+                    if all.load(Ordering::Relaxed) > most {
+                        return Err(fail(-32005, "more than 32 MiB of logs"));
+                    }
                 }
                 let mut out = Vec::with_capacity(size);
                 out.push(b'[');
-                for part in &parts {
-                    out.extend_from_slice(part);
+                // Each part goes as soon as it is copied.
+                for part in parts {
+                    out.extend_from_slice(&part);
                 }
                 // The last comma.
                 if count > 0 {

@@ -1834,6 +1834,44 @@ fn small_parts_are_little_work() {
     assert!(time < Duration::from_secs(3), "{time:?}");
 }
 
+/// A list of requests ends early if whoever has sent it hangs up, since nobody reads the answers.
+#[test]
+fn lists_end_with_their_connection() {
+    let mut client = Client::start("lists");
+    let list = |last: &str| {
+        let mut all = vec![request("eth_call", "[{\"data\":\"0x5b5f56\"}]"); 40];
+        all.push(request("eth_sendRawTransaction", &format!("[\"{last}\"]")));
+        format!("[{}]", all.join(","))
+    };
+    let body = list(TRANSFERS[0]);
+    let mut stream = TcpStream::connect(&client.rpc).unwrap();
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        client.rpc,
+        body.len()
+    );
+    stream
+        .write_all(format!("{head}{body}").as_bytes())
+        .unwrap();
+    drop(stream);
+    // This one is as long and began later.
+    let (_, body) = post(&client.rpc, None, &list(TRANSFERS[1]));
+    let answers = parse(body.as_bytes()).unwrap();
+    assert_eq!(answers.items().len(), 41);
+    let is_there = |raw: &str| {
+        let hash = to_hex(&keccak256(&hex(raw).unwrap()));
+        let found = client.user("eth_getTransactionByHash", &format!("[\"{hash}\"]"));
+        at(&found, &["result"]) != &Json::Null
+    };
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        (is_there(TRANSFERS[0]), is_there(TRANSFERS[1])),
+        (false, true)
+    );
+    client.stop();
+}
+
 /// The most memory that a process has had so far, in megabytes, if the system says that.
 fn most_memory(process: u32) -> Option<u64> {
     let all = std::fs::read_to_string(format!("/proc/{process}/status")).ok()?;

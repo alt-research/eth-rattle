@@ -88,6 +88,13 @@ the machine itself: the first lets whoever has the secret choose the chain, and 
 no secret at all. If others should be able to ask your node, put a server before 8545 that limits how
 much each can ask.
 
+The client has limits of its own for one question, so that a few users can't take all of its memory:
+
+- A search for logs ends with an error after 10,000 logs, or after 32 MiB of them as text. The second limit
+  doesn't hold for a single block, so that users can always get what its logs have.
+- A list of requests gets an error once its answers have 64 MB. If its sender hangs up, the rest doesn't run.
+- All long answers together may take 1 GiB until they have been sent. Then others get an error.
+
 Two methods change what the node does for everybody: `admin_addPeer` names another node to call, and
 `admin_prune` has old states removed. They are at 8551, for whoever has the secret. `--admin on` also
 lets users call them, at 8545. Version 0.3.0 and older ones always do, so keep 8545 closed there.
