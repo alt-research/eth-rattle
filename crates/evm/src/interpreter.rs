@@ -382,7 +382,12 @@ impl<'a> Evm<'a> {
     }
 
     /// The others, by their first digit. PUSH, DUP and SWAP are all in `run_code`.
+    ///
+    /// These can take long, and code can have thousands of them without a jump or a call.
     pub(crate) fn other(&mut self, frame: &mut Frame, op: u8, depth: usize) -> Result<Flow, Halt> {
+        if self.must_stop() {
+            return Err(Halt);
+        }
         match op >> 4 {
             0x0 | 0x1 => {
                 if op == 0x00 {
@@ -712,7 +717,8 @@ impl<'a> Evm<'a> {
         }
     }
 
-    /// Whether a brake ends this call. Nothing runs for long without a jump or a call.
+    /// Whether a brake ends this call. This has to be asked at each jump, and before each
+    /// instruction that can take long.
     pub(crate) fn must_stop(&mut self) -> bool {
         self.state.must_stop()
     }

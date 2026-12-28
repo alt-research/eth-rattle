@@ -837,6 +837,28 @@ A block can be made so that each transaction depends on the one before. Then all
 nothing. With the version of 23 December, such blocks took up to 5% longer than without it with 32
 processors, 30% with four, and 50% with two.
 
+A worse one was found on 28 December 2026. A thread that runs a transaction ahead has to notice that
+what it has read is out of date, since the block may wait for it up to four times. It only asked at
+jumps and calls. But a contract can have thousands of hashes in a line, and then the block waited up to
+0.25 seconds each time. **Versions 0.1.0 to 0.3.0 have this weakness**, which costs such a block up to a
+second. Now a thread also asks before each instruction that can take long. Each of these blocks has
+transactions with 16 million gas that need nearly none of it, but use it up if they run too early. The
+times are milliseconds for one block, the middle one of five runs in turns, with 16 of 32 processors
+and other programs on the machine:
+
+| What is in a line | Before | Now | Without threads |
+|---|---|---|---|
+| Long hashes | 953 | 53 | 29 to 31 |
+| The same while it makes a contract | 631 | 28 | 16 |
+| EXP | 111 | 13 | 26 to 27 |
+| Reads of slots | 128 | 13 | 25 |
+| Copies of code | 47 | 13 | 25 |
+| Nothing: it hashes in a loop | 13 | 12 | 25 |
+
+On one processor, 12 blocks of mainnet took the same 1.64 seconds before and after this change.
+`lines_ask_too` in [evm/brake.rs](../crates/evm/src/brake.rs) counts how often such code asks, and
+fails without any one of the five places where it does.
+
 `takes_only_what_would_be_the_same` in [chain/together.rs](../crates/chain/src/together.rs) compares
 both ways on 1,499 random blocks, whose transactions often depend on each other. It and
 [ahead.rs](../crates/evm/tests/ahead.rs) also have to fail if any one of the comparisons is left out,

@@ -164,3 +164,91 @@ impl Brake {
         !self.has_stopped() && !self.ends_reads()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use u256::U256;
+
+    use super::*;
+    use crate::{Address, Block, Evm, Fork, Meter, State, Transaction};
+
+    const SENDER: Address = [1; 20];
+    const CONTRACT: Address = [2; 20];
+
+    /// Code without a jump or a call can take long too, and has to ask often enough.
+    #[test]
+    fn lines_ask_too() {
+        const TIMES: usize = 500;
+        // What the line consists of, and after how many of these it has to have asked again.
+        let steps: [(&str, &[u8], usize); 10] = [
+            ("EXP", &[0x60, 3, 0x60, 2, 0x0a, 0x50], 1),
+            (
+                "KECCAK256 of a fixed place",
+                &[0x61, 0x40, 0, 0x5f, 0x20, 0x50],
+                1,
+            ),
+            ("KECCAK256", &[0x59, 0x5f, 0x20, 0x50], 1),
+            ("SLOAD", &[0x5a, 0x54, 0x50], 1),
+            ("BALANCE", &[0x5a, 0x31, 0x50], 1),
+            ("CODECOPY", &[0x61, 0x40, 0, 0x5f, 0x5f, 0x39], 1),
+            ("EXTCODECOPY", &[0x61, 0x40, 0, 0x5f, 0x5f, 0x30, 0x3c], 1),
+            ("MCOPY", &[0x61, 0x40, 0, 0x5f, 0x5f, 0x5e], 1),
+            ("LOG0", &[0x60, 0x40, 0x5f, 0xa0], 1),
+            // These are short, so once for some of them is enough.
+            ("MULMOD", &[0x5a, 0x5a, 0x5a, 0x09, 0x50], 64),
+        ];
+        for (name, step, apart) in steps {
+            // Without waiting for code to be run often, and with nothing but single bytes.
+            for hot_after in [0, u64::MAX] {
+                let mut state = State::new();
+                state.hot_after = hot_after;
+                let mut code = vec![0x5f, 0x61, 0x3f, 0xe0, 0x52];
+                code.extend(step.repeat(TIMES));
+                state.set_code(&CONTRACT, code);
+                state.finish_transaction(Fork::Osaka);
+                state.commit().unwrap();
+                let most = Duration::from_secs(60);
+                let nobody = Arc::new(AtomicUsize::new(0));
+                state.brake = Some(Box::new(Brake::ahead(nobody, most, false)));
+                let outcome = Evm {
+                    state: &mut state,
+                    block: &Block {
+                        chain_id: 1,
+                        number: 1,
+                        timestamp: 1,
+                        coinbase: [5; 20],
+                        gas_limit: 30_000_000,
+                        base_fee: u256::ZERO,
+                        prev_randao: [0; 32],
+                        blob_base_fee: u256::ZERO,
+                        slot_number: 0,
+                        hashes: Vec::new(),
+                        has_all_hashes: false,
+                    },
+                    transaction: &Transaction {
+                        origin: SENDER,
+                        gas_price: u256::ZERO,
+                        blob_hashes: Vec::new(),
+                    },
+                    fork: Fork::Osaka,
+                    frames: None,
+                }
+                .call(
+                    SENDER,
+                    CONTRACT,
+                    U256::from_u64(0),
+                    Vec::new(),
+                    Meter::new(50_000_000, 0),
+                    false,
+                );
+                assert!(outcome.is_ok_and(|outcome| outcome.success), "{name}");
+                let checks = state.brake.as_ref().unwrap().checks as usize;
+                let least = TIMES / apart;
+                assert!(
+                    checks >= least,
+                    "{name} after {hot_after}: {checks} of {least}"
+                );
+            }
+        }
+    }
+}
