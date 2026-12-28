@@ -1,6 +1,7 @@
 // Who may be connected at an address, and how much memory the answers to users take until they
 // have been sent. Neither lets a few clients take all there is for the others.
 
+use std::io::ErrorKind;
 use std::net::{Shutdown, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -36,6 +37,19 @@ impl Guest {
     pub fn wait(&self) {
         let time = self.start.elapsed().as_millis() as u64;
         self.since.store(time, Ordering::Relaxed);
+    }
+
+    /// Whether the other side has hung up, so that nobody reads an answer.
+    pub fn has_left(&self) -> bool {
+        // Only the thread that asks uses the stream now.
+        if self.stream.set_nonblocking(true).is_err() {
+            return true;
+        }
+        let has_left = match self.stream.peek(&mut [0]) {
+            Ok(count) => count == 0,
+            Err(error) => error.kind() != ErrorKind::WouldBlock,
+        };
+        self.stream.set_nonblocking(false).is_err() || has_left
     }
 
     /// From now on, this can stay.
@@ -107,10 +121,27 @@ pub struct Outbox {
     held: AtomicUsize,
 }
 
+pub fn too_many() -> Json {
+    problem("-32003", "too many long answers are on their way")
+}
+
 /// Some of that, until this is dropped.
 pub struct Held<'a> {
     of: &'a Outbox,
     size: usize,
+}
+
+impl Held<'_> {
+    /// Notes that an answer has got longer. Says whether there is room for that. Short ones
+    /// always have it.
+    pub fn grow(&mut self, size: usize) -> bool {
+        if size <= LONG || size <= self.size {
+            return true;
+        }
+        let more = size - self.size;
+        self.size = size;
+        self.of.held.fetch_add(more, Ordering::Relaxed) + more <= MOST_HELD
+    }
 }
 
 impl Drop for Held<'_> {
@@ -120,17 +151,18 @@ impl Drop for Held<'_> {
 }
 
 impl Outbox {
+    /// Nothing so far, for an answer that others add to.
+    pub fn hold(&self) -> Held<'_> {
+        Held { of: self, size: 0 }
+    }
+
     /// Writes an answer. If too many long ones are on their way, only that comes back.
     pub fn write(&self, answer: Json) -> (String, Held<'_>) {
         let mut text = write(&answer);
         drop(answer);
-        let mut held = Held { of: self, size: 0 };
-        if text.len() > LONG {
-            held.size = text.len();
-            let others = self.held.fetch_add(held.size, Ordering::Relaxed);
-            if others + held.size > MOST_HELD {
-                text = write(&problem("-32003", "too many long answers are on their way"));
-            }
+        let mut held = self.hold();
+        if !held.grow(text.len()) {
+            text = write(&too_many());
         }
         (text, held)
     }
@@ -140,10 +172,11 @@ impl Outbox {
 mod tests {
     use super::{BUSY, Door, LONG, MOST_CONNECTIONS, MOST_HELD, MOST_SOCKETS, Outbox};
     use json::Json;
-    use std::io::Read;
+    use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::sync::Arc;
     use std::sync::atomic::Ordering;
+    use std::time::Instant;
 
     #[test]
     fn the_one_that_waits_longest_makes_room() {
@@ -181,6 +214,27 @@ mod tests {
     }
 
     #[test]
+    fn notices_who_has_left() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let guest = Door::new().enter(listener.accept().unwrap().0).unwrap();
+        assert!(!guest.has_left());
+        // The next request is there already.
+        client.write_all(b"ab").unwrap();
+        let mut bytes = [0; 2];
+        (&*guest.stream).read_exact(&mut bytes[..1]).unwrap();
+        assert!(!guest.has_left());
+        (&*guest.stream).read_exact(&mut bytes[1..]).unwrap();
+        assert_eq!(&bytes, b"ab");
+        assert!(!guest.has_left());
+        drop(client);
+        let start = Instant::now();
+        while !guest.has_left() {
+            assert!(start.elapsed().as_secs() < 10);
+        }
+    }
+
+    #[test]
     fn sockets_leave_places_for_requests() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let door = Door::new();
@@ -213,6 +267,10 @@ mod tests {
         drop(held);
         // Short ones always find room.
         assert_eq!(outbox.write(Json::Bool(true)).0, "true");
+        let mut growing = outbox.hold();
+        assert!(growing.grow(LONG / 2) && growing.grow(LONG));
+        assert!(!growing.grow(LONG + 1));
+        drop(growing);
         all.pop();
         assert_eq!(outbox.write(long).0.len(), LONG + 1);
         drop(all);
