@@ -119,7 +119,7 @@ still compares the two stored representations at runtime.
 For a single state or storage trie, keys are 32 bytes, entries are ordered
 and distinct, and no stored value is empty. An empty write deletes the key.
 The [reference function](crates/trie/specs/State.antt) takes RLP and the
-digest as parameters. The proofs use no assumption of hash injectivity.
+digest as parameters. The ordered-map proofs need no hash injectivity.
 
 - [Point reads](crates/trie/proofs/Walk.antt) follow the selected nibble
   at each depth, including the digits in an extension. Checking the suffix
@@ -156,12 +156,48 @@ and packing, partition lengths, child counts and branch payloads.
 after edits to the model. The client rejects mixed widths and changes
 sent to the wrong partition.
 
-The recursive theorems concern the model. They do not establish that
-the actual work stack, cache, sorting container, disk reads, parallel
-scheduling or every compressed-node rewrite realizes that model.
-[Whole-trie comparisons](crates/trie/src/consistency.rs) exercise those
-boundaries together with the existing parallel and range tests. These
-results do not prove the state transition for an Ethereum block.
+### Disk reads, cache entries and compressed paths
+
+The [disk reader](crates/disk/src/lib.rs) uses the contracted
+[layout functions](crates/disk/src/layout.rt) when checking a position
+or reading a piece from the index. `hint_start` bounds the read by the
+committed end. Given the bytes returned by the read and the offset of
+the record in that buffer, [exact-piece](crates/disk/proofs/Lib.antt)
+proves that a successful extraction excludes readahead and header bytes.
+It checks the full 32-byte name, the four recorded size bytes and the
+24-bit size in the position. This name locates the record. The content
+digest is checked separately.
+
+The [cache functions](crates/trie/src/access.rt) operate directly on
+the slot used by `Nodes::raw`. A partial key determines the candidate
+index. Only a full key match permits a hit. On a generation change the
+slot keeps the canonical node and drops its old hints. A failed digest
+check leaves the previous occupant untouched. Code uses its full content
+hash even when the storage name is different. A trie node must match
+the digest of its canonical list, including on the uncached walk path.
+
+[Cache.root](crates/trie/proofs/Cache.antt) supplies the clean-subtree
+premise of [Batch.update](crates/trie/proofs/Batch.antt) for a trace of
+successful resolutions. It assumes valid starting entries, the supplied
+digest of the canonical bytes and that the observed encoding is the
+expected one if their digests agree. This last condition is local to the
+observed reads. There is no global axiom about hash collisions. The
+invariant is preserved by hits and by fills with complete v4 records.
+
+The [rewrite functions](crates/trie/src/rewrite.rt) check depths, select
+edits that affect an extension, split a path at the shared prefix and
+rejoin a surviving child. The [rewrite proofs](crates/trie/proofs/Rewrite.antt)
+show that a skipped deletion cannot occur below the extension, a split
+preserves all digits and prefix fusion preserves the encoding. The leaf
+and branch cases agree with the reference node at the corresponding
+depth. A retained branch reference must name the supplied branch.
+
+The proofs stop at these transitions. They do not prove file contents,
+index search and I/O, RLP parsing, the provenance of every in-memory
+entry, or that the entire recursive and parallel client produces a
+valid trace. [Whole-trie comparisons](crates/trie/src/consistency.rs)
+exercise the integration. These results do not prove the state transition
+for an Ethereum block.
 
 For stable Rust, the disk, flat and trie build scripts strip the single-line
 contract annotations from the same sources. Rattle reads the sources directly.

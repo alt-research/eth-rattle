@@ -16,5 +16,8 @@ pub mod Scan
 pub mod Runs
 pub mod Steps
 pub mod Batch
+pub mod Access
+pub mod Cache
+pub mod Rewrite
 
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)

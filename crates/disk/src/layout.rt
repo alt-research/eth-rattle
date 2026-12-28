@@ -199,3 +199,33 @@ pub fn hint_length(place: u64, stored: u32) -> bool
 {
     place % 16777216 == stored as u64
 }
+
+/// A candidate from a hint or a table is usable only with the full
+/// 32-bit recorded length and all 32 bytes of the requested name.
+#[total]
+pub fn matches(place: u64, prefix: &[u8], hash: &[u8; 32]) -> bool
+    ensures { result ≡ specs.matches place prefix.now hash.now }
+{
+    if prefix.len() != 36 {
+        return false;
+    }
+    let (size, name) = prefix.split_at(4);
+    let mut bytes = [0u8; 4];
+    bytes.copy_from_slice(size);
+    hint_length(place, u32::from_le_bytes(bytes)) && name == hash.as_slice()
+}
+
+/// A read can start before the requested record for readahead. Never
+/// include the preceding bytes or the record header in the returned piece.
+#[total]
+pub fn extract(mut bytes: Vec<u8>, at: usize, place: u64, hash: &[u8; 32]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.extract bytes at place hash.now }
+{
+    if at > bytes.len() || bytes.len() - at != 36 + (place % 16777216) as usize {
+        return None;
+    }
+    if !matches(place, bytes.split_at(at).1.split_at(36).0, hash) {
+        return None;
+    }
+    Some(bytes.split_off(at + 36))
+}
