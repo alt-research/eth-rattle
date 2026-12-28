@@ -1,0 +1,265 @@
+// Inspect a stopped node or a consistent snapshot. Do not use Store::open
+// or Disk::open here: opening for recovery changes the files.
+use super::{
+    Extras, HEAD_SIZE, MOST_LINE, MOST_PART, Record, START_SIZE, SUM_SIZE, parse_record, sizes_of,
+    unpack,
+};
+use chain::{Config, Header, decode_block, transaction_hash};
+use evm::Fork;
+use hashes::Keccak;
+use rlp::Reader;
+use std::fs::File;
+use std::io::{BufReader, Error, Read, Seek, SeekFrom};
+
+/// Bound the memory used by one index entry, including its transaction hashes.
+const MAX_RECORD: u64 = MOST_LINE as u64;
+
+fn input(path: &str) -> Result<(BufReader<File>, u64), String> {
+    let fail = |e: Error| format!("{path}: {e}");
+    let mut file = File::open(path).map_err(fail)?;
+    let size = file.seek(SeekFrom::End(0)).map_err(fail)?;
+    file.seek(SeekFrom::Start(0)).map_err(fail)?;
+    Ok((BufReader::new(file), size))
+}
+
+// Read a single RLP list. The same canonical decoder as on startup checks
+// the prefix and every field after we have bounded the record length.
+fn read_line(file: &mut BufReader<File>, left: u64, buf: &mut Vec<u8>) -> Result<(), String> {
+    let mut prefix = [0; 9];
+    let fail = |e: Error| e.to_string();
+    file.read_exact(&mut prefix[..1]).map_err(fail)?;
+    let tag = prefix[0];
+    if tag < 0xc0 {
+        return Err(String::from("expected a list"));
+    }
+    let mut n = 1;
+    let mut length = (tag - 0xc0) as u64;
+    if tag > 0xf7 {
+        n += (tag - 0xf7) as usize;
+        file.read_exact(&mut prefix[1..n]).map_err(fail)?;
+        length = 0;
+        for &b in &prefix[1..n] {
+            length = (length << 8) | b as u64;
+        }
+    }
+    if length > MAX_RECORD || n as u64 > left || length > left - n as u64 {
+        return Err(String::from("incomplete or oversized record"));
+    }
+    buf.clear();
+    buf.extend_from_slice(&prefix[..n]);
+    buf.resize(n + length as usize, 0);
+    file.read_exact(&mut buf[n..]).map_err(fail)
+}
+
+/// The index has prefixes, but only the block tells us the actual count.
+/// Extras can be empty, addresses, hashes, or all addresses followed by all hashes.
+fn check_transactions(
+    item: &Record,
+    block: &[u8],
+    extras: Extras,
+    fork: Fork,
+    first: bool,
+) -> Result<(), String> {
+    let transactions = if first && block.is_empty() {
+        Vec::new()
+    } else {
+        let body = decode_block(block).map_err(|_| String::from("invalid block encoding"))?;
+        if body.header != item.header {
+            return Err(String::from("block header differs from index"));
+        }
+        body.transactions
+    };
+    let count = transactions.len();
+    if !disk::extras_fit(count as u64, extras.bytes.len() as u64) {
+        return Err(String::from("wrong extras length"));
+    }
+    let names = extras.names(count);
+    let Some(prefixes) = &item.starts else {
+        if item.place.is_packed {
+            return Err(String::from("missing transaction hash prefixes"));
+        }
+        return Ok(());
+    };
+    if prefixes.len() != count * START_SIZE {
+        return Err(String::from("wrong transaction hash prefix length"));
+    }
+    for (i, raw) in transactions.iter().enumerate() {
+        let hash = transaction_hash(raw, fork);
+        if prefixes[i * START_SIZE..(i + 1) * START_SIZE] != hash[..START_SIZE] {
+            return Err(format!("transaction {i} differs from index prefix"));
+        }
+        if !names.is_empty() && names[i] != hash {
+            return Err(format!("wrong transaction hash in extras at {i}"));
+        }
+    }
+    Ok(())
+}
+
+/// The checksum covers the bytes as stored. The packed header is hashed last.
+fn check_body(
+    blocks: &mut BufReader<File>,
+    item: &Record,
+    fork: Fork,
+    first: bool,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    let mut digest = Keccak::new();
+    let place = &item.place;
+    let fail = |e: Error| e.to_string();
+    let mut block = Vec::new();
+    let mut extras = Extras::default();
+    if place.is_packed {
+        if item.size < HEAD_SIZE as u64 {
+            return Err(String::from("short packed header"));
+        }
+        let mut head = [0; HEAD_SIZE];
+        blocks.read_exact(&mut head).map_err(fail)?;
+        let stored = sizes_of(&head);
+        let physical = stored
+            .iter()
+            .fold(HEAD_SIZE as u64, |n, size| n + *size as u64);
+        if physical != item.size {
+            return Err(String::from("packed length mismatch"));
+        }
+        let sizes = [
+            place.block_size,
+            place.access_list_size,
+            place.receipts_size.unwrap_or(0),
+            stored[3],
+        ];
+        for (i, &n) in stored.iter().enumerate() {
+            if n > sizes[i] || sizes[i] > MOST_PART {
+                return Err(format!("wrong size for part {i}"));
+            }
+            let mut part = vec![0; n];
+            blocks.read_exact(&mut part).map_err(fail)?;
+            digest.update(&part);
+            let bytes =
+                unpack(part, sizes[i]).ok_or_else(|| format!("damaged compressed part {i}"))?;
+            match i {
+                0 => block = bytes,
+                3 => extras.bytes = bytes,
+                _ => (),
+            }
+        }
+        digest.update(&head);
+    } else {
+        if place.block_size > MOST_PART || place.block_size as u64 > item.size {
+            return Err(String::from("wrong legacy block length"));
+        }
+        block.resize(place.block_size, 0);
+        blocks.read_exact(&mut block).map_err(fail)?;
+        if item.sum.is_some() {
+            digest.update(&block);
+        }
+        let mut left = item.size - place.block_size as u64;
+        while left > 0 {
+            let count = std::cmp::min(left, buf.len() as u64) as usize;
+            blocks.read_exact(&mut buf[..count]).map_err(fail)?;
+            if item.sum.is_some() {
+                digest.update(&buf[..count]);
+            }
+            left -= count as u64;
+        }
+    }
+    if let Some(expected) = &item.sum {
+        if digest.hash()[..SUM_SIZE] != expected[..] {
+            return Err(String::from("checksum mismatch"));
+        }
+    } else if place.is_packed {
+        return Err(String::from("missing packed checksum"));
+    }
+    check_transactions(item, &block, extras, fork, first)
+}
+
+/// Verify file structure and report data that could not be checked.
+pub fn check_db(config: &Config, first: &Header, folder: &str) -> Result<String, String> {
+    let path = format!("{folder}/lock");
+    let lock = File::open(&path).map_err(|e| format!("{path}: {e}"))?;
+    if lock.try_lock().is_err() {
+        return Err(format!(
+            "{path}: cannot lock a live or unavailable database"
+        ));
+    }
+    let state = disk::inspect(&format!("{folder}/tries"))?;
+    let moving = format!("{folder}/blocks.new");
+    if std::fs::exists(&moving).map_err(|e| format!("{moving}: {e}"))? {
+        return Err(format!("{moving}: unfinished directory migration"));
+    }
+    let path = format!("{folder}/blocks");
+    let layout = std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?;
+    let (index_path, blocks_path) = if layout.is_dir() {
+        (super::index_in(folder), super::blocks_in(folder))
+    } else {
+        (format!("{folder}/index"), path)
+    };
+    let (mut index, size) = input(&index_path)?;
+    let (mut blocks, limit) = input(&blocks_path)?;
+    let genesis = first.encode(crate::node::fork_of(config, first)?);
+    let mut data = Vec::new();
+    let mut buf = vec![0; 65536];
+    let mut count = 0u64;
+    let mut unchecked = 0u64;
+    let mut packed = 0u64;
+    let mut line = 0;
+    let mut end = 0;
+    let mut anchor = false;
+    while line < size {
+        read_line(&mut index, size - line, &mut data)
+            .map_err(|e| format!("index at byte {line}: {e}"))?;
+        let item = parse_record(&mut Reader::new(&data), line, true)
+            .map_err(|e| format!("index at byte {line}: {e:?}"))?;
+        if line == 0 && item.header != genesis {
+            return Err(String::from("index at byte 0: genesis mismatch"));
+        }
+        let (header, rules) = Header::decode(&item.header, config)
+            .map_err(|e| format!("index at byte {line}: invalid header: {e:?}"))?;
+        if header.hash == state.anchor {
+            anchor = true;
+        }
+        let next =
+            disk::record_end(item.place.start, end, item.size, 0, 0, limit).ok_or_else(|| {
+                format!("index at byte {line}: invalid blocks range, expected byte {end}")
+            })?;
+        check_body(&mut blocks, &item, rules.fork, line == 0, &mut buf)
+            .map_err(|e| format!("{blocks_path} at byte {end}: {e}"))?;
+        if item.place.is_packed {
+            packed += 1;
+        }
+        if item.sum.is_none() {
+            unchecked += 1;
+        }
+        end = next;
+        line += data.len() as u64;
+        count += 1;
+    }
+    if count == 0 {
+        return Err(String::from("index at byte 0: missing genesis record"));
+    }
+    if end != limit {
+        return Err(format!(
+            "blocks at byte {end}: unindexed tail of {} bytes",
+            limit - end
+        ));
+    }
+    if !anchor {
+        return Err(String::from(
+            "tries/head: saved block is missing from the index",
+        ));
+    }
+    Ok(format!(
+        "structure OK: {} records ({} packed), {} index bytes, {} blocks bytes, {} records without checksums\n\
+         tries: v{}, {} buckets, {} pieces, committed end {}, {} Snap progress bytes\n\
+         not checked: flat state, trie contents, table entries, state roots, sender identities or execution",
+        count,
+        packed,
+        size,
+        limit,
+        unchecked,
+        state.version,
+        state.buckets,
+        state.pieces,
+        state.end,
+        state.progress_bytes
+    ))
+}

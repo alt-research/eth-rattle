@@ -1,0 +1,54 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use with_elements
+from native.List use elements, lengths
+from std.List use append-nil, append_assoc
+from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌
+from Rattle.core.specs.Numbers.Bits use little_endian
+from Rattle.disk.specs use encode, decode, word
+from RattleGenerated.Prelude use Some, ◌≤◌
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌
+
+-- All eight bytes of a stored word survive, irrespective of the suffix.
+pub stored_word : (n : ℕ) (xs : List ℕ) → n < 2 ^ 64 → word (little_endian 8 n ++ xs) 0 ≡ n
+stored_word n xs small = grind
+
+pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)
+
+-- The v4 encoder preserves all eight fields and the entire label.
+pub round_trip : (pieces table count end base merged buckets : ℕ) (label : List ℕ)
+  → pieces < 2 ^ 64 → table < 2 ^ 64 → count < 2 ^ 64 → end < 2 ^ 64 → base < 2 ^ 64
+  → 16 ≤ merged → merged ≤ end → buckets < 2 ^ 64
+  → decode (encode (17179869184, pieces, table, count, end, base, merged, buckets) label)
+    ≡ Some (17179869184, pieces, table, count, end, base, merged, buckets, label)
+round_trip pieces table count end base merged buckets label p t c e b m le k = grind (stored_word)
+
+-- The v3 label starts at the same offset. The first word still identifies the format.
+pub version_three : (pieces table count end base merged buckets : ℕ) (label : List ℕ)
+  → pieces < 2 ^ 64 → table < 2 ^ 64 → count < 2 ^ 64 → end < 2 ^ 64 → base < 2 ^ 64
+  → 16 ≤ merged → merged ≤ end → buckets < 2 ^ 64
+  → decode (encode (12884901888, pieces, table, count, end, base, merged, buckets) label)
+    ≡ Some (12884901888, pieces, table, count, end, base, merged, buckets, label)
+version_three pieces table count end base merged buckets label p t c e b m le k = grind (stored_word)
+
+-- In v2 the label starts at 56. A label can look like a bucket count.
+pub version_two : (tag pieces table count end base merged : ℕ) (label : List ℕ)
+  → 8589934598 ≤ tag → tag ≤ 8589934632
+  → pieces < 2 ^ 64 → table < 2 ^ 64 → count < 2 ^ 64 → end < 2 ^ 64 → base < 2 ^ 64
+  → 16 ≤ merged → merged ≤ end
+  → decode (little_endian 8 tag ++ little_endian 8 pieces ++ little_endian 8 table ++
+      little_endian 8 count ++ little_endian 8 end ++ little_endian 8 base ++ little_endian 8 merged ++ label)
+    ≡ Some (tag, pieces, table, count, end, base, merged, 0, label)
+version_two tag pieces table count end base merged label lo hi p t c e b m le = grind (stored_word)
+
+-- The legacy header has no merged field. Even a long label starts at byte 48.
+pub legacy : (tag pieces table count end base : ℕ) (label : List ℕ)
+  → 4294967302 ≤ tag → tag ≤ 4294967336
+  → pieces < 2 ^ 64 → table < 2 ^ 64 → count < 2 ^ 64 → end < 2 ^ 64 → base < 2 ^ 64
+  → 16 ≤ end
+  → decode (little_endian 8 tag ++ little_endian 8 pieces ++ little_endian 8 table ++
+      little_endian 8 count ++ little_endian 8 end ++ little_endian 8 base ++ label)
+    ≡ Some (tag, pieces, table, count, end, base, end, 0, label)
+legacy tag pieces table count end base label lo hi p t c e b m = grind (stored_word)

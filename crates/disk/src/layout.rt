@@ -1,0 +1,151 @@
+// The first six words are common to all versions. Only v1 and v2 use bucket bits.
+#[total]
+pub fn head_size(first: u64, available: usize) -> Option<usize>
+    ensures { result ≡ specs.head_size first available }
+{
+    let old = 1u64 << 32;
+    let second = 2u64 << 32;
+    if first >= old + 6 && first <= old + 40 && available >= 48 {
+        Some(48)
+    } else if first >= second + 6 && first <= second + 40 && available >= 56 {
+        Some(56)
+    } else if (first == 3u64 << 32 || first == 4u64 << 32) && available >= 64 {
+        Some(64)
+    } else {
+        None
+    }
+}
+
+/// All powers of two above 128 are multiples of 256, as are the larger
+/// non-power-of-two tables. A legal table never exceeds 2^52 bytes.
+#[total]
+pub fn table_size(buckets: u64) -> Option<u64>
+    ensures { result ≡ specs.table_size buckets }
+    ensures bounded { (bytes : ℕ) → result ≡ Some bytes → bytes ≤ 4503599627370496 }
+{
+    if buckets >= 64 && buckets <= (1u64 << 40)
+        && (buckets == 64 || buckets == 128 || buckets.is_multiple_of(256))
+    {
+        Some(buckets * 4096)
+    } else {
+        None
+    }
+}
+
+/// Version 1 has no log of entries waiting for a merge.
+#[total]
+pub fn merged_end(size: usize, end: u64, field: u64) -> Option<u64>
+    ensures { result ≡ specs.merged_end size end field }
+{
+    let merged = if size == 48 { end } else { field };
+    if merged >= 16 && merged <= end {
+        Some(merged)
+    } else {
+        None
+    }
+}
+
+/// In a packed block addresses and hashes are each optional. The block
+/// bounds the transaction count by the maximum unpacked part size.
+#[total]
+pub fn extras_fit(count: u64, bytes: u64) -> bool
+    ensures { result ≡ specs.extras_fit count bytes }
+{
+    count <= (1u64 << 30)
+        && (bytes == 0 || bytes == 20 * count || bytes == 32 * count || bytes == 52 * count)
+}
+
+/// Advance only across a contiguous record whose parts fit in the file.
+#[total]
+pub fn record_end(
+    start: u64, expected: u64, block: u64, access: u64, receipts: u64, limit: u64,
+) -> Option<u64>
+    ensures { result ≡ specs.record_end start expected block access receipts limit }
+{
+    if start != expected || start > limit || block > limit - start {
+        return None;
+    }
+    let body = start + block;
+    if access > limit - body {
+        return None;
+    }
+    let logs = body + access;
+    if receipts > limit - logs {
+        return None;
+    }
+    Some(logs + receipts)
+}
+
+#[total]
+fn word(bytes: &[u8], at: usize) -> u64
+    ensures { result ≡ specs.word bytes.now at }
+{
+    if at > bytes.len() || bytes.len() - at < 8 {
+        return 0;
+    }
+    let mut part = [0u8; 8];
+    part.copy_from_slice(bytes.split_at(at).1.split_at(8).0);
+    u64::from_le_bytes(part)
+}
+
+#[total]
+fn append_word(out: &mut Vec<u8>, n: u64)
+    ensures { out.new ≡ specs.append_word out.old n }
+{
+    out.extend_from_slice(&n.to_le_bytes());
+}
+
+type Decoded = (u64, u64, u64, u64, u64, u64, u64, u64, Vec<u8>);
+
+/// Read the entire fixed header. The label is everything after it.
+#[total]
+pub fn decode(bytes: &[u8]) -> Option<Decoded>
+    ensures { result ≡ specs.decode bytes.now }
+{
+    let first = word(bytes, 0);
+    let size = head_size(first, bytes.len())?;
+    let end = word(bytes, 32);
+    let merged = merged_end(size, end, word(bytes, 48))?;
+    if size > bytes.len() {
+        return None;
+    }
+    let buckets = if size == 64 { word(bytes, 56) } else { 0 };
+    let label = bytes.split_at(size).1.to_vec();
+    Some((
+        first, word(bytes, 8), word(bytes, 16), word(bytes, 24),
+        end, word(bytes, 40), merged, buckets, label,
+    ))
+}
+
+#[total]
+pub fn encode(fields: (u64, u64, u64, u64, u64, u64, u64, u64), label: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.encode fields label.now }
+{
+    let mut out = Vec::new();
+    append_word(&mut out, fields.0);
+    append_word(&mut out, fields.1);
+    append_word(&mut out, fields.2);
+    append_word(&mut out, fields.3);
+    append_word(&mut out, fields.4);
+    append_word(&mut out, fields.5);
+    append_word(&mut out, fields.6);
+    append_word(&mut out, fields.7);
+    out.extend_from_slice(label);
+    out
+}
+
+/// A piece has a 36-byte prefix and ends at the next 16-byte boundary.
+#[total]
+pub fn piece_end(at: u64, size: u32, end: u64) -> Option<u64>
+    ensures { result ≡ specs.piece_end at size end }
+    ensures advances { (next : ℕ) → result ≡ Some next → (at < next) × (next ≤ end) }
+{
+    if size > 0xff_ffff || at > end {
+        return None;
+    }
+    let width = (36 + size as u64).div_ceil(16) * 16;
+    if width > end - at {
+        return None;
+    }
+    Some(at + width)
+}

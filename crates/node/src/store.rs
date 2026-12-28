@@ -17,6 +17,9 @@
 //   out why. Each has a file with the block, one with its access list, and one with
 //   the reason.
 
+mod check;
+pub use check::check_db;
+
 use std::fs::{File, OpenOptions};
 use std::io::{Seek, SeekFrom, Write};
 use std::os::unix::fs::FileExt;
@@ -483,6 +486,12 @@ fn open(path: &str) -> Result<File, String> {
 }
 
 fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
+    parse_record(reader, line, false)
+}
+
+// Older clients kept complete hashes. Inspect their width before starts_in
+// discards all but the prefixes, without changing recovery of older indexes.
+fn parse_record(reader: &mut Reader, line: u64, inspecting: bool) -> Result<Record, RlpError> {
     let mut fields = reader.list()?;
     let header = fields.raw()?.to_vec();
     let mut place = Place {
@@ -497,6 +506,9 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
     // the packed block takes with its head.
     let mut rest = Vec::new();
     while !fields.is_empty() {
+        if rest.len() == 4 {
+            return Err(RlpError::TrailingBytes);
+        }
         rest.push(fields.raw()?);
     }
     let mut size = None;
@@ -524,6 +536,9 @@ fn record(reader: &mut Reader, line: u64) -> Result<Record, RlpError> {
         starts = Some(match place.is_packed {
             true => bytes.to_vec(),
             // An older version wrote the whole hashes.
+            false if inspecting && !bytes.len().is_multiple_of(32) => {
+                return Err(RlpError::WrongLength);
+            }
             false => starts_in(bytes),
         });
     }

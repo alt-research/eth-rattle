@@ -1,0 +1,69 @@
+from Rattle.core.specs.Numbers.Bits use of_little_endian, little_endian
+from native.List use length, take, drop
+from std.List use List, ◌++◌
+from std.Bool use Bool, ◌||◌
+from Prim.Native.Nat use ◌%◌
+from RattleGenerated.Prelude use None, Option, Some, cond, eqb, leb, ℕ, ◌&&◌, ◌+◌, ◌*◌, ◌/◌
+
+-- v1 and v2 carry bucket bits. v3 and v4 have a separate eighth word.
+abbrev pub head_size : ℕ → ℕ → Option ℕ
+head_size first available =
+  cond (leb 4294967302 first && leb first 4294967336 && leb 48 available)
+    (Some 48)
+    (cond (leb 8589934598 first && leb first 8589934632 && leb 56 available) (Some 56)
+      (cond ((eqb first 12884901888 || eqb first 17179869184) && leb 64 available) (Some 64) None))
+
+abbrev pub table_size : ℕ → Option ℕ
+table_size n =
+  cond (leb 64 n && leb n 1099511627776 && (eqb n 64 || eqb n 128 || eqb (n % 256) 0))
+    (Some (n * 4096)) None
+
+abbrev pub merged_end : ℕ → ℕ → ℕ → Option ℕ
+merged_end size end field =
+  let merged = cond (eqb size 48) end field in
+  cond (leb 16 merged && leb merged end) (Some merged) None
+
+-- Zero, addresses only, hashes only, or addresses followed by hashes.
+abbrev pub extras_fit : ℕ → ℕ → Bool
+extras_fit n bytes =
+  leb n 1073741824 &&
+    (eqb bytes 0 || eqb bytes (20 * n) || eqb bytes (32 * n) || eqb bytes (52 * n))
+
+-- Computed in mathematical naturals, even when the total does not fit in a u64.
+abbrev pub record_end : ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → Option ℕ
+record_end start expected block access receipts limit =
+  let end = start + block + access + receipts in
+  cond (eqb start expected && leb end limit) (Some end) None
+
+abbrev pub word : List ℕ → ℕ → ℕ
+word bytes at = cond (leb (at + 8) (length bytes))
+  (of_little_endian (take 8 (drop at bytes))) 0
+
+abbrev pub append_word : List ℕ → ℕ → List ℕ
+append_word bytes n = bytes ++ little_endian 8 n
+
+abbrev pub Header : Type 0
+Header = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × List ℕ
+
+abbrev pub fields : List ℕ → ℕ → Option ℕ → Option Header
+fields _ _ None = None
+fields b size (Some merged) =
+  Some (word b 0, word b 8, word b 16, word b 24, word b 32, word b 40, merged,
+        cond (eqb size 64) (word b 56) 0, drop size b)
+
+abbrev pub finish : List ℕ → Option ℕ → Option Header
+finish _ None = None
+finish b (Some size) = fields b size (merged_end size (word b 32) (word b 48))
+
+abbrev pub decode : List ℕ → Option Header
+decode b = finish b (head_size (word b 0) (length b))
+
+abbrev pub encode : (ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ) → List ℕ → List ℕ
+encode f label =
+    little_endian 8 f.0 ++ little_endian 8 f.1 ++ little_endian 8 f.2 ++ little_endian 8 f.3
+    ++ little_endian 8 f.4 ++ little_endian 8 f.5 ++ little_endian 8 f.6 ++ little_endian 8 f.7 ++ label
+
+abbrev pub piece_end : ℕ → ℕ → ℕ → Option ℕ
+piece_end at size end =
+  let next = at + ((size + 51) / 16) * 16 in
+  cond (leb size 16777215 && leb next end) (Some next) None

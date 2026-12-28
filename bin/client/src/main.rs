@@ -1163,12 +1163,16 @@ fn lock(folder: &str) -> Result<std::fs::File, String> {
     }
 }
 
-fn run(options: &Options) -> Result<(), String> {
+fn run(options: &Options, check: bool) -> Result<(), String> {
     let path = &options.genesis;
     let text = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     let file = json::parse(&text)
         .map_err(|error| format!("{path}: not valid JSON at byte {}", error.0))?;
     let (config, first) = genesis::read(&file).map_err(|error| format!("{path}: {error}"))?;
+    if check {
+        println!("{}", node::check_db(&config, &first.header, &options.data)?);
+        return Ok(());
+    }
     tell(&[format!(
         "chain {}, first block {}",
         config.chain_id,
@@ -1289,11 +1293,18 @@ fn run(options: &Options) -> Result<(), String> {
 
 fn main() {
     let arguments: Vec<String> = std::env::args().collect();
-    let options = match options(&arguments) {
-        Some(options) => options,
-        None => {
+    let check = arguments.get(1).is_some_and(|arg| arg == "check-db");
+    let args = if check {
+        &arguments[1..]
+    } else {
+        &arguments[..]
+    };
+    let options = match options(args) {
+        Some(options) if !check || args.len() == 5 => options,
+        _ => {
             eprintln!(
-                "usage: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
+                "usage: client check-db --genesis GENESIS.json --data FOLDER\n\\
+                 or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
@@ -1304,7 +1315,7 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(&options) {
+    if let Err(error) = run(&options, check) {
         eprintln!("{error}");
         std::process::exit(1);
     }
