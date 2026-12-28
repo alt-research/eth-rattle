@@ -233,16 +233,22 @@ impl Tester {
 fn leaves_out_what_is_too_slow() {
     let mut tester = Tester::start("slow");
     tester.node.each_time = Duration::from_millis(5);
-    // Those that take long pay the most, so they come first.
-    tester.send(3, 0, 16_000_000, &LOOP);
+    // A loop of jumps alone can spend all its gas in less than 5 ms.
+    // Use the hashing loop and the precompile, both ahead of the transfer.
+    tester.send(3, 0, 16_000_000, &HASHES);
     tester.send(2, 0, 5_000_000, &SUM);
-    tester.send(1, 0, 21_000, &[0xaa; 20]);
+    let transfer = tester.send(1, 0, 21_000, &[0xaa; 20]);
     let head = tester.head();
     let id = tester.ask(&head, 1);
     let start = Instant::now();
     let (one, count) = tester.fetch(&id);
     assert_eq!(count, 1);
     assert!(start.elapsed() < Duration::from_secs(2));
+    let block = tester.call("eth_getBlockByHash", &format!("[\"{one}\",false]"));
+    assert_eq!(
+        text(&block.get("transactions").unwrap().items()[0]),
+        transfer
+    );
 
     // It remembers them, so more time doesn't bring them back.
     tester.node.each_time = Duration::from_secs(100);
