@@ -318,6 +318,27 @@ fn hash_of(made: &Json) -> String {
 }
 
 #[test]
+fn says_how_it_is_started() {
+    let run = Command::new(env!("CARGO_BIN_EXE_client")).output().unwrap();
+    assert!(!run.status.success());
+    let text = String::from_utf8(run.stderr).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[..2],
+        [
+            "usage: client check-db --genesis GENESIS.json --data FOLDER",
+            "   or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]",
+        ]
+    );
+    let more = &lines[2..];
+    assert!(
+        more.iter()
+            .all(|line| line.starts_with("              [--"))
+    );
+    assert!(!text.contains('\\'));
+}
+
+#[test]
 fn only_with_the_secret() {
     let client = Client::start("secret");
     let call = request("eth_chainId", "[]");
