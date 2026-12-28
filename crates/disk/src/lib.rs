@@ -105,6 +105,11 @@ impl Slot {
     fn size(&self) -> usize {
         self.place as usize & MAX_SIZE
     }
+
+    // A hint can point to the right hash but give the wrong number of bytes.
+    fn matches(&self, prefix: &[u8], hash: &Hash) -> bool {
+        prefix[..4] == (self.size() as u32).to_le_bytes() && prefix[4..] == hash[..]
+    }
 }
 
 fn key_of(hash: &Hash) -> u64 {
@@ -1157,7 +1162,7 @@ impl Disk {
         slot.start() + (PREFIX + slot.size()) as u64 > self.summary.end
     }
 
-    /// Whether the piece at a place has this hash.
+    /// Whether the piece at a place has this hash and the expected size.
     fn is_at(&self, slot: &Slot, hash: &Hash) -> Result<bool, Error> {
         if self.is_stale(slot) {
             return Ok(false);
@@ -1165,10 +1170,10 @@ impl Disk {
         self.need(slot);
         let mut bytes = [0; PREFIX];
         read_at(&self.pieces, slot.start(), &mut bytes)?;
-        Ok(bytes[4..] == hash[..])
+        Ok(slot.matches(&bytes, hash))
     }
 
-    /// The piece at a place, if it has this hash. This reads both at once.
+    /// Read the prefix and the piece together, checking both size and hash.
     fn piece_at(&self, slot: &Slot, hash: &Hash) -> Result<Option<Vec<u8>>, Error> {
         if self.is_stale(slot) {
             return Ok(None);
@@ -1179,7 +1184,7 @@ impl Disk {
         let at = (start - first) as usize;
         let mut bytes = vec![0; at + size];
         read_at(&self.pieces, first, &mut bytes)?;
-        if bytes[at + 4..at + PREFIX] != hash[..] {
+        if !slot.matches(&bytes[at..at + PREFIX], hash) {
             return Ok(None);
         }
         Ok(Some(bytes.split_off(at + PREFIX)))
@@ -1668,6 +1673,11 @@ mod tests {
             0,
             1,
             1 << 24,
+            // Right offset and hash, wrong size. All still fit in the file.
+            first - 1,
+            first + 1,
+            first + 256,
+            first - 7,
             last,
             last + 1,
             last + (1 << 24),
@@ -1700,6 +1710,35 @@ mod tests {
         disk.commit(b"").unwrap();
         assert_eq!(u64_at(&std::fs::read(&head).unwrap(), 0), VERSION << 32);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn wrong_size_at_an_extra_copy() {
+        let folder = folder("disk-near-copy");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        let name = hash(5);
+        let first = disk.add(&name, b"first").unwrap();
+        let copy = disk.add_again(&name, b"first").unwrap();
+        disk.commit(b"").unwrap();
+        disk.settle().unwrap();
+
+        // Only the first copy is indexed. A good hint still finds the other one.
+        let view = disk.view();
+        let indexed = view.find(&name).unwrap().unwrap();
+        assert_eq!(indexed.near(), first);
+        let extra = view.find_near(&name, copy).unwrap().unwrap();
+        assert_eq!(extra.near(), copy);
+        for near in [copy + 1, copy - 1, copy - 5] {
+            assert_eq!(view.find_near(&name, near).unwrap(), Some(indexed));
+            assert_eq!(view.get_near(&name, near).unwrap(), Some(b"first".to_vec()));
+            assert_eq!(disk.get_near(&name, near).unwrap(), Some(b"first".to_vec()));
+        }
+
+        // A failed read must still be reported, even with an indexed copy.
+        disk.pieces.set_len(extra.0.start()).unwrap();
+        assert!(disk.get_near(&name, copy).is_err());
+        assert!(view.find_near(&name, copy).is_err());
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// Others can read everything while somebody saves it, but nothing else changes.
