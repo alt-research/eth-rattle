@@ -237,12 +237,12 @@ fn callers_leave_places_for_others() {
 
     // It calls the node that its user names, and takes a call from one that is named.
     let wanted = start_open("places-wanted");
-    client.user("admin_addPeer", &format!("[\"{}\"]", enode(&wanted)));
+    client.engine("admin_addPeer", &format!("[\"{}\"]", enode(&wanted)));
     assert!(holds_within(10, &|| count_peers(&wanted) == 1));
     let key = Key::fresh(&mut Random::new([0xcc; 32]));
     assert!(Other::try_to_call_as(&key, &name, &ETH, START).is_none());
     let own = format!("enode://{}@{}", &to_hex(&key.public)[2..], next_address());
-    client.user("admin_addPeer", &format!("[\"{own}\"]"));
+    client.engine("admin_addPeer", &format!("[\"{own}\"]"));
     std::thread::sleep(Duration::from_secs(1));
     let _named = Other::try_to_call_as(&key, &name, &ETH, START).unwrap();
     wait_until("it isn't there", &|| count_peers(&client) == 27);
@@ -397,7 +397,7 @@ fn slow_readers_hold_up_nobody() {
     client.insert(&last);
     assert!(holds_within(10, &|| is_at(&client, &last)));
     let third = start_open("slow-third");
-    client.user("admin_addPeer", &format!("[\"{}\"]", enode(&third)));
+    client.engine("admin_addPeer", &format!("[\"{}\"]", enode(&third)));
     assert!(holds_within(10, &|| count_peers(&third) == 1));
     // Nobody keeps them for ever either.
     assert!(holds_within(60, &|| count_peers(&client) == 2));

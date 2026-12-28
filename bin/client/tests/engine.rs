@@ -768,14 +768,14 @@ fn finds_other_nodes() {
         assert_eq!(write(at(info, &["protocols", "eth", "network"])), "1337");
     }
 
-    // A fourth has nobody to call until a user names one.
+    // A fourth has nobody to call until its owner names one.
     let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
-    let wrong = fourth.user("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
+    let wrong = fourth.engine("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
     assert!(wrong.get("error").is_some());
-    let wrong = fourth.user("admin_addPeer", "[\"enr:-IS4QHCYrYZbAKWCBRlAy5zz\"]");
+    let wrong = fourth.engine("admin_addPeer", "[\"enr:-IS4QHCYrYZbAKWCBRlAy5zz\"]");
     assert!(wrong.get("error").is_some());
-    fourth.user("admin_addPeer", &format!("[\"{}\"]", name(&first, "enr")));
+    fourth.engine("admin_addPeer", &format!("[\"{}\"]", name(&first, "enr")));
     wait_until("it doesn't call the node", &|| {
         fourth.text("net_peerCount", "[]") != "0x0"
     });
@@ -1497,6 +1497,11 @@ fn tells_users_the_news() {
     for filter in [&blocks, &waiting, &logs, &others] {
         assert!(changes(filter).is_empty());
     }
+    // Nobody can guess the names of the others' filters.
+    let number = |filter: &str| u64::from_str_radix(&filter[2..], 16).unwrap();
+    for (one, next) in [(&blocks, &waiting), (&waiting, &logs), (&logs, &others)] {
+        assert!(number(one).abs_diff(number(next)) > 1 << 20);
+    }
 
     // A page in a browser can't listen, and HTTP has no subscriptions.
     assert_eq!(Socket::open(&client, "Origin: http://a.b\r\n").1, 403);
@@ -1625,6 +1630,64 @@ fn whoever_has_no_token_cannot_shut_out_the_consensus_client() {
     let chosen = client.choose(first, "null");
     assert_eq!(status(at(&chosen, &["result", "payloadStatus"])), "VALID");
     assert!(start.elapsed() < Duration::from_secs(5));
+}
+
+/// Users can't manage the node, unless its owner wants that.
+#[test]
+fn only_the_owner_manages_the_node() {
+    let code = |answer: &Json| write(at(answer, &["error", "code"]));
+    let closed = Client::start("managed");
+    let open = Client::start_with(folder("managed-open"), GENESIS, &["--admin", "on"]);
+    for (method, parameters) in [("admin_prune", "[]"), ("admin_addPeer", "[\"enode://00\"]")] {
+        assert_eq!(code(&closed.user(method, parameters)), "-32601");
+        // In a list and over a WebSocket it is the same.
+        let list = format!("[{}]", request(method, parameters));
+        let (_, body) = post(&closed.rpc, None, &list);
+        assert_eq!(code(&parse(body.as_bytes()).unwrap().items()[0]), "-32601");
+        let (mut socket, _) = Socket::open(&closed, "");
+        socket.send(0x81, request(method, parameters).as_bytes());
+        let (_, answer) = socket.next();
+        assert_eq!(code(&parse(&answer).unwrap()), "-32601");
+    }
+    let is_done = |answer: Json| at(&answer, &["result"]).text() == Some("Disabled");
+    assert!(is_done(closed.engine("admin_prune", "[]")));
+    assert!(is_done(open.user("admin_prune", "[]")));
+}
+
+/// WebSockets can stay for ever, but they don't take all places.
+#[test]
+fn sockets_cannot_shut_out_users() {
+    let client = Client::start("sockets");
+    let mut sockets = Vec::new();
+    let mut refused = 0;
+    for _ in 0..130 {
+        let (mut socket, status) = Socket::open(&client, "");
+        if status == 503 {
+            refused += 1;
+            continue;
+        }
+        assert_eq!(status, 101);
+        let wish = request("eth_subscribe", "[\"newHeads\"]");
+        socket.send(0x81, wish.as_bytes());
+        let (_, answer) = socket.next();
+        assert!(parse(&answer).unwrap().get("result").is_some());
+        sockets.push(socket);
+    }
+    assert_eq!((sockets.len(), refused), (96, 34));
+    assert_eq!(client.text("eth_chainId", "[]"), "0x539");
+    // Once one leaves, there is room again.
+    sockets.pop();
+    wait_until("there is no room", &|| Socket::open(&client, "").1 == 101);
+
+    // There is only one version of the protocol.
+    let old = format!(
+        "GET / HTTP/1.1\r\nHost: {}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+         Sec-WebSocket-Version: 8\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        client.rpc
+    );
+    let answer = send_raw(&client, old.as_bytes());
+    assert!(answer.starts_with("HTTP/1.1 426 "), "{answer}");
+    assert!(answer.contains("sec-websocket-version: 13\r\n"), "{answer}");
 }
 
 /// Sends some bytes to the users' address, and returns all that comes back.

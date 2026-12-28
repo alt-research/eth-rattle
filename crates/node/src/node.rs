@@ -206,6 +206,8 @@ pub struct Node {
     pub config: Config,
     /// Whether users may make any block that they like.
     pub is_for_tests: bool,
+    /// Whether users may name other nodes to call, and have old states removed.
+    pub lets_users_manage: bool,
     /// Runs the blocks. It has the states after many of them, and is at one.
     pub(crate) runner: Head,
     pub(crate) blocks: Blocks,
@@ -467,6 +469,7 @@ impl Node {
         let mut node = Node {
             config,
             is_for_tests: false,
+            lets_users_manage: false,
             runner: first,
             blocks,
             places: places.sort(),
