@@ -2,7 +2,7 @@
 // have been sent. Neither lets a few clients take all there is for the others.
 
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Instant;
 
@@ -12,6 +12,9 @@ use crate::problem;
 
 /// At one address. Those of users don't take any from the consensus layer.
 const MOST_CONNECTIONS: usize = 128;
+/// So many of them can be WebSockets. Those that wait for news may stay for ever, so the other
+/// places are for requests.
+const MOST_SOCKETS: usize = 96;
 /// Longer answers have to share some memory, up to so much for all of them. Nobody knows how
 /// fast somebody reads.
 const LONG: usize = 1 << 22;
@@ -25,6 +28,7 @@ pub struct Guest {
     start: Instant,
     /// Since when this waits for a request, in milliseconds after `start`, or `BUSY`.
     since: AtomicU64,
+    is_socket: AtomicBool,
 }
 
 impl Guest {
@@ -61,6 +65,7 @@ impl Door {
             stream: Arc::new(stream),
             start: self.start,
             since: AtomicU64::new(BUSY),
+            is_socket: AtomicBool::new(false),
         });
         guest.wait();
         let mut guests = self.guests.lock().unwrap_or_else(PoisonError::into_inner);
@@ -77,6 +82,16 @@ impl Door {
         }
         guests.push(Arc::clone(&guest));
         Some(guest)
+    }
+
+    /// Lets a connection become a WebSocket, unless there are too many.
+    pub fn is_socket_welcome(&self, guest: &Guest) -> bool {
+        // Nobody else counts them meanwhile.
+        let guests = self.guests.lock().unwrap_or_else(PoisonError::into_inner);
+        let is_socket = |other: &&Arc<Guest>| other.is_socket.load(Ordering::Relaxed);
+        let is_welcome = guests.iter().filter(is_socket).count() < MOST_SOCKETS;
+        guest.is_socket.store(is_welcome, Ordering::Relaxed);
+        is_welcome
     }
 
     /// Makes room, if that hasn't happened yet.
@@ -123,7 +138,7 @@ impl Outbox {
 
 #[cfg(test)]
 mod tests {
-    use super::{BUSY, Door, LONG, MOST_CONNECTIONS, MOST_HELD, Outbox};
+    use super::{BUSY, Door, LONG, MOST_CONNECTIONS, MOST_HELD, MOST_SOCKETS, Outbox};
     use json::Json;
     use std::io::Read;
     use std::net::{TcpListener, TcpStream};
@@ -163,6 +178,23 @@ mod tests {
         assert_eq!(door.guests.lock().unwrap().len(), MOST_CONNECTIONS - 1);
         let last = door.enter(connect().1).unwrap();
         assert_ne!(last.since.load(Ordering::Relaxed), BUSY);
+    }
+
+    #[test]
+    fn sockets_leave_places_for_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let door = Door::new();
+        let mut all = Vec::new();
+        for i in 0..MOST_CONNECTIONS {
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let guest = door.enter(listener.accept().unwrap().0).unwrap();
+            assert_eq!(door.is_socket_welcome(&guest), i < MOST_SOCKETS);
+            all.push((client, guest));
+        }
+        // One leaves, and another can take its place.
+        door.leave(&all[0].1);
+        assert!(door.is_socket_welcome(&all[MOST_SOCKETS].1));
+        assert!(!door.is_socket_welcome(&all[MOST_SOCKETS + 1].1));
     }
 
     #[test]

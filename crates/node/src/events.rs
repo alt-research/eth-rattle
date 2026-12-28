@@ -3,11 +3,14 @@
 // subscription.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs::File;
+use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
 use evm::Hash;
+use hashes::keccak256;
 use json::Json;
 
 use crate::answer::{Failure, fail, parameter, to_hash, to_number, wrong};
@@ -104,6 +107,35 @@ pub struct Filters {
     kept: BTreeMap<u64, Filter>,
     made: u64,
     asked: u64,
+    /// The names of filters come from this.
+    secret: Option<[u8; 32]>,
+}
+
+impl Filters {
+    /// A name for a new filter. All users share the filters, so nobody should be able to guess
+    /// the names of others: whoever has one can take its news, or end it.
+    fn next_name(&mut self) -> Result<u64, Failure> {
+        let mut bytes = [0; 40];
+        let (secret, count) = bytes.split_at_mut(32);
+        match &self.secret {
+            Some(known) => secret.copy_from_slice(known),
+            None => {
+                let mut new = [0; 32];
+                File::open("/dev/urandom")
+                    .and_then(|mut file| file.read_exact(&mut new))
+                    .map_err(|_| fail(-32603, "there are no random numbers"))?;
+                secret.copy_from_slice(&new);
+                self.secret = Some(new);
+            }
+        }
+        self.made += 1;
+        count.copy_from_slice(&self.made.to_be_bytes());
+        let mut name = 0;
+        for byte in &keccak256(&bytes)[..8] {
+            name = name << 8 | *byte as u64;
+        }
+        Ok(name)
+    }
 }
 
 /// How much news there may still be.
@@ -307,6 +339,7 @@ pub fn answer_filters(node: &mut Node, method: &str, parameters: &[Json]) -> Res
     };
     let mut filter = Filter::new(node, kind);
     let filters = &mut node.filters;
+    let id = filters.next_name()?;
     if filters.kept.len() >= MOST_FILTERS {
         // The one goes that nobody has asked for the longest time.
         let mut oldest = None;
@@ -320,10 +353,8 @@ pub fn answer_filters(node: &mut Node, method: &str, parameters: &[Json]) -> Res
             filters.kept.remove(&id);
         }
     }
-    filters.made += 1;
     filters.asked += 1;
     filter.asked = filters.asked;
-    let id = filters.made;
     filters.kept.insert(id, filter);
     Ok(quantity(id))
 }

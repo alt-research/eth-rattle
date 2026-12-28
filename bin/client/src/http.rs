@@ -28,6 +28,8 @@ pub struct Head {
     pub keeps: bool,
     /// The key with which a client asks for a WebSocket.
     pub socket: Option<String>,
+    /// Whether that is for the only version of the protocol that there is.
+    pub is_known_socket: bool,
     /// Whether a web page has made the browser send this.
     pub is_from_page: bool,
     size: Option<usize>,
@@ -85,6 +87,7 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
         token: None,
         keeps: first.ends_with("1.1"),
         socket: None,
+        is_known_socket: false,
         is_from_page: false,
         size: None,
         is_chunked: false,
@@ -135,6 +138,7 @@ pub fn parse_head(bytes: &[u8]) -> Option<Head> {
             "origin" => head.is_from_page = true,
             "upgrade" => is_upgrade = value.eq_ignore_ascii_case("websocket"),
             "sec-websocket-key" => key = Some(String::from(value)),
+            "sec-websocket-version" => head.is_known_socket = value == "13",
             "expect" => head.waits = value.eq_ignore_ascii_case("100-continue"),
             "authorization" => {
                 if let Some((kind, token)) = value.split_once(' ') {
@@ -364,6 +368,14 @@ impl Connection {
     }
 
     /// Answers a request. `status` is such as `200 OK`.
+    /// Says which version of WebSocket there is, to somebody who has asked for another one.
+    pub fn answer_other_version(&mut self) -> Result<()> {
+        let head = "HTTP/1.1 426 Upgrade Required\r\nupgrade: websocket\r\n\
+                    sec-websocket-version: 13\r\ncontent-length: 0\r\n\
+                    connection: upgrade, close\r\n\r\n";
+        send(&self.stream, head.as_bytes())
+    }
+
     pub fn answer(&mut self, status: &str, kind: &str, body: &[u8], keeps: bool) -> Result<()> {
         let connection = if keeps { "keep-alive" } else { "close" };
         let head = format!(

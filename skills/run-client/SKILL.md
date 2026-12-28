@@ -141,7 +141,7 @@ says. `--keep FOLDER` keeps the blocks for another run.
 
 | About | Methods |
 |---|---|
-| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `admin_peers`, `admin_addPeer`, `admin_prune` (to get rid of old states now), `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
+| The chain | `eth_chainId`, `eth_blockNumber`, `eth_syncing`, `net_version`, `net_listening`, `net_peerCount`, `admin_nodeInfo`, `admin_peers`, `admin_addPeer` and `admin_prune` (to get rid of old states now), both only at the consensus client's address or with `--admin on`, `web3_clientVersion`, `web3_sha3`, `eth_config`, `eth_capabilities`, `rpc_modules` |
 | Blocks | `eth_getBlockByNumber`, `eth_getBlockByHash`, `eth_getHeaderByNumber`, `eth_getHeaderByHash`, `eth_getBlockReceipts`, the counts of transactions and uncles, the uncles, `debug_getRawHeader`, `debug_getRawBlock`, `debug_getRawReceipts`, `debug_getBadBlocks`. Since Amsterdam also `eth_getBlockAccessList` and `debug_getRawBlockAccessList` |
 | Witnesses | `debug_executionWitness` and `debug_executionWitnessByBlockHash`, in geth's form, for `stateless` |
 | Transactions | `eth_getTransactionByHash`, by block and index, `eth_getTransactionReceipt`, `eth_getRawTransactionByHash`, also by block and index, `debug_getRawTransaction`, `eth_fillTransaction`, `eth_sendRawTransaction`, `eth_sendRawTransactionSync` |

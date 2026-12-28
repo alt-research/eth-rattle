@@ -1068,6 +1068,12 @@ fn starts_again_after_a_crash() {
     assert_eq!(ranges.load(Ordering::SeqCst), 0);
 }
 
+/// Has old states removed, and returns what the client says to that.
+fn prune(client: &Client) -> String {
+    let answer = client.engine("admin_prune", "[]");
+    String::from(at(&answer, &["result"]).text().unwrap())
+}
+
 /// New files take the place of the old ones while there are new blocks, and have all that
 /// is needed for the last states.
 #[test]
@@ -1086,7 +1092,7 @@ fn gets_rid_of_old_states() {
         let path = other.folder.join("tries").join(name);
         wait_until(what, &|| path.exists());
     };
-    assert_eq!(other.text("admin_prune", "[]"), "Disabled");
+    assert_eq!(prune(&other), "Disabled");
     both(&other, 1..=300);
     let size = |other: &Client, name: &str| {
         let path = other.folder.join("tries").join(name);
@@ -1094,7 +1100,7 @@ fn gets_rid_of_old_states() {
     };
     for round in 1..=4 {
         let (old, new) = (format!("pieces-{}", round - 1), format!("pieces-{round}"));
-        assert_eq!(other.text("admin_prune", "[]"), "Starting");
+        assert_eq!(prune(&other), "Starting");
         wait_for_file(&other, &new, "it makes no copy");
         let blocks = std::cmp::min(round + 1, 4) * 300;
         if round < 4 {

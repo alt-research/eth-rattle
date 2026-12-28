@@ -4,7 +4,7 @@
 //            [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
-//            [--testing on|off] [--flat auto|on|off]
+//            [--testing on|off] [--admin on|off] [--flat auto|on|off]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -25,6 +25,9 @@
 //
 // With `--testing on`, users can make any block the head, which only a network for tests
 // should allow.
+//
+// With `--admin on`, users can also name other nodes to call and have old states removed. Without
+// it, only whoever has the secret can, at the consensus client's address.
 
 mod announced;
 mod discovery;
@@ -128,6 +131,8 @@ struct Options {
     is_snap: bool,
     /// Whether users may make blocks as they like.
     is_for_tests: bool,
+    /// Whether users may also manage the node.
+    lets_users_manage: bool,
     flat: Wish,
     /// How many blocks before that state it gets.
     history: usize,
@@ -315,7 +320,7 @@ fn tell(lines: &[String]) {
 }
 
 /// Answers the requests on a connection until it ends.
-fn serve(shared: &Shared, guest: &Guest, is_engine: bool) -> std::io::Result<()> {
+fn serve(shared: &Shared, door: &Door, guest: &Guest, is_engine: bool) -> std::io::Result<()> {
     let patience = Some(Duration::from_secs(PATIENCE));
     let stream = &guest.stream;
     // Whoever has no token shouldn't keep the consensus client's places.
@@ -355,9 +360,15 @@ fn serve(shared: &Shared, guest: &Guest, is_engine: bool) -> std::io::Result<()>
             if head.is_from_page {
                 return connection.answer("403 Forbidden", "text/plain", b"", false);
             }
-            guest.stay();
+            if !head.is_known_socket {
+                return connection.answer_other_version();
+            }
+            if !door.is_socket_welcome(guest) {
+                let status = "503 Service Unavailable";
+                return connection.answer(status, "text/plain", b"too many WebSockets", false);
+            }
             let (stream, buffer) = connection.into_parts();
-            return talk(shared, Socket::start(stream, buffer, key)?);
+            return talk(shared, guest, Socket::start(stream, buffer, key)?);
         }
         if head.wants_metrics && !is_engine {
             let turn = shared.turn();
@@ -423,13 +434,15 @@ fn serve(shared: &Shared, guest: &Guest, is_engine: bool) -> std::io::Result<()>
 
 /// Answers the requests that come over a WebSocket, and sends the news that the user has
 /// subscribed to, until it ends.
-fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
+fn talk(shared: &Shared, guest: &Guest, mut socket: Socket) -> std::io::Result<()> {
     let mut subscriptions = Subscriptions::default();
+    guest.wait();
     loop {
         match socket.look(MOST_BYTES[1])? {
             Look::End => return Ok(()),
             Look::Nothing => (),
             Look::Message(message) => {
+                guest.stay();
                 let answer = match json::parse_short(&message, MOST_VALUES) {
                     Ok(request) => {
                         let mut news = Vec::new();
@@ -440,6 +453,10 @@ fn talk(shared: &Shared, mut socket: Socket) -> std::io::Result<()> {
                 };
                 let (text, _held) = shared.outbox.write(answer);
                 socket.send(&text)?;
+                // Whoever waits for no news can connect again if others need the place.
+                if subscriptions.is_empty() {
+                    guest.wait();
+                }
             }
         }
         if subscriptions.is_empty() {
@@ -605,7 +622,7 @@ fn listen(shared: Arc<Shared>, listener: TcpListener, is_engine: bool) {
         let (shared, own_door, own) = (Arc::clone(&shared), Arc::clone(&door), Arc::clone(&guest));
         let started = thread::Builder::new().spawn(move || {
             // A client that leaves in the middle is no problem of the node.
-            let _ = serve(&shared, &own, is_engine);
+            let _ = serve(&shared, &own_door, &own, is_engine);
             own_door.leave(&own);
         });
         // The system may have no more threads for a while.
@@ -889,6 +906,7 @@ fn options(arguments: &[String]) -> Option<Options> {
         hosts: String::new(),
         is_snap: false,
         is_for_tests: false,
+        lets_users_manage: false,
         flat: Wish::Off,
         history: usize::MAX,
     };
@@ -915,6 +933,13 @@ fn options(arguments: &[String]) -> Option<Options> {
             }
             "--testing" => {
                 options.is_for_tests = match value.as_str() {
+                    "off" => false,
+                    "on" => true,
+                    _ => return None,
+                }
+            }
+            "--admin" => {
+                options.lets_users_manage = match value.as_str() {
                     "off" => false,
                     "on" => true,
                     _ => return None,
@@ -1153,6 +1178,7 @@ fn run(options: &Options) -> Result<(), String> {
     let _lock = lock(&options.data)?;
     let (mut node, order) = Node::open(config, first, &options.data)?;
     node.is_for_tests = options.is_for_tests;
+    node.lets_users_manage = options.lets_users_manage;
     let folder = format!("{}/flat", options.data);
     if options.flat == Wish::Off {
         // After some blocks without it, it would be too old.
@@ -1273,7 +1299,7 @@ fn main() {
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
                  \x20             [--sync full|snap] [--history BLOCKS]\n\
-                 \x20             [--testing on|off] [--flat auto|on|off]"
+                 \x20             [--testing on|off] [--admin on|off] [--flat auto|on|off]"
             );
             std::process::exit(2);
         }

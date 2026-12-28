@@ -197,6 +197,12 @@ pub fn begin(node: &mut Node, request: &Json, subscriptions: Option<&mut Subscri
     answer(node, request, false, None, subscriptions, &mut Vec::new())
 }
 
+/// Whether a method changes what the node does for everybody. Geth and Nethermind keep these
+/// from users too, unless their owner wants something else.
+fn is_for_managers(method: &str) -> bool {
+    matches!(method, "admin_addPeer" | "admin_prune")
+}
+
 fn answer(
     node: &mut Node,
     request: &Json,
@@ -231,6 +237,9 @@ fn answer(
         } else {
             Err(fail(-32601, "this method is only on the other port"))
         }
+    } else if !is_trusted && !node.lets_users_manage && is_for_managers(method) {
+        let message = "this method is only on the other port, or with --admin on";
+        Err(fail(-32601, message))
     } else {
         match subscriptions {
             Some(subscriptions) if method == "eth_subscribe" || method == "eth_unsubscribe" => {

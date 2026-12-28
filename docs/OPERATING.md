@@ -85,7 +85,12 @@ WantedBy=multi-user.target
 
 Open the port of `--listen` to everybody, for TCP and UDP. Keep the two others, 8551 and 8545, on
 the machine itself: the first lets whoever has the secret choose the chain, and the second needs
-no secret at all.
+no secret at all. If others should be able to ask your node, put a server before 8545 that limits how
+much each can ask.
+
+Two methods change what the node does for everybody: `admin_addPeer` names another node to call, and
+`admin_prune` has old states removed. They are at 8551, for whoever has the secret. `--admin on` also
+lets users call them, at 8545. Version 0.3.0 and older ones always do, so keep 8545 closed there.
 
 With `--listen 0.0.0.0:30303`, the client learns its address from other nodes. Behind a router, or
 in a container, tell it the one that others can reach: `--public 203.0.113.5`, or with another port
@@ -117,7 +122,7 @@ again, it goes on by itself, without a restart.
 
 Old states are removed by copying what is still needed to new files while blocks go on. So there
 has to be room for one more state. If there isn't, the new files are removed, and it tries again
-an hour later. `admin_prune` starts this now. How long that takes depends on the disk: with 40 threads
+an hour later. [`admin_prune`](#as-a-service) starts this now. How long that takes depends on the disk: with 40 threads
 instead of the usual 8, Hoodi's state took 15 minutes and mainnet's 1 hour and 55 minutes.
 
 That is with enough memory for the files. The copy reads the state in the order of its tries, so on
