@@ -63,6 +63,12 @@ encode f label =
     little_endian 8 f.0 ++ little_endian 8 f.1 ++ little_endian 8 f.2 ++ little_endian 8 f.3
     ++ little_endian 8 f.4 ++ little_endian 8 f.5 ++ little_endian 8 f.6 ++ little_endian 8 f.7 ++ label
 
+-- A successful decision cannot grow the file or discard the indexed prefix.
+abbrev pub recovery_end : ℕ → ℕ → ℕ → Option ℕ
+recovery_end merged end available =
+  cond (leb 16 merged && leb merged end && leb end available &&
+        eqb (merged % 16) 0 && eqb (end % 16) 0) (Some end) None
+
 abbrev pub piece_end : ℕ → ℕ → ℕ → Option ℕ
 piece_end at size end =
   let next = at + ((size + 51) / 16) * 16 in

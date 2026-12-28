@@ -53,6 +53,10 @@ The [pure layout functions](crates/disk/src/layout.rt) have total contracts over
 round trip and decoding the v1, v2 and v3 representations under their stated
 word and offset bounds. Table length has a separate validity check and an upper
 bound of 2^52 bytes. A successful piece step advances within the supplied limit.
+Before publishing or recovering a pieces file, `recovery_end` accepts an
+aligned index boundary and committed end only when they fit the file. Its
+total contract proves the exact predicate and bounds the retained end
+between the indexed prefix and the available bytes.
 Record extents must start at the expected offset and fit their limit. For a
 transaction count N up to 2^30, the extras length predicate accepts exactly 0,
 20N, 32N or 52N bytes. The contract covers this length calculation. Counting
