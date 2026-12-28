@@ -5,6 +5,11 @@
 //
 // They are mainnet's, or those of the network with this genesis file.
 //
+//     stateless [--genesis GENESIS] --report FILE
+//
+// Check one native witness, including the encoding of every supplied node,
+// and emit one JSON result for tools/witness_regression.py.
+//
 //     stateless [--genesis GENESIS] --guest FILE
 //
 // Reads one block with its witness in the form that the execution specs have for programs
@@ -18,6 +23,7 @@
 use chain::{Config, Error, Head, Header, execute_block};
 use engine::run_guest;
 use evm::{Fork, Unknown};
+use hashes::keccak256;
 use json::Json;
 use trie::TrieError;
 use u256::U256;
@@ -125,26 +131,122 @@ fn read_json(path: &str) -> Result<Json, String> {
     json::parse(&text).map_err(|error| format!("not valid JSON at byte {}", error.0))
 }
 
-fn check(config: &Config, path: &str) -> Result<Head, String> {
+struct Checked {
+    head: Head,
+    parent_root: [u8; 32],
+    root_index: Option<usize>,
+}
+
+struct Failure {
+    status: &'static str,
+    message: String,
+}
+
+impl From<String> for Failure {
+    fn from(message: String) -> Self {
+        Self {
+            status: "malformed",
+            message,
+        }
+    }
+}
+
+fn check(config: &Config, path: &str, report: bool) -> Result<Checked, Failure> {
     let file = read_json(path)?;
-    let witness = file.get("witness").ok_or("no witness")?;
+    let witness = file
+        .get("witness")
+        .ok_or_else(|| String::from("no witness"))?;
+    if report {
+        for part in ["headers", "codes", "state"] {
+            if !matches!(witness.get(part), Some(Json::List(_))) {
+                return Err(Failure::from(format!("{part} must be an array")));
+            }
+        }
+    }
     let mut headers = Vec::new();
-    for value in witness.get("headers").ok_or("no headers")?.items() {
+    for value in witness
+        .get("headers")
+        .ok_or_else(|| String::from("no headers"))?
+        .items()
+    {
         headers.push(header(value, config)?);
     }
     let codes = list(witness, "codes")?;
     let nodes = list(witness, "state")?;
-    let parent = Head::from_witness(headers, nodes, codes)
-        .ok_or("the witness has no unbroken chain of headers")?;
-    match execute_block(config, &parent, &bytes(&file, "block")?) {
-        Ok(head) => Ok(head),
-        Err(Error::Unknown(unknown)) => Err(format!("can't be checked: {}", missing(unknown))),
-        // Nothing vouches for the witness, so that says nothing about the block.
-        Err(Error::ParentHash) => {
-            Err("can't be checked: the witness is for another parent".to_string())
+    let mut root_index = None;
+    if report {
+        // A node on disk can carry position hints. No part of a hint may
+        // appear in a witness, even on a node this execution won't read.
+        if let Some(parent) = headers.last() {
+            for (i, raw) in nodes.iter().enumerate() {
+                if !trie::is_node(raw) {
+                    return Err(Failure::from(format!(
+                        "state[{i}] is not one complete trie node"
+                    )));
+                }
+                if root_index.is_none() && keccak256(raw) == parent.state_root {
+                    root_index = Some(i);
+                }
+            }
         }
-        Err(error) => Err(format!("isn't valid: {error:?}")),
     }
+    let parent = Head::from_witness(headers, nodes, codes)
+        .ok_or_else(|| String::from("the witness has no unbroken chain of headers"))?;
+    match execute_block(config, &parent, &bytes(&file, "block")?) {
+        Ok(head) => Ok(Checked {
+            head,
+            parent_root: parent.header.state_root,
+            root_index,
+        }),
+        Err(Error::Unknown(unknown)) => Err(Failure {
+            status: "unknown",
+            message: format!("can't be checked: {}", missing(unknown)),
+        }),
+        // Nothing vouches for the witness, so that says nothing about the block.
+        Err(Error::ParentHash) => Err(Failure {
+            status: "wrong_parent",
+            message: String::from("can't be checked: the witness is for another parent"),
+        }),
+        Err(error) => Err(Failure {
+            status: "invalid",
+            message: format!("isn't valid: {error:?}"),
+        }),
+    }
+}
+
+fn report(result: &Result<Checked, Failure>, chain: u64, genesis: Option<[u8; 32]>) -> String {
+    let number = |n: u64| Json::Number(n.to_string());
+    let hash = |value: &[u8]| Json::Text(hex(value));
+    let fields = match result {
+        Ok(checked) => {
+            let h = &checked.head.header;
+            vec![
+                ("status", Json::Text(String::from("valid"))),
+                ("chainId", number(chain)),
+                ("genesis", genesis.as_ref().map_or(Json::Null, |g| hash(g))),
+                ("number", number(h.number)),
+                ("hash", hash(&h.hash)),
+                ("parentHash", hash(&h.parent_hash)),
+                ("stateRoot", hash(&h.state_root)),
+                ("receiptsRoot", hash(&h.receipts_root)),
+                ("gasUsed", number(h.gas_used)),
+                ("parentStateRoot", hash(&checked.parent_root)),
+                (
+                    "parentNode",
+                    checked.root_index.map_or(Json::Null, |i| number(i as u64)),
+                ),
+            ]
+        }
+        Err(error) => vec![
+            ("status", Json::Text(String::from(error.status))),
+            ("message", Json::Text(error.message.clone())),
+        ],
+    };
+    let mut members = Vec::new();
+    for (name, value) in fields {
+        members.push((String::from(name), value));
+    }
+    json::write(&Json::Object(members))
 }
 
 fn main() {
@@ -155,20 +257,29 @@ fn main() {
         files = &files[2..];
     }
     let is_guest = files.len() == 2 && files[0] == "--guest";
-    if files.is_empty() || (files[0].starts_with("--") && !is_guest) {
-        eprintln!("usage: stateless [--genesis GENESIS] FILE... or --guest FILE");
+    let is_report = files.len() == 2 && files[0] == "--report";
+    if files.is_empty() || (files[0].starts_with("--") && !is_guest && !is_report) {
+        eprintln!("usage: stateless [--genesis GENESIS] FILE... or --guest FILE or --report FILE");
         std::process::exit(2);
     }
-    let config = match genesis {
-        None => Config::mainnet(),
+    let (config, genesis_hash) = match genesis {
+        None => (Config::mainnet(), None),
         Some(path) => match read_json(path).and_then(|file| genesis::read(&file)) {
-            Ok((config, _)) => config,
+            Ok((config, first)) => (config, Some(first.header.hash)),
             Err(error) => {
                 eprintln!("{path}: {error}");
                 std::process::exit(2);
             }
         },
     };
+    if is_report {
+        let result = check(&config, &files[1], true);
+        println!("{}", report(&result, config.chain_id, genesis_hash));
+        if result.is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if is_guest {
         match std::fs::read(&files[1]) {
             Ok(message) => {
@@ -184,15 +295,15 @@ fn main() {
     }
     let mut failed = false;
     for path in files {
-        match check(&config, path) {
-            Ok(head) => println!(
+        match check(&config, path, false) {
+            Ok(Checked { head, .. }) => println!(
                 "{} {} is valid, with {} gas",
                 head.header.number,
                 hex(&head.header.hash),
                 head.header.gas_used
             ),
             Err(error) => {
-                println!("{path}: {error}");
+                println!("{path}: {}", error.message);
                 failed = true;
             }
         }
