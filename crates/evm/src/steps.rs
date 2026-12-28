@@ -1185,6 +1185,9 @@ impl<'a> Evm<'a> {
                         };
                     }
                     Act::Power => {
+                        if self.must_stop() {
+                            return Err(Halt);
+                        }
                         let exponent = stack[b];
                         let cost = gas::EXP_BYTE * (exponent.bits() as u64).div_ceil(8);
                         if left < cost {
@@ -1194,10 +1197,16 @@ impl<'a> Evm<'a> {
                         stack[to] = stack[a].wrapping_pow(&exponent);
                     }
                     Act::Digest => {
+                        if self.must_stop() {
+                            return Err(Halt);
+                        }
                         let (offset, length) = (stack[a], stack[b]);
                         frame.stack.values[to] = digest(frame, &mut left, &offset, &length)?;
                     }
                     Act::DigestAt => {
+                        if self.must_stop() {
+                            return Err(Halt);
+                        }
                         let offset = U256::from_u64(step.more as u64 >> 16);
                         let length = U256::from_u64(step.more as u64 & 0xffff);
                         frame.stack.values[to] = digest(frame, &mut left, &offset, &length)?;
@@ -1307,6 +1316,9 @@ impl<'a> Evm<'a> {
                         break;
                     }
                     Act::GoOn => {
+                        if self.must_stop() {
+                            return Err(Halt);
+                        }
                         size = to;
                         far = Some(step.more as usize);
                         break;
