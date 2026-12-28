@@ -1,0 +1,165 @@
+// Only the canonical list crosses the wire. Disk positions are attached
+// after decoding and never participate in the logical node value.
+use super::codec;
+use super::nodes::{Link, Near, Node, Step};
+use rlp::{first, put_bytes, put_list};
+ghost { from Rattle.trie.specs.Wire use encode, link, children, pair, payload, parse, strict, route };
+
+#[total]
+pub(super) fn encode(node: &Node) -> Vec<u8>
+    ensures { result ≡ encode node.now }
+{
+    let mut payload = Vec::new();
+    match node {
+        Node::Leaf(path, value, _) => {
+            put_bytes(&mut payload, &codec::compact(path, true));
+            put_bytes(&mut payload, value);
+        }
+        Node::Extension(path, link) => {
+            put_bytes(&mut payload, &codec::compact(path, false));
+            codec::put_link(&mut payload, link);
+        }
+        Node::Branch(links) => codec::put_branch(&mut payload, links),
+    }
+    let mut out = Vec::with_capacity(payload.len().saturating_add(4));
+    put_list(&mut out, &payload);
+    out
+}
+
+/// The caller has checked that raw is a whole, canonical RLP item.
+#[total]
+pub(super) fn link(raw: &[u8]) -> Option<Link>
+    ensures { result ≡ link raw.now }
+{
+    if raw.is_empty() {
+        return None;
+    }
+    if raw.len() == 1 && raw[0] == 128 {
+        return Some(Link::Empty);
+    }
+    if raw.len() == 33 && raw[0] == 160 {
+        let mut hash = [0; 32];
+        hash.copy_from_slice(raw.split_at(1).1);
+        return Some(Link::Hash(hash, Near(0)));
+    }
+    if codec::inline(raw.len()) && raw[0] >= 192 {
+        return Some(Link::Inline(raw.to_vec()));
+    }
+    None
+}
+
+#[total]
+fn children(input: &[u8], count: usize) -> Option<Node>
+    ensures { result ≡ children count input.now [] }
+{
+    let mut rest = input;
+    let mut links = Vec::with_capacity(16);
+    let mut left = count;
+    while left > 0 {
+        let (_, _, raw, tail) = first(rest)?;
+        links.push(link(raw)?);
+        rest = tail;
+        left -= 1;
+    }
+    if rest.len() != 1 || rest[0] != 128 {
+        return None;
+    }
+    Some(Node::Branch(links))
+}
+
+#[total]
+fn pair(path: &[u8], nested: bool, value: &[u8], raw: &[u8]) -> Option<Node>
+    ensures { result ≡ pair (specs.decode path.now) nested value.now raw.now }
+{
+    let (leaf, digits) = codec::decode(path)?;
+    if leaf {
+        if nested {
+            return None;
+        }
+        return Some(Node::Leaf(digits, value.to_vec(), Near(0)));
+    }
+    if digits.is_empty() {
+        return None;
+    }
+    let next = link(raw)?;
+    if matches!(next, Link::Empty) {
+        return None;
+    }
+    Some(Node::Extension(digits, next))
+}
+
+/// Stop at the seventeenth field, even on oversized malformed lists.
+#[total]
+fn payload(input: &[u8]) -> Option<Node>
+    ensures { result ≡ payload input.now }
+{
+    let (list, path, _, more) = first(input)?;
+    let (nested, value, raw, tail) = first(more)?;
+    if !tail.is_empty() {
+        return children(input, 16);
+    }
+    if list {
+        return None;
+    }
+    pair(path, nested, value, raw)
+}
+
+/// Return the exact boundary between node and optional position words.
+#[total]
+pub(super) fn parse(input: &[u8]) -> Option<(Node, usize)>
+    ensures { result ≡ parse input.now }
+    ensures bound { (p : _) → result ≡ Some p → p.1 ≤ length input.now }
+{
+    let (list, items, raw, _) = first(input)?;
+    if !list {
+        return None;
+    }
+    Some((payload(items)?, raw.len()))
+}
+
+#[total]
+pub(super) fn strict(input: &[u8]) -> Option<Node>
+    ensures { result ≡ strict input.now }
+{
+    let (node, size) = parse(input)?;
+    if size != input.len() {
+        return None;
+    }
+    Some(node)
+}
+
+/// The same step drives lookup and proof collection. The caller has the
+/// path suffix at this node, and checks the target of each extension.
+#[total]
+pub(super) fn route(node: Option<Node>, key: &[u8]) -> Step
+    ensures { result ≡ route node key.now }
+{
+    match node {
+        None => Step::Miss,
+        Some(Node::Leaf(path, value, near)) => {
+            if path.as_slice() == key {
+                Step::Found(value, near)
+            } else {
+                Step::Miss
+            }
+        }
+        Some(Node::Extension(path, next)) => {
+            if path.is_empty() {
+                Step::Bad
+            } else if codec::shared(&path, key) < path.len() {
+                Step::Miss
+            } else {
+                Step::Descend(next, path.len(), true)
+            }
+        }
+        Some(Node::Branch(links)) => {
+            let Some(&d) = key.first() else {
+                return Step::Bad;
+            };
+            let Some(link) = links.get(d as usize) else {
+                return Step::Bad;
+            };
+            Step::Descend(codec::copy_link(link), 1, false)
+        }
+    }
+}

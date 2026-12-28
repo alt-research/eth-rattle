@@ -1,0 +1,93 @@
+-- Canonical items are self-delimiting even in the presence of a suffix
+-- (a following field, or the position table after a v4 node).
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌^◌
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from Rattle.rlp.specs use Bytes, leading, number, header, head, first, item, view, string, sequence
+from native.List use
+  take, drop, length, get_or, replicate, length-drop, length-eq-zero_iff, length-append, take_left, drop_left,
+  get_or-append
+from std.Bool use Bool, true, false, cond
+from std.List use [], ◌∷◌, ◌++◌, append_assoc
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from std.Option use some
+
+zeros : (xs : Bytes) →
+  (leading xs ≤ length xs) ×
+  (replicate (leading xs) 0 ++ drop (leading xs) xs ≡ xs) ×
+  (leading xs < length xs → 0 < get_or (drop (leading xs) xs) 0 0)
+unfolding replicate
+zeros [] = grind
+zeros (x ∷ xs) =
+  let ih = zeros xs in
+  let next : 1 + leading xs ≡ suc (leading xs) = omega in
+  grind (next, ih.0, ih.1, ih.2)
+
+word : (n : ℕ) → n < 2 ^ 64 → of_big_endian (big_endian 8 n) ≡ n
+word n bound = omega bound
+
+abbrev digits : ℕ → Bytes
+digits n = drop (leading (big_endian 8 n)) (big_endian 8 n)
+
+significant : (n : ℕ) → 56 ≤ n → n < 2 ^ 64 →
+  (0 < length (digits n)) × (length (digits n) ≤ 8) ×
+  (0 < get_or (digits n) 0 0) × (number (digits n) ≡ n)
+significant n long limit =
+  let bytes = big_endian 8 n in
+  let trim = zeros bytes in
+  let size : length bytes ≡ 8 = refl in
+  let kept = length-drop (leading bytes) bytes in
+  let count : 8 - length (digits n) ≡ leading bytes = omega (kept, size, trim.0) in
+  let back : number (digits n) ≡ n = grind (word n limit, count, trim.1, kept, size) in
+  let nonempty : 0 < length (digits n) = grind (back, long, length-eq-zero_iff (digits n)) in
+  (nonempty, omega kept, trim.2 (omega (nonempty, kept, size)), back)
+
+long-head : (list : Bool) (ds xs : Bytes) →
+  0 < length ds → length ds ≤ 8 → 0 < get_or ds 0 0 →
+  56 ≤ number ds → number ds ≤ length xs →
+  head ((cond list 192 128 + 55 + length ds) ∷ ds ++ xs) ≡ item list (1 + length ds) (number ds)
+long-head true ds xs nonempty fits first-byte large room =
+  grind (nonempty, fits, get_or-append ds xs 0 0 nonempty, first-byte, take_left ds xs, length-append ds xs, large, room)
+long-head false ds xs nonempty fits first-byte large room =
+  grind (nonempty, fits, get_or-append ds xs 0 0 nonempty, first-byte, take_left ds xs, length-append ds xs, large, room)
+
+pub listed : (list : Bool) (n : ℕ) (body : Bytes) → n ≤ length body → n < 2 ^ 64 →
+  (list ≡ false → n ≡ 1 → 128 ≤ get_or body 0 0) →
+  head (header list n ++ body) ≡ item list (length (header list n)) n
+listed list n body room limit plain =
+  let large : 56 ≤ n → head (header list n ++ body) ≡ item list (length (header list n)) n = λ yes.
+    let valid = significant n yes limit in
+    let len : length (digits n) ≡ 8 - leading (big_endian 8 n) =
+      length-drop (leading (big_endian 8 n)) (big_endian 8 n) in
+    let decoded = long-head list (digits n) body valid.0 valid.1 valid.2
+      (omega (valid.3, yes)) (omega (valid.3, room)) in
+    grind (decoded, len, yes, valid.3) in
+  grind (room, plain, large)
+
+framed : (list : Bool) (xs rest : Bytes) → length xs < 2 ^ 64 →
+  (list ≡ false → length xs ≡ 1 → 128 ≤ get_or xs 0 0) →
+  let raw = header list (length xs) ++ xs in
+  first (raw ++ rest) ≡ some (list, xs, raw, rest)
+framed list xs rest limit plain =
+  let h = header list (length xs) in
+  let raw = h ++ xs in
+  let ok = listed list (length xs) (xs ++ rest) (omega (length-append xs rest)) limit
+    (λ no-list one. grind (plain no-list one, get_or-append xs rest 0 0 (omega one))) in
+  let exact : head (raw ++ rest) ≡ item list (length h) (length xs) =
+    ap head (append_assoc h xs rest) ∙ ok in
+  let body : drop (length h) (raw ++ rest) ≡ xs ++ rest =
+    ap (drop (length h)) (append_assoc h xs rest) ∙ drop_left h (xs ++ rest) in
+  rw (exact, body, sym (length-append h xs), take_left raw rest, drop_left raw rest, take_left xs rest) refl
+
+pub list-item : (xs rest : Bytes) → length xs < 2 ^ 64 →
+  first (sequence xs ++ rest) ≡ some (true, xs, sequence xs, rest)
+list-item xs rest limit = framed true xs rest limit (λ bad. absurd (grind bad))
+
+pub string-item : (xs rest : Bytes) → length xs < 2 ^ 64 →
+  first (string xs ++ rest) ≡ some (false, xs, string xs, rest)
+string-item [] rest limit = framed false [] rest limit (λ _ bad. absurd (omega bad))
+string-item (a ∷ []) rest limit =
+  let big : 128 ≤ a → first (string [ a ] ++ rest) ≡ some (false, [ a ], string [ a ], rest) =
+    λ yes. grind (yes, framed false [ a ] rest limit (λ _ _. yes)) in
+  grind (big)
+string-item (a ∷ b ∷ xs) rest limit =
+  grind (framed false (a ∷ b ∷ xs) rest limit (λ _ bad. absurd (omega bad)))

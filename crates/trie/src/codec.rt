@@ -305,3 +305,14 @@ pub fn fits(key: &[u8], size: usize, part: Option<usize>) -> bool
         Some(d) => !key.is_empty() && (key[0] / 16) as usize == d,
     }
 }
+
+#[total]
+pub fn copy_link(link: &Link) -> Link
+    ensures { result ≡ link.now }
+{
+    match link {
+        Link::Empty => Link::Empty,
+        Link::Hash(hash, near) => Link::Hash(*hash, *near),
+        Link::Inline(raw) => Link::Inline(raw.to_vec()),
+    }
+}

@@ -24,3 +24,13 @@ impl Model for super::nodes::Node {
     ghost Extension = { λ path link. specs.extension path link };
     ghost Branch = { λ children. specs.branch children };
 }
+
+ghost { from Rattle.trie.specs.Wire use Action, miss, found, descend, bad };
+
+impl Model for super::nodes::Step {
+    ghost Value = { Action };
+    ghost Miss = { miss };
+    ghost Found = { λ value _. found value };
+    ghost Descend = { λ link count check. descend link count check };
+    ghost Bad = { bad };
+}

@@ -62,11 +62,7 @@ pub(super) fn prepend(path: &[u8], child: Option<Node>, link: &Link) -> Option<N
         Some(Node::Leaf(rest, value, near)) => Some(Node::Leaf(joined(path, &rest), value, near)),
         Some(Node::Extension(rest, next)) => Some(Node::Extension(joined(path, &rest), next)),
         Some(Node::Branch(_)) => {
-            let next = match link {
-                Link::Empty => Link::Empty,
-                Link::Hash(hash, near) => Link::Hash(*hash, *near),
-                Link::Inline(raw) => Link::Inline(raw.to_vec()),
-            };
+            let next = super::codec::copy_link(link);
             Some(Node::Extension(path.to_vec(), next))
         }
     }

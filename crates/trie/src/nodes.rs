@@ -23,13 +23,14 @@ use std::sync::Arc;
 use disk::{Disk, View};
 use flat::{Asker, Flat};
 use hashes::keccak256;
-use rlp::{Reader, RlpError, put_bytes};
+use rlp::{Reader, RlpError};
 use threads::{Crew, Work, processors, share_out};
 
+use crate::codec::put_places;
 pub(crate) use crate::codec::{joined, shared};
-use crate::codec::{put_link, put_places};
 use crate::map::{AllNodes, Layers, NodeMap};
-use crate::{Entry, codec, compact, listed, nibbles};
+use crate::wire::encode as encode_node;
+use crate::{Entry, codec, nibbles, wire};
 use crate::{access, rewrite};
 
 type Hash = [u8; 32];
@@ -106,19 +107,12 @@ pub(crate) enum Node {
     Branch(Vec<Link>),
 }
 
-fn decode_link(raw: &[u8]) -> Result<Link, TrieError> {
-    if raw == [0x80] {
-        return Ok(Link::Empty);
-    }
-    if raw.len() == 33 && raw[0] == 0xa0 {
-        let mut hash = [0u8; 32];
-        hash.copy_from_slice(&raw[1..]);
-        return Ok(Link::Hash(hash, Near::default()));
-    }
-    if codec::inline(raw.len()) && raw[0] >= 0xc0 {
-        return Ok(Link::Inline(raw.to_vec()));
-    }
-    Err(TrieError::Node)
+pub(crate) enum Step {
+    Miss,
+    Found(Vec<u8>, Near),
+    /// Next reference, nibbles consumed, whether a branch is required.
+    Descend(Link, usize, bool),
+    Bad,
 }
 
 /// Takes the next place.
@@ -128,71 +122,35 @@ fn next_place(places: &mut &[u8]) -> Result<Near, TrieError> {
     Ok(Near(u64::from_le_bytes(*first)))
 }
 
-/// A node from its items and the places after it, if there are any.
-fn decode(mut items: Reader, mut places: &[u8]) -> Result<Node, TrieError> {
-    let has_places = !places.is_empty();
-    let mut all = Vec::with_capacity(17);
-    while !items.is_empty() {
-        all.push(items.raw()?);
-    }
-    if all.len() == 17 {
-        if all[16] != [0x80] {
-            return Err(TrieError::Node);
-        }
-        let mut links = Vec::with_capacity(16);
-        for item in &all[..16] {
-            let mut link = decode_link(item)?;
-            if let (true, Link::Hash(_, near)) = (has_places, &mut link) {
+/// A wire node must occupy the whole input.
+pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
+    wire::strict(raw).ok_or(TrieError::Node)
+}
+
+/// Parse the same list as on the wire. Positions after it are allowed
+/// only on this path, one word per hash (or a leaf's storage root).
+fn decode_with_size(raw: &[u8]) -> Result<(Node, usize), TrieError> {
+    let (mut node, size) = wire::parse(raw).ok_or(TrieError::Node)?;
+    let mut places = &raw[size..];
+    if !places.is_empty() {
+        match &mut node {
+            Node::Leaf(_, _, near) | Node::Extension(_, Link::Hash(_, near)) => {
                 *near = next_place(&mut places)?;
             }
-            links.push(link);
+            Node::Extension(_, _) => return Err(TrieError::Node),
+            Node::Branch(links) => {
+                for link in links {
+                    if let Link::Hash(_, near) = link {
+                        *near = next_place(&mut places)?;
+                    }
+                }
+            }
         }
-        return if places.is_empty() {
-            Ok(Node::Branch(links))
-        } else {
-            Err(TrieError::Node)
-        };
-    }
-    if all.len() != 2 {
-        return Err(TrieError::Node);
-    }
-    let packed = Reader::new(all[0]).bytes()?;
-    let (is_leaf, path) = codec::decode(packed).ok_or(TrieError::Node)?;
-    let mut near = Near::default();
-    let node = if is_leaf {
-        if has_places {
-            near = next_place(&mut places)?;
-        }
-        Node::Leaf(path, Reader::new(all[1]).bytes()?.to_vec(), near)
-    } else {
-        let mut link = decode_link(all[1])?;
-        if path.is_empty() || link == Link::Empty {
+        if !places.is_empty() {
             return Err(TrieError::Node);
         }
-        if let (true, Link::Hash(_, near)) = (has_places, &mut link) {
-            *near = next_place(&mut places)?;
-        }
-        Node::Extension(path, link)
-    };
-    if places.is_empty() {
-        Ok(node)
-    } else {
-        Err(TrieError::Node)
     }
-}
-
-/// A node from anywhere, which has no places.
-pub(crate) fn decode_node(raw: &[u8]) -> Result<Node, TrieError> {
-    decode(Reader::of_list(raw)?, &[])
-}
-
-/// A node from these files or from memory, which can have places after it. Also returns how
-/// long it is without them.
-fn decode_with_size(raw: &[u8]) -> Result<(Node, usize), TrieError> {
-    let mut reader = Reader::new(raw);
-    let items = reader.list()?;
-    let places = reader.rest();
-    Ok((decode(items, places)?, raw.len() - places.len()))
+    Ok((node, size))
 }
 
 pub(crate) fn decode_held(raw: &[u8]) -> Result<Node, TrieError> {
@@ -349,22 +307,6 @@ fn put_known(out: &mut Vec<u8>, node: &Node) {
         }
     }
     put_places(out, &places[..count]);
-}
-
-fn encode_node(node: &Node) -> Vec<u8> {
-    let mut payload = Vec::new();
-    match node {
-        Node::Leaf(path, value, _) => {
-            put_bytes(&mut payload, &compact(path, true));
-            put_bytes(&mut payload, value);
-        }
-        Node::Extension(path, link) => {
-            put_bytes(&mut payload, &compact(path, false));
-            put_link(&mut payload, link);
-        }
-        Node::Branch(links) => codec::put_branch(&mut payload, links),
-    }
-    listed(&payload)
 }
 
 pub(crate) fn link_to(root: &Hash) -> Link {
@@ -1489,57 +1431,43 @@ impl Nodes {
 
     /// The value at a key, and the place that its leaf has.
     fn find(&mut self, root: &Hash, key: &[u8]) -> Result<Option<(Vec<u8>, Near)>, TrieError> {
-        let path = nibbles(key);
-        let mut at = 0;
-        let mut link = self.top(root);
-        loop {
-            match self.checked(&link, at, path.len())? {
-                None => return Ok(None),
-                Some(Node::Leaf(rest, value, near)) => {
-                    if rest != path[at..] {
-                        return Ok(None);
-                    }
-                    return Ok(Some((value, near)));
-                }
-                Some(Node::Extension(part, next)) => {
-                    if shared(&part, &path[at..]) < part.len() {
-                        return Ok(None);
-                    }
-                    at += part.len();
-                    self.check_branch(&next, at, path.len())?;
-                    link = next;
-                }
-                Some(Node::Branch(links)) => {
-                    link = links[path[at] as usize].clone();
-                    at += 1;
-                }
-            }
-        }
+        self.walk_key(root, key, None)
     }
 
     /// The encoded nodes on the way to a key, from the root on. They prove what
     /// is there, or that nothing is.
     pub fn proof(&mut self, root: &Hash, key: &[u8]) -> Result<Vec<Vec<u8>>, TrieError> {
+        let mut out = Vec::new();
+        self.walk_key(root, key, Some(&mut out))?;
+        Ok(out)
+    }
+
+    fn walk_key(
+        &mut self,
+        root: &Hash,
+        key: &[u8],
+        mut proof: Option<&mut Vec<Vec<u8>>>,
+    ) -> Result<Option<(Vec<u8>, Near)>, TrieError> {
         let path = nibbles(key);
         let mut at = 0;
-        let mut link = link_to(root);
-        let mut out = Vec::new();
+        let mut link = self.top(root);
+        let mut require_branch = false;
         loop {
-            if let Link::Hash(hash, near) = &link {
+            if let (Some(out), Link::Hash(hash, near)) = (&mut proof, &link) {
                 out.push(plain(self.raw(hash, *near)?).to_vec());
             }
-            match self.checked(&link, at, path.len())? {
-                None | Some(Node::Leaf(_, _, _)) => return Ok(out),
-                Some(Node::Extension(part, next)) => {
-                    if shared(&part, &path[at..]) < part.len() {
-                        return Ok(out);
-                    }
-                    at += part.len();
+            let node = self.checked(&link, at, path.len())?;
+            if require_branch && !matches!(node, Some(Node::Branch(_))) {
+                return Err(TrieError::Node);
+            }
+            match wire::route(node, &path[at..]) {
+                Step::Bad => return Err(TrieError::Node),
+                Step::Miss => return Ok(None),
+                Step::Found(value, near) => return Ok(Some((value, near))),
+                Step::Descend(next, count, check) => {
+                    at += count;
                     link = next;
-                }
-                Some(Node::Branch(links)) => {
-                    link = links[path[at] as usize].clone();
-                    at += 1;
+                    require_branch = check;
                 }
             }
         }
@@ -1900,6 +1828,67 @@ impl Nodes {
 mod tests {
     use super::*;
     use crate::whole::Trie;
+    use crate::{codec::put_link, compact, listed};
+
+    #[test]
+    fn node_wire_round_trips_and_excludes_disk_hints() {
+        let mut refs = vec![Link::Empty; 16];
+        refs[0] = Link::Inline(leaf(&[1], 1));
+        refs[8] = Link::Hash([9; 32], Near(77));
+        refs[15] = Link::Hash([3; 32], Near(0));
+        for node in [
+            Node::Leaf(vec![], vec![0x7f], Near(91)),
+            Node::Leaf(vec![1, 2, 3], vec![0x80; 256], Near(91)),
+            Node::Extension(vec![0], Link::Hash([1; 32], Near(55))),
+            Node::Branch(refs),
+        ] {
+            let raw = encode_node(&node);
+            let decoded = decode_node(&raw).unwrap();
+            assert_eq!(encode_node(&decoded), raw);
+            for end in 0..raw.len() {
+                assert!(decode_node(&raw[..end]).is_err());
+            }
+            let mut stored = raw.clone();
+            put_known(&mut stored, &node);
+            assert!(raw.len() < stored.len());
+            assert!(decode_node(&stored).is_err());
+            let (held, size) = decode_with_size(&stored).unwrap();
+            assert_eq!(size, raw.len());
+            assert_eq!(encode_node(&held), raw);
+            let mut restored = raw;
+            put_known(&mut restored, &held);
+            assert_eq!(restored, stored);
+            stored.pop();
+            assert!(decode_held(&stored).is_err());
+        }
+    }
+
+    #[test]
+    fn rejects_bad_child_references_and_list_arities() {
+        for count in [0, 1, 3, 16, 18, 65536] {
+            assert!(decode_node(&listed(&vec![0x80; count])).is_err());
+        }
+        let mut branch = vec![0x80; 17];
+        branch[16] = 0;
+        assert!(decode_node(&listed(&branch)).is_err());
+        // A child of 32 bytes must be hashed. The last field is always empty.
+        for size in [31, 32, 33] {
+            let mut row = leaf(&[], size - 3);
+            assert_eq!(row.len(), size);
+            row.extend_from_slice(&[0x80; 16]);
+            assert_eq!(decode_node(&listed(&row)).is_ok(), size < 32);
+        }
+        for bad in [
+            vec![0xc2, 0x00, 0x80],       // empty extension
+            vec![0xc2, 0x11, 0x80],       // empty child
+            vec![0xc2, 0x20, 0xc0],       // a list as a leaf value
+            vec![0xc2, 0xc0, 0x01],       // a list as a path
+            vec![0xc3, 0x20, 0x81, 0x01], // non-minimal string
+            vec![0xf8, 2, 0x20, 1],       // non-minimal list
+        ] {
+            assert!(decode_node(&bad).is_err());
+        }
+    }
 
     #[test]
     fn cache_rechecks_only_the_key_and_forgets_stale_hints() {
@@ -2108,7 +2097,7 @@ mod tests {
             crate::put_child(&mut full, &encoded);
             assert_eq!(full, expected);
             let link = nodes.store(&leaf);
-            assert_eq!(decode_link(&expected), Ok(link.clone()));
+            assert_eq!(wire::link(&expected), Some(link.clone()));
             let mut incremental = Vec::new();
             put_link(&mut incremental, &link);
             assert_eq!(incremental, expected);
@@ -2617,6 +2606,7 @@ mod tests {
         let link = link_to(&nodes.add(leaf(&[1, 2], 40)));
         let root = nodes.add(encode_node(&Node::Extension(vec![1, 2], link)));
         assert_eq!(nodes.get(&root, &key), bad);
+        assert_eq!(nodes.proof(&root, &key), Err(TrieError::Node));
         let change = vec![(key.clone(), vec![1])];
         assert_eq!(nodes.update(&root, change), Err(TrieError::Node));
 
