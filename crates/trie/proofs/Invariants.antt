@@ -1,8 +1,12 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.trie.crate.given use codec-nibbles-given, codec-compact-given, codec-any_place-given, codec-put_words-given
-from Rattle.trie.specs use nibbles, compact, pack, any_place, words
+from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌
+from Rattle.trie.crate.given use
+  codec-nibbles-given, codec-pack_into-given, codec-any_place-given, codec-put_words-given,
+  codec-shared-given, codec-span-given, codec-earlier-given, codec-put_branch-given, codec-occupied-given
+from Rattle.trie.specs use nibbles, pack, any_place, words, common, span, before, fields, occupied
+from native.List use length
 from std.List use ◌++◌
 from std.Path use ◌≡◌
 
@@ -11,9 +15,10 @@ codec-nibbles = record {
   loop-byte = λ now. now.out ++ nibbles now.byte-iterator ≡ nibbles now.bytes.now;
 }
 
-abbrev pub codec-compact {𝓁} : codec-compact-given {𝓁, _}
-codec-compact = record {
-  loop-digit = λ now. now.out ++ pack now.pending now.digit-iterator ≡ compact now.path.now now.args.is_leaf;
+abbrev pub codec-pack_into {𝓁} : codec-pack_into-given {𝓁, _}
+codec-pack_into = record {
+  loop-digit = λ now. now.out.old ++ pack now.pending now.digit-iterator
+    ≡ now.args.out.old ++ pack now.args.initial now.args.path.now;
 }
 
 abbrev pub codec-any_place {𝓁} : codec-any_place-given {𝓁, _}
@@ -24,4 +29,36 @@ codec-any_place = record {
 abbrev pub codec-put_words {𝓁} : codec-put_words-given {𝓁, _}
 codec-put_words = record {
   loop-place = λ now. now.out.old ++ words now.place-iterator ≡ now.args.out.old ++ words now.args.places.now;
+}
+
+abbrev pub codec-shared {𝓁} : codec-shared-given {𝓁, _}
+codec-shared = record {
+  loop-digit = λ now. (now.count + length now.remaining.now ≡ length now.args.b.now)
+    × (now.count + common now.digit-iterator now.remaining.now
+       ≡ common now.args.a.now now.args.b.now);
+}
+
+abbrev pub codec-span {𝓁} : codec-span-given {𝓁, _}
+codec-span = record {
+  loop-entry = λ now.
+    (now.count + length now.entry-iterator ≡ length now.args.entries.now)
+    × (now.count + span now.depth now.nibble now.entry-iterator
+       ≡ span now.depth now.nibble now.args.entries.now);
+}
+
+abbrev pub codec-earlier {𝓁} : codec-earlier-given {𝓁, _}
+codec-earlier = record {
+  loop-digit = λ now. before now.digit-iterator now.remaining.now ≡ before now.args.a.now now.args.b.now;
+}
+
+abbrev pub codec-put_branch {𝓁} : codec-put_branch-given {𝓁, _}
+codec-put_branch = record {
+  loop-link = λ now. now.out.old ++ fields now.link-iterator ≡ now.args.out.old ++ fields now.args.links.now;
+}
+
+abbrev pub codec-occupied {𝓁} : codec-occupied-given {𝓁, _}
+codec-occupied = record {
+  loop-link = λ now. (now.at + length now.link-iterator ≡ length now.args.links.now)
+    × (now.count ≤ now.at) × (now.count ≡ 1 → now.last < now.at)
+    × (occupied now.at now.count now.last now.link-iterator ≡ occupied 0 0 0 now.args.links.now);
 }

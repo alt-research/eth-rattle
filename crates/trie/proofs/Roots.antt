@@ -1,0 +1,119 @@
+-- A clean subtree can be supplied by a cache. Only the encoding matters,
+-- not where it was read or whether the cache was shared across blocks.
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌+◌
+from native.Bool use eqb
+from native.List use length, drop
+from Rattle.trie.specs use child, compact, nibbles
+use Rattle.trie.specs as codec
+from Rattle.trie.crate.proofs.Links use branch, links, at-root, store, finish
+from Rattle.trie.crate.proofs.Walk use follows, start, descend
+from Rattle.trie.specs.State use Binding, Bytes, Encoding, apply, digit, group, node, ordered, root, shared, slots
+from Rattle.trie.crate.proofs.Paths use changes, normalized, full-prefix, irreflexive
+from Rattle.trie.crate.proofs.Buckets use distribute, sorted, edits
+from std.Bool use cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl, ap, ap₂, sym, ◌∙◌
+
+abbrev pub Cache : Type 0
+Cache = ℕ → ℕ → Bytes → List Binding → Bytes
+
+abbrev pub Sound : Encoding → Cache → Type 0
+Sound enc cache = (fuel depth : ℕ) (prefix : Bytes) (xs : List Binding) →
+  ordered [] xs → cache fuel depth prefix xs ≡ node enc fuel depth prefix xs
+
+-- Decide the shape *after* the edits. A path common to all remaining
+-- keys is carried down until the branch. An empty or singleton result
+-- has no extension even when the old subtree did.
+abbrev assemble : Encoding → ℕ → Bytes → List Binding → (ℕ → Bytes → Bytes) → Bytes
+assemble enc _ _ [] _ = enc.string []
+assemble enc depth _ (b ∷ []) _ =
+  enc.list (enc.string (compact (drop depth (nibbles b.key)) true) ++ enc.string b.value)
+assemble enc depth prefix (b ∷ c ∷ tail) below =
+  let d = digit b depth in
+  let children = links 16 enc.digest (λ i. below i []) in
+  let branch = enc.list (codec.fields children ++ enc.string []) in
+  cond (shared depth d (c ∷ tail)) (below d (prefix ++ [ d ]))
+    (cond (eqb (length prefix) 0) branch
+      (enc.list (enc.string (compact prefix false) ++ child enc.digest branch)))
+
+-- Entry lists here describe the logical contents, including parts that
+-- the client has not fetched. This is not a prescription to load them.
+abbrev pub patch : Encoding → Cache → ℕ → ℕ → Bytes → List Binding → List Binding → Bytes
+patch _ cache fuel depth prefix xs [] = cache fuel depth prefix xs
+patch enc _ zero depth prefix xs (b ∷ bs) =
+  assemble enc depth prefix (apply xs (b ∷ bs)) (λ _ _. [])
+patch enc cache (suc fuel) depth prefix xs (b ∷ bs) =
+  let batch = b ∷ bs in
+  assemble enc depth prefix (apply xs batch)
+    (λ d path. patch enc cache fuel (suc depth) path (group depth d xs) (group depth d batch))
+
+all-here : (depth d : ℕ) (xs : List Binding) → shared depth d xs ≡ true → group depth d xs ≡ xs
+all-here _ _ [] _ = refl
+all-here depth d (x ∷ xs) ok =
+  let more : shared depth d xs ≡ true = grind ok in
+  grind (all-here depth d xs more, ok)
+
+-- Pointwise child equality suffices. No function extensionality or
+-- assumption about collisions is needed.
+fields : (n : ℕ) (f g : ℕ → Bytes) → ((i : ℕ) → i < n → f i ≡ g i) → slots n f ≡ slots n g
+fields zero _ _ _ = refl
+fields (suc n) f g same =
+  ap₂ (λ a b. a ++ b) (fields n f g (λ i lt. same i (omega lt))) (same n (omega))
+
+rebuild : (enc : Encoding) (fuel depth : ℕ) (prefix : Bytes) (xs : List Binding)
+  (below : ℕ → Bytes → Bytes) →
+  ((d : ℕ) (path : Bytes) → below d path ≡ node enc fuel (suc depth) path (group depth d xs)) →
+  assemble enc depth prefix xs below ≡ node enc (suc fuel) depth prefix xs
+rebuild _ _ _ _ [] _ _ = refl
+rebuild _ _ _ _ (_ ∷ []) _ _ = refl
+rebuild enc fuel depth prefix (b ∷ c ∷ tail) below same =
+  let xs = b ∷ c ∷ tail in
+  let d = digit b depth in
+  let path = prefix ++ [ d ] in
+  let a = λ (i : ℕ). child enc.digest (below i []) in
+  let z = λ (i : ℕ). child enc.digest (node enc fuel (suc depth) [] (group depth i xs)) in
+  let equal = branch 16 enc.digest (λ i. below i []) ∙ fields 16 a z (λ i _. ap (child enc.digest) (same i [])) in
+  let follow : shared depth d (c ∷ tail) ≡ true → below d path ≡ node enc fuel (suc depth) path xs =
+    λ hit. same d path ∙ ap (node enc fuel (suc depth) path) (all-here depth d xs (grind hit)) in
+  grind (equal, follow)
+
+-- There is no branch (and no recursion) left at depth 64.
+terminal : (enc : Encoding) (depth : ℕ) (prefix path : Bytes) (xs : List Binding) →
+  depth ≡ 64 → ordered [] xs → follows depth path xs →
+  assemble enc depth prefix xs (λ _ _. []) ≡ node enc zero depth prefix xs
+terminal _ _ _ _ [] _ _ _ = refl
+terminal _ _ _ _ (_ ∷ []) _ _ _ = refl
+terminal _ depth _ path (x ∷ y ∷ xs) end ok matches =
+  let equal = full-prefix x.key y.key ok.1 ok.5.1 ok.0 ok.5.0 (grind (end, matches.0, matches.1.0)) in
+  absurd (grind (equal, ok.5.4, irreflexive x.key))
+
+pub correct : (enc : Encoding) (cache : Cache) → Sound enc cache →
+  (fuel depth : ℕ) (prefix path : Bytes) (xs batch : List Binding) → ordered [] xs → changes batch →
+  fuel + depth ≡ 64 → follows depth path (apply xs batch) →
+  patch enc cache fuel depth prefix xs batch ≡ node enc fuel depth prefix (apply xs batch)
+correct _ _ sound fuel depth prefix _ xs [] ok _ _ _ = sound fuel depth prefix xs ok
+correct enc _ _ zero depth prefix path xs (b ∷ bs) ok valid budget matches =
+  terminal enc depth prefix path (apply xs (b ∷ bs)) (omega budget)
+    (normalized xs (b ∷ bs) ok valid) matches
+correct enc cache sound (suc fuel) depth prefix path xs (b ∷ bs) ok valid budget matches =
+  let batch = b ∷ bs in
+  let below = λ (d : ℕ) (p : Bytes).
+    patch enc cache fuel (suc depth) p (group depth d xs) (group depth d batch) in
+  rebuild enc fuel depth prefix (apply xs batch) below (λ d p.
+    let distributed = distribute depth d xs batch ok valid in
+    let next = descend depth d [] path (apply xs batch) (omega budget) (normalized xs batch ok valid) matches in
+    rw distributed
+      (correct enc cache sound fuel (suc depth) p (path ++ [ d ]) (group depth d xs) (group depth d batch)
+        (sorted depth d [] xs ok) (edits depth d batch valid) (omega budget) (rw (sym distributed) next)))
+
+abbrev pub next-root : Encoding → Cache → List Binding → List Binding → Bytes
+next-root enc cache xs batch =
+  let raw = patch enc cache 64 0 [] xs batch in
+  finish enc.digest (enc.digest (enc.string [])) (store enc.digest raw)
+
+pub root-agrees : (enc : Encoding) (cache : Cache) → Sound enc cache →
+  (xs batch : List Binding) → ordered [] xs → changes batch →
+  next-root enc cache xs batch ≡ root enc (apply xs batch)
+root-agrees enc cache sound xs batch ok valid =
+  at-root enc.digest (enc.digest (enc.string [])) (patch enc cache 64 0 [] xs batch)
+    ∙ ap enc.digest (correct enc cache sound 64 0 [] [] xs batch ok valid refl (start (apply xs batch)))
