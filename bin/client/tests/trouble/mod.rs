@@ -3,6 +3,8 @@
 
 use super::*;
 
+mod inspection;
+
 fn first_of(client: &Client) -> String {
     let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
     String::from(at(&first, &["result", "hash"]).text().unwrap())
@@ -309,9 +311,11 @@ fn database_files(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
             let name = entry.file_name().unwrap().to_str().unwrap();
             let stored = matches!(
                 name,
-                "head" | "blocks" | "index" | "all" | "lock" | "base-7"
+                "head" | "head.new" | "blocks" | "index" | "all" | "lock"
             ) || name.starts_with("pieces-")
-                || name.starts_with("table-");
+                || name.starts_with("table-")
+                || name.starts_with("base-")
+                || name.starts_with("log-");
             let bytes = if stored && entry.is_file() {
                 std::fs::read(&entry).unwrap()
             } else {
@@ -325,12 +329,18 @@ fn database_files(dir: &std::path::Path) -> Vec<(PathBuf, Vec<u8>)> {
 }
 
 fn inspect(dir: &std::path::Path, genesis: &str, expected: &str, ok: bool) {
+    inspect_mode(dir, genesis, expected, ok, false);
+}
+
+fn inspect_mode(dir: &std::path::Path, genesis: &str, expected: &str, ok: bool, deep: bool) {
     let before = database_files(dir);
-    let out = Command::new(program())
-        .args(["check-db", "--genesis", genesis, "--data"])
-        .arg(dir)
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(program());
+    cmd.args(["check-db", "--genesis", genesis, "--data"])
+        .arg(dir);
+    if deep {
+        cmd.arg("--deep");
+    }
+    let out = cmd.output().unwrap();
     let message = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -361,6 +371,7 @@ fn check_db_never_runs_recovery() {
     client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
     extend(&client, &first_of(&client), 1..=1);
     inspect(&client.folder, GENESIS, "cannot lock", false);
+    inspect_mode(&client.folder, GENESIS, "cannot lock", false, true);
     // Reading the block from disk waits for the background writer.
     client.text("debug_getRawBlock", "[\"0x1\"]");
     client.stop();
@@ -370,6 +381,7 @@ fn check_db_never_runs_recovery() {
     std::fs::create_dir_all(dir.join("flat")).unwrap();
     std::fs::write(dir.join("flat/base-7"), b"leave me alone").unwrap();
     inspect(dir, GENESIS, "2 records (2 packed)", true);
+    inspect_mode(dir, GENESIS, "saved block 0, state root", true, true);
     inspect(dir, GENESIS_1, "genesis mismatch", false);
     let index = dir.join("blocks/index");
     let original = std::fs::read(&index).unwrap();
@@ -558,4 +570,233 @@ fn check_db_rejects_incomplete_heads_and_reports_snap_progress() {
     progress.extend_from_slice(b"some progress");
     std::fs::write(&path, &progress).unwrap();
     inspect(dir, GENESIS, "13 Snap progress bytes", true);
+    inspect_mode(dir, GENESIS, "reachability not checked", false, true);
+    let report = inspection::run(dir, GENESIS, &["--deep"], 1);
+    assert_eq!(at(&report, &["error", "stage"]).text(), Some("state"));
+    assert_eq!(at(&report, &["flat", "status"]).text(), Some("not_checked"));
+}
+
+#[test]
+fn check_db_deep_reads_the_saved_root_and_the_whole_table() {
+    let mut client = Client::start("check-deep");
+    let genesis = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let root = at(&genesis, &["result", "stateRoot"]).text().unwrap();
+    client.stop();
+    let dir = &client.folder;
+    let deep = |message: &str, ok| inspect_mode(dir, GENESIS, message, ok, true);
+    deep(&format!("state root {root} reachable"), true);
+    let head = std::fs::read(dir.join("tries/head")).unwrap();
+    let word = |i| u64::from_le_bytes(head[i..i + 8].try_into().unwrap());
+    let table = dir.join(format!("tries/table-{}", word(16)));
+    let mut slots = std::fs::read(&table).unwrap();
+    let last = slots.len() - 16;
+    assert_eq!(slots[last..], [0; 16]);
+    slots[last] = 1;
+    std::fs::write(&table, &slots).unwrap();
+    inspect(dir, GENESIS, "structure OK", true);
+    deep("nonzero data", false);
+    slots[last] = 0;
+    std::fs::write(&table, &slots).unwrap();
+
+    let path = dir.join(format!("tries/pieces-{}", word(8)));
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[16 + 36] ^= 1;
+    std::fs::write(&path, bytes).unwrap();
+    inspect(dir, GENESIS, "structure OK", true);
+    deep("hash mismatch", false);
+}
+
+// Put one account, its storage and its code in the pending log. The code is
+// itself a trie encoding and therefore has an alternate physical name.
+#[test]
+fn check_db_deep_distinguishes_stale_hints_from_missing_state() {
+    let dir = folder("check-hints");
+    std::fs::create_dir_all(&dir).unwrap();
+    let genesis = dir.join("genesis.json");
+    let mut json = parse(&std::fs::read(GENESIS).unwrap()).unwrap();
+    let Json::Object(fields) = &mut json else {
+        panic!()
+    };
+    let alloc = fields.iter_mut().find(|(name, _)| name == "alloc").unwrap();
+    alloc.1 = parse(br#"{
+      "0x0000000000000000000000000000000000000001": {
+        "balance":"0x01", "code":"0xc22001",
+        "storage":{"0x0000000000000000000000000000000000000000000000000000000000000000":"0x0000000000000000000000000000000000000000000000000000000000000001"}
+      }
+    }"#).unwrap();
+    std::fs::write(&genesis, write(&json)).unwrap();
+    let path = genesis.to_str().unwrap();
+    let mut client = Client::start_in(dir.clone(), path);
+    client.stop();
+    let deep = |message: &str, ok| inspect_mode(&dir, path, message, ok, true);
+    deep(
+        "1 account leaves, 1 storage leaves, 1 code references",
+        true,
+    );
+    deep("1 nonzero hints, 0 stale hints", true);
+    let report = inspection::run(&dir, path, &["--deep"], 0);
+    assert_eq!(at(&report, &["flat", "status"]).text(), Some("absent"));
+
+    let head = std::fs::read(dir.join("tries/head")).unwrap();
+    let id = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    assert_eq!(u64::from_le_bytes(head[48..56].try_into().unwrap()), 16);
+    let file = dir.join(format!("tries/pieces-{id}"));
+    let original = std::fs::read(&file).unwrap();
+    let mut records = Vec::new();
+    let mut start = 16;
+    while start < original.len() {
+        let n = u32::from_le_bytes(original[start..start + 4].try_into().unwrap()) as usize;
+        let body = start + 36..start + 36 + n;
+        start = body.end.next_multiple_of(16);
+        if n != 0 {
+            // The client also persists the empty code.
+            records.push(body);
+        }
+    }
+    records.sort_by_key(|body| body.len());
+    let [code, storage, account] = &records[..] else {
+        panic!()
+    };
+    let hint = account.end - 8..account.end;
+    for place in [
+        u64::MAX,
+        (((code.start - 36) as u64 / 16) << 24) | code.len() as u64,
+    ] {
+        let mut stale = original.clone();
+        stale[hint.clone()].copy_from_slice(&place.to_le_bytes());
+        std::fs::write(&file, stale).unwrap();
+        deep("1 stale hints (0 without fallback)", true);
+    }
+    // A stale length can be recovered using the complete indexed copy.
+    let place = u64::from_le_bytes(original[hint.clone()].try_into().unwrap());
+    for wrong in [
+        place - 1,
+        place + 1,
+        place - storage.len() as u64,
+        place | 0xff_ffff,
+    ] {
+        let mut stale = original.clone();
+        stale[hint.clone()].copy_from_slice(&wrong.to_le_bytes());
+        std::fs::write(&file, stale).unwrap();
+        deep("1 wrong-length hints", true);
+        let report = inspection::run(&dir, path, &["--deep"], 0);
+        for field in ["stale", "wrong_length", "recovered"] {
+            assert_eq!(
+                at(&report, &["hints", field]),
+                &Json::Number(String::from("1"))
+            );
+        }
+        assert_eq!(
+            at(&report, &["hints", "first", "reason"]).text(),
+            Some("length")
+        );
+    }
+
+    let mut zero = original.clone();
+    zero[hint].fill(0);
+    std::fs::write(&file, zero).unwrap();
+    deep("0 nonzero hints, 0 stale hints", true);
+
+    // Replace a piece with unrelated but correctly hashed bytes. Every
+    // record is valid in isolation. Only the state walk can spot the loss.
+    for (body, why) in [
+        (code, "missing code"),
+        (storage, "missing storage node"),
+        (account, "missing account node"),
+    ] {
+        let mut missing = original.clone();
+        missing[body.clone()].fill(0x55);
+        let hash = keccak256(&missing[body.clone()]);
+        missing[body.start - 32..body.start].copy_from_slice(&hash);
+        std::fs::write(&file, missing).unwrap();
+        inspect(&dir, path, "structure OK", true);
+        deep(why, false);
+    }
+}
+
+#[test]
+fn check_db_deep_follows_retained_parents_of_a_finalized_block() {
+    let mut client = Client::start_with(folder("check-ancestors"), GENESIS, &["--flat", "on"]);
+    wait_until("flat genesis not saved", &|| {
+        client.folder.join("flat/head").is_file()
+    });
+    let first = client.user("eth_getBlockByNumber", "[\"0x0\",false]");
+    let genesis_root = hex(at(&first, &["result", "stateRoot"]).text().unwrap()).unwrap();
+    client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+    let blocks = extend(&client, &first_of(&client), 1..=64);
+    let last = blocks.last().unwrap();
+    let hash = hash_of(last);
+    let saved = hex(&hash).unwrap();
+    let root = at(last, &["executionPayload", "stateRoot"]).text().unwrap();
+    let choice = format!(
+        "[{{\"headBlockHash\":\"{hash}\",\"safeBlockHash\":\"{hash}\",\
+         \"finalizedBlockHash\":\"{hash}\"}},null]"
+    );
+    client.engine("engine_forkchoiceUpdatedV4", &choice);
+    let dir = &client.folder;
+    let head = dir.join("tries/head");
+    wait_until("state not saved", &|| {
+        std::fs::read(&head).unwrap().get(64..96) == Some(saved.as_slice())
+    });
+    client.stop();
+    let dir = &client.folder;
+    let deep = |message: &str, ok| inspect_mode(dir, GENESIS, message, ok, true);
+    deep(
+        &format!("saved block 64, state root {root} reachable"),
+        true,
+    );
+    deep("ancestors: 1 reachable, 63 roots absent", true);
+    let report = inspection::run(dir, GENESIS, &["--deep"], 0);
+    assert_eq!(at(&report, &["flat", "status"]).text(), Some("match"));
+    assert_eq!(
+        at(&report, &["flat", "base_root"]).bytes().unwrap(),
+        genesis_root
+    );
+    assert_ne!(at(&report, &["flat", "last_log"]), &Json::Null);
+    assert_eq!(at(&report, &["structure", "state_root"]).text(), Some(root));
+
+    // The genesis root can be pruned. While it is present, the checker
+    // must still follow its children, even those no longer in block 64.
+    let head = std::fs::read(&head).unwrap();
+    let id = u64::from_le_bytes(head[8..16].try_into().unwrap());
+    let file = dir.join(format!("tries/pieces-{id}"));
+    let bytes = std::fs::read(&file).unwrap();
+    let mut pieces = std::collections::BTreeMap::new();
+    let mut start = 16;
+    while start < bytes.len() {
+        let n = u32::from_le_bytes(bytes[start..start + 4].try_into().unwrap()) as usize;
+        let body = start + 36..start + 36 + n;
+        pieces.insert(bytes[start + 4..start + 36].to_vec(), body.clone());
+        start = body.end.next_multiple_of(16);
+    }
+    let children = |hash: &[u8]| {
+        let node = &bytes[pieces[hash].clone()];
+        trie::parts_below(node)
+            .unwrap()
+            .0
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>()
+    };
+    let new = children(&hex(root).unwrap());
+    let old = children(&genesis_root)
+        .into_iter()
+        .find(|name| !new.contains(name))
+        .unwrap();
+    for (name, message, ok) in [
+        (old.as_slice(), "retained block 0", false),
+        (
+            genesis_root.as_slice(),
+            "ancestors: 0 reachable, 64 roots absent",
+            true,
+        ),
+    ] {
+        let mut other = bytes.clone();
+        let body = &pieces[name];
+        other[body.clone()].fill(0x55);
+        let digest = keccak256(&other[body.clone()]);
+        other[body.start - 32..body.start].copy_from_slice(&digest);
+        std::fs::write(&file, other).unwrap();
+        deep(message, ok);
+    }
 }

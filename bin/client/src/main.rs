@@ -113,6 +113,8 @@ enum Wish {
 }
 
 struct Options {
+    deep: bool,
+    json: bool,
     genesis: String,
     data: String,
     jwt: String,
@@ -892,8 +894,10 @@ fn save_apart(shared: &Shared, save: Save) -> Result<(), String> {
     Ok(())
 }
 
-fn options(arguments: &[String]) -> Option<Options> {
+fn options(arguments: &[String], check: bool) -> Option<Options> {
     let mut options = Options {
+        deep: false,
+        json: false,
         genesis: String::new(),
         data: String::new(),
         jwt: String::new(),
@@ -912,6 +916,16 @@ fn options(arguments: &[String]) -> Option<Options> {
     };
     let mut i = 1;
     while i < arguments.len() {
+        if check && !options.json && arguments[i] == "--json" {
+            options.json = true;
+            i += 1;
+            continue;
+        }
+        if check && !options.deep && arguments[i] == "--deep" {
+            options.deep = true;
+            i += 1;
+            continue;
+        }
         let value = arguments.get(i + 1)?.clone();
         match arguments[i].as_str() {
             "--genesis" => options.genesis = value,
@@ -1163,14 +1177,19 @@ fn lock(folder: &str) -> Result<std::fs::File, String> {
     }
 }
 
-fn run(options: &Options, check: bool) -> Result<(), String> {
+fn run(options: &Options, check: Option<&mut node::CheckReport>) -> Result<(), String> {
     let path = &options.genesis;
     let text = std::fs::read(path).map_err(|error| format!("{path}: {error}"))?;
     let file = json::parse(&text)
         .map_err(|error| format!("{path}: not valid JSON at byte {}", error.0))?;
     let (config, first) = genesis::read(&file).map_err(|error| format!("{path}: {error}"))?;
-    if check {
-        println!("{}", node::check_db(&config, &first.header, &options.data)?);
+    if let Some(report) = check {
+        let message = report.inspect(&config, &first.header, &options.data)?;
+        if options.json {
+            println!("{}", report.json(None));
+        } else {
+            println!("{message}");
+        }
         return Ok(());
     }
     tell(&[format!(
@@ -1299,11 +1318,20 @@ fn main() {
     } else {
         &arguments[..]
     };
-    let options = match options(args) {
-        Some(options) if !check || args.len() == 5 => options,
+    let options = match options(args, check) {
+        Some(options)
+            if !check || args.len() == 5 + options.deep as usize + options.json as usize =>
+        {
+            options
+        }
+        _ if check && args.iter().any(|arg| arg == "--json") => {
+            let deep = args.iter().any(|arg| arg == "--deep");
+            println!("{}", node::CheckReport::argument_error(deep));
+            std::process::exit(2);
+        }
         _ => {
             eprintln!(
-                "usage: client check-db --genesis GENESIS.json --data FOLDER\n\
+                "usage: client check-db [--deep] [--json] --genesis GENESIS.json --data FOLDER\n\
                  \x20  or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]\n\
                  \x20             [--engine ADDRESS:PORT] [--rpc ADDRESS:PORT]\n\
                  \x20             [--hosts NAME,...]\n\
@@ -1315,8 +1343,13 @@ fn main() {
             std::process::exit(2);
         }
     };
-    if let Err(error) = run(&options, check) {
-        eprintln!("{error}");
+    let mut report = node::CheckReport::new(options.deep);
+    if let Err(error) = run(&options, if check { Some(&mut report) } else { None }) {
+        if options.json {
+            println!("{}", report.json(Some(&error)));
+        } else {
+            eprintln!("{error}");
+        }
         std::process::exit(1);
     }
 }

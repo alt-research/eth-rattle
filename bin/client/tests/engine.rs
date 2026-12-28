@@ -326,7 +326,7 @@ fn says_how_it_is_started() {
     assert_eq!(
         lines[..2],
         [
-            "usage: client check-db --genesis GENESIS.json --data FOLDER",
+            "usage: client check-db [--deep] [--json] --genesis GENESIS.json --data FOLDER",
             "   or: client --genesis GENESIS.json --data FOLDER [--jwt FILE]",
         ]
     );

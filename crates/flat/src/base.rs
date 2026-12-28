@@ -113,12 +113,29 @@ impl Base {
 
     pub(crate) fn open(path: &str, pages: u64, secret: Secret) -> Result<Base, Error> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        if pages == 0 || file.metadata()?.len() != (pages + SPARE) * PAGE_SIZE as u64 {
+        Self::from_file(path, file, pages, secret, false)
+    }
+
+    pub(crate) fn inspect(path: &str, pages: u64, secret: Secret) -> Result<Base, Error> {
+        Self::from_file(path, File::open(path)?, pages, secret, true)
+    }
+
+    fn from_file(
+        path: &str,
+        file: File,
+        pages: u64,
+        secret: Secret,
+        read_only: bool,
+    ) -> Result<Base, Error> {
+        if pages == 0
+            || pages > u64::MAX / PAGE_SIZE as u64 - SPARE
+            || file.metadata()?.len() != (pages + SPARE) * PAGE_SIZE as u64
+        {
             return Err(Error::from(ErrorKind::InvalidData));
         }
         Ok(Base {
             file: Arc::new(file),
-            filter: Arc::new(Filter::open(&filter_path(path), pages, secret)?),
+            filter: Arc::new(Filter::open(&filter_path(path), pages, secret, read_only)?),
             pages,
             secret,
             #[cfg(test)]
@@ -186,6 +203,49 @@ impl Base {
             }
         }
         Found::Unknown
+    }
+
+    /// Count distinct live base entries not superseded by the selected
+    /// logs. A partially applied change may leave a later copy of a key in
+    /// the same overflow run. Like get and range, count only the first.
+    pub(crate) fn inspect_entries(
+        &self,
+        changes: &std::collections::HashMap<Key, Option<Vec<u8>>>,
+    ) -> Result<u64, String> {
+        let mut page = [0; PAGE_SIZE];
+        let mut seen = std::collections::HashSet::new();
+        let mut first = 0;
+        let mut count = 0;
+        for at in 0..self.pages + SPARE {
+            if at < self.pages {
+                self.filter
+                    .check_block(at)
+                    .map_err(|e| format!("filter page {at}: {e}"))?;
+            }
+            if !self
+                .read(at, &mut page)
+                .map_err(|e| format!("page {at}: {e}"))?
+            {
+                return Err(format!("page {at}: damaged checksum or length"));
+            }
+            let mut bad = false;
+            let whole = page::each(&page, |key, value| {
+                let home = self.page_of(key.high);
+                if home < first || home > at || value.len() > page::MOST_VALUE {
+                    bad = true;
+                } else if !changes.contains_key(&key) && seen.insert(key) {
+                    count += 1;
+                }
+            });
+            if !whole || bad {
+                return Err(format!("page {at}: invalid entry or overflow"));
+            }
+            if !page::goes_on(&page) {
+                seen.clear();
+                first = at + 1;
+            }
+        }
+        Ok(count)
     }
 
     /// How many bytes all values take, and `more`.
