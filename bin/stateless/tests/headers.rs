@@ -59,7 +59,7 @@ fn parent(more: &str) -> String {
 }
 
 /// What the program says of the first block with blobs.
-fn check(name: &str, excess: u64, parent: &str) -> String {
+fn fixture(name: &str, excess: u64, parent: &str) -> String {
     let before = header();
     let next = Header {
         parent_hash: keccak256(&before.encode(Rules::SHANGHAI.fork)),
@@ -77,6 +77,11 @@ fn check(name: &str, excess: u64, parent: &str) -> String {
     );
     let path = format!("{}/{name}.json", env!("CARGO_TARGET_TMPDIR"));
     std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn check(name: &str, excess: u64, parent: &str) -> String {
+    let path = fixture(name, excess, parent);
     let done = Command::new(env!("CARGO_BIN_EXE_stateless"))
         .arg(&path)
         .output()
@@ -107,4 +112,33 @@ fn a_witness_for_another_parent_says_nothing_about_a_block() {
     assert_ne!(other, parent);
     let found = check("other-parent", 0, &other);
     assert!(found.contains("can't be checked"), "{found}");
+}
+
+#[test]
+fn report_checks_the_input_and_exposes_replayed_roots() {
+    let path = fixture("report", 0, &parent(""));
+    let run = |code| {
+        let out = Command::new(env!("CARGO_BIN_EXE_stateless"))
+            .args(["--report", &path])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code));
+        json::parse(&out.stdout).unwrap()
+    };
+    let result = run(0);
+    assert_eq!(result.get("status").unwrap().text(), Some("valid"));
+    for field in ["parentStateRoot", "stateRoot", "receiptsRoot"] {
+        assert_eq!(result.get(field).unwrap().bytes().unwrap(), EMPTY_ROOT);
+    }
+    let original = std::fs::read_to_string(&path).unwrap();
+    // A valid leaf with an extra eight-byte position. Unused input must
+    // also be checked, even though the block itself would still run.
+    let extra = original.replace(r#""state":[]"#, r#""state":["0xc220010100000000000000"]"#);
+    std::fs::write(&path, extra).unwrap();
+    assert_eq!(run(1).get("status").unwrap().text(), Some("malformed"));
+    let wrong = parent("").replacen(r#""gasUsed":"0x0""#, r#""gasUsed":"0x1""#, 1);
+    fixture("report", 0, &wrong);
+    assert_eq!(run(1).get("status").unwrap().text(), Some("wrong_parent"));
+    fixture("report", TARGET, &parent(""));
+    assert_eq!(run(1).get("status").unwrap().text(), Some("invalid"));
 }

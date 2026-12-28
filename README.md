@@ -69,6 +69,9 @@ with a client that runs beside a consensus client. It is written in the Rust dia
 
 ## Quickstart
 
+For a pinned range, see [Witness regression](docs/WITNESS.md). It compares
+both RPC methods and replays each block in a fresh process.
+
 With [stable Rust](https://rustup.rs), on x86-64 Linux or macOS arm64:
 
 ```sh
@@ -184,6 +187,7 @@ The established clients have these, and this one doesn't:
 
 ```sh
 target/release/stateless BLOCK.json...           # single blocks with a witness
+target/release/stateless --report BLOCK.json    # one checked result as JSON
 target/release/stateless --guest MESSAGE         # one in the form of EIP-8025
 target/release/import GENESIS.json CHAIN.rlp     # a chain from its first state
 target/release/conformance blockchain PATH...    # official tests
