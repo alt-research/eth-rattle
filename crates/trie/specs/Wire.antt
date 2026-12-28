@@ -1,0 +1,93 @@
+-- Forms forget positions. A reference retains an inline list in full
+-- and an external digest without the preceding 0xa0.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb, ltb, leb
+from native.List use length, drop, get_or, get_elem?
+from Rattle.rlp.specs use first, sequence, string, Item
+from Rattle.trie.specs use
+  Form, Reference, empty, hashed, small, leaf, extension, branch, field, fields, compact, decode, inline, equal, common
+from Rattle.trie.specs.State use Bytes
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub encode : Form → Bytes
+encode (leaf path value) = sequence (string (compact path true) ++ string value)
+encode (extension path ref) = sequence (string (compact path false) ++ field ref)
+encode (branch refs) = sequence (fields refs ++ [ 128 ])
+
+abbrev pub link : Bytes → Option Reference
+link raw =
+  let size = length raw in
+  let tag = get_or raw 0 0 in
+  cond (eqb size 0) none
+    (cond (eqb size 1 && eqb tag 128) (some empty)
+      (cond (eqb size 33 && eqb tag 160) (some (hashed (drop 1 raw)))
+        (cond (inline size && leb 192 tag) (some (small raw)) none)))
+
+abbrev pub children : ℕ → Bytes → List Reference → Option Form
+children zero rest acc =
+  cond (eqb (length rest) 1 && eqb (get_or rest 0 0) 128) (some (branch acc)) none
+children (suc n) input acc = elim (first input) [
+  none ↦ none
+  | some x ↦ elim (link x.2) [
+    none ↦ none
+    | some r ↦ children n x.3 (acc ++ [ r ])
+  ]
+]
+
+abbrev pub pair : Option (Bool × Bytes) → Bool → Bytes → Bytes → Option Form
+pair none _ _ _ = none
+pair (some (true, digits)) nested value _ = cond nested none (some (leaf digits value))
+pair (some (false, digits)) _ _ raw = cond (eqb (length digits) 0) none
+  (elim (link raw) [
+    none ↦ none
+    | some ref ↦ elim ref [
+        none ↦ none
+        | some r ↦ some (extension digits (some r))
+      ]
+  ])
+
+abbrev pub payload : Bytes → Option Form
+payload input = elim (first input) [
+  none ↦ none
+  | some a ↦ elim (first a.3) [
+    none ↦ none
+    | some b ↦ cond (eqb (length b.3) 0)
+        (cond a.0 none (pair (decode a.1) b.0 b.1 b.2))
+        (children 16 input [])
+  ]
+]
+
+abbrev pub parse : Bytes → Option (Form × ℕ)
+parse input = elim (first input) [
+  none ↦ none
+  | some a ↦ cond a.0 (elim (payload a.1) [
+    none ↦ none
+    | some node ↦ some (node, length a.2)
+  ]) none
+]
+
+abbrev pub strict : Bytes → Option Form
+strict input = elim (parse input) [
+  none ↦ none
+  | some result ↦ cond (eqb result.1 (length input)) (some result.0) none
+]
+
+pub data Action : Type 0 where
+  miss : Action
+  found : Bytes → Action
+  descend : Reference → ℕ → Bool → Action
+  bad : Action
+
+abbrev pub route : Option Form → Bytes → Action
+route none _ = miss
+route (some (leaf rest value)) key = cond (equal rest key) (found value) miss
+route (some (extension path ref)) key =
+  cond (eqb (length path) 0) bad
+    (cond (ltb (common path key) (length path)) miss (descend ref (length path) true))
+route (some (branch refs)) [] = bad
+route (some (branch refs)) (d ∷ ds) = elim (get_elem? refs d) [
+  none ↦ bad
+  | some ref ↦ descend ref 1 false
+]

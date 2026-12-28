@@ -1,0 +1,254 @@
+-- Derive Replay.Represents from local read-back of the emitted frames.
+-- No premise here mentions a queried key or its expected value.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌*◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use length, drop, take, get_elem?, get_or, length-append, length-drop,
+  get_elem?-eq-get_or, get_or-append, get_or-append_right, get_or-drop, take-suc
+from Rattle.trie.specs use Form, Reference, leaf, extension, branch, at_depth, nibbles, empty, hashed, field, fields, child
+from Rattle.trie.specs.State use Bytes, Binding, group, ordered, digit, shared, node, slots, root, apply, lookup, bytes
+from Rattle.trie.crate.proofs.Batch use RootIs, SameWrites
+from Rattle.trie.crate.proofs.Steps use latest
+from Rattle.trie.crate.proofs.Roots use Cache
+use Rattle.trie.crate.proofs.Updates as updates
+use Rattle.trie.crate.proofs.Cache as access
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.crate.proofs.Wire use encoding, Valid
+from Rattle.trie.crate.proofs.Replay use Store, Represents, allows, below, covers, run
+from Rattle.trie.crate.proofs.Paths use state-depth, changes
+from Rattle.trie.crate.proofs.Buckets use sorted
+use Rattle.trie.crate.proofs.Links as links
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use Empty
+from std.Option use some, none
+from std.Path use ◌≡◌, sym, refl, ap, ap₂, subst, ◌∙◌
+
+abbrev tab : ℕ → (ℕ → Reference) → List Reference
+tab zero _ = []
+tab (suc n) f = tab n f ++ [ f n ]
+
+width : (n : ℕ) (f : ℕ → Reference) → length (tab n f) ≡ n
+width zero _ = refl
+width (suc n) f = omega (width n f, length-append (tab n f) [ f n ])
+
+at-index : (n d : ℕ) (f : ℕ → Reference) → d < n → get_or (tab n f) d empty ≡ f d
+at-index zero _ _ bad = absurd (omega bad)
+at-index (suc n) d f bound =
+  let left : d < n → get_or (tab (suc n) f) d empty ≡ f d = λ lt.
+    get_or-append (tab n f) [ f n ] empty d (omega (width n f, lt)) ∙ at-index n d f lt in
+  let right = get_or-append_right (tab n f) [ f n ] empty n (omega (width n f)) in
+  let same : n - length (tab n f) ≡ 0 = omega (width n f) in
+  grind (left, right, bound, same)
+
+slot : (n d : ℕ) (f : ℕ → Reference) → d < n → get_elem? (tab n f) d ≡ some (f d)
+slot n d f lt = get_elem?-eq-get_or (tab n f) empty {n = d} (omega (width n f, lt))
+  ∙ ap some (at-index n d f lt)
+
+abbrev pub Digest : Type 0
+Digest = Bytes → Bytes
+
+-- At the top even a short encoding is named by its digest.
+abbrev pub address : Digest → ℕ → List Binding → Bytes → Reference
+address _ _ [] _ = empty
+address digest depth (_ ∷ _) raw =
+  cond (eqb depth 0) (hashed (digest raw)) (links.store digest raw)
+
+abbrev raw : Digest → ℕ → ℕ → Bytes → List Binding → Bytes
+raw digest = node (encoding digest)
+
+abbrev next : Digest → ℕ → ℕ → List Binding → ℕ → Reference
+next digest n depth xs i =
+  let rows = group depth i xs in
+  address digest (suc depth) rows (raw digest n (suc depth) [] rows)
+
+child-field : (digest : Digest) (n depth : ℕ) (xs : List Binding) →
+  let bytes = raw digest n (suc depth) [] xs in
+  field (address digest (suc depth) xs bytes) ≡ child digest bytes
+child-field digest n depth [] = links.empty-field digest
+child-field digest n depth (x ∷ xs) =
+  grind (links.in-parent digest (raw digest n (suc depth) [] (x ∷ xs)))
+
+tab-fields : (digest : Digest) (n depth : ℕ) (xs : List Binding) (count : ℕ) →
+  fields (tab count (next digest n depth xs)) ≡
+  slots count (λ i. child digest (raw digest n (suc depth) [] (group depth i xs)))
+tab-fields _ _ _ _ zero = refl
+tab-fields digest n depth xs (suc count) =
+  let f = next digest n depth xs in
+  links.snoc (tab count f) (f count) ∙
+    ap₂ (λ a b. a ++ b) (tab-fields digest n depth xs count)
+      (child-field digest n depth (group depth count xs))
+
+-- Each record is well formed and resolves to its exact encoded bytes.
+-- These are per-record obligations on storage, not global hash injectivity.
+abbrev pub Written : Store → Reference → Form → Type 0
+Written _ none _ = Empty
+Written store (some name) form = (store (some name) ≡ encode form) × Valid form
+
+recorded : (store : Store) (ref : Reference) (form : Form) (depth n : ℕ) (check : Bool) (xs : List Binding) →
+  Written store ref form → allows check form ≡ true → at_depth form depth 64 ≡ true →
+  below (Represents n store) depth xs form → Represents (suc n) store depth check xs ref
+recorded _ none _ _ _ _ _ bad _ _ _ = elim bad [ ]
+recorded _ (some _) form _ _ _ _ written allow fits sub = (form, written.0, written.1, allow, fits, sub)
+
+abbrev fork : Digest → ℕ → ℕ → List Binding → Form
+fork digest n depth xs = branch (tab 16 (next digest n depth xs))
+
+pub diverged : (digest : Digest) (n depth : ℕ) (p : Bytes) (x y : Binding) (xs : List Binding) →
+  shared depth (digit x depth) (y ∷ xs) ≡ false →
+  let rows = x ∷ y ∷ xs in
+  let body = encode (fork digest n depth rows) in
+  raw digest (suc n) depth p rows ≡
+    cond (eqb (length p) 0) body (encode (extension p (links.store digest body)))
+diverged digest n depth p x y xs apart =
+  let body = encode (fork digest n depth (x ∷ y ∷ xs)) in
+  grind (apart, tab-fields digest n depth (x ∷ y ∷ xs) 16, links.in-parent digest body)
+
+empty-prefix : (depth : ℕ) (xs : List Binding) → covers depth [] xs
+empty-prefix _ [] = tt
+empty-prefix depth (_ ∷ xs) = (refl, empty-prefix depth xs)
+
+longer : (depth start d : ℕ) (p prev : Bytes) (xs : List Binding) →
+  start + length p ≡ depth → depth < 64 → ordered prev xs → covers start p xs →
+  shared depth d xs ≡ true → covers start (p ++ [ d ]) xs
+longer _ _ _ _ _ [] _ _ _ _ _ = tt
+longer depth start d p prev (x ∷ xs) align room ok path shared-path =
+  let ds = nibbles x.key in
+  let len = state-depth x.key ok.0 in
+  let suffix = drop start ds in
+  let fits : length p < length suffix = omega (align, room, len, length-drop start ds) in
+  let more = take-suc suffix (length p) 0 fits in
+  let digit-at = get_or-drop start ds (length p) 0 in
+  let total : length (p ++ [ d ]) ≡ suc (length p) = omega (length-append p [ d ]) in
+  let same-digit : get_or suffix (length p) 0 ≡ d =
+    digit-at ∙ ap (λ i. get_or ds i 0) align ∙ (grind shared-path) in
+  (ap (λ j. take j suffix) total ∙ more ∙ ap₂ (λ a b. a ++ [ b ]) path.0 same-digit,
+   longer depth start d p x.key xs align room ok.5 path.1 (grind shared-path))
+
+-- A record-by-record read-back condition: the address of each canonical
+-- form resolves, with no obligation on records outside this state.
+abbrev pub Saved : Digest → Store → ℕ → ℕ → ℕ → Bytes → List Binding → Type 0
+Saved _ _ _ _ _ _ [] = ⊤
+Saved digest store _ depth start _ (x ∷ []) =
+  (start ≡ depth) ×
+  let form = leaf (drop depth (nibbles x.key)) x.value in
+  Written store (address digest depth [ x ] (encode form)) form
+Saved _ _ zero _ _ _ (_ ∷ _ ∷ _) = Empty
+Saved digest store (suc n) depth start p (x ∷ y ∷ xs) =
+  let rows = x ∷ y ∷ xs in
+  let d = digit x depth in
+  let test = shared depth d (y ∷ xs) in
+  let form = fork digest n depth rows in
+  let body = encode form in
+  let ext = extension p (links.store digest body) in
+  (test ≡ true → Saved digest store n (suc depth) start (p ++ [ d ]) rows)
+  × (test ≡ false →
+     Written store (address digest depth rows body) form
+     × (0 < length p → Written store (address digest start rows (encode ext)) ext)
+     × ((i : ℕ) → i < 16 → Saved digest store n (suc depth) (suc depth) [] (group depth i rows)))
+
+abbrev Here : Digest → Store → ℕ → ℕ → ℕ → Bytes → List Binding → ℕ → Type 0
+Here digest store fuel depth start p xs budget =
+  Represents (suc budget) store start false xs
+    (address digest start xs (raw digest fuel depth p xs))
+
+fork-read : (digest : Digest) (store : Store) (n depth : ℕ) (xs : List Binding) →
+  depth < 64 →
+  let form = fork digest n depth xs in
+  let ref = address digest depth xs (encode form) in
+  Written store ref form →
+  ((i : ℕ) → i < 16 → (budget : ℕ) → 2 * n ≤ budget →
+     Here digest store n (suc depth) (suc depth) [] (group depth i xs) budget) →
+  (check : Bool) (b : ℕ) → 2 * n ≤ b →
+  Represents (suc (suc b)) store depth check xs ref
+fork-read digest store n depth xs room written recursed check b enough =
+  let form = fork digest n depth xs in
+  let ref = address digest depth xs (encode form) in
+  let permitted : allows check form ≡ true = grind in
+  let fits : at_depth form depth 64 ≡ true = grind room in
+  recorded store ref form depth (suc b) check xs written permitted fits (λ d lt.
+    let i = next digest n depth xs in
+    let child = recursed d lt b enough in
+    (i d, slot 16 d i lt, subst (λ j. Represents (suc b) store j false (group depth d xs) (i d))
+      (omega) child))
+
+-- A compressed extension and its branch cost at most two records per
+-- digit. The extra step is enough for an empty child or the last leaf.
+pub materialize : (digest : Digest) (store : Store) (fuel depth start : ℕ) (p : Bytes)
+  (xs : List Binding) → fuel + depth ≡ 64 → start + length p ≡ depth →
+  ordered [] xs → covers start p xs → Saved digest store fuel depth start p xs →
+  (budget : ℕ) → 2 * fuel ≤ budget → Here digest store fuel depth start p xs budget
+materialize _ _ _ _ _ _ [] _ _ _ _ _ _ _ = (refl, refl)
+materialize digest store fuel depth start p (x ∷ []) room align ok _ saved budget _ =
+  let form = leaf (drop depth (nibbles x.key)) x.value in
+  let ref = address digest depth [ x ] (encode form) in
+  let fits : at_depth form depth 64 ≡ true =
+    grind (room, length-drop depth (nibbles x.key), state-depth x.key ok.0) in
+  let hit = recorded store ref form depth budget false [ x ] saved.1 refl fits (x, refl, refl, refl) in
+  grind (saved.0, hit)
+materialize _ _ zero _ _ _ (_ ∷ _ ∷ _) _ _ _ _ impossible _ _ = elim impossible [ ]
+materialize digest store (suc n) depth start p (x ∷ y ∷ xs) room align ok path saved budget enough =
+  let rows = x ∷ y ∷ xs in
+  let d = digit x depth in
+  let test = shared depth d (y ∷ xs) in
+  let goal = Here digest store (suc n) depth start p rows budget in
+  let follow : test ≡ true → goal = λ same.
+    let all : shared depth d rows ≡ true = grind same in
+    let deeper = materialize digest store n (suc depth) start (p ++ [ d ]) rows
+      (omega room) (omega (align, length-append p [ d ])) ok
+      (longer depth start d p [] rows align (omega room) ok path all)
+      (saved.0 same) budget (omega enough) in
+    grind (deeper, same) in
+  let split : test ≡ false → goal = λ apart.
+    let records = saved.1 apart in
+    let form = fork digest n depth rows in
+    let body = encode form in
+    let canon = diverged digest n depth p x y xs apart in
+    let reached = fork-read digest store n depth rows (omega room) records.0 (λ i lt.
+      materialize digest store n (suc depth) (suc depth) [] (group depth i rows)
+        (omega room) (omega) (sorted depth i [] rows ok)
+        (empty-prefix (suc depth) (group depth i rows)) (records.2 i lt)) in
+    let direct : length p ≡ 0 → goal = λ zero-length.
+      let hit = reached false (budget - 1) (omega enough) in
+      let big : suc (budget - 1) ≡ budget = omega enough in
+      grind (hit, big, align, zero-length, canon) in
+    let via : 0 < length p → goal = λ nonempty.
+      let link = links.store digest body in
+      let ext = extension p link in
+      let ref = address digest start rows (encode ext) in
+      let hit = reached true (budget - 2) (omega enough) in
+      let big : suc (suc (budget - 2)) ≡ budget = omega enough in
+      let child : Represents budget store (start + length p) true rows link =
+        grind (hit, big, align, nonempty) in
+      let fits : at_depth ext start 64 ≡ true = grind (nonempty, room, align) in
+      let got = recorded store ref ext start budget false rows (records.1 nonempty) refl fits (path, child) in
+      grind (got, canon, nonempty) in
+    grind (direct, via) in
+  grind (follow, split)
+
+top : (digest : Digest) (xs : List Binding) (hash : Bytes) → hash ≡ root (encoding digest) xs →
+  address digest 0 xs (raw digest 64 0 [] xs) ≡ updates.top xs hash
+top _ [] _ _ = refl
+top digest (x ∷ xs) hash ok = ap hashed (sym ok)
+
+-- End to end for any key and any batch, given successful old reads and
+-- read-back of the new frames. No post-update lookup or map equality
+-- is a premise. The 129 records are a conservative bound, not a target.
+pub roundtrip : (digest : Digest) (trace : access.Trace) (old : Cache) →
+  access.Resolved (encoding digest) trace old → (xs input sorted-input : List Binding) →
+  ordered [] xs → changes input → changes sorted-input → SameWrites input sorted-input →
+  (store : Store) (key : Bytes) → length key ≡ 32 → bytes key →
+  let state = apply xs input in
+  let hash = updates.result digest old xs sorted-input in
+  Saved digest store 64 0 0 [] state →
+  RootIs (encoding digest) state hash ×
+    (run 129 store key 0 false (updates.top state hash) ≡ some (latest key (lookup key xs) input))
+roundtrip digest trace old ready xs input sorted-input ok edits valid same store key size good saved =
+  let state = apply xs input in
+  let hash = updates.result digest old xs sorted-input in
+  let made = updates.updated digest trace old ready xs input sorted-input ok edits valid same in
+  let image = materialize digest store 64 0 0 [] state refl refl made.0
+    (empty-prefix 0 state) saved 128 (omega) in
+  let present = subst (Represents 129 store 0 false state) (top digest state hash made.1) image in
+  updates.read-after-update digest trace old ready xs input sorted-input ok edits valid same
+    129 store key size good present

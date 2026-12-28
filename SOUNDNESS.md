@@ -192,16 +192,61 @@ preserves all digits and prefix fusion preserves the encoding. The leaf
 and branch cases agree with the reference node at the corresponding
 depth. A retained branch reference must name the supplied branch.
 
-The proofs stop at these transitions. They do not prove file contents,
-index search and I/O, RLP parsing, the provenance of every in-memory
-entry, or that the entire recursive and parallel client produces a
-valid trace. [Whole-trie comparisons](crates/trie/src/consistency.rs)
-exercise the integration. These results do not prove the state transition
-for an Ethereum block.
+### From RLP bytes through an update and a lookup
 
-For stable Rust, the disk, flat and trie build scripts strip the single-line
-contract annotations from the same sources. Rattle reads the sources directly.
-Only the Rattle build is covered by the proofs.
+[Image.roundtrip](crates/trie/proofs/Image.antt) is the end-to-end
+statement for one state or storage trie. Start with distinct, ordered
+32-byte keys and a batch of writes. For any 32-byte query, the recursive
+update gives the same root as rebuilding from the resulting map.
+Walking the encoded records at that root returns the last value written
+to the key or its original value if it was untouched. The empty byte
+string represents absence, including after a deletion.
+
+The statement has four parts.
+
+1. [RLP frames](crates/rlp/specs/Frames.antt). A string or list with a
+   payload length that fits in 64 bits parses back to the same payload,
+   whole item and untouched suffix. This covers literal bytes, short
+   lengths and all eight long length widths. The [executable functions](crates/rlp/src/frame.rt)
+   write those encodings and classify headers for both the general reader
+   and the trie.
+2. [Node encoding](crates/trie/proofs/Wire.antt). On valid forms,
+   decoding inverts encoding. Hash links carry 32 bytes and inline links
+   carry a short list. An extension has a nonempty path and child.
+   A branch has 16 children and a trailing empty string. The strict
+   reader rejects a suffix. The disk parser returns the offset at which
+   positions begin. This round trip concerns logical nodes, excluding
+   the positions themselves.
+3. [Recursive update](crates/trie/proofs/Updates.antt). Rebuilding dirty
+   children and emitting the [concrete node encoding](crates/trie/src/wire.rt)
+   at each level agrees with the incremental model. Empty slots contribute
+   the RLP empty string. The root is hashed even when its list is short.
+4. [Recursive lookup](crates/trie/proofs/Replay.antt). Each step uses the
+   strict decoder and the same routing decision as lookup and proof
+   collection. Extensions consume a matching prefix and require a branch.
+   An absent key and a failed read have different results. The image
+   proof derives the structural invariant for this walk from local
+   read-back conditions. Its conservative bound is 129 steps, allowing
+   two records per nibble and a final leaf or empty child.
+
+The theorem assumes the old cache satisfies [Resolved](crates/trie/proofs/Cache.antt),
+that normalization retains the last write for each key, and that the
+new canonical frames are valid and readable at their references
+(`Image.Saved`). In particular it assumes the correspondence of a
+digest with the bytes read under that digest for the observations used.
+It does not assume the result of a post-update query.
+
+Rattle checks total contracts on the framing, node codec and routing
+functions used in the client. The recursive proof composes their models.
+It does not establish that every run of the mutable `Nodes::change`
+recursion, the lookup loop, the file system or the parallel scheduler
+satisfies the model and its storage premises. [Whole-trie comparisons](crates/trie/src/consistency.rs)
+exercise this integration. No claim here covers a complete Ethereum
+block transition or the correctness of Keccak itself.
+
+For stable Rust, the disk, flat, RLP and trie build scripts strip the
+Rattle annotations from the same sources. Only Rattle builds carry the
+proofs.
 
 ### What is not covered
 

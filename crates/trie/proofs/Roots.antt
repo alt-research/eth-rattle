@@ -24,7 +24,7 @@ Sound enc cache = (fuel depth : ℕ) (prefix : Bytes) (xs : List Binding) →
 -- Decide the shape *after* the edits. A path common to all remaining
 -- keys is carried down until the branch. An empty or singleton result
 -- has no extension even when the old subtree did.
-abbrev assemble : Encoding → ℕ → Bytes → List Binding → (ℕ → Bytes → Bytes) → Bytes
+abbrev pub assemble : Encoding → ℕ → Bytes → List Binding → (ℕ → Bytes → Bytes) → Bytes
 assemble enc _ _ [] _ = enc.string []
 assemble enc depth _ (b ∷ []) _ =
   enc.list (enc.string (compact (drop depth (nibbles b.key)) true) ++ enc.string b.value)
@@ -55,7 +55,7 @@ all-here depth d (x ∷ xs) ok =
 
 -- Pointwise child equality suffices. No function extensionality or
 -- assumption about collisions is needed.
-fields : (n : ℕ) (f g : ℕ → Bytes) → ((i : ℕ) → i < n → f i ≡ g i) → slots n f ≡ slots n g
+pub fields : (n : ℕ) (f g : ℕ → Bytes) → ((i : ℕ) → i < n → f i ≡ g i) → slots n f ≡ slots n g
 fields zero _ _ _ = refl
 fields (suc n) f g same =
   ap₂ (λ a b. a ++ b) (fields n f g (λ i lt. same i (omega lt))) (same n (omega))

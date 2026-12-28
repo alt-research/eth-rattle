@@ -1,0 +1,124 @@
+-- Fold the normalized edits back up through the executable node encoder.
+-- Child references contain either a digest, a whole short list, or no link.
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌+◌
+from native.Bool use eqb
+from native.List use length, drop
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.trie.specs use Reference, empty, hashed, equal, nibbles, child, fields, field, leaf, extension, branch
+from Rattle.trie.specs.State use Bytes, Binding, apply, digit, shared, group, lookup, bytes, ordered
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.crate.proofs.Paths use changes, normalized
+from Rattle.trie.crate.proofs.Wire use encoding
+from Rattle.trie.crate.proofs.Batch use SameWrites, RootIs, applied
+from Rattle.trie.crate.proofs.Steps use latest, after
+from Rattle.trie.crate.proofs.Replay use Represents, Store, lookup-encoded, run
+use Rattle.trie.crate.proofs.Links as links
+use Rattle.trie.crate.proofs.Roots as roots
+use Rattle.trie.crate.proofs.Cache as cache
+use Rattle.trie.crate.proofs.Walk as walk
+from std.Bool use cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, ◌∙◌
+
+abbrev ref-of : (Bytes → Bytes) → Bytes → Reference
+ref-of digest raw = cond (equal raw [ 128 ]) empty (links.store digest raw)
+
+field-of : (digest : Bytes → Bytes) (raw : Bytes) →
+  field (ref-of digest raw) ≡ child digest raw
+field-of digest raw = grind (same_bytes raw [ 128 ], links.empty-field digest, links.in-parent digest raw)
+
+abbrev children : ℕ → (Bytes → Bytes) → (ℕ → Bytes) → List Reference
+children zero _ _ = []
+children (suc n) digest f = children n digest f ++ [ ref-of digest (f n) ]
+
+same-fields : (n : ℕ) (digest : Bytes → Bytes) (f g : ℕ → Bytes) →
+  ((i : ℕ) → f i ≡ g i) → fields (children n digest f) ≡ fields (links.links n digest g)
+same-fields zero _ _ _ _ = refl
+same-fields (suc n) digest f g same =
+  let a = ref-of digest (f n) in
+  let b = links.store digest (g n) in
+  let last = field-of digest (f n) ∙ ap (child digest) (same n) ∙ sym (links.in-parent digest (g n)) in
+  links.snoc (children n digest f) a
+    ∙ ap₂ (λ xs x. xs ++ x) (same-fields n digest f g same) last
+    ∙ sym (links.snoc (links.links n digest g) b)
+
+abbrev emit : (Bytes → Bytes) → ℕ → Bytes → List Binding → (ℕ → Bytes → Bytes) → Bytes
+emit _ _ _ [] _ = [ 128 ]
+emit _ depth _ (x ∷ []) _ = encode (leaf (drop depth (nibbles x.key)) x.value)
+emit digest depth p (x ∷ y ∷ xs) below =
+  let d = digit x depth in
+  let raw = encode (branch (children 16 digest (λ i. below i []))) in
+  cond (shared depth d (y ∷ xs)) (below d (p ++ [ d ]))
+    (cond (eqb (length p) 0) raw (encode (extension p (links.store digest raw))))
+
+one-level : (digest : Bytes → Bytes) (depth : ℕ) (p : Bytes) (xs : List Binding)
+  (f g : ℕ → Bytes → Bytes) → ((d : ℕ) (path : Bytes) → f d path ≡ g d path) →
+  emit digest depth p xs f ≡ roots.assemble (encoding digest) depth p xs g
+one-level _ _ _ [] _ _ _ = refl
+one-level _ _ _ (_ ∷ []) _ _ _ = refl
+one-level digest depth p (x ∷ y ∷ xs) f g same =
+  let d = digit x depth in
+  let raw = encode (branch (children 16 digest (λ i. f i []))) in
+  let all = same-fields 16 digest (λ i. f i []) (λ i. g i []) (λ i. same i []) in
+  grind (all, links.in-parent digest raw, same d (p ++ [ d ]))
+
+-- Clean children are resolved by the cache. Recursion consumes a digit
+-- even inside an extension. Its prefix is encoded only when it ends.
+abbrev pub rebuild : (Bytes → Bytes) → roots.Cache → ℕ → ℕ → Bytes → List Binding → List Binding → Bytes
+rebuild _ old fuel depth p xs [] = old fuel depth p xs
+rebuild digest _ zero depth p xs (b ∷ bs) = emit digest depth p (apply xs (b ∷ bs)) (λ _ _. [])
+rebuild digest old (suc n) depth p xs (b ∷ bs) =
+  emit digest depth p (apply xs (b ∷ bs)) (λ d path.
+    rebuild digest old n (suc depth) path (group depth d xs) (group depth d (b ∷ bs)))
+
+pub equivalent : (digest : Bytes → Bytes) (old : roots.Cache) (fuel depth : ℕ)
+  (p : Bytes) (xs edits : List Binding) →
+  rebuild digest old fuel depth p xs edits ≡ roots.patch (encoding digest) old fuel depth p xs edits
+equivalent _ _ _ _ _ _ [] = refl
+equivalent digest old zero depth p xs (b ∷ bs) =
+  one-level digest depth p (apply xs (b ∷ bs)) (λ _ _. []) (λ _ _. []) (λ _ _. refl)
+equivalent digest old (suc n) depth p xs (b ∷ bs) =
+  let before = λ (d : ℕ). group depth d xs in
+  let edits = λ (d : ℕ). group depth d (b ∷ bs) in
+  one-level digest depth p (apply xs (b ∷ bs))
+    (λ d path. rebuild digest old n (suc depth) path (before d) (edits d))
+    (λ d path. roots.patch (encoding digest) old n (suc depth) path (before d) (edits d))
+    (λ d path. equivalent digest old n (suc depth) path (before d) (edits d))
+
+abbrev pub result : (Bytes → Bytes) → roots.Cache → List Binding → List Binding → Bytes
+result digest old xs edits = digest (rebuild digest old 64 0 [] xs edits)
+
+pub updated : (digest : Bytes → Bytes) (trace : cache.Trace) (old : roots.Cache) →
+  cache.Resolved (encoding digest) trace old → (xs input sorted : List Binding) →
+  ordered [] xs → changes input → changes sorted → SameWrites input sorted →
+  RootIs (encoding digest) (apply xs input) (result digest old xs sorted)
+updated digest trace old ready xs input sorted ok edits valid same =
+  let enc = encoding digest in
+  let prior = cache.root enc trace old ready xs input sorted ok edits valid same in
+  let equal-root = ap digest (equivalent digest old 64 0 [] xs sorted)
+    ∙ sym (links.at-root digest (digest [ 128 ]) (roots.patch enc old 64 0 [] xs sorted)) in
+  (prior.0, equal-root ∙ prior.1)
+
+-- Once the resulting tree is available, reading its bytes returns the
+-- final write (including a deletion), or the original value for other keys.
+abbrev pub top : List Binding → Bytes → Reference
+top [] _ = empty
+top (_ ∷ _) hash = hashed hash
+
+pub read-after-update : (digest : Bytes → Bytes) (trace : cache.Trace) (old : roots.Cache) →
+  cache.Resolved (encoding digest) trace old → (xs input sorted : List Binding) →
+  ordered [] xs → changes input → changes sorted → SameWrites input sorted →
+  (fuel : ℕ) (store : Store) (key : Bytes) → length key ≡ 32 → bytes key →
+  let state = apply xs input in
+  let hash = result digest old xs sorted in
+  Represents fuel store 0 false state (top state hash) →
+  RootIs (encoding digest) state hash ×
+    (run fuel store key 0 false (top state hash) ≡ some (latest key (lookup key xs) input))
+read-after-update digest trace old ready xs input sorted ok edits valid same fuel store key size good present =
+  let state = apply xs input in
+  let hash = result digest old xs sorted in
+  let root = updated digest trace old ready xs input sorted ok edits valid same in
+  let read = lookup-encoded fuel store key state (top state hash) size good root.0 present in
+  let follows = sym (walk.find key state size good root.0) ∙ after key xs input size good ok edits in
+  (root, read ∙ ap some follows)

@@ -35,6 +35,13 @@ mod rewrite {
 }
 #[cfg(test)]
 mod whole;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod wire;
+#[cfg(cargo_build)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/wire.rs"));
+}
 
 use codec::{compact, nibbles};
 use hashes::{keccak256, keccak256_many};

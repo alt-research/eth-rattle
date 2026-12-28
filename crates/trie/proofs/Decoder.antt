@@ -1,0 +1,31 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Decoder ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, suc, ◌-◌, ◌<◌
+from Rattle.trie.specs.Wire use children
+from Rattle.trie.specs.State use Bytes
+from Rattle.trie.specs use Reference
+use Rattle.trie.crate.needs as needs
+from std.List use List
+from std.Path use ◌≡◌, ap
+from Rattle.core.specs.Lemmas.Auto use with_elements
+
+advance : (left : ℕ) (raw : Bytes) (acc : List Reference) → 0 < left →
+  children left raw acc ≡ children (suc (left - 1)) raw acc
+advance left raw acc more = ap (λ n. children n raw acc) {x = left} {y = suc (left - 1)} (omega more)
+
+pub wire-children-returns-in_err-raw {𝓁} : needs.wire-children-returns-in_err-raw-goal {𝓁}
+wire-children-returns-in_err-raw known =
+  grind (known, advance known.loop-left.left known.loop-left.rest.now known.loop-left.links known.loop-left-test.is)
+
+pub wire-children-returns-in_err-link {𝓁} : needs.wire-children-returns-in_err-link-goal {𝓁}
+wire-children-returns-in_err-link known =
+  grind (known, advance known.loop-left.left known.loop-left.rest.now known.loop-left.links known.loop-left-test.is)
+
+pub wire-children-loop-left-preserved {𝓁} : needs.wire-children-loop-left-preserved-goal {𝓁}
+wire-children-loop-left-preserved known =
+  grind (known, advance known.loop-left.left known.loop-left.rest.now known.loop-left.links known.loop-left-test.is)
+
+pub wire-children-returns-then-rest-ne128 {𝓁} : needs.wire-children-returns-then-rest-ne128-goal {𝓁}
+wire-children-returns-then-rest-ne128 known =
+  grind (known, with_elements)

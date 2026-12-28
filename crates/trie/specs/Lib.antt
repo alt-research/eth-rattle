@@ -1,4 +1,5 @@
 pub mod State
+pub mod Wire
 
 -- MPT encodings. A root is always a hash, regardless of the size of its node.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌

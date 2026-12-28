@@ -1,0 +1,164 @@
+-- The key walk as a fold over checked records. Fuel counts records,
+-- not digits. One extension can consume several digits in one step.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.List use length, take, drop, get_elem?, get_or, take-add, take-suc, take-append-drop, drop-eq-get_or-cons
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.trie.specs use Form, Reference, leaf, extension, branch, at_depth, nibbles, common, equal, before
+from Rattle.trie.specs.Wire use encode, strict, route, Action, bad, miss, found, descend
+from Rattle.trie.specs.State use Binding, Bytes, bytes, group, ordered, lookup
+from Rattle.trie.crate.proofs.Wire use Valid, decode-encode
+from Rattle.trie.crate.proofs.Paths use state-depth, valid-path, irreflexive, tied
+from Rattle.trie.crate.proofs.Scan use bounded
+from Rattle.trie.crate.proofs.Buckets use sorted
+from Rattle.trie.crate.proofs.Steps use prefix, followed
+use Rattle.trie.crate.proofs.Walk as walk
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use Empty
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌, subst
+
+abbrev pub Store : Type 0
+Store = Reference → Bytes
+
+abbrev Reader : Type 0
+Reader = ℕ → Bool → Reference → Option Bytes
+
+abbrev pub Subtree : Type 1
+Subtree = ℕ → Bool → List Binding → Reference → Type 0
+
+abbrev pub allows : Bool → Form → Bool
+allows false _ = true
+allows true (branch _) = true
+allows true (leaf _ _) = false
+allows true (extension _ _) = false
+
+abbrev proceed : Reader → ℕ → Action → Option Bytes
+proceed _ _ bad = none
+proceed _ _ miss = some []
+proceed _ _ (found value) = some value
+proceed next depth (descend ref count check) = next (depth + count) check ref
+
+abbrev checked : Reader → Bytes → ℕ → Bool → Option Form → Option Bytes
+checked _ _ _ _ none = none
+checked next k depth check (some form) =
+  cond (allows check form && at_depth form depth 64)
+    (proceed next depth (route (some form) (drop depth (nibbles k)))) none
+
+-- Outer none is rejection or an unavailable record. Some [] is a
+-- successful proof of absence, never an error.
+abbrev pub run : ℕ → Store → Bytes → Reader
+run zero _ _ _ _ _ = none
+run (suc _) _ _ _ check none = cond check none (some [])
+run (suc n) store k depth check (some name) =
+  checked (run n store k) k depth check (strict (store (some name)))
+
+-- An extension covers every entry in this subtree.
+abbrev pub covers : ℕ → Bytes → List Binding → Type 0
+covers _ _ [] = ⊤
+covers depth p (b ∷ tail) =
+  (take (length p) (drop depth (nibbles b.key)) ≡ p) × covers depth p tail
+
+-- A structural representation invariant. It describes records, prefixes
+-- and child links only. It does not assume the answer to any query.
+abbrev pub below : Subtree → ℕ → List Binding → Form → Type 0
+below _ depth xs (leaf rest v) =
+  (x : Binding) × (xs ≡ [ x ]) × (rest ≡ drop depth (nibbles x.key)) × (v ≡ x.value)
+below next depth xs (extension p child) =
+  covers depth p xs × next (depth + length p) true xs child
+below next depth xs (branch links) =
+  (d : ℕ) → d < 16 → (r : Reference) × (get_elem? links d ≡ some r)
+    × next (depth + 1) false (group depth d xs) r
+
+abbrev pub Represents : ℕ → Store → Subtree
+Represents zero _ _ _ _ _ = Empty
+Represents (suc _) _ _ check xs none = (check ≡ false) × (xs ≡ [])
+Represents (suc n) store depth check xs (some name) =
+  (form : Form) × (store (some name) ≡ encode form) × Valid form ×
+    (allows check form ≡ true) × (at_depth form depth 64 ≡ true) × below (Represents n store) depth xs form
+
+agrees : (a b : Bytes) → equal a b ≡ walk.same a b
+agrees a b = grind (same_bytes a b, tied a b, irreflexive a)
+
+-- A mismatch at any position in an extension rules out this entire child.
+outside : (k p : Bytes) (depth : ℕ) (xs : List Binding) → covers depth p xs →
+  ¬ (take (length p) (drop depth (nibbles k)) ≡ p) → lookup k xs ≡ []
+outside _ _ _ [] _ _ = refl
+outside k p depth (x ∷ xs) all diff =
+  grind (tied k x.key, all.0, diff, outside k p depth xs all.1 diff)
+
+extend : (depth : ℕ) (p k : Bytes) (xs : List Binding) →
+  walk.follows depth (take depth (nibbles k)) xs → covers depth p xs →
+  take (length p) (drop depth (nibbles k)) ≡ p →
+  walk.follows (depth + length p) (take (depth + length p) (nibbles k)) xs
+extend _ _ _ [] _ _ _ = tt
+extend depth p k (x ∷ xs) way all hit =
+  let same : take (depth + length p) (nibbles x.key) ≡ take (depth + length p) (nibbles k) =
+    grind (take-add depth (length p) (nibbles x.key), take-add depth (length p) (nibbles k), way.0, all.0, hit) in
+  (same, extend depth p k xs way.1 all.1 hit)
+
+abbrev Correct : Bytes → Reader → Subtree → Type 0
+Correct k read rep =
+  (depth : ℕ) (check : Bool) (xs : List Binding) (ref : Reference) →
+  depth ≤ 64 → ordered [] xs → walk.follows depth (take depth (nibbles k)) xs →
+  rep depth check xs ref → read depth check ref ≡ some (lookup k xs)
+
+-- One production route, assuming the recursive result only for children.
+step : (k : Bytes) (read : Reader) (rep : Subtree) → length k ≡ 32 → bytes k → Correct k read rep →
+  (depth : ℕ) (xs : List Binding) (form : Form) →
+  depth ≤ 64 → ordered [] xs → walk.follows depth (take depth (nibbles k)) xs →
+  at_depth form depth 64 ≡ true → below rep depth xs form →
+  proceed read depth (route (some form) (drop depth (nibbles k))) ≡ some (lookup k xs)
+step k read rep size valid ih depth xs (leaf rest v) room ok path _ (x, state, key, value) =
+  let ordered-one : ordered [] [ x ] = subst (ordered []) state ok in
+  let path-one : walk.follows depth (take depth (nibbles k)) [ x ] = subst (walk.follows depth (take depth (nibbles k))) state path in
+  let one = walk.correct (64 - depth) depth k [ x ] (omega room) size valid ordered-one path-one in
+  grind (one, state, key, value, agrees rest (drop depth (nibbles k)),
+    same_bytes rest (drop depth (nibbles k)), same_bytes (drop depth (nibbles k)) rest,
+    agrees (drop depth (nibbles k)) rest)
+step k read rep size valid ih depth xs (extension p ref) room ok path fits at =
+  let rest = drop depth (nibbles k) in
+  let yes : common p rest ≡ length p → read (depth + length p) true ref ≡ some (lookup k xs) =
+    λ matched. ih (depth + length p) true xs ref (grind fits) ok
+      (extend depth p k xs path at.0 (followed p rest matched)) at.1 in
+  let no-match : common p rest < length p → lookup k xs ≡ [] = λ bad-prefix.
+    outside k p depth xs at.0 (λ eq. absurd (grind (eq, bad-prefix, covers-prefix p rest eq))) in
+  grind (fits, (prefix p rest).0, yes, no-match)
+  where
+    common-full : (xs ys : Bytes) → common xs (xs ++ ys) ≡ length xs
+    common-full [] _ = refl
+    common-full (_ ∷ xs) ys = grind (common-full xs ys)
+    covers-prefix : (xs ys : Bytes) → take (length xs) ys ≡ xs → common xs ys ≡ length xs
+    covers-prefix xs ys same =
+      let all : xs ++ drop (length xs) ys ≡ ys = grind (same, take-append-drop (length xs) ys) in
+      grind (all, common-full xs (drop (length xs) ys))
+step k read rep size valid ih depth xs (branch links) room ok path fits at =
+  let d = walk.way k depth in
+  let less : depth < 64 = grind fits in
+  let pos : depth < length (nibbles k) = omega (less, state-depth k size) in
+  let child = at d (bounded depth (nibbles k) (valid-path k valid)) in
+  let way = walk.descend depth d [] (take depth (nibbles k)) xs less ok path in
+  let more : depth + 1 ≡ suc depth = omega in
+  let next : walk.follows (depth + 1) (take (depth + 1) (nibbles k)) (group depth d xs) =
+    rw (more, take-suc (nibbles k) depth 0 pos) way in
+  let result = ih (depth + 1) false (group depth d xs) child.0 (omega less)
+    (sorted depth d [] xs ok) next child.2 in
+  grind (result, walk.under depth [] k xs ok, child.1, drop-eq-get_or-cons (nibbles k) depth 0 pos)
+
+pub correct : (n : ℕ) (store : Store) (k : Bytes) → length k ≡ 32 → bytes k →
+  Correct k (run n store k) (Represents n store)
+correct zero _ _ _ _ _ _ _ _ _ _ _ impossible = elim impossible [ ]
+correct (suc _) _ _ _ _ _ check xs none _ _ _ empty = grind (empty.0, empty.1)
+correct (suc n) store k size valid depth check xs (some name) room ok path proof =
+  let form = proof.0 in
+  let decoded = ap strict proof.1 ∙ decode-encode form proof.2 in
+  let go = step k (run n store k) (Represents n store) size valid (correct n store k size valid)
+    depth xs form room ok path proof.4 proof.5 in
+  rw decoded (grind (proof.3, proof.4, go))
+
+pub lookup-encoded : (n : ℕ) (store : Store) (k : Bytes) (xs : List Binding) (root : Reference) →
+  length k ≡ 32 → bytes k → ordered [] xs → Represents n store 0 false xs root →
+  run n store k 0 false root ≡ some (lookup k xs)
+lookup-encoded n store k xs root size valid ok =
+  correct n store k size valid 0 false xs root (omega) ok (walk.start xs)

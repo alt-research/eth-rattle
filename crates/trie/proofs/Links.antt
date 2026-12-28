@@ -32,7 +32,7 @@ abbrev pub links : ℕ → (Bytes → Bytes) → (ℕ → Bytes) → List Refere
 links zero _ _ = []
 links (suc i) digest f = links i digest f ++ [ store digest (f i) ]
 
-snoc : (rs : List Reference) (last : Reference) →
+pub snoc : (rs : List Reference) (last : Reference) →
   fields (rs ++ [ last ]) ≡ fields rs ++ field last
 snoc [] last = append-nil (field last)
 snoc (x ∷ xs) last = grind (snoc xs last, append_assoc)
