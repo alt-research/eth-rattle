@@ -148,6 +148,43 @@ a disk with slow random reads and little memory it can take more than a day. Use
 - **A new fork.** The genesis file says when forks start. Get the new file of the network and
   a version that knows the fork, before it starts.
 
+## Offline inspection
+
+Stop the client or use a consistent snapshot including the existing `lock` file.
+Run the checker before restarting if you need to preserve a torn tail for inspection.
+
+```sh
+client check-db --genesis GENESIS.json --data FOLDER
+```
+
+The checker opens files for reading and tries to take the existing lock. It exits
+before starting the node or opening network services. It never runs recovery or
+completes a move from `blocks.new`. A missing lock, a live writer, a migration in
+progress or an inconsistent record gives exit status 1. Keep a copy for diagnosis.
+
+The checker reads state headers v1 through v4. It checks the table length against
+the bucket count and walks the framing of merged and pending pieces. Snap progress
+is reported as a byte count. It leaves the bytes uninterpreted.
+
+It recognizes the old `blocks` and `index` files and the current `blocks/all` and
+`blocks/index` layout. Both packed and unpacked records can occur in the same
+file. It checks genesis and saved block identity, the block headers against the
+index, record extents, stored checksums where present and lengths after Snappy
+expansion. It reads one record at a time. An index payload over 16 MiB, a block
+over 1 GiB or a packed part requiring over 1 GiB is refused.
+
+For a packed block with N transactions, the fourth part can be empty, contain
+20N bytes of sender addresses, 32N bytes of transaction hashes, or both arrays
+in that order. The checker counts transactions in the block and compares their
+fork-specific hashes with the index prefixes and any hashes in that part.
+It leaves the optional `flat` directory alone, including when that index is stale.
+
+Exit status 0 means that the structural checks passed. The report counts records
+without checksums. It does not verify the flat state, table entries, trie contents, position hints,
+state roots, sender identities or block execution. It cannot establish sync progress
+or decide which files to repair. Use the current binary for inspection and keep
+older binaries away from folders a newer client has written.
+
 ## After a crash
 
 [These](TESTS.md#when-something-goes-wrong) were tried: a kill, a full disk, a machine that went away

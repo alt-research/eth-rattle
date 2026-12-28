@@ -188,9 +188,14 @@ target/release/stateless --guest MESSAGE         # one in the form of EIP-8025
 target/release/import GENESIS.json CHAIN.rlp     # a chain from its first state
 target/release/conformance blockchain PATH...    # official tests
 
+# Check a stopped client or a consistent snapshot without running recovery.
+target/release/client check-db --genesis GENESIS.json --data FOLDER
+
 # A client for a test network. See skills/run-client and docs/OPERATING.md for the rest.
 target/release/client --genesis GENESIS.json --data FOLDER
 ```
+
+See [Offline inspection](docs/OPERATING.md#offline-inspection) for the checks and their limits.
 
 As a library, `execute_block` runs one block on top of its parent:
 

@@ -45,6 +45,28 @@ grep -rnE "unsafe|extern" --include='*.rs' bin crates tests
 
 Both print nothing.
 
+### Disk layout
+
+The [pure layout functions](crates/disk/src/layout.rt) have total contracts over
+[bytes and natural numbers](crates/disk/specs/Lib.antt). The
+[header lemmas](crates/disk/proofs/Lib.antt) cover the v4 field and label
+round trip and decoding the v1, v2 and v3 representations under their stated
+word and offset bounds. Table length has a separate validity check and an upper
+bound of 2^52 bytes. A successful piece step advances within the supplied limit.
+Record extents must start at the expected offset and fit their limit. For a
+transaction count N up to 2^30, the extras length predicate accepts exactly 0,
+20N, 32N or 52N bytes. The contract covers this length calculation. Counting
+transactions and checking their hashes are separate operations.
+
+These statements apply to the pure functions. They do not establish correctness of
+file selection, I/O, crash recovery, RLP extraction, the complete scanner or the
+absence of writes. [Offline inspection](docs/OPERATING.md#offline-inspection)
+describes the operational checks. A label is treated as bytes in the proofs.
+
+For stable Rust, `crates/disk/build.rs` removes the single-line contract annotations
+from the same source. Rattle reads that source directly. Only the Rattle build is
+covered by the proofs.
+
 ### What is not covered
 
 | Property | What there is instead |

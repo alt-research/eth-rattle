@@ -42,3 +42,4 @@ pub use offer::Offer;
 pub use pool::may_pass;
 pub use quick::Quick;
 pub use states::{FlatPlace, Lacking, Round, has_all, slim, whole};
+pub use store::check_db;

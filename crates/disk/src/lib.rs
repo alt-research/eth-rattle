@@ -21,6 +21,19 @@
 // first go to sorted files, `run-N-M`, and all of them to a table at once later. A new table
 // for each of these would write as much as all tables on the way have together.
 
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod layout;
+#[cfg(cargo_build)]
+mod layout {
+    include!(concat!(env!("OUT_DIR"), "/layout.rs"));
+}
+
+mod inspect;
+
+pub use inspect::{Inspection, inspect};
+pub use layout::{extras_fit, record_end};
+
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{Error, ErrorKind, Write};
@@ -35,8 +48,6 @@ const SLOT_SIZE: usize = 16;
 const SLOTS: usize = BUCKET_SIZE / SLOT_SIZE;
 /// How many buckets the first table has.
 const FIRST_BUCKETS: u64 = 64;
-/// No table has more than this, so that sizes of files don't overflow.
-const MOST_BUCKETS: u64 = 1 << 40;
 /// Pieces start at multiples of this, and the first one isn't at the very beginning,
 /// so that no place is zero.
 const STEP: u64 = 16;
@@ -86,7 +97,9 @@ const VERSION: u64 = 4;
 const HEAD_SIZE: usize = 64;
 /// Files from before version 3 have tables with 2 to the power of some number of buckets,
 /// and those from before version 2 no place of their own for how much the table has.
+#[cfg(test)]
 const HEAD_SIZE_2: usize = 56;
+#[cfg(test)]
 const HEAD_SIZE_1: usize = 48;
 
 /// What a slot of the table has: the first bytes of the hash, and where the piece is,
@@ -780,61 +793,41 @@ impl Merge {
 }
 
 fn head_bytes(summary: &Summary, label: &[u8]) -> Vec<u8> {
-    let mut out = vec![0; HEAD_SIZE];
-    put_u64(&mut out, 0, VERSION << 32);
-    put_u64(&mut out, 8, summary.pieces);
-    put_u64(&mut out, 16, summary.table);
-    put_u64(&mut out, 24, summary.count);
-    put_u64(&mut out, 32, summary.end);
-    put_u64(&mut out, 40, summary.base);
-    put_u64(&mut out, 48, summary.merged);
-    put_u64(&mut out, 56, summary.buckets);
-    out.extend_from_slice(label);
-    out
+    layout::encode(
+        (
+            VERSION << 32,
+            summary.pieces,
+            summary.table,
+            summary.count,
+            summary.end,
+            summary.base,
+            summary.merged,
+            summary.buckets,
+        ),
+        label,
+    )
 }
 
 fn read_head(bytes: &[u8]) -> Option<(Summary, Vec<u8>)> {
-    if bytes.len() < HEAD_SIZE_1 {
-        return None;
-    }
-    let first = u64_at(bytes, 0);
-    let version = first >> 32;
-    let size = match version {
-        1 => HEAD_SIZE_1,
-        2 => HEAD_SIZE_2,
-        3 | VERSION => HEAD_SIZE,
-        _ => return None,
+    let (first, pieces, table, count, end, base, merged, stored, label) = layout::decode(bytes)?;
+    let buckets = if first >> 32 < 3 {
+        1u64.checked_shl(first as u32)?
+    } else {
+        stored
     };
-    if bytes.len() < size {
-        return None;
-    }
-    let bits = first & 0xffff_ffff;
-    let buckets = match version {
-        3 | VERSION if bits == 0 => u64_at(bytes, 56),
-        3 | VERSION => return None,
-        _ if bits > 40 => return None,
-        _ => 1 << bits,
-    };
-    let is_right_size = buckets.is_multiple_of(MANY_BUCKETS) || buckets.is_power_of_two();
-    let end = u64_at(bytes, 32);
-    let merged = if version == 1 { end } else { u64_at(bytes, 48) };
-    if !(FIRST_BUCKETS..=MOST_BUCKETS).contains(&buckets)
-        || !is_right_size
-        || merged < STEP
-        || merged > end
-    {
-        return None;
-    }
-    let summary = Summary {
-        buckets,
-        pieces: u64_at(bytes, 8),
-        table: u64_at(bytes, 16),
-        count: u64_at(bytes, 24),
-        merged,
-        end,
-        base: u64_at(bytes, 40),
-    };
-    Some((summary, bytes[size..].to_vec()))
+    layout::table_size(buckets)?;
+    Some((
+        Summary {
+            buckets,
+            pieces,
+            table,
+            count,
+            merged,
+            end,
+            base,
+        },
+        label,
+    ))
 }
 
 /// Removes the files in a folder that `head` doesn't name, which a crash has left.
@@ -857,35 +850,49 @@ fn remove_others(folder: &str, summary: &Summary) -> Result<(), Error> {
 
 /// The places of the pieces in a part of a file, sorted.
 fn places_in(pieces: &File, start: u64, end: u64) -> Result<Vec<Slot>, Error> {
+    let mut at = start;
     let mut slots = Vec::new();
-    let mut bytes = Vec::new();
-    // Where the bytes are in the file, and where the next piece is.
-    let (mut first, mut at) = (start, start);
-    while at < end {
-        let mut i = (at - first) as usize;
-        if i + PREFIX > bytes.len() {
-            bytes = threads::read_part(pieces, at, std::cmp::min(end - at, READ_SIZE) as usize)?;
-            first = at;
-            i = 0;
-        }
-        if i + PREFIX > bytes.len() {
-            return Err(Error::from(ErrorKind::InvalidData));
-        }
-        let mut hash = [0; 32];
-        hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
-        let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        let after = at + PREFIX as u64 + size as u64;
-        if size as usize > MAX_SIZE || after > end {
-            return Err(Error::from(ErrorKind::InvalidData));
-        }
-        slots.push(Slot {
-            key: key_of(&hash),
-            place: (at / STEP) << 24 | size as u64,
-        });
-        at = after.div_ceil(STEP) * STEP;
-    }
+    read_pieces(pieces, &mut at, end, Some(&mut slots))?;
     slots.sort();
     Ok(slots)
+}
+
+/// Scan without collecting slots when inspecting the whole file. On failure
+/// the cursor names the first incomplete or invalid piece.
+fn read_pieces(
+    pieces: &File,
+    at: &mut u64,
+    end: u64,
+    mut slots: Option<&mut Vec<Slot>>,
+) -> Result<u64, Error> {
+    let mut bytes = Vec::new();
+    let mut first = *at;
+    let mut count = 0;
+    while *at < end {
+        if end - *at < PREFIX as u64 {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
+        let mut i = (*at - first) as usize;
+        if i + PREFIX > bytes.len() {
+            bytes = threads::read_part(pieces, *at, std::cmp::min(end - *at, READ_SIZE) as usize)?;
+            first = *at;
+            i = 0;
+        }
+        let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
+        let next =
+            layout::piece_end(*at, size, end).ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        if let Some(items) = &mut slots {
+            let mut hash = [0; 32];
+            hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
+            items.push(Slot {
+                key: key_of(&hash),
+                place: (*at / STEP) << 24 | size as u64,
+            });
+        }
+        count += 1;
+        *at = next;
+    }
+    Ok(count)
 }
 
 /// What the head in a folder says, if there is one.
@@ -922,7 +929,7 @@ impl Disk {
             Table::open(&table_path(folder, summary.table), summary.buckets).map_err(fail)?;
         let size = size_of(&pieces).map_err(fail)?;
         if size < summary.end
-            || size_of(&table.file).map_err(fail)? != BUCKET_SIZE as u64 * summary.buckets
+            || Some(size_of(&table.file).map_err(fail)?) != layout::table_size(summary.buckets)
         {
             return Err(format!("{folder}: a file is too short"));
         }
@@ -2171,6 +2178,104 @@ mod tests {
         }
         check(&disk, 0, 5000);
         std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn checks_all_head_versions_without_upgrading_them() {
+        let folder = folder("check-versions");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        add(&mut disk, 0, 300);
+        disk.commit(&[5; 32]).unwrap();
+        disk.settle().unwrap();
+        let raw = head_bytes(&disk.summary, b"");
+        let bits = disk.summary.buckets.ilog2() as u64;
+        let path = format!("{folder}/head");
+        drop(disk);
+        for (version, size) in [(1u64, 48), (2, 56), (3, 64), (4, 64)] {
+            let mut bytes = raw[..size].to_vec();
+            let tag = version << 32 | if version < 3 { bits } else { 0 };
+            put_u64(&mut bytes, 0, tag);
+            for cut in 0..size {
+                assert!(read_head(&bytes[..cut]).is_none());
+            }
+            let mut label = vec![5; 32];
+            label.extend_from_slice(b"some progress");
+            bytes.extend_from_slice(&label);
+            let (summary, found) = read_head(&bytes).unwrap();
+            assert_eq!(found, label);
+            assert_eq!(summary.buckets, 1 << bits);
+            assert_eq!(summary.merged, summary.end);
+            let encoded = head_bytes(&summary, &found);
+            assert_eq!(u64_at(&encoded, 0), 4u64 << 32);
+            assert_eq!(&encoded[64..], &label[..]);
+            std::fs::write(&path, &bytes).unwrap();
+            let report = inspect(&folder).unwrap();
+            assert_eq!(report.version, version);
+            assert_eq!(report.anchor, [5; 32]);
+            assert_eq!(report.pieces, 300);
+            assert_eq!(report.progress_bytes, 13);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn checks_v3_and_v4_table_lengths_and_merge_boundaries() {
+        let folder = folder("check-table");
+        let (mut disk, _) = Disk::open(&folder).unwrap();
+        add(&mut disk, 0, 80);
+        disk.commit(&[2; 32]).unwrap();
+        let mut merge = disk.merge();
+        merge.new.1 = 768;
+        let result = merge.run();
+        disk.end_merge(merge, result).unwrap();
+        add(&mut disk, 80, 94);
+        disk.commit(&[3; 32]).unwrap();
+        let mut raw = head_bytes(&disk.summary, &[3; 32]);
+        let path = format!("{folder}/head");
+        assert!(disk.summary.merged < disk.summary.end);
+        drop(disk);
+        for version in [3u64, 4] {
+            put_u64(&mut raw, 0, version << 32);
+            for n in [0, 32, 65, 384, (1 << 40) + 256, u64::MAX] {
+                put_u64(&mut raw, 56, n);
+                assert!(read_head(&raw).is_none());
+            }
+            for n in [64, 128, 256, 768, 1280, 1 << 40] {
+                put_u64(&mut raw, 56, n);
+                let (summary, label) = read_head(&raw).unwrap();
+                let encoded = head_bytes(&summary, &label);
+                assert_eq!(u64_at(&encoded, 56), n);
+                assert_eq!(&encoded[8..], &raw[8..]);
+                std::fs::write(&path, &raw).unwrap();
+                if n == 768 {
+                    let report = inspect(&folder).unwrap();
+                    assert_eq!(report.pieces, 94);
+                    assert_eq!(report.buckets, n);
+                } else {
+                    assert!(inspect(&folder).is_err());
+                }
+            }
+            put_u64(&mut raw, 56, 768);
+            put_u64(&mut raw, 0, (version << 32) | 6);
+            assert!(read_head(&raw).is_none());
+        }
+        put_u64(&mut raw, 0, 3u64 << 32);
+        std::fs::write(&path, &raw).unwrap();
+        let (mut disk, label) = Disk::open(&folder).unwrap();
+        assert_eq!(label, Some(vec![3; 32]));
+        check(&disk, 0, 94);
+        add(&mut disk, 94, 95);
+        disk.commit(&[4; 32]).unwrap();
+        disk = open_again(disk);
+        assert_eq!(disk.summary.buckets, 768);
+        check(&disk, 0, 95);
+        disk.settle().unwrap();
+        disk = open_again(disk);
+        assert_eq!(disk.summary.buckets, 64);
+        check(&disk, 0, 95);
+        assert_eq!(inspect(&folder).unwrap().version, 4);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 
     /// What version 1 has written: all places are in the table, with some from before a
