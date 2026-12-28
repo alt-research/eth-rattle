@@ -56,6 +56,42 @@ fn keeps_others_from_its_folder() {
     assert_eq!(chosen(&again, &hash_of(&blocks[2])), "VALID");
 }
 
+/// Anybody can make a contract whose code is also a node of a trie. Such code has another
+/// name on the disk, and has to be found there.
+#[test]
+fn finds_code_that_is_also_a_node() {
+    let account = RECEIVER.trim_start_matches("0x");
+    let text = std::fs::read_to_string(GENESIS).unwrap();
+    let start = "\"alloc\": {";
+    let more = format!("{start}\"{account}\": {{\"balance\": \"0x0\", \"code\": \"0xc22001\"}},");
+    assert_eq!(text.matches(start).count(), 1);
+    let genesis = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("code-node-genesis.json");
+    std::fs::write(&genesis, text.replace(start, &more)).unwrap();
+    let genesis = genesis.to_str().unwrap();
+
+    let mut made = Vec::new();
+    for name in ["code-node", "code-node-other"] {
+        let mut first = Client::start_in(folder(name), genesis);
+        first.stop();
+        // Now nothing of the first block is in memory.
+        let client = Client::start_in(first.folder.clone(), genesis);
+        first.folder = PathBuf::new();
+        let code = client.user("eth_getCode", &format!("[\"{RECEIVER}\",\"latest\"]"));
+        assert_eq!(write(at(&code, &["result"])), "\"0xc22001\"");
+        if made.is_empty() {
+            client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
+            made = extend(&client, &first_of(&client), 1..=1);
+        } else {
+            assert_eq!(status(&client.insert(&made[0])), "VALID");
+            assert_eq!(chosen(&client, &hash_of(&made[0])), "VALID");
+        }
+        // 0xc2 isn't an instruction, so the call fails.
+        let receipts = client.user("eth_getBlockReceipts", "[\"0x1\"]");
+        let text = write(at(&receipts, &["result"]));
+        assert_eq!(text.matches("\"status\":\"0x0\"").count(), 1, "{text}");
+    }
+}
+
 /// The disk with the log may be full.
 #[cfg(target_os = "linux")]
 #[test]
