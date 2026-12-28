@@ -1086,14 +1086,30 @@ impl Nodes {
         Ok(without_places(hash, self.load(hash, Near::default())?))
     }
 
-    /// The same as it is there, so maybe with places after it.
-    fn load(&self, hash: &Hash, near: Near) -> Result<Vec<u8>, TrieError> {
+    /// Code with this hash that is on the disk under another name.
+    pub fn read_code_at(&self, name: &Hash, hash: &Hash) -> Result<Vec<u8>, TrieError> {
+        let raw = self.piece(name, Near::default())?;
+        let raw = raw.ok_or(TrieError::Missing(*hash))?;
+        if keccak256(&raw) == *hash {
+            Ok(raw)
+        } else {
+            Err(TrieError::Disk)
+        }
+    }
+
+    /// What the disk has under this name.
+    fn piece(&self, name: &Hash, near: Near) -> Result<Option<Vec<u8>>, TrieError> {
         let found = match (&self.disk, &self.view) {
-            (Some(disk), _) => disk.get_near(hash, near.0),
-            (None, Some(view)) => view.get_near(hash, near.0),
+            (Some(disk), _) => disk.get_near(name, near.0),
+            (None, Some(view)) => view.get_near(name, near.0),
             (None, None) => Ok(None),
         };
-        match found {
+        found.map_err(|_| TrieError::Disk)
+    }
+
+    /// The same as it is there, so maybe with places after it.
+    fn load(&self, hash: &Hash, near: Near) -> Result<Vec<u8>, TrieError> {
+        match self.piece(hash, near) {
             // The files have no sums of their own. Code can look like a node with places after it.
             Ok(Some(raw)) if keccak256(plain(&raw)) == *hash || keccak256(&raw) == *hash => Ok(raw),
             Ok(None) => Err(TrieError::Missing(*hash)),

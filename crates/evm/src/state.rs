@@ -370,10 +370,7 @@ pub fn other_name(hash: &Hash) -> Hash {
 /// Code from the disk. If a node with its hash is there, that has the same bytes.
 pub(crate) fn read_code(nodes: &Nodes, hash: &Hash) -> Result<Vec<u8>, TrieError> {
     match nodes.read(hash) {
-        Err(TrieError::Missing(_)) => match nodes.read(&other_name(hash)) {
-            Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
-            found => found,
-        },
+        Err(TrieError::Missing(_)) => nodes.read_code_at(&other_name(hash), hash),
         found => found,
     }
 }
@@ -1811,7 +1808,7 @@ impl State {
         }
         match self.nodes.read(hash) {
             Ok(bytes) if !trie::is_node(&bytes) => Some(bytes),
-            _ => self.nodes.read(&other_name(hash)).ok(),
+            _ => self.nodes.read_code_at(&other_name(hash), hash).ok(),
         }
     }
 
