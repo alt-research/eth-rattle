@@ -2,11 +2,12 @@
 // do. All blocks are the client's own. With the variable `CLIENT`, this tests
 // another build of it, such as the one by Rattle.
 
-use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpStream, UdpSocket};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::{hmac_sha256, keccak256};
@@ -70,10 +71,24 @@ struct Client {
 /// opens it to see whether it is free: a client that another test starts just then
 /// would have it open too, for a moment.
 fn next_address() -> String {
-    static NEXT: AtomicU16 = AtomicU16::new(0);
-    // Other processes with these tests have numbers close to this one's.
-    let start = 10_000 + (std::process::id() % 94 * 211) as u16;
-    format!("127.0.0.1:{}", start + NEXT.fetch_add(1, Ordering::Relaxed))
+    const FIRST: u16 = 10_000;
+    const RANGES: u16 = 198;
+    const SIZE: u16 = 100;
+    static PORTS: Mutex<(u16, Vec<TcpListener>)> = Mutex::new((FIRST, Vec::new()));
+    let mut ports = PORTS.lock().unwrap();
+    let (next, taken) = &mut *ports;
+    if (*next - FIRST).is_multiple_of(SIZE) {
+        // Other processes may run these tests too. This one keeps the first port of each
+        // of its ranges open, so that they see that it is taken.
+        let start = (std::process::id() % RANGES as u32) as u16;
+        let mut ranges = (0..RANGES).map(|i| FIRST + (start + i) % RANGES * SIZE);
+        let range = ranges.find_map(|port| TcpListener::bind(("127.0.0.1", port)).ok());
+        let range = range.expect("no ports are left");
+        *next = range.local_addr().unwrap().port() + 1;
+        taken.push(range);
+    }
+    *next += 1;
+    format!("127.0.0.1:{}", *next - 1)
 }
 
 fn now() -> u64 {
@@ -142,6 +157,23 @@ fn folder(name: &str) -> PathBuf {
     folder
 }
 
+/// Waits until a client says that it has its ports, and returns whether it did. To connect
+/// to them would not do: another program may have them.
+fn is_ready(process: &mut Child, end: Instant) -> bool {
+    let output = BufReader::new(process.stdout.take().unwrap());
+    let (sender, receiver) = mpsc::channel();
+    // It goes on reading, so that the client can go on writing.
+    std::thread::spawn(move || {
+        for line in output.lines().map_while(Result::ok) {
+            if line.contains("the consensus client can connect to") {
+                let _ = sender.send(());
+            }
+        }
+    });
+    let left = end.saturating_duration_since(Instant::now());
+    receiver.recv_timeout(left).is_ok()
+}
+
 impl Client {
     /// Starts in a new folder.
     fn start(name: &str) -> Client {
@@ -155,31 +187,23 @@ impl Client {
     fn start_with(folder: PathBuf, genesis: &str, options: &[&str]) -> Client {
         let built = String::from(env!("CARGO_BIN_EXE_client"));
         let program = std::env::var("CLIENT").unwrap_or(built);
-        let start = Instant::now();
-        let (process, engine, rpc) = 'started: loop {
+        let end = Instant::now() + Duration::from_secs(60);
+        let (process, engine, rpc) = loop {
             let (engine, rpc) = (next_address(), next_address());
             let mut process = Command::new(&program)
                 .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
                 .args(["--engine", &engine, "--rpc", &rpc])
                 .args(options)
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .spawn()
                 .unwrap();
             // It ends by itself if something else has one of the ports.
-            while process.try_wait().unwrap().is_none() {
-                if TcpStream::connect(&rpc).is_ok() {
-                    break 'started (process, engine, rpc);
-                }
-                assert!(
-                    start.elapsed() < Duration::from_secs(60),
-                    "it doesn't start"
-                );
-                std::thread::sleep(Duration::from_millis(20));
+            if is_ready(&mut process, end) {
+                break (process, engine, rpc);
             }
-            assert!(
-                start.elapsed() < Duration::from_secs(60),
-                "it doesn't start"
-            );
+            let _ = process.kill();
+            let _ = process.wait();
+            assert!(Instant::now() < end, "it doesn't start");
         };
         let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
         Client {

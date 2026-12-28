@@ -370,10 +370,11 @@ fn check_db_never_runs_recovery() {
     let mut client = Client::start("check-db");
     client.text("eth_sendRawTransaction", &format!("[\"{}\"]", TRANSFERS[0]));
     extend(&client, &first_of(&client), 1..=1);
+    // Reading the block from disk waits for the background writer. Without that, the client
+    // could change the files while they are compared.
+    client.text("debug_getRawBlock", "[\"0x1\"]");
     inspect(&client.folder, GENESIS, "cannot lock", false);
     inspect_mode(&client.folder, GENESIS, "cannot lock", false, true);
-    // Reading the block from disk waits for the background writer.
-    client.text("debug_getRawBlock", "[\"0x1\"]");
     client.stop();
     let dir = &client.folder;
     std::fs::write(dir.join("tries/table-999"), b"leftover").unwrap();
