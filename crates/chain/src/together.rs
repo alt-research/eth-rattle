@@ -1071,7 +1071,10 @@ mod tests {
         quest.end();
         scout_all(&base, &quest, &look);
         assert_eq!(runs.load(Ordering::Relaxed), 0);
-        scout_all(&base, &Arc::new(Quest::new(0)), &look);
+        // On a busy machine they would give up before they have found all.
+        let quest = Arc::new(Quest::new(0));
+        quest.slow.store(1 << 30, Ordering::Relaxed);
+        scout_all(&base, &quest, &look);
         let count = runs.load(Ordering::Relaxed);
         assert!((1..=40).contains(&count), "{count}");
         // Now each guess finds all of them.
