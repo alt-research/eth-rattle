@@ -1058,6 +1058,22 @@ fn random<const SIZE: usize>() -> Result<[u8; SIZE], String> {
     Ok(bytes)
 }
 
+/// A caller can retry on another port without interpreting the system's error text.
+fn bind_error(address: &str, error: std::io::Error) -> String {
+    if error.kind() == std::io::ErrorKind::AddrInUse {
+        tell(&[format!("address already in use: {address}")]);
+    }
+    format!("{address}: {error}")
+}
+
+fn bind_tcp(address: &str) -> Result<(TcpListener, SocketAddr), String> {
+    let listener = TcpListener::bind(address).map_err(|error| bind_error(address, error))?;
+    let local = listener
+        .local_addr()
+        .map_err(|error| format!("{address}: {error}"))?;
+    Ok((listener, local))
+}
+
 /// Starts the connections to other nodes.
 fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     if options.listen.is_empty() && options.peers.is_empty() {
@@ -1076,12 +1092,7 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     let mut listener = None;
     let mut own = None;
     if !options.listen.is_empty() {
-        let address = &options.listen;
-        let bound =
-            TcpListener::bind(address.as_str()).map_err(|error| format!("{address}: {error}"))?;
-        let local = bound
-            .local_addr()
-            .map_err(|error| format!("{address}: {error}"))?;
+        let (bound, local) = bind_tcp(&options.listen)?;
         let mut address = public_address(&options.public, &local)?;
         // A mapped wildcard still needs to learn its address from other nodes.
         let ip = address.ip().to_canonical();
@@ -1137,7 +1148,8 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
     }
     if let (Some(own), Some((_, local))) = (own, &listener) {
         // Discovery has the same port, but for UDP.
-        let socket = UdpSocket::bind(local).map_err(|error| format!("{local}: {error}"))?;
+        let socket =
+            UdpSocket::bind(local).map_err(|error| bind_error(&local.to_string(), error))?;
         let name = network.enode(&own);
         tell(&[format!("other nodes can connect to {name}")]);
         shared.node().enode = Some(name);
@@ -1276,11 +1288,8 @@ fn run(options: &Options, check: Option<&mut node::CheckReport>) -> Result<(), S
         to_hex(&head.hash)
     )]);
 
-    let bind = |address: &String| {
-        TcpListener::bind(address.as_str()).map_err(|error| format!("{address}: {error}"))
-    };
-    let engine = bind(&options.engine)?;
-    let rpc = bind(&options.rpc)?;
+    let (engine, engine_address) = bind_tcp(&options.engine)?;
+    let (rpc, rpc_address) = bind_tcp(&options.rpc)?;
     let mut names = Vec::new();
     for name in options.hosts.split(',') {
         if !name.trim().is_empty() {
@@ -1315,8 +1324,7 @@ fn run(options: &Options, check: Option<&mut node::CheckReport>) -> Result<(), S
     needed(thread::spawn(move || listen(other, rpc, false)));
     // Callers may send their first request as soon as they see this line.
     tell(&[format!(
-        "the consensus client can connect to {}, and users to {}",
-        options.engine, options.rpc
+        "the consensus client can connect to {engine_address}, and users to {rpc_address}"
     )]);
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || tidy(&other)));

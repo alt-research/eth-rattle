@@ -205,21 +205,50 @@ fn generated_genesis_files_are_independent() {
     assert_eq!(std::fs::read_to_string(&*second).unwrap(), "second");
 }
 
-/// Waits until a client says that it has its ports, and returns whether it did. To connect
-/// to them would not do: another program may have them.
-fn is_ready(process: &mut Child, end: Instant) -> bool {
+enum Startup {
+    Ready(String, String),
+    AddressInUse,
+}
+
+/// Wait for the client's own report. Another process may be listening on a busy port.
+fn startup(process: &mut Child, end: Instant) -> Startup {
     let output = BufReader::new(process.stdout.take().unwrap());
     let (sender, receiver) = mpsc::channel();
     // It goes on reading, so that the client can go on writing.
     std::thread::spawn(move || {
         for line in output.lines().map_while(Result::ok) {
-            if line.contains("the consensus client can connect to") {
-                let _ = sender.send(());
+            let Some((_, message)) = line.split_once(' ') else {
+                continue;
+            };
+            if let Some(addresses) = message.strip_prefix("the consensus client can connect to ") {
+                if let Some((engine, rpc)) = addresses.split_once(", and users to ") {
+                    let _ = sender.send(Startup::Ready(engine.to_string(), rpc.to_string()));
+                }
+            } else if message.starts_with("address already in use: ") {
+                let _ = sender.send(Startup::AddressInUse);
             }
         }
     });
     let left = end.saturating_duration_since(Instant::now());
-    receiver.recv_timeout(left).is_ok()
+    let report = receiver.recv_timeout(left);
+    if let Ok(ready @ Startup::Ready(..)) = report {
+        return ready;
+    }
+    // Even an early exit can be a real failure. Only retry an explicit bind conflict.
+    loop {
+        if let Some(status) = process.try_wait().unwrap() {
+            if status.code() == Some(1) && matches!(report, Ok(Startup::AddressInUse)) {
+                return Startup::AddressInUse;
+            }
+            panic!("client exited before readiness: {status}");
+        }
+        if Instant::now() >= end {
+            let _ = process.kill();
+            let _ = process.wait();
+            panic!("timed out waiting for client readiness");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
 }
 
 impl Client {
@@ -247,20 +276,16 @@ impl Client {
         let program = std::env::var("CLIENT").unwrap_or(built);
         let end = Instant::now() + Duration::from_secs(60);
         let (process, engine, rpc) = loop {
-            let (engine, rpc) = (next_address(), next_address());
             let mut command = Command::new(&program);
             command
                 .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
-                .args(["--engine", &engine, "--rpc", &rpc]);
+                .args(["--engine", "127.0.0.1:0", "--rpc", "127.0.0.1:0"]);
             configure(&mut command);
             let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
-            // It ends by itself if something else has one of the ports.
-            if is_ready(&mut process, end) {
+            if let Startup::Ready(engine, rpc) = startup(&mut process, end) {
                 break (process, engine, rpc);
             }
-            let _ = process.kill();
-            let _ = process.wait();
-            assert!(Instant::now() < end, "it doesn't start");
+            assert!(Instant::now() < end, "no free port before the deadline");
         };
         let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
         Client {

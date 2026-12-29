@@ -33,6 +33,31 @@ fn program() -> String {
     std::env::var("CLIENT").unwrap_or(String::from(env!("CARGO_BIN_EXE_client")))
 }
 
+#[test]
+fn announces_the_assigned_rpc_ports() {
+    let client = Client::start("assigned-ports");
+    for address in [&client.engine, &client.rpc] {
+        let address = address.parse::<SocketAddr>().unwrap();
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+    }
+    assert_ne!(client.engine, client.rpc);
+    assert_eq!(client.text("eth_chainId", "[]"), "0x539");
+    let reply = client.engine("engine_exchangeCapabilities", "[[]]");
+    assert!(!at(&reply, &["result"]).items().is_empty());
+}
+
+#[test]
+#[should_panic(expected = "client exited before readiness")]
+fn invalid_genesis_is_not_retried() {
+    let invalid = GenesisFile::new("invalid", "{");
+    let mut tried = false;
+    Client::start_using(folder("invalid"), &invalid, |_| {
+        assert!(!tried, "retried an invalid genesis");
+        tried = true;
+    });
+}
+
 /// The first RPC can be sent as soon as the client announces its ports.
 #[test]
 fn no_ready_message_when_a_peer_port_is_taken() {
@@ -51,6 +76,10 @@ fn no_ready_message_when_a_peer_port_is_taken() {
         let error = String::from_utf8(output.stderr).unwrap();
         assert!(error.contains(&address.to_string()), "{error}");
         let log = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            log.contains(&format!("address already in use: {address}")),
+            "{log}"
+        );
         assert!(
             !log.contains("the consensus client can connect to"),
             "{log}"
