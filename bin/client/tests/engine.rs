@@ -2,13 +2,12 @@
 // do. All blocks are the client's own. With the variable `CLIENT`, this tests
 // another build of it, such as the one by Rattle.
 
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::Command;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hashes::{hmac_sha256, keccak256};
@@ -18,6 +17,7 @@ use p2p::{Key, Random, Record};
 use rlp::{put_bytes, put_list, put_u64};
 
 mod snap;
+mod startup;
 mod trouble;
 mod witnesses;
 
@@ -60,7 +60,7 @@ const SENDER: &str = "0x9d8a62f656a8d1615c1294fd71e9cfb3e4855a4f";
 const RECEIVER: &str = "0x00000000000000000000000000000000c0ffee00";
 
 struct Client {
-    process: Child,
+    process: startup::Process,
     folder: PathBuf,
     engine: String,
     rpc: String,
@@ -71,7 +71,7 @@ struct Client {
 /// port is below those that the system gives to outgoing connections. Nothing
 /// opens it to see whether it is free: a client that another test starts just then
 /// would have it open too, for a moment.
-fn next_address() -> String {
+fn next_port() -> u16 {
     const FIRST: u16 = 10_000;
     const RANGES: u16 = 198;
     const SIZE: u16 = 100;
@@ -89,7 +89,11 @@ fn next_address() -> String {
         taken.push(range);
     }
     *next += 1;
-    format!("127.0.0.1:{}", *next - 1)
+    *next - 1
+}
+
+fn next_address() -> String {
+    format!("127.0.0.1:{}", next_port())
 }
 
 fn now() -> u64 {
@@ -206,111 +210,6 @@ fn generated_genesis_files_are_independent() {
     assert_eq!(std::fs::read_to_string(&*second).unwrap(), "second");
 }
 
-struct StartupFailure {
-    status: ExitStatus,
-    log: String,
-    error: String,
-}
-
-impl StartupFailure {
-    fn address_in_use(&self, external: bool) -> bool {
-        if self.status.code() != Some(1) {
-            return false;
-        }
-        if self.log.lines().any(|line| {
-            line.split_once(' ')
-                .and_then(|(_, message)| message.strip_prefix("address already in use: "))
-                .is_some_and(|address| address.parse::<SocketAddr>().is_ok())
-        }) {
-            return true;
-        }
-        // Older clients only print "<socket address>: <system error>" on stderr.
-        external && self.error.lines().any(legacy_bind_conflict)
-    }
-}
-
-fn legacy_bind_conflict(line: &str) -> bool {
-    let Some((address, error)) = line.split_once(": ") else {
-        return false;
-    };
-    let Some((_, number)) = error.rsplit_once(" (os error ") else {
-        return false;
-    };
-    let Some(code) = number.strip_suffix(')').and_then(|n| n.parse().ok()) else {
-        return false;
-    };
-    address.parse::<SocketAddr>().is_ok()
-        && std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::AddrInUse
-}
-
-// A CLIENT wrapper may have started its own child. Stop the isolated group on failure.
-fn abort_start(process: &mut Child) {
-    let _ = Command::new("kill")
-        .args(["-KILL", "--", &format!("-{}", process.id())])
-        .status();
-    let _ = process.kill();
-    let _ = process.wait();
-}
-
-/// Drain both pipes even after the caller has received the ready message.
-fn read_startup(
-    input: impl Read + Send + 'static,
-    errors: bool,
-    sender: mpsc::SyncSender<(bool, String)>,
-) {
-    std::thread::spawn(move || {
-        for line in BufReader::new(input).lines().map_while(Result::ok) {
-            if errors {
-                eprintln!("{line}");
-            }
-            let _ = sender.send((errors, line));
-        }
-    });
-}
-
-/// Wait for the client's own report. Another process may be listening on a busy port.
-fn startup(command: &mut Command, end: Instant) -> Result<(Child, String, String), StartupFailure> {
-    let mut process = command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (sender, receiver) = mpsc::sync_channel(32);
-    read_startup(process.stdout.take().unwrap(), false, sender.clone());
-    read_startup(process.stderr.take().unwrap(), true, sender);
-    let mut log = String::new();
-    let mut error = String::new();
-    while Instant::now() < end {
-        let left = end.saturating_duration_since(Instant::now());
-        let (errors, line) = match receiver.recv_timeout(left) {
-            Ok(line) => line,
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                if let Some(status) = process.try_wait().unwrap() {
-                    return Err(StartupFailure { status, log, error });
-                }
-                std::thread::sleep(Duration::from_millis(5));
-                continue;
-            }
-        };
-        if !errors
-            && let Some((_, message)) = line.split_once(' ')
-            && let Some(addresses) = message.strip_prefix("the consensus client can connect to ")
-            && let Some((engine, rpc)) = addresses.split_once(", and users to ")
-        {
-            return Ok((process, engine.to_string(), rpc.to_string()));
-        }
-        let text = if errors { &mut error } else { &mut log };
-        if text.len() < 64 * 1024 {
-            text.push_str(&line);
-            text.push('\n');
-        }
-    }
-    abort_start(&mut process);
-    panic!("timed out waiting for client readiness\n{log}{error}");
-}
-
 impl Client {
     /// Starts in a new folder.
     fn start(name: &str) -> Client {
@@ -323,11 +222,29 @@ impl Client {
 
     fn start_with(folder: PathBuf, genesis: &str, options: &[&str]) -> Client {
         Self::start_using(folder, genesis, |command| {
-            command.args(options);
+            let mut peer = None;
+            let mut args = options.iter();
+            while let Some(arg) = args.next() {
+                command.arg(arg);
+                if *arg == "--listen" {
+                    let mut address: SocketAddr = args.next().unwrap().parse().unwrap();
+                    if address.port() == 0 && std::env::var_os("CLIENT").is_some() {
+                        // Know which UDP bind failed, even with an older client.
+                        address.set_port(next_port());
+                    }
+                    peer = Some(address);
+                    command.arg(address.to_string());
+                }
+            }
+            peer
         })
     }
 
-    fn start_using(folder: PathBuf, genesis: &str, configure: impl FnMut(&mut Command)) -> Client {
+    fn start_using(
+        folder: PathBuf,
+        genesis: &str,
+        configure: impl FnMut(&mut Command) -> Option<SocketAddr>,
+    ) -> Client {
         Self::try_start(folder, genesis, configure).unwrap_or_else(|failure| {
             panic!(
                 "client exited before readiness: {}\n{}{}",
@@ -339,36 +256,37 @@ impl Client {
     fn try_start(
         folder: PathBuf,
         genesis: &str,
-        mut configure: impl FnMut(&mut Command),
-    ) -> Result<Client, StartupFailure> {
-        let external = std::env::var_os("CLIENT");
-        let program = external
-            .as_deref()
-            .unwrap_or(env!("CARGO_BIN_EXE_client").as_ref());
+        mut configure: impl FnMut(&mut Command) -> Option<SocketAddr>,
+    ) -> Result<Client, startup::Failure> {
+        let external = std::env::var_os("CLIENT").is_some();
+        let program = startup::program();
         // Earlier builds echo port zero instead of reporting the port they got.
-        let address = || match &external {
-            Some(_) => next_address(),
-            None => String::from("127.0.0.1:0"),
+        let address = || {
+            if external {
+                next_address()
+            } else {
+                String::from("127.0.0.1:0")
+            }
         };
         let end = Instant::now() + Duration::from_secs(60);
         let (process, engine, rpc) = loop {
-            let mut command = Command::new(program);
+            let mut command = Command::new(&program);
             let (engine, rpc) = (address(), address());
             command
                 .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
                 .args(["--engine", &engine, "--rpc", &rpc]);
-            configure(&mut command);
-            match startup(&mut command, end) {
-                Ok((mut process, actual, users))
-                    if external.is_some() && (engine != actual || rpc != users) =>
-                {
-                    abort_start(&mut process);
-                    panic!("expected {engine} and {rpc}, client announced {actual} and {users}");
-                }
+            let peer = configure(&mut command);
+            let expected = external.then_some((engine.as_str(), rpc.as_str()));
+            match startup::launch(&mut command, end, expected, external) {
                 Ok(ready) => break ready,
-                Err(failure)
-                    if failure.address_in_use(external.is_some()) && Instant::now() < end => {}
-                Err(failure) => return Err(failure),
+                Err(failure) => {
+                    let matches = failure.conflict_at(engine.parse().unwrap())
+                        || failure.conflict_at(rpc.parse().unwrap())
+                        || peer.is_some_and(|address| failure.peer_conflict(address));
+                    if !matches || Instant::now() >= end {
+                        return Err(failure);
+                    }
+                }
             }
         };
         let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
@@ -382,8 +300,7 @@ impl Client {
     }
 
     fn stop(&mut self) {
-        self.process.kill().unwrap();
-        self.process.wait().unwrap();
+        self.process.stop();
     }
 
     /// Starts it again with the same files, after a crash.
@@ -461,8 +378,7 @@ impl Client {
 
 impl Drop for Client {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
+        self.process.stop();
         if !std::thread::panicking() {
             let _ = std::fs::remove_dir_all(&self.folder);
         }
@@ -1034,6 +950,7 @@ fn start_public(public: &str, mut address: impl FnMut() -> String) -> (Client, u
     let client = Client::start_using(folder("hidden"), GENESIS, |command| {
         listen = address();
         command.args(["--listen", &listen, "--public", public]);
+        Some(listen.parse().unwrap())
     });
     (client, listen.parse::<SocketAddr>().unwrap().port())
 }

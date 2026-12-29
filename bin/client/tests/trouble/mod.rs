@@ -2,6 +2,7 @@
 // it from making blocks.
 
 use super::*;
+use startup::program;
 
 mod inspection;
 
@@ -29,10 +30,6 @@ fn chosen(client: &Client, head: &str) -> String {
     String::from(status(at(&chosen, &["result", "payloadStatus"])))
 }
 
-fn program() -> String {
-    std::env::var("CLIENT").unwrap_or(String::from(env!("CARGO_BIN_EXE_client")))
-}
-
 #[test]
 fn announces_the_assigned_rpc_ports() {
     let client = Client::start("assigned-ports");
@@ -54,6 +51,7 @@ fn invalid_genesis_is_not_retried() {
     let result = Client::try_start(folder("invalid"), &invalid, |_| {
         attempts += 1;
         assert_eq!(attempts, 1, "retried an invalid genesis");
+        None
     });
     let failure = result.err().expect("accepted an invalid genesis");
     assert_eq!(failure.status.code(), Some(1));
@@ -63,22 +61,6 @@ fn invalid_genesis_is_not_retried() {
         "{}",
         failure.error
     );
-}
-
-#[test]
-fn recognizes_only_a_bind_conflict() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
-    let error = TcpListener::bind(address).unwrap_err();
-    assert!(legacy_bind_conflict(&format!("{address}: {error}")));
-    assert!(!legacy_bind_conflict(&format!("genesis.json: {error}")));
-    assert!(!legacy_bind_conflict(&format!(
-        "{address}: not valid JSON at byte 1"
-    )));
-    assert!(!legacy_bind_conflict(&format!(
-        "{address}: {}",
-        std::io::Error::from_raw_os_error(2)
-    )));
 }
 
 /// The first RPC can be sent as soon as the client announces its ports.
@@ -93,31 +75,19 @@ fn no_ready_message_when_a_peer_port_is_taken() {
             .args(["--genesis", GENESIS, "--data", path.to_str().unwrap()])
             .args(["--engine", "127.0.0.1:0", "--rpc", "127.0.0.1:0"])
             .args(["--listen", &address.to_string()]);
-        let result = startup(&mut command, Instant::now() + Duration::from_secs(5));
-        let failure = match result {
-            Err(failure) => failure,
-            Ok((mut process, _, _)) => {
-                abort_start(&mut process);
-                panic!("announced readiness with {address} in use");
-            }
-        };
+        // Inspect the raw announcement here, without the legacy RPC probe.
+        let result = startup::launch(
+            &mut command,
+            Instant::now() + Duration::from_secs(5),
+            None,
+            std::env::var_os("CLIENT").is_some(),
+        );
+        let failure = result
+            .err()
+            .unwrap_or_else(|| panic!("announced readiness with {address} in use"));
         std::fs::remove_dir_all(path).unwrap();
-        assert!(
-            failure.address_in_use(std::env::var_os("CLIENT").is_some()),
-            "{}",
-            failure.error
-        );
-        assert!(
-            failure.error.contains(&address.to_string()),
-            "{}",
-            failure.error
-        );
-        assert!(
-            !failure.log.contains("other nodes can connect to")
-                && !failure.log.contains("the consensus client can connect to"),
-            "{}",
-            failure.log
-        );
+        assert!(failure.conflict_at(address), "{}", failure.error);
+        assert!(!failure.announced, "{}", failure.log);
     }
 }
 
@@ -227,12 +197,12 @@ fn goes_on_without_a_log() {
         .write(true)
         .open("/dev/full")
         .unwrap();
-    let process = Command::new(program())
-        .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
-        .args(["--engine", &engine, "--rpc", &rpc])
-        .stdout(full)
-        .spawn()
-        .unwrap();
+    let process = startup::Process::spawn(
+        Command::new(program())
+            .args(["--genesis", GENESIS, "--data", folder.to_str().unwrap()])
+            .args(["--engine", &engine, "--rpc", &rpc])
+            .stdout(full),
+    );
     wait_until("it doesn't start", &|| TcpStream::connect(&rpc).is_ok());
     let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
     let client = Client {
