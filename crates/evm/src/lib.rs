@@ -16,6 +16,7 @@ mod guesses;
 mod interpreter;
 mod jumps;
 mod known;
+mod listing;
 mod modexp;
 mod plan;
 mod precompiles;

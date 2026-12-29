@@ -24,7 +24,7 @@ const PARTS: usize = 256;
 /// How many of them a thread takes at once when several put nodes together, how many nodes make that
 /// worth it, and how many threads do it at most.
 const PARTS_AT_ONCE: usize = 16;
-const FEWEST_TOGETHER: usize = 1000;
+pub(crate) const FEWEST_TOGETHER: usize = 1000;
 const MOST_JOINERS: usize = 8;
 
 /// Makes `Mixer`s that all give the same for the same hash.
@@ -206,6 +206,66 @@ impl AllNodes {
     }
 }
 
+/// Nodes by the first digit of their hashes, so that several threads can put them away.
+#[derive(Debug, Default)]
+pub(crate) struct Digits(Vec<List>);
+
+type List = Vec<(Hash, Vec<u8>)>;
+
+/// How many digits there are.
+const DIGITS: usize = 16;
+
+impl Digits {
+    pub fn new(nodes: NodeMap) -> Digits {
+        let mut digits = Vec::new();
+        digits.resize_with(DIGITS, || Vec::with_capacity(nodes.len() / DIGITS + 4));
+        for (hash, raw) in nodes {
+            digits[(hash[0] >> 4) as usize].push((hash, raw));
+        }
+        Digits(digits)
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.iter().map(Vec::len).sum()
+    }
+
+    pub fn into_all(self) -> impl Iterator<Item = (Hash, Vec<u8>)> {
+        self.0.into_iter().flatten()
+    }
+}
+
+/// Nodes that go to a new map, unless they are somewhere already.
+struct Adding {
+    encoded: Arc<AllNodes>,
+    late: Layers,
+    /// What the threads have made, for each digit.
+    new: Vec<Mutex<Vec<List>>>,
+}
+
+impl Work for Adding {
+    type Own = ();
+    type Done = Vec<NodeMap>;
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) -> Vec<NodeMap> {
+        let mut new = self.new[index]
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new = std::mem::take(&mut *new);
+        let mut parts = Vec::new();
+        parts.resize_with(PARTS / DIGITS, NodeMap::default);
+        for (hash, raw) in new.into_iter().flatten() {
+            if !self.encoded.contains_key(&hash) && self.late.get(&hash).is_none() {
+                parts[hash[0] as usize % (PARTS / DIGITS)]
+                    .entry(hash)
+                    .or_insert(raw);
+            }
+        }
+        parts
+    }
+}
+
 /// A part of a map, with those of others that are to go to it.
 type Joint = (NodeMap, Vec<NodeMap>);
 
@@ -257,6 +317,33 @@ impl Layers {
         layer.add(hash, raw);
         self.0.push(Arc::new(layer));
         true
+    }
+
+    /// Adds what several threads have made, with the help of others, but for the nodes that are
+    /// here or in `encoded` already. They get a map of their own.
+    pub fn add_together(&mut self, made: Vec<Digits>, encoded: &Arc<AllNodes>, crew: &Crew) {
+        let mut new = Vec::new();
+        new.resize_with(DIGITS, || Vec::with_capacity(made.len()));
+        for digits in made {
+            for (all, nodes) in new.iter_mut().zip(digits.0) {
+                all.push(nodes);
+            }
+        }
+        let work = Arc::new(Adding {
+            encoded: Arc::clone(encoded),
+            late: self.clone(),
+            new: new.into_iter().map(Mutex::new).collect(),
+        });
+        let threads = processors().min(MOST_JOINERS);
+        let parts = crew.share_out(work, DIGITS, threads).into_iter().flatten();
+        let mut layer = AllNodes {
+            parts: parts.collect(),
+            count: 0,
+        };
+        layer.count = layer.parts.iter().map(|part| part.len()).sum();
+        if !layer.is_empty() {
+            self.0.push(Arc::new(layer));
+        }
     }
 
     pub fn remove(&mut self, hash: &Hash) -> Option<Vec<u8>> {
@@ -408,6 +495,60 @@ mod tests {
             // It goes on like any other.
             assert!(!together.add(hash(0), Vec::new()) || together.len() == 1);
             assert!(together.add([7; 32], Vec::new()));
+        }
+    }
+
+    /// Several threads add the same as one, also if some of it is there already or comes twice.
+    #[test]
+    fn adds_what_several_threads_made() {
+        let hash = |number: u32| keccak256(&number.to_be_bytes());
+        let crew = Crew::new();
+        for (first, count) in [(0, 0), (100, 52), (0, 3000), (900, 5000)] {
+            // A third of those from before is in each place, and the last third in both.
+            let mut encoded = AllNodes::new();
+            let mut layers = Layers::default();
+            for number in 0..first {
+                if number % 3 != 1 {
+                    encoded.add(hash(number), b"before".to_vec());
+                }
+                if number % 3 != 0 {
+                    layers.add(hash(number), b"before".to_vec());
+                }
+            }
+            let had = layers.len();
+            let encoded = Arc::new(encoded);
+            let kept = layers.clone();
+            // Four threads, of which two at a time have made each node.
+            let mut made = Vec::new();
+            for thread in 0..4 {
+                let mut nodes = NodeMap::default();
+                for number in (0..count).filter(|number| (number + thread) % 4 < 2) {
+                    nodes.insert(hash(number), number.to_be_bytes().to_vec());
+                }
+                let digits = Digits::new(nodes);
+                assert_eq!(digits.len(), count as usize / 2);
+                made.push(digits);
+            }
+            layers.add_together(made, &encoded, &crew);
+            assert_eq!(kept.len(), had);
+            assert_eq!(layers.len(), had + count.saturating_sub(first) as usize);
+            for number in 0..count.max(first) {
+                let wanted = match number {
+                    number if number >= first => Some(number.to_be_bytes().to_vec()),
+                    number if number % 3 != 0 => Some(b"before".to_vec()),
+                    _ => None,
+                };
+                assert_eq!(layers.get(&hash(number)), wanted.as_ref());
+            }
+            // Everything is where all other ways look for it.
+            let mut all = AllNodes::new();
+            all.extend(layers.clone().into_all());
+            assert_eq!(all.len(), layers.len());
+            let mut removed = 0;
+            for number in 0..count.max(first) {
+                removed += layers.remove(&hash(number)).is_some() as usize;
+            }
+            assert_eq!((removed, layers.len()), (all.len(), 0));
         }
     }
 

@@ -14,10 +14,10 @@ use std::time::Instant;
 
 use disk::{Disk, View};
 use flat::{Change as FlatChange, Flat};
-use hashes::{keccak256, keccak256_many};
+use hashes::keccak256;
 use rlp::{Reader, put_bytes, put_list, put_u64, put_u256};
-use threads::{Crew, Work};
-use trie::{Changes, EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
+use threads::Crew;
+use trie::{EMPTY_ROOT, Moved, Nodes, Reach, Reached, TrieError};
 use u256::U256;
 
 use crate::accesses::Accesses;
@@ -27,12 +27,13 @@ use crate::draft::{Ahead, Draft};
 use crate::early::{Made, Making};
 use crate::fill::Filler;
 use crate::flats::{
-    Step, encode_account, encode_slot, find_account, find_slot, flat_of, lose_storage, use_flat,
+    Step, encode_account, find_account, find_slot, flat_of, lose_storage, use_flat,
 };
 use crate::frame::Stack;
 use crate::guesses::{Changed, Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
+use crate::listing::{Accounts, Listed, Storages, list};
 use crate::plan::{PLANNED_ROOT, Plan};
 use crate::precompiles::is_precompile;
 use crate::scout::{Caller, Errand, Errands, Guess, Quest, Scout, Slots};
@@ -43,17 +44,17 @@ use crate::ways::{Walker, Ways};
 use crate::{Address, Fork, Halt, Hash};
 
 #[derive(Clone, Debug)]
-struct Account {
+pub(crate) struct Account {
     nonce: u64,
     balance: U256,
     /// The place of its code in `State::codes`.
     code: usize,
     /// The slots that were read or written since the last commit.
-    storage: BTreeMap<U256, U256>,
+    pub(crate) storage: BTreeMap<U256, U256>,
     /// Where the other slots are.
-    storage_root: Hash,
+    pub(crate) storage_root: Hash,
     /// Those that may have been written. The others don't have to go back to the tries.
-    written: BTreeSet<U256>,
+    pub(crate) written: BTreeSet<U256>,
     /// Whether anything of the account may be different since the last commit.
     is_changed: bool,
 }
@@ -113,20 +114,6 @@ impl Default for Encoded {
     }
 }
 
-/// Where to begin with some changes of a trie, and what of them is left to do then.
-fn begin(
-    ahead: Option<&Arc<Ahead>>,
-    root: Hash,
-    changes: Changes,
-    nodes: &mut Nodes,
-) -> Result<(Hash, Changes), TrieError> {
-    let rest = match ahead {
-        Some(ahead) => ahead.rest(&root, &changes, nodes)?,
-        None => None,
-    };
-    Ok(rest.unwrap_or((root, changes)))
-}
-
 /// An account as the trie of all has it.
 pub(crate) fn encode_for_tries(account: &Encoded) -> Vec<u8> {
     // At most 9, 33 and two times 33 bytes.
@@ -149,37 +136,9 @@ pub(crate) fn encode_slot_for_tries(value: &U256) -> Vec<u8> {
     encoded
 }
 
-/// Names to hash, as pieces of `NAMES_AT_ONCE`.
-struct Naming<const N: usize>(Vec<[u8; N]>);
-
-impl<const N: usize> Work for Naming<N> {
-    type Own = ();
-    type Done = Vec<Hash>;
-
-    fn start(&self) {}
-
-    fn piece(&self, _: &mut (), index: usize) -> Vec<Hash> {
-        let names = self.0.chunks(NAMES_AT_ONCE).nth(index).unwrap_or_default();
-        let names: Vec<&[u8]> = names.iter().map(|name| &name[..]).collect();
-        keccak256_many(&names)
-    }
-}
-
-/// The hashes of all names, in order.
-fn hash_all<const N: usize>(names: Vec<[u8; N]>, crew: Option<&Arc<Crew>>) -> Vec<Hash> {
-    let pieces = names.len().div_ceil(NAMES_AT_ONCE);
-    let naming = Arc::new(Naming(names));
-    match crew {
-        Some(crew) => crew.share_out(naming, pieces, NAMING_THREADS).concat(),
-        None => (0..pieces)
-            .flat_map(|index| naming.piece(&mut (), index))
-            .collect(),
-    }
-}
-
 /// Whether an account may be different from what the tries have. If there is none now, there may
 /// have been one.
-fn has_changed(account: &Option<Account>) -> bool {
+pub(crate) fn has_changed(account: &Option<Account>) -> bool {
     match account {
         Some(account) => account.is_changed || !account.written.is_empty(),
         None => true,
@@ -506,11 +465,6 @@ pub const EMPTY_CODE_HASH: Hash = [
 
 /// The contract for RIPEMD-160. On mainnet, block 2675119 removed its empty
 /// account after the only call to it had failed, so that this is a rule now.
-/// How many names one thread hashes at a time.
-const NAMES_AT_ONCE: usize = 128;
-/// How many threads hash the names of a block.
-const NAMING_THREADS: usize = 8;
-
 const RIPEMD160: Address = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3];
 
 #[derive(Clone, Debug)]
@@ -595,7 +549,7 @@ pub struct State {
     /// The accounts whose storage may have gone since the last commit, with its root before.
     lost: BTreeMap<Address, Hash>,
     /// The others, with nothing for those that don't exist.
-    accounts: BTreeMap<Address, Option<Account>>,
+    accounts: Accounts,
     /// The first thing that was needed and isn't known.
     problem: Option<Unknown>,
     codes: Vec<Held>,
@@ -1246,81 +1200,33 @@ impl State {
         self.update_tries(draft).map_err(Unknown::Trie)
     }
 
-    /// The hashes of the addresses of all accounts that may have changed, and of the numbers of
-    /// all slots that were written, in the order in which they are here.
-    fn changed_names(&self) -> (Vec<Hash>, Vec<Hash>) {
-        let mut addresses = Vec::with_capacity(self.accounts.len());
-        let mut keys = Vec::new();
-        for (address, account) in &self.accounts {
-            if has_changed(account) {
-                addresses.push(*address);
-            }
-            if let Some(account) = account {
-                let written = account.written.iter();
-                let there = written.filter(|key| account.storage.contains_key(*key));
-                keys.extend(there.map(|key| key.to_be_bytes()));
-            }
-        }
-        let crew = self.nodes.crew();
-        (hash_all(addresses, crew), hash_all(keys, crew))
-    }
-
     /// Takes threads that wait for work, which help to commit.
     pub fn set_crew(&mut self, crew: &Arc<Crew>) {
         self.nodes.set_crew(crew);
     }
 
-    /// Adds the tries with all that has changed since the last commit, from those that somebody has
-    /// made ahead. Returns the new root, and what is different in a flat state.
-    pub(crate) fn make_tries(
+    /// Adds the tries with all that these accounts have changed since the last commit, from those
+    /// that somebody has made ahead. Returns the new root, and what is different in a flat state.
+    fn make_tries(
         &mut self,
-        storages: &BTreeMap<Address, Arc<Ahead>>,
+        accounts: &Arc<Accounts>,
+        storages: &Arc<Storages>,
         top: Option<&Arc<Ahead>>,
         flat: &Option<Arc<Flat>>,
     ) -> Result<(Hash, Vec<FlatChange>), TrieError> {
-        let mut flat_changes = Vec::new();
-        let (names, slots) = self.changed_names();
-        let mut hashes = names.iter();
-        let mut slot_hashes = slots.iter();
+        let crew = self.nodes.crew();
+        let (listed, mut flat_changes) = list(accounts, storages, flat, &self.nodes, crew)?;
+        let mut names = Vec::with_capacity(listed.len());
         let mut tries = Vec::new();
-        let mut places = Vec::new();
-        for (address, account) in &self.accounts {
-            if !has_changed(account) {
-                continue;
-            }
-            let hash = hashes.next().copied().unwrap_or_default();
-            let Some(account) = account else {
-                continue;
-            };
-            let mut slots = Vec::with_capacity(account.written.len());
-            for key in &account.written {
-                // Those from before its storage was cleared aren't there any more.
-                if let Some(value) = account.storage.get(key) {
-                    let slot = slot_hashes.next().copied().unwrap_or_default();
-                    if let Some(flat) = &flat {
-                        flat_changes.push(FlatChange {
-                            key: flat.slot(&hash, &slot),
-                            value: encode_slot(value),
-                        });
-                    }
-                    slots.push((slot.to_vec(), encode_slot_for_tries(value)));
-                }
-            }
-            if !slots.is_empty() {
-                let ahead = storages.get(address);
-                tries.push(begin(ahead, account.storage_root, slots, &mut self.nodes)?);
-                places.push(*address);
-            }
+        for Listed { name, storage } in listed {
+            names.push((name, storage.is_some()));
+            tries.extend(storage);
         }
-        let roots = self.nodes.update_all(tries)?;
-        let mut roots = places.iter().zip(roots).peekable();
-        let mut hashes = names.iter();
+        let mut roots = self.nodes.update_all(tries)?.into_iter();
         let mut changes = Vec::with_capacity(names.len());
-        for (address, found) in &self.accounts {
-            if !has_changed(found) {
-                continue;
-            }
-            let hash = hashes.next().copied().unwrap_or_default();
+        let changed = accounts.values().filter(|account| has_changed(account));
+        for ((hash, has_storage), found) in names.into_iter().zip(changed) {
+            let root = if has_storage { roots.next() } else { None };
             let mut encoded = Vec::new();
             let mut flat_value = None;
             if let Some(account) = found {
@@ -1328,7 +1234,7 @@ impl State {
                     continue;
                 }
                 let mut now = account.encoded(self.codes[account.code].code.hash);
-                if let Some((_, root)) = roots.next_if(|(place, _)| *place == address) {
+                if let Some(root) = root {
                     now.storage_root = root;
                 }
                 encoded = encode_for_tries(&now);
@@ -1344,7 +1250,10 @@ impl State {
             }
             changes.push((hash.to_vec(), encoded));
         }
-        let top = begin(top, self.root, changes, &mut self.nodes)?;
+        let top = match top {
+            Some(top) => top.begin(self.root, changes, &mut self.nodes)?,
+            None => (self.root, changes),
+        };
         let mut root = self.root;
         for new in self.nodes.update_all(vec![top])? {
             root = new;
@@ -1359,23 +1268,34 @@ impl State {
             self.lose_storages(flat, &mut lost)?;
         }
         self.lost.clear();
+        // Several threads look at the accounts.
+        let accounts = Arc::new(std::mem::take(&mut self.accounts));
         let mut made = None;
         // A witness needs the nodes that were there before.
         if let Some((draft, root)) = draft.filter(|_| self.read.is_none()) {
-            let (storages, top) = (draft.storages, draft.top);
+            let (storages, top) = (Arc::new(draft.storages), draft.top);
             self.nodes.adopt(draft.nodes);
-            made = self.make_tries(&storages, top.as_ref(), &flat).ok();
+            made = self
+                .make_tries(&accounts, &storages, top.as_ref(), &flat)
+                .ok();
             made = made.filter(|(new, _)| *new == root);
         }
+        let made = match made {
+            Some(made) => Ok(made),
+            None => self.make_tries(&accounts, &Arc::default(), None, &flat),
+        };
         let (root, changes) = match made {
-            Some(made) => made,
-            None => self.make_tries(&BTreeMap::new(), None, &flat)?,
+            Ok(made) => made,
+            Err(problem) => {
+                self.accounts = Arc::unwrap_or_clone(accounts);
+                return Err(problem);
+            }
         };
         let before = std::mem::replace(&mut self.root, root);
         self.last_commit = Some(Commit {
             before,
             after: root,
-            accounts: self.accounts.keys().copied().collect(),
+            accounts: accounts.keys().copied().collect(),
         });
         if flat.is_some() {
             lost.extend(changes);
@@ -1385,7 +1305,9 @@ impl State {
                 changes: lost,
             });
         }
-        self.accounts.clear();
+        if let Some(crew) = self.nodes.crew() {
+            crew.leave(accounts);
+        }
         self.stacks.truncate(KEPT_STACKS);
         self.kept_codes = self.codes.len();
         Ok(self.root)
@@ -3288,6 +3210,41 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A block that takes a slot away can need the one beside it, which a witness may lack. The
+    /// state still has all changes after that, for whoever finds the node.
+    #[test]
+    fn a_failed_commit_changes_nothing() {
+        let (address, number) = ([5; 20], U256::from_u64);
+        let mut whole = State::new();
+        whole.set_nonce(&address, 1);
+        whole.set_slot(&address, number(1), number(7));
+        whole.set_slot(&address, number(2), number(8));
+        whole.finish_transaction(Fork::Osaka);
+        let before = whole.commit().unwrap();
+        let (root, account) = whole.prove_account(&address).unwrap();
+        let gone = whole.prove_slot(&root, &number(1)).unwrap();
+        let beside = whole.prove_slot(&root, &number(2)).unwrap();
+        let beside = beside.last().unwrap();
+
+        let mut nodes = Nodes::new();
+        for raw in account.into_iter().chain(gone) {
+            nodes.add(raw);
+        }
+        let mut part = State::at_root(before, nodes, Vec::new());
+        for state in [&mut whole, &mut part] {
+            state.set_slot(&address, number(1), number(0));
+            state.set_nonce(&address, 2);
+            state.finish_transaction(Fork::Osaka);
+        }
+        let missing = Unknown::Trie(TrieError::Missing(keccak256(beside)));
+        assert_eq!(part.commit(), Err(missing));
+        assert_eq!(part.root(), before);
+        part.nodes().add(beside.clone());
+        assert_eq!(part.commit(), whole.commit());
+        assert_eq!(part.nonce(&address), 2);
+        assert_eq!(part.slot(&address, &number(2)), number(8));
+    }
 
     #[test]
     fn disk_identity_of_code_that_is_also_a_node() {

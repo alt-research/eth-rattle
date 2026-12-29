@@ -1026,6 +1026,71 @@ fn makes_states_early() {
     assert!(early > 100, "{early}");
 }
 
+/// Several threads commit the same as one, also to a flat state, if a block changes hundreds of
+/// accounts, some of which go or lose their storage.
+#[test]
+fn commits_with_others() {
+    let place = std::env::temp_dir().join(format!("state-crew-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&place);
+    let number = U256::from_u64;
+    let mut seed = 0x0246_8ace_1357_9bdfu64;
+    let mut next = |most: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % most
+    };
+    let mut alone = State::new();
+    let mut helped = State::new();
+    let [disk, flat] = ["disk", "flat"].map(|name| place.join(name));
+    helped.set_disk(Disk::open(disk.to_str().unwrap()).unwrap().0);
+    helped.save(&alone.root(), b"1").unwrap();
+    helped.make_flat(flat.to_str().unwrap(), [7; 16]).unwrap();
+    let crew = Arc::new(Crew::new());
+    helped.set_crew(&crew);
+    for round in 0..24u64 {
+        let accounts = [250, 23, 24, 25, 100, 1][round as usize % 6];
+        for _ in 0..accounts {
+            let address = address(next(250));
+            let (what, balance) = (next(12), number(1 + next(1000)));
+            let first = next(300);
+            let slots: Vec<(U256, U256)> = (0..[0, 1, 9, 60][next(4) as usize])
+                .map(|key| (number(first + key), number(next(5))))
+                .collect();
+            for state in [&mut alone, &mut helped] {
+                state.set_balance(&address, balance);
+                if what == 0 {
+                    state.clear_storage(&address);
+                }
+                for (key, value) in &slots {
+                    state.set_slot(&address, *key, *value);
+                }
+                if what == 1 {
+                    state.clear_storage(&address);
+                }
+            }
+        }
+        for state in [&mut alone, &mut helped] {
+            state.finish_transaction(Fork::Prague);
+        }
+        let root = alone.commit().unwrap();
+        assert_eq!(helped.commit(), Ok(root), "round {round}");
+        if round % 3 == 0 {
+            helped.save(&root, b"2").unwrap();
+        }
+        for index in 0..250 {
+            let address = address(index);
+            assert_eq!(helped.balance(&address), alone.balance(&address));
+            for key in (0..360).step_by(7) {
+                let key = number(key + index % 7);
+                assert_eq!(helped.slot(&address, &key), alone.slot(&address, &key));
+            }
+        }
+    }
+    drop(helped);
+    let _ = std::fs::remove_dir_all(&place);
+}
+
 /// Threads that go by a plan find what is on the disk, whether somebody has read it for them
 /// or not, and what they read is there for the others.
 #[test]
