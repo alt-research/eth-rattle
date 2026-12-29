@@ -1575,6 +1575,7 @@ impl Node {
         } else if is_full {
             self.forget_old(Vec::new())?;
         }
+        self.runner.state.trim_new_codes();
         let newest = std::cmp::min(self.saved, self.head_header().number);
         self.blocks.drop_old(newest);
         Ok(())
@@ -1584,6 +1585,11 @@ impl Node {
     pub fn take_problems(&mut self) -> Vec<String> {
         self.look_at_flat();
         std::mem::take(&mut self.problems)
+    }
+
+    /// How many bytes the codes of contracts may take in memory, instead of 256 MiB.
+    pub fn limit_codes(&mut self, bytes: usize) {
+        self.runner.state.limit_codes(bytes);
     }
 
     /// Forgets the nodes in memory that no state needs any more, and those that a save has
