@@ -19,6 +19,7 @@ pub mod Tail
 pub mod Lookup
 pub mod Migration
 pub mod Placement
+pub mod Switching
 
 -- All eight bytes of a stored word survive, irrespective of the suffix.
 pub stored_word : (n : ℕ) (xs : List ℕ) → n < 2 ^ 64 → word (little_endian 8 n ++ xs) 0 ≡ n

@@ -162,11 +162,33 @@ that subsequent reads observe the current bucket. The proof does not
 establish the absence of gaps in a damaged table, probe reachability
 from the write trace, or rollback of previously completed batches.
 
-Actual file reads, batched table writes, synchronization and the switch
-between generations are outside this proof. [Tests](crates/disk/src/tests/migration.rs)
+Actual file reads, batched table writes and synchronization are outside
+this proof. [Tests](crates/disk/src/tests/migration.rs)
 compare the full slot multiset and reads across table resizing, an
 overlapping save, a failed merge and retry, spill runs, old views and
 reopening a relocated copy.
+
+### Publishing an index during a save
+
+The [switching lemmas](crates/disk/proofs/Switching.antt) cover admission,
+the decision to publish, restore or ignore a result, the new header and
+the decision to return entries from a saved snapshot. Only the owner
+can start a merge. Only its own successful build can publish while no
+save is active. Publication uses the captured boundary and retains the
+latest committed end and base. A stale result can schedule removal only
+in the same directory and strictly below the current generation. This
+relies on generation numbers not going backwards during delayed cleanup.
+
+The model takes the two owner callbacks in either order. For every
+combination of save, build and publication success it keeps exactly the
+selected tail and one copy of the batch, in the recent lists or the
+installed table. The lookup theorem uses the placement proof above.
+Lists represent occurrences before sorting. The result assumes faithful
+worker identity, a matching save snapshot, serialized owner callbacks,
+and the same read and ordering premises as migration. It does not verify
+the file system, the thread scheduler or the surrounding node locks.
+[Tests](crates/disk/src/tests/switching.rs) race building with saving
+and deliver results in both orders, including after a directory reopens.
 
 ### Trie nodes and flat reads
 
