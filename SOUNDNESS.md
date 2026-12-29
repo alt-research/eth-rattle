@@ -150,6 +150,18 @@ overwriting an occupied one. Readable copies of a name must agree on
 the logical payload, even if their locations differ. The theorem
 excludes read errors because reordering can change which read fails.
 
+The [placement proof](crates/disk/proofs/Placement.antt) discharges the
+no-overwrite premise for a sequence of successful bucket writes starting
+with an empty table. The batch and overflow paths call the same checked
+`install`. A rejected write leaves the bucket unchanged. A successful
+one replaces exactly 16 bytes at an empty position, reads back as the
+input pair and preserves every other cell. Induction over writes to any
+buckets, including wraparound, yields `Placed` and thus `rebuilt`.
+This still requires that the transfer supplies the intended multiset and
+that subsequent reads observe the current bucket. The proof does not
+establish the absence of gaps in a damaged table, probe reachability
+from the write trace, or rollback of previously completed batches.
+
 Actual file reads, batched table writes, synchronization and the switch
 between generations are outside this proof. [Tests](crates/disk/src/tests/migration.rs)
 compare the full slot multiset and reads across table resizing, an

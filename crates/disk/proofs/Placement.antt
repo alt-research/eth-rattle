@@ -1,0 +1,142 @@
+-- A placement checks its own destination. No density assumption on the
+-- bucket is needed to preserve other cells, even after a stale cursor.
+from RattleGenerated.Prelude use ℕ, ◌*◌, ◌+◌, ◌-◌, ◌≤◌, ◌<◌, ◌^◌, true, inl, inr, ◌⊎◌
+from native.List use drop_of_length-le, drop-append_of_le, length, take, drop, lengths, take-append_of_le, length-take_of_le, take-length, take-take, drop-take, drop-drop, drop-append
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc
+from std.Path use ◌≡◌, refl, ◌∙◌, ap
+from Rattle.disk.specs use Slot, slot, stored_slot, vacant, insert_bytes
+from Rattle.disk.crate.proofs.Migration use round-trip, Placed, put, empty, rehashed, Query, Ready, reply
+from Rattle.disk.crate.proofs.Tail use Reorder
+from RattleGenerated.Prelude use cond, eqb
+from Prim.Native.Nat use zero, suc
+
+abbrev pub cell : List ℕ → ℕ → List ℕ
+cell bytes i = take 16 (drop (i * 16) bytes)
+
+skip : (pre rest : List ℕ) (n : ℕ) → length pre ≤ n →
+  drop n (pre ++ rest) ≡ drop (n - length pre) rest
+skip pre rest n enough =
+  drop-append n pre rest ∙ ap (λ x. x ++ drop (n - length pre) rest)
+    (drop_of_length-le pre enough)
+
+-- An entire slot can be read back without the rest of its bucket.
+pub written : (bytes : List ℕ) (i : ℕ) (s : Slot) → vacant bytes i s ≡ true →
+  cell (insert_bytes bytes i s) i ≡ stored_slot s
+written bytes i s ok =
+  let pre = take (i * 16) bytes in
+  let rest = drop 16 (drop (i * 16) bytes) in
+  let size : length pre ≡ i * 16 = length-take_of_le _ _ (grind ok) in
+  let read : drop (i * 16) (insert_bytes bytes i s) ≡ stored_slot s ++ rest =
+    grind (size, skip pre (stored_slot s ++ rest) (i * 16) (omega size)) in
+  grind (read, take-append_of_le 16 (stored_slot s) rest (grind), take-length (stored_slot s))
+
+pub read-back : (bytes : List ℕ) (i key place : ℕ) → key < 2 ^ 64 → place < 2 ^ 64 →
+  vacant bytes i (key, place) ≡ true →
+  slot (cell (insert_bytes bytes i (key, place)) i) ≡ (key, place)
+read-back bytes i k p small fits ok =
+  ap slot (written bytes i (k, p) ok) ∙ round-trip k p small fits
+
+pub other : (bytes : List ℕ) (i j : ℕ) (s : Slot) → vacant bytes i s ≡ true →
+  ¬ (i ≡ j) → cell (insert_bytes bytes i s) j ≡ cell bytes j
+other bytes i j s ok distinct =
+  let pre = take (i * 16) bytes in
+  let rest = drop 16 (drop (i * 16) bytes) in
+  let size : length pre ≡ i * 16 = length-take_of_le _ _ (grind ok) in
+  let cases : (j < i) ⊎ (i < j) = omega distinct in
+  elim cases [
+    inl earlier ↦ grind (size, earlier, drop-append_of_le (j * 16) pre (stored_slot s ++ rest) (omega size),
+      take-append_of_le 16 (drop (j * 16) pre) (stored_slot s ++ rest) (grind (size, lengths)),
+      drop-take (j * 16) (i * 16) bytes, take-take 16 (i * 16 - j * 16) (drop (j * 16) bytes))
+  | inr later ↦ grind (size, later, skip pre (stored_slot s ++ rest) (j * 16) (omega size),
+      skip (stored_slot s) rest (j * 16 - i * 16) (grind later),
+      drop-drop 16 (i * 16) bytes, drop-drop (j * 16 - i * 16 - 16) (i * 16 + 16) bytes)
+  ]
+
+-- Each successful step adds exactly one occupied entry. Project to the
+-- occupied slots in order, the domain of Migration.Placed.
+
+abbrev pub at : List ℕ → ℕ → Slot
+at bytes i = slot (cell bytes i)
+
+pub empty-before : (bytes : List ℕ) (i : ℕ) (s : Slot) → vacant bytes i s ≡ true →
+  (at bytes i).1 ≡ 0
+empty-before bytes i s ok =
+  grind (ok, lengths, drop-take 8 16 (drop (i * 16) bytes),
+    take-take 8 (16 - 8) (drop 8 (drop (i * 16) bytes)), drop-drop 8 (i * 16) bytes)
+
+abbrev keep : Slot → List Slot → List Slot
+keep s rest = cond (eqb s.1 0) rest (s ∷ rest)
+
+abbrev pub live : List ℕ → ℕ → ℕ → List Slot
+live _ _ zero = []
+live bytes j (suc n) = keep (at bytes j) (live bytes (suc j) n)
+
+suffix : (bytes : List ℕ) (i j n : ℕ) (s : Slot) → vacant bytes i s ≡ true →
+  i < j → live (insert_bytes bytes i s) j n ≡ live bytes j n
+suffix _ _ _ zero _ _ _ = refl
+suffix bytes i j (suc n) s ok lt =
+  ap (λ x. keep (slot x) (live (insert_bytes bytes i s) (suc j) n)) (other bytes i j s ok (omega lt)) ∙
+  ap (keep (at bytes j)) (suffix bytes i (suc j) n s ok (omega lt))
+
+abbrev Adds : Slot → List Slot → List Slot → Type 0
+Adds s old new = (l : List Slot) × (r : List Slot) × (old ≡ l ++ r) × (new ≡ l ++ (s ∷ r))
+
+extend : (s x : Slot) (old new : List Slot) → Adds s old new → Adds s (keep x old) (keep x new)
+extend s x old new (l, r, before, after) =
+  (keep x l, r, grind (before), grind (after))
+
+one : (bytes : List ℕ) (i j n : ℕ) (s : Slot) → vacant bytes i s ≡ true →
+  s.0 < 2 ^ 64 → s.1 < 2 ^ 64 → j ≤ i → i < j + n →
+  Adds s (live bytes j n) (live (insert_bytes bytes i s) j n)
+one _ _ _ zero _ _ _ _ least high = absurd (omega (least, high))
+one bytes i j (suc n) s ok k p least high =
+  let cases : (i ≡ j) ⊎ (j < i) = omega least in
+  elim cases [
+    inl here ↦ ([], live bytes (suc j) n, grind (here, empty-before bytes i s ok),
+      grind (here, ok, read-back bytes i s.0 s.1 k p ok, suffix bytes i (suc j) n s ok (omega here)))
+  | inr later ↦
+      let tail = one bytes i (suc j) n s ok k p later (omega high) in
+      rw (other bytes i j s ok (omega later)) (extend s (at bytes j) _ _ tail)
+  ]
+
+-- Lift each checked write from its bucket to the whole table. First
+-- and last buckets are allowed, and the next write may wrap to zero.
+abbrev pub Table : Type 0
+Table = List (List ℕ)
+
+abbrev pub occupied : Table → List Slot
+occupied [] = []
+occupied (b ∷ bs) = live b 0 256 ++ occupied bs
+
+join : (xs ys : Table) → occupied (xs ++ ys) ≡ occupied xs ++ occupied ys
+join [] _ = refl
+join (b ∷ bs) ys = grind (join bs ys, append_assoc (live b 0 256) (occupied bs) (occupied ys))
+
+pub data Writes : List Slot → Table → Type 0 where
+  start : (table : Table) → occupied table ≡ [] → Writes [] table
+  step : (s : Slot) (xs : List Slot) (front back : Table) (bytes : List ℕ) (i : ℕ) →
+    Writes xs (front ++ (bytes ∷ back)) → vacant bytes i s ≡ true → s.0 < 2 ^ 64 → s.1 < 2 ^ 64 →
+    Writes (s ∷ xs) (front ++ (insert_bytes bytes i s ∷ back))
+
+arrange : (front middle back l r : List Slot) → middle ≡ l ++ r →
+  front ++ (middle ++ back) ≡ (front ++ l) ++ (r ++ back)
+arrange front middle back l r eq = grind (eq, append_assoc)
+
+pub placed : (xs : List Slot) (table : Table) → Writes xs table → Placed xs (occupied table)
+placed [] table (start _ none) = rw none empty
+placed (s ∷ xs) _ (step _ _ front back bytes i old ok k p) =
+  let add = one bytes i 0 256 s ok k p (omega) (grind ok) in
+  let a = occupied front ++ add.0 in
+  let b = add.1 ++ occupied back in
+  let before : occupied (front ++ (bytes ∷ back)) ≡ a ++ b =
+    join front (bytes ∷ back) ∙ arrange _ _ _ add.0 add.1 add.2 in
+  let after : occupied (front ++ (insert_bytes bytes i s ∷ back)) ≡ a ++ (s ∷ b) =
+    join front (insert_bytes bytes i s ∷ back) ∙ arrange _ _ _ add.0 (s ∷ add.1) add.3 in
+  rw after (put s xs a b (rw (← before) (placed xs _ old)))
+
+-- xs records accepted writes in reverse chronological order.
+pub rebuilt : (q : Query) (tail source xs : List Slot) (table : Table) →
+  Reorder source xs → Writes xs table → Ready q (tail ++ source) →
+  reply q (tail ++ source) ≡ reply q (tail ++ occupied table)
+rebuilt q tail source xs table order writes =
+  rehashed q tail source xs (occupied table) order (placed xs table writes)
