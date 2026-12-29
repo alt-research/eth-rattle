@@ -233,18 +233,27 @@ impl Client {
     }
 
     fn start_with(folder: PathBuf, genesis: &str, options: &[&str]) -> Client {
+        Self::start_using(folder, genesis, |command| {
+            command.args(options);
+        })
+    }
+
+    fn start_using(
+        folder: PathBuf,
+        genesis: &str,
+        mut configure: impl FnMut(&mut Command),
+    ) -> Client {
         let built = String::from(env!("CARGO_BIN_EXE_client"));
         let program = std::env::var("CLIENT").unwrap_or(built);
         let end = Instant::now() + Duration::from_secs(60);
         let (process, engine, rpc) = loop {
             let (engine, rpc) = (next_address(), next_address());
-            let mut process = Command::new(&program)
+            let mut command = Command::new(&program);
+            command
                 .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
-                .args(["--engine", &engine, "--rpc", &rpc])
-                .args(options)
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
+                .args(["--engine", &engine, "--rpc", &rpc]);
+            configure(&mut command);
+            let mut process = command.stdout(Stdio::piped()).spawn().unwrap();
             // It ends by itself if something else has one of the ports.
             if is_ready(&mut process, end) {
                 break (process, engine, rpc);
@@ -887,6 +896,26 @@ fn discovery_before_learning_our_address() {
     }
 }
 
+/// Keep the port from the successful attempt so the test can check what is advertised.
+fn start_public(public: &str, mut address: impl FnMut() -> String) -> (Client, u16) {
+    let mut listen = String::new();
+    let client = Client::start_using(folder("hidden"), GENESIS, |command| {
+        listen = address();
+        command.args(["--listen", &listen, "--public", public]);
+    });
+    (client, listen.parse::<SocketAddr>().unwrap().port())
+}
+
+#[test]
+fn retries_with_a_new_peer_port() {
+    let busy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let taken = busy.local_addr().unwrap();
+    let mut first = Some(taken.to_string());
+    let (client, port) = start_public("203.0.113.5", || first.take().unwrap_or_else(next_address));
+    assert_ne!(port, taken.port());
+    assert!(enode(&client).ends_with(&format!("@203.0.113.5:{port}")));
+}
+
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
@@ -915,14 +944,9 @@ fn finds_other_nodes() {
     }
 
     // What others are told may be another address than the one where it listens.
-    let listen = next_address();
-    let port = listen.split(':').nth(1).unwrap();
-    for (public, wanted) in [
-        ("203.0.113.5", format!("203.0.113.5:{port}")),
-        ("203.0.113.5:9", String::from("203.0.113.5:9")),
-    ] {
-        let options = ["--listen", &listen, "--public", public];
-        let hidden = Client::start_with(folder("hidden"), GENESIS, &options);
+    for (public, advertised) in [("203.0.113.5", None), ("203.0.113.5:9", Some(9))] {
+        let (hidden, port) = start_public(public, next_address);
+        let wanted = format!("203.0.113.5:{}", advertised.unwrap_or(port));
         assert!(enode(&hidden).ends_with(&format!("@{wanted}")));
         let record = Record::read_name(&name(&hidden, "enr")).unwrap();
         let place = record.place().unwrap();
