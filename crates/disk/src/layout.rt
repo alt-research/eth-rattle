@@ -577,3 +577,24 @@ pub(super) fn next_index(
         base: h.base,
     })
 }
+
+/// Return the exact range to replay and whether there is an uncommitted
+/// suffix. A replacement table must pass the same check before publication.
+#[total]
+pub(super) fn restart(h: &super::Summary, pieces: u64, bytes: u64) -> Option<(u64, u64, bool)>
+    ensures { result ≡ specs.restart h.now pieces bytes }
+{
+    let expected = table_size(h.buckets)?;
+    if expected != bytes {
+        return None;
+    }
+    let end = recovery_end(h.merged, h.end, pieces)?;
+    Some((h.merged, end, pieces > end))
+}
+
+#[total]
+pub(super) fn obsolete(managed: bool, pieces: bool, table: bool) -> bool
+    ensures { result ≡ specs.obsolete managed pieces table }
+{
+    managed && !pieces && !table
+}

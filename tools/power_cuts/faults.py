@@ -20,6 +20,43 @@ def require(test, message):
         raise RuntimeError(message)
 
 
+def interrupt_recovery(probe, work, source):
+    """Start from a renamed merge head whose directory sync failed."""
+    for call in ("fsync", "ftruncate", "unlink"):
+        for action in ("error=EIO", "signal=SIGKILL"):
+            with tempfile.TemporaryDirectory(dir=work) as trial:
+                files = Path(trial) / "fixture"
+                shutil.copytree(source, files)
+                pieces = files / "pieces-0"
+                with pieces.open("ab") as stream:
+                    stream.write(b"uncommitted")
+                size = pieces.stat().st_size
+                trace = Path(trial) / "recovery"
+                fault = f"{call}:{action}:when=1"
+                command = ["strace", "-qq", "-yy", "-o", trace,
+                           "-e", "trace=fsync,ftruncate,unlink,rename",
+                           "-e", "inject=" + fault, probe, "verify", "merge"]
+                result = subprocess.run(command, cwd=trial, capture_output=True,
+                                        text=True, timeout=90)
+                calls = trace.read_text()
+                expected = 65 if action == "error=EIO" else -signal.SIGKILL
+                require(result.returncode == expected, f"{fault}: {result.stderr}")
+                require("INJECTED" in calls if expected == 65 else "SIGKILL" in calls, fault)
+                require("rename(" not in calls, "injection missed the first recovery")
+                if call == "fsync":
+                    require("ftruncate(" not in calls and "unlink(" not in calls,
+                            "changed a generation before the directory was synced")
+                    require(pieces.stat().st_size == size and (files / "table-0").exists(),
+                            "lost the old index or tail on a failed barrier")
+                else:
+                    require(0 <= calls.find("fsync(") < calls.find(call + "("),
+                            "cleanup preceded the directory sync")
+                check = subprocess.run([probe, "verify", "merge"], cwd=trial,
+                                       check=True, capture_output=True, text=True, timeout=90)
+                require(check.stdout.strip() == "new", "lost the published generation")
+                print("recovery", fault, "new reopened twice", flush=True)
+
+
 def exercise(probe, work, operation):
     seed = work / "seed"
     seed.mkdir()
@@ -52,6 +89,8 @@ def exercise(probe, work, operation):
             if fault and expected == "new":
                 require(all((files / name).is_file() for name in ["pieces-0", "table-0"]),
                         "old files removed before directory sync")
+                if operation == "merge" and "error=EIO" in fault:
+                    interrupt_recovery(probe, work, files)
             check = subprocess.run([probe, "verify", operation], cwd=trial, text=True,
                                    check=True, capture_output=True, timeout=90)
             actual = check.stdout.strip()
