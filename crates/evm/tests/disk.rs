@@ -388,6 +388,7 @@ fn add_block(states: &mut States, last_saved: usize, both: [&mut State; 2], rand
         state.lead_flat();
         let root = change(state, &mut Random(seed));
         state.publish();
+        state.trim_new_codes();
         root
     });
     assert_eq!(roots[0], roots[1]);
@@ -414,6 +415,8 @@ fn copies(has_flat: bool) {
     let folder = place.to_str().unwrap();
     let (mut memory, mut on_disk) = (State::new(), State::new());
     on_disk.set_disk(Disk::open(folder).unwrap().0);
+    // Most codes have to come back from the disk again and again.
+    on_disk.limit_codes(5000);
     let mut random = Random(0x9876_5432_1fed_cba1);
     let mut states = vec![(EMPTY_ROOT, 0)];
     let mut last_saved = 0;
@@ -472,6 +475,12 @@ fn copies(has_flat: bool) {
                 on_disk.keep(&roots).unwrap();
             }
             copier.finish(&root).unwrap();
+            if round % 128 == 0 {
+                // Somebody has just read what the new files may lack.
+                for number in 0..300 {
+                    on_disk.code_of(&address(number));
+                }
+            }
             let old = on_disk.use_copy_apart(&copier, &mut prepared).unwrap();
             old.remove();
             drop(prepared);

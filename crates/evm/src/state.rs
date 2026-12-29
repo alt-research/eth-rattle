@@ -8,6 +8,7 @@
 // by walking back over it.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
@@ -271,6 +272,8 @@ pub struct Code {
     is_missing: bool,
     /// The form that runs faster, once some run has come here.
     fast: OnceLock<Fast>,
+    /// Whether somebody has made it or asked for it since the last look, on any thread.
+    was_used: AtomicBool,
 }
 
 /// Codes by their hashes.
@@ -281,6 +284,8 @@ pub(crate) type Shelf = BTreeMap<Hash, Arc<Code>>;
 struct Held {
     code: Arc<Code>,
     is_saved: bool,
+    /// How often it was in use when `trim_codes` had to choose, where later times count for more.
+    uses: u32,
 }
 
 impl Held {
@@ -288,6 +293,7 @@ impl Held {
         Held {
             code: Arc::new(code),
             is_saved: false,
+            uses: 0,
         }
     }
 }
@@ -302,12 +308,22 @@ impl Code {
             hash,
             is_missing: false,
             fast: OnceLock::new(),
+            was_used: AtomicBool::new(false),
         }
     }
 
-    /// How many bytes of memory it takes.
+    /// About how many bytes of memory it takes.
     fn size(&self) -> usize {
-        self.bytes.len() + self.fast.get().map_or(0, Fast::size)
+        let places = std::mem::size_of::<u64>() * self.destinations.len() + self.firsts.len();
+        let fast = self.fast.get().map_or(0, Fast::size);
+        std::mem::size_of::<Code>() + self.bytes.len() + places + fast
+    }
+
+    /// Notes that somebody needs it. Many threads can do so for the same code.
+    fn note_use(&self) {
+        if !self.was_used.load(Ordering::Relaxed) {
+            self.was_used.store(true, Ordering::Relaxed);
+        }
     }
 
     /// The form that runs faster, of which each window is made once it is worth it.
@@ -341,8 +357,12 @@ const MOST_STACKS: usize = DEPTH_LIMIT + 1;
 /// How many of them stay for the next block.
 const KEPT_STACKS: usize = 32;
 
-/// How many bytes of code stay in memory when all of it is on disk.
+/// How many bytes codes may take in memory with all that belongs to them, but for those that aren't
+/// on disk yet. Then at least half of that goes. They come back from the disk when somebody needs them.
 const MOST_CODE: usize = 256 << 20;
+
+/// What one use counts, see `Held`. It halves each time.
+const USE: u32 = 1 << 16;
 
 /// The root of an encoded account's storage, and the hash of its code.
 pub fn parts_of(account: &[u8]) -> Result<(Hash, Hash), TrieError> {
@@ -633,6 +653,10 @@ pub struct State {
 
     /// How much of `codes` belongs to accounts in the tries.
     kept_codes: usize,
+    /// See `MOST_CODE`.
+    most_code: usize,
+    /// How many bytes of code have come since the last look at all of them.
+    new_code: usize,
     /// The same from before the trial under way.
     codes_before: Option<usize>,
     /// Which precompiled contract runs at an address, or that none does. Only a
@@ -840,6 +864,8 @@ impl State {
             credit: MOST_CREDIT,
             stacks: Vec::new(),
             kept_codes: 1,
+            most_code: MOST_CODE,
+            new_code: 0,
             codes_before: None,
             moved: BTreeMap::new(),
             shows_ether: false,
@@ -1751,22 +1777,64 @@ impl State {
                 self.codes[*place].is_saved = true;
             }
         }
+        self.trim_codes();
+        Ok(written)
+    }
+
+    /// How many bytes codes may take in memory from now on, instead of 256 MiB.
+    pub fn limit_codes(&mut self, bytes: usize) {
+        self.most_code = bytes;
+    }
+
+    /// The same as `trim_codes`, if much code has come since the last time. This is for after each
+    /// block, since one can ask for hundreds of megabytes.
+    pub fn trim_new_codes(&mut self) {
+        if self.new_code >= self.most_code / 8 {
+            self.trim_codes();
+        }
+    }
+
+    /// Forgets some codes if all of them take too much memory, first those that weren't used
+    /// lately. Those that aren't on disk stay. If some go, so does all that isn't committed.
+    fn trim_codes(&mut self) {
+        self.new_code = 0;
         let mut size = 0;
         for held in &self.codes {
             size += held.code.size();
         }
-        // Others may be in use.
-        if size > MOST_CODE && self.codes.iter().all(|held| held.is_saved) {
-            self.go_to(self.root);
-            // It comes back from the disk when it is needed.
-            self.codes.truncate(1);
-            self.places.clear();
-            self.places.insert(EMPTY_CODE_HASH, EMPTY_CODE);
-            self.shelf = Arc::new(Shelf::new());
-            self.off_shelf.clear();
-            self.kept_codes = 1;
+        // During a trial, and in a state that keeps all codes, others count on their places.
+        if size <= self.most_code || self.codes_before.is_some() || self.kept_codes == usize::MAX {
+            return;
         }
-        Ok(written)
+        self.go_to(self.root);
+        let mut others = self.codes.split_off(1);
+        for held in &mut others {
+            held.uses /= 2;
+            if held.code.was_used.swap(false, Ordering::Relaxed) {
+                held.uses += USE;
+            }
+        }
+        // Of those with as many uses, the oldest come first.
+        others.sort_by_key(|held| (held.is_saved, u32::MAX - held.uses));
+        let mut shelf = Shelf::new();
+        self.places.clear();
+        self.places.insert(EMPTY_CODE_HASH, EMPTY_CODE);
+        let mut left = self.most_code / 2;
+        for held in others {
+            let size = held.code.size();
+            // Nobody has asked for the bytes of a missing one, or it is what `drop_code` has left.
+            if held.code.is_missing || held.is_saved && size > left {
+                continue;
+            }
+            left = left.saturating_sub(size);
+            let hash = held.code.hash;
+            self.places.insert(hash, self.codes.len());
+            shelf.insert(hash, Arc::clone(&held.code));
+            self.codes.push(held);
+        }
+        self.shelf = Arc::new(shelf);
+        self.off_shelf.clear();
+        self.kept_codes = self.codes.len();
     }
 
     /// The nodes of all tries.
@@ -1859,6 +1927,8 @@ impl State {
 
     /// Puts a code in the place of a missing one.
     fn fill(&mut self, place: usize, held: Held) {
+        self.new_code += held.code.size();
+        held.code.note_use();
         self.codes[place] = held;
         self.off_shelf.push(place);
     }
@@ -2000,6 +2070,7 @@ impl State {
         if self.codes[place].code.is_missing {
             self.load_code(place);
         }
+        self.codes[place].code.note_use();
         if let Some(read) = &mut self.read {
             if read.written.get(&place).copied().unwrap_or(0) == 0 {
                 read.codes.insert(place);
@@ -2019,6 +2090,7 @@ impl State {
                 Held {
                     code,
                     is_saved: false,
+                    uses: 0,
                 },
             );
             return;
@@ -2042,6 +2114,7 @@ impl State {
                 Held {
                     code,
                     is_saved: true,
+                    uses: 0,
                 },
             ),
             Err(problem) => self.note(Unknown::Trie(problem)),
@@ -3089,6 +3162,7 @@ impl State {
                 Held {
                     code,
                     is_saved: true,
+                    uses: 0,
                 },
             );
         }
@@ -3248,6 +3322,102 @@ mod tests {
         for wrong in [&[][..], &[0x80], &[0], &[5, 0], &[0x81, 5], &[0x82, 0, 5]] {
             assert_eq!(decode_slot(wrong), Err(TrieError::Node), "{wrong:?}");
         }
+    }
+
+    /// Codes that are on disk leave the memory before they take too much of it, whatever else a
+    /// block does with contracts, and those that are used often stay.
+    #[test]
+    fn old_codes_go() {
+        const LIMIT: usize = 1 << 20;
+        let path = std::env::temp_dir().join(format!("evm-codes-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir(&path).unwrap();
+        let mut state = State::new();
+        state.set_disk(Disk::open(path.to_str().unwrap()).unwrap().0);
+        state.limit_codes(LIMIT);
+        let address = |number: u64| {
+            let mut out = [7; 20];
+            out[12..].copy_from_slice(&number.to_be_bytes());
+            out
+        };
+        let code = |number: u64| {
+            let mut out = vec![0x5b; 5000 + number as usize % 100];
+            out[..8].copy_from_slice(&number.to_be_bytes());
+            out
+        };
+        let size = |state: &State| -> usize {
+            let sizes = state.codes.iter().map(|held| held.code.size());
+            sizes.sum()
+        };
+        let one = U256::from_u64(1);
+        let mut roots = Vec::new();
+        for round in 0..40 {
+            for number in 20 * round..20 * round + 20 {
+                // Something else comes while a contract is made.
+                let start = state.hold_code(vec![0; 10]);
+                state.set_code(&address(number), code(number));
+                state.drop_code(start);
+            }
+            // A payment to a contract doesn't need its code.
+            for number in 0..10 * round {
+                state.add_balance(&address(number), &one);
+            }
+            // Two that everybody uses, one that nobody has asked for before, and one that is
+            // only in use at first.
+            for number in [3, 4, 100 + round, if round < 20 { 5 } else { 4 }] {
+                let place = state.code_of(&address(number));
+                if number < 20 * round + 20 {
+                    assert_eq!(state.code(place).bytes, code(number), "{number} in {round}");
+                }
+            }
+            state.finish_transaction(Fork::Osaka);
+            roots.push(state.commit().unwrap());
+            // What isn't on disk yet can't go.
+            if round % 2 == 0 {
+                state.trim_codes();
+            }
+            for number in 20 * round..20 * round + 20 {
+                let hash = keccak256(&code(number));
+                assert!(state.held_code(&hash).is_some(), "{number} in {round}");
+            }
+            state.save(&roots[roots.len() - 1], b"").unwrap();
+            assert!(size(&state) <= LIMIT, "{} after {round}", size(&state));
+            for number in [3, 4] {
+                let hash = keccak256(&code(number));
+                assert!(state.held_code(&hash).is_some(), "{number} in {round}");
+                assert!(state.shelve().contains_key(&hash), "{number} in {round}");
+            }
+        }
+        for number in [5, 30] {
+            assert!(state.held_code(&keccak256(&code(number))).is_none());
+        }
+        // All are still there, also for other threads.
+        let mut other = state.share().unwrap();
+        for number in 0..800 {
+            for state in [&mut state, &mut other] {
+                let place = state.code_of(&address(number));
+                assert_eq!(state.code(place).bytes, code(number), "{number}");
+            }
+        }
+        // They don't wait for a save.
+        assert!(size(&state) > 4 * LIMIT);
+        state.trim_new_codes();
+        assert!(size(&state) <= LIMIT);
+        // What comes in a trial goes with it, and the others keep their places until then.
+        let count = state.count_codes();
+        let root = state.root();
+        state.start_trial();
+        for number in 0..800 {
+            state.set_code(&address(number), code(1000 + number));
+        }
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap();
+        state.trim_new_codes();
+        assert!(state.count_codes() >= count + 800);
+        state.end_trial(root);
+        assert_eq!(state.count_codes(), count);
+        drop((state, other));
+        std::fs::remove_dir_all(&path).unwrap();
     }
 
     /// A few old accounts have slots, but no nonce and no code, so a contract can come there.

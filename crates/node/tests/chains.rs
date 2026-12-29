@@ -387,6 +387,8 @@ fn open(folder: &str, has_lists: bool) -> Node {
     let (config, first) = start(has_lists);
     let (mut node, order) = Node::open(config, first, folder).unwrap();
     node.saves_apart = false;
+    // Most codes have to come back from the disk again and again.
+    node.limit_codes(2000);
     node.use_flat(FlatPlace {
         folder: format!("{folder}/flat"),
         secret: *b"any sixteen byte",

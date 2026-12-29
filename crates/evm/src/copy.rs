@@ -18,7 +18,7 @@ use threads::AtEnd;
 use trie::{EMPTY_ROOT, Moved, Moving, TrieError, is_node, parts_below};
 use trie::{with_places, without_places};
 
-use crate::state::{EMPTY_CODE_HASH, other_name, parts_of};
+use crate::state::{Code, EMPTY_CODE_HASH, other_name, parts_of};
 use crate::{Hash, State};
 
 /// How many pieces a thread collects before it writes them, with those that only waited for them.
@@ -573,14 +573,18 @@ impl State {
         let nodes = &mut prepared.nodes;
         let mut codes = copier.uncopied(&self.nodes().values_since(nodes).map_err(damaged)?);
         codes.append(&mut prepared.codes);
+        // Those that have come since the last commit don't stay.
+        self.go_to(self.root());
+        let mut found = Vec::new();
         for hash in &codes {
             if self.held_code(hash).is_none() {
                 // If it isn't there either, whoever needs it hears of that, as before.
                 if let Some(bytes) = self.find_code(hash) {
-                    self.add_code(bytes);
+                    found.push(Arc::new(Code::new(bytes, *hash)));
                 }
             }
         }
+        self.keep_codes(found);
         let copy = match lock(&copier.to).take() {
             Some(copy) => copy,
             None => return Err(String::from("the copy is gone")),
