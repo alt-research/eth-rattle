@@ -393,8 +393,10 @@ impl Peer {
                     continue;
                 }
             };
+            // As in geth, the frame's time includes compression and encryption.
+            let end = in_seconds(SEND_TIME);
             let frame = line.sender.seal(number, &payload);
-            let is_sent = write_in_time(&mut line.stream, &frame, in_seconds(SEND_TIME)).is_ok();
+            let is_sent = write_in_time(&mut line.stream, &frame, end).is_ok();
             let mut outbox = lock(&self.outbox);
             outbox.size -= payload.len();
             drop(outbox);
@@ -2020,6 +2022,8 @@ fn read_in_time(stream: &mut TcpStream, out: &mut [u8], end: Instant) -> std::io
             Err(error) => return Err(error),
         }
     }
+    // The last read may have succeeded just after the socket timeout.
+    time_until(end)?;
     Ok(())
 }
 
@@ -2393,6 +2397,22 @@ mod tests {
         assert!(contacts[MOST_CONTACTS - 1].key == contact(5000, "10.0.0.1", false).key);
         add_contact(&mut contacts, contact(5002, "10.0.0.1", true));
         assert_eq!(contacts.len(), MOST_CONTACTS + 1);
+    }
+
+    #[test]
+    fn a_late_last_byte_does_not_complete_a_message() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut other, _) = listener.accept().unwrap();
+        let end = Instant::now() + Duration::from_millis(20);
+        other.write_all(&[1]).unwrap();
+        let reply = thread::spawn(move || {
+            thread::sleep(end.saturating_duration_since(Instant::now()));
+            other.write_all(&[2]).unwrap();
+        });
+        let result = read_in_time(&mut stream, &mut [0; 2], end);
+        reply.join().unwrap();
+        assert!(result.is_err());
     }
 
     #[cfg(target_vendor = "apple")]
