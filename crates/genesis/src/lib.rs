@@ -248,7 +248,9 @@ fn state(accounts: &Json) -> Result<State, String> {
 /// network that creates the contracts of EIP-8483 later. Otherwise the first state
 /// shows it. With `eip8288`, it is the experiment with one proof for many signatures.
 fn bogota(fields: &Json, state: &mut State) -> Result<Fork, String> {
-    if let Some(Json::Bool(true)) = member(fields, "eip8288") {
+    if member(fields, "eip8288Time").is_none()
+        && matches!(member(fields, "eip8288"), Some(Json::Bool(true)))
+    {
         return Ok(Fork::Bogota8288);
     }
     if member(fields, "hegotaDevnet").is_none() {
@@ -259,6 +261,58 @@ fn bogota(fields: &Json, state: &mut State) -> Result<Fork, String> {
         1 => Ok(Fork::Bogota1),
         _ => Err("hegotaDevnet can only be 0 or 1".to_string()),
     }
+}
+
+/// Independent upgrades preserve the blob schedule in effect at Bogota.
+/// Equal timestamps share one entry so that the fork id changes only once.
+fn frame_upgrades(config: &mut Config, fields: &Json) -> Result<(), String> {
+    let flag = match member(fields, "eip8288") {
+        None => None,
+        Some(Json::Bool(b)) => Some(*b),
+        _ => return Err("eip8288 must be a boolean".into()),
+    };
+    let time = |name| {
+        member(fields, name)
+            .map(|_| small(fields, name, 0))
+            .transpose()
+    };
+    let proof = time("eip8288Time")?;
+    let gas = time("frameGasTime")?;
+    if flag == Some(false) && proof.is_some() {
+        return Err("eip8288Time conflicts with eip8288=false".into());
+    }
+    if proof.is_none() && gas.is_none() && flag != Some(true) {
+        return Ok(());
+    }
+    let Some(&(start, rules)) = config.forks.last() else {
+        return Err("missing fork schedule".into());
+    };
+    if !matches!(rules.fork, Fork::Bogota1 | Fork::Bogota8288) {
+        return Err("the frame upgrades require bogotaTime and hegota-devnet-1".into());
+    }
+    let proof = proof.or_else(|| (flag == Some(true)).then_some(start));
+    let mut changes: Vec<_> = [proof, gas].into_iter().flatten().collect();
+    changes.sort_unstable();
+    changes.dedup();
+    for t in changes {
+        if t < start || config.end.is_some_and(|end| t >= end) {
+            return Err("frame upgrade outside the supported Bogota schedule".into());
+        }
+        let fork = match (
+            proof.is_some_and(|at| t >= at),
+            gas.is_some_and(|at| t >= at),
+        ) {
+            (true, true) => Fork::Bogota8288V2,
+            (true, false) => Fork::Bogota8288,
+            (false, true) => Fork::Bogota9000,
+            (false, false) => continue,
+        };
+        if t == start {
+            config.forks.pop();
+        }
+        config.forks.push((t, Rules { fork, ..rules }));
+    }
+    Ok(())
 }
 
 /// Reads a parsed genesis file.
@@ -272,6 +326,7 @@ pub fn read(file: &Json) -> Result<(Config, Head), String> {
             rules.fork = bogota;
         }
     }
+    frame_upgrades(&mut config, fields)?;
     let timestamp = small(file, "timestamp", 0)?;
     let difficulty = number(file, "difficulty", u256::ZERO)?;
     let first_number = small(file, "number", 0)?;

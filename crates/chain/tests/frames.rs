@@ -1325,3 +1325,96 @@ fn skips_the_rest_of_a_batch() {
     assert_eq!(statuses, [SUCCESS, SUCCESS, FAILURE, SKIPPED, SUCCESS]);
     assert_eq!(slot(&mut state, &ONE, 0), 1);
 }
+
+#[test]
+fn draft_dependencies_are_charged_per_declaration_and_isolated_from_p13() {
+    use chain::draft8288::inspect;
+    let mut triple = [0; 96];
+    triple[31] = 16;
+    triple[95] = 42;
+    let make = |count: usize| {
+        let mut dep = frame(5, 0, &[], &triple.repeat(count));
+        dep.gas = 3000 * count as u64;
+        dep.state_gas = 0;
+        dep
+    };
+    let raw = |dep: Frame| encode(&WALLET, 0, &[dep, approve()]);
+    let one = inspect(&raw(make(1))).unwrap();
+    let two = inspect(&raw(make(2))).unwrap();
+    assert_eq!(two.dependencies.len(), 1);
+    assert_eq!(two.dependencies[0][..32], two.hash);
+    assert_ne!(one.hash, two.hash);
+    assert_eq!(two.proof_gas, 60000);
+    assert_eq!(two.intrinsic - one.intrinsic, 30000 + 4 * (94 + 2 * 4));
+    assert_eq!(two.floor - one.floor, 30000 + 96 * 64);
+    // Test-only statement oracle. This exercises EVM behavior and cannot be
+    // selected by any live fork or by the P13 verifier.
+    struct Fixture([u8; 32]);
+    impl chain::draft8288::Parameters for Fixture {
+        fn deps_hash(&self, sorted: &[[u8; 64]]) -> [u8; 32] {
+            keccak256(&sorted.concat())
+        }
+        fn verify_aggregate(&self, root: [u8; 32], proof: &[u8]) -> bool {
+            root == self.0 && proof == b"fixture"
+        }
+    }
+    let root = keccak256(&two.dependencies.concat());
+    // Copy 96 bytes from the dependency frame. Require scheme=16, the
+    // literal zero message, FRAMEPARAM mode=5, and the original length 192.
+    let mut code = hex("5f60605f5fb25f51601014602051151660025fb36005141660045fb360c01416");
+    let dest = code.len() + 6;
+    code.extend_from_slice(&[0x60, dest as u8, 0x57, 0x5f, 0x5f, 0xfd, 0x5b]);
+    code.extend_from_slice(&hex("60035f5faa"));
+    let mut state = accounts(&[(WALLET, code)]);
+    let mut run = |proof: &[u8]| {
+        chain::draft8288::execute(
+            &Fixture(root),
+            &mut state,
+            &block(),
+            &[raw(make(2))],
+            root,
+            keccak256(proof),
+            proof,
+        )
+    };
+    assert!(run(b"").is_err());
+    assert!(run(b"bad").is_err());
+    assert!(run(&vec![0; chain::MOST_PROOF_SIZE + 1]).is_err());
+    let receipts = run(b"fixture").unwrap();
+    let receipt = &receipts[0].frames.as_ref().unwrap().1[0];
+    assert_eq!(
+        (
+            receipt.status,
+            receipt.gas,
+            receipt.state_gas,
+            receipt.logs.len()
+        ),
+        (1, 6000, 0, 0)
+    );
+    assert!(inspect(&raw(make(256))).is_ok());
+    assert!(inspect(&raw(make(257))).is_err());
+    assert!(inspect(&raw(make(0))).is_err());
+    assert!(Transaction::decode_in_block(&raw(make(1)), Rules::BOGOTA8288.fork).is_err());
+    for index in 0..8 {
+        let mut dep = make(1);
+        match index {
+            0 => dep.flags = 1,
+            1 => dep.state_gas = 1,
+            2 => dep.gas += 1,
+            3 => dep.value = 1,
+            4 => dep.data[31] = 17,
+            5 => dep.data[0] = 1,
+            6 => dep.data.push(0),
+            _ => dep.to = vec![0; 20],
+        }
+        assert!(inspect(&raw(dep)).is_err());
+    }
+    assert!(
+        inspect(&encode(
+            &WALLET,
+            0,
+            &[frame(0, BATCH, &[], &[]), make(1), approve()]
+        ))
+        .is_err()
+    );
+}

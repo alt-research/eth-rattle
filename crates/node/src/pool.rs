@@ -8,7 +8,7 @@ use chain::{BLOB_CAP, BLOB_GAS, Config, Header, Rules, Seen, Transaction};
 use chain::{check_alone, most_frame_gas, next_base_fee, transaction_hash};
 use evm::{
     APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, Address, Block, EMPTY_CODE_HASH, Fork,
-    FrameTransaction, Hash, SENDER, State, VERIFY, delegated_to, run_frames,
+    FrameTransaction, Hash, SENDER, State, VERIFY, delegated_to, validate_prefix,
 };
 use threads::Bell;
 use u256::U256;
@@ -33,8 +33,7 @@ const MOST_AHEAD: u64 = 64;
 /// Without its blobs.
 pub(crate) const MOST_BYTES: usize = 128 * 1024;
 /// The gas of everything that runs before a transaction with frames may wait here, until
-/// somebody has agreed to pay. The EIP-8288 pool uses the same limit as Nethermind
-/// for a prefix with several proof frames. Neither limit applies to importing a block.
+/// somebody has agreed to pay. The higher limit only applies to private submissions.
 fn most_verify_gas(fork: Fork) -> u64 {
     if fork >= Fork::Bogota8288 {
         300_000
@@ -43,6 +42,8 @@ fn most_verify_gas(fork: Fork) -> u64 {
     }
 }
 
+const PRIVATE_PREFIX: &str = "frame transaction does not satisfy public pool policy";
+const PUBLIC_VERIFY_GAS: u64 = 100_000;
 const MOST_VERIFY_STATE_GAS: u64 = 500_000;
 
 const NEW_RULES: &str = "the rules have just changed";
@@ -58,6 +59,7 @@ const NO_PAYER: &str = "nobody agrees to pay for the frames";
 pub fn may_pass(reason: &str) -> bool {
     [
         NEW_RULES,
+        PRIVATE_PREFIX,
         TOO_EARLY,
         TOO_POOR,
         ONE_AT_A_TIME,
@@ -77,6 +79,8 @@ const MOST_WALLET_FRAMES: u64 = 16;
 const KEPT_BLOCKS: u64 = 64;
 
 struct Waiting {
+    // Includes the sidecar. Replaying pool announcements must not copy blobs.
+    wire_size: usize,
     raw: Vec<u8>,
     hash: Hash,
     /// What other nodes call it.
@@ -89,6 +93,11 @@ struct Waiting {
     /// There is none without blobs.
     max_blob_fee: Option<U256>,
     has_frames: bool,
+    /// A private builder transaction is never announced or served by payload hash.
+    public: bool,
+    /// Immutable protocol proofs were checked for these rules on admission.
+    admitted_at: Fork,
+    frame_fee: Option<U256>,
     /// The most that its sender can have to pay.
     cost: U256,
     /// Somebody else who pays for its frames, and how much that can be.
@@ -102,6 +111,12 @@ struct Waiting {
 }
 
 impl Waiting {
+    fn announcement(&self) -> Option<(u8, usize, Hash)> {
+        let kind = if self.raw[0] < 0xc0 { self.raw[0] } else { 0 };
+        self.public
+            .then_some((kind, self.wire_size, self.payload_hash))
+    }
+
     /// Whether this offers enough to take the place of another one, so that others don't
     /// get many almost for nothing. Blobs are a lot of work for everybody, so those that
     /// have some need twice the price.
@@ -115,7 +130,11 @@ impl Waiting {
                 return false;
             }
         }
-        is_more(&self.max_fee, &old.max_fee, tenths) && is_more(&self.tip, &old.tip, tenths)
+        let (new_fee, old_fee) = match (&self.frame_fee, &old.frame_fee) {
+            (Some(a), Some(b)) => (a, b),
+            _ => (&self.max_fee, &old.max_fee),
+        };
+        is_more(new_fee, old_fee, tenths) && is_more(&self.tip, &old.tip, tenths)
     }
 }
 
@@ -239,35 +258,140 @@ pub(crate) fn has_right_signatures(transaction: &mut Transaction, fork: Fork) ->
     true
 }
 
-/// A transaction with frames of which nothing can run any more after somebody has agreed to
-/// pay, since a block can have it from then on. Nothing if it doesn't have the form that
-/// EIP-8141 wants from those that nodes pass on.
-fn until_payment(fork: Fork, frames: &FrameTransaction) -> Option<FrameTransaction> {
-    let mut out = frames.clone();
-    let (mut gas, mut state_gas) = (0u64, 0u64);
-    let mut is_paid = false;
-    for frame in &mut out.frames {
-        if is_paid {
-            if frame.mode == VERIFY {
-                return None;
+const EXPIRY_CODE: &[u8] = &[
+    0x60, 0x08, 0x36, 0x14, 0x60, 0x0a, 0x57, 0x5f, 0x5f, 0xfd, 0x5b, 0x5f, 0x35, 0x60, 0xc0, 0x1c,
+    0x42, 0x11, 0x60, 0x16, 0x57, 0x00, 0x5b, 0x5f, 0x5f, 0xfd,
+];
+const FACTORY: Address = [
+    0x4e, 0x59, 0xb4, 0x48, 0x47, 0xb3, 0x79, 0x57, 0x85, 0x88, 0x92, 0x0c, 0xa7, 0x8f, 0xbf, 0x26,
+    0xc0, 0xb4, 0x95, 0x6c,
+];
+const FACTORY_CODE: &[u8] = &[
+    0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+    0xe0, 0x36, 0x01, 0x60, 0x00, 0x81, 0x60, 0x20, 0x82, 0x37, 0x80, 0x35, 0x82, 0x82, 0x34, 0xf5,
+    0x80, 0x15, 0x15, 0x60, 0x39, 0x57, 0x81, 0x82, 0xfd, 0x5b, 0x80, 0x82, 0x52, 0x50, 0x50, 0x50,
+    0x60, 0x14, 0x60, 0x0c, 0xf3,
+];
+
+/// Public admission follows the prefix grammar in EIP-8141. The optional
+/// expiry check comes before any optional deployment.
+pub(crate) fn public_prefix(tx: &FrameTransaction) -> bool {
+    let (mut gas, mut state) = (0u64, 0u64);
+    let (mut expiry, mut deploy, mut approved) = (false, false, false);
+    for frame in &tx.frames {
+        if approved {
+            if frame.mode == VERIFY || frame.mode == evm::PROOF {
+                return false;
             }
-            frame.gas = 0;
-            frame.state_gas = 0;
             continue;
         }
+        gas = gas.saturating_add(frame.gas);
+        state = state.saturating_add(frame.state_gas);
+        if gas > PUBLIC_VERIFY_GAS || state > MOST_VERIFY_STATE_GAS {
+            return false;
+        }
+        match frame.mode {
+            evm::PROOF
+                if !expiry
+                    && !deploy
+                    && frame.flags == 0
+                    && evm::is_signature_verifier(&frame.to.unwrap_or(tx.sender)) => {}
+            VERIFY
+                if !expiry
+                    && !deploy
+                    && frame.to == Some(chain::EXPIRY_VERIFIER)
+                    && frame.flags == 0
+                    && frame.data.len() == 8
+                    && frame.state_gas == 0 =>
+            {
+                expiry = true
+            }
+            0 if !deploy
+                && tx.nonce == 0
+                && frame.flags == 0
+                && frame.to == Some(FACTORY)
+                && frame.data.len() >= 32 =>
+            {
+                let mut bytes = vec![0xff];
+                bytes.extend_from_slice(&FACTORY);
+                bytes.extend_from_slice(&frame.data[..32]);
+                bytes.extend_from_slice(&hashes::keccak256(&frame.data[32..]));
+                if hashes::keccak256(&bytes)[12..] != tx.sender {
+                    return false;
+                }
+                deploy = true;
+            }
+            VERIFY
+                if frame.flags == APPROVE_SCOPE && frame.to.unwrap_or(tx.sender) == tx.sender =>
+            {
+                approved = true
+            }
+            _ => return false,
+        }
+    }
+    approved
+}
+
+fn public_state(tx: &FrameTransaction, state: &mut State, fork: Fork, now: u64) -> bool {
+    if state.balance(&tx.sender) < tx.max_fee {
+        return false;
+    }
+    for frame in &tx.frames {
+        if frame.mode == VERIFY && frame.flags == APPROVE_SCOPE {
+            break;
+        }
+        if frame.mode == evm::PROOF {
+            continue;
+        }
+        if frame.mode == VERIFY {
+            let Ok(bytes) = frame.data.as_slice().try_into() else {
+                return false;
+            };
+            let code = state.code_of(&chain::EXPIRY_VERIFIER);
+            if state.code(code).bytes.as_slice() != EXPIRY_CODE || now > u64::from_be_bytes(bytes) {
+                return false;
+            }
+        } else {
+            let code = state.code_of(&FACTORY);
+            if state.code(code).bytes.as_slice() != FACTORY_CODE
+                || state.code_hash(&tx.sender) != EMPTY_CODE_HASH
+            {
+                return false;
+            }
+        }
+    }
+    let code = state.code_of(&tx.sender);
+    if FrameTransaction::uses_protocol_default(fork, &state.code(code).bytes) {
+        return true;
+    }
+    if let Some(target) = delegated_to(fork, &state.code(code).bytes) {
+        let code = state.code_of(&target);
+        let bytes = &state.code(code).bytes;
+        if bytes.is_empty() || delegated_to(fork, bytes).is_some() {
+            return false;
+        }
+    }
+    true
+}
+
+fn within_budget(fork: Fork, frames: &FrameTransaction) -> bool {
+    let (mut gas, mut state) = (0u64, 0u64);
+    for (index, frame) in frames.frames.iter().enumerate() {
         if frame.mode == SENDER || frame.flags & ATOMIC_BATCH != 0 {
-            return None;
+            return false;
         }
         gas = gas.saturating_add(frame.gas);
-        state_gas = state_gas.saturating_add(frame.state_gas);
-        let approves = frame.flags & APPROVE_SCOPE;
-        is_paid = frame.mode == VERIFY && approves & !APPROVE_EXECUTION != 0;
+        state = state.saturating_add(frame.state_gas);
+        if frame.mode == VERIFY && frame.flags & APPROVE_SCOPE & !APPROVE_EXECUTION != 0 {
+            return gas <= most_verify_gas(fork)
+                && state <= MOST_VERIFY_STATE_GAS
+                && !frames.frames[index + 1..]
+                    .iter()
+                    .any(|tail| tail.mode == VERIFY);
+        }
     }
-    if is_paid && gas <= most_verify_gas(fork) && state_gas <= MOST_VERIFY_STATE_GAS {
-        Some(out)
-    } else {
-        None
-    }
+    false
 }
 
 /// Finds out who would pay for frames in the next block. Anybody can write any sender into
@@ -279,12 +403,22 @@ fn find_payer(
     prices: &Prices,
     state: &mut State,
     transaction: &Transaction,
+    public: bool,
 ) -> Option<Address> {
-    let frames = until_payment(fork, transaction.frames.as_ref()?)?;
+    let frames = transaction.frames.as_ref()?;
+    if !within_budget(fork, frames)
+        || (public && !public_state(frames, state, fork, head.timestamp))
+    {
+        return None;
+    }
     let block = Block {
         chain_id: config.chain_id,
         number: head.number.saturating_add(1),
-        timestamp: head.timestamp.saturating_add(1),
+        timestamp: if public {
+            head.timestamp
+        } else {
+            head.timestamp.saturating_add(1)
+        },
         coinbase: head.coinbase,
         gas_limit: head.gas_limit,
         base_fee: prices.gas,
@@ -299,8 +433,11 @@ fn find_payer(
         gas_price: prices.gas,
         blob_hashes: transaction.blob_hashes.clone(),
     };
-    let result = run_frames(state, &block, fork, &frames, &common, frames.max_fee);
-    let payer = state.approval().payer;
+    let result = validate_prefix(state, &block, fork, frames, &common, public);
+    let payer = state
+        .approval()
+        .payer
+        .filter(|payer| !public || (*payer == transaction.sender && state.approval().execution));
     state.drop_transaction();
     match result {
         Ok(_) => payer,
@@ -404,6 +541,9 @@ impl Pool {
     /// with its blobs.
     pub fn find_whole(&self, payload_hash: &Hash) -> Option<Vec<u8>> {
         let waiting = self.find_payload(payload_hash)?;
+        if !waiting.public {
+            return None;
+        }
         Some(match self.blobs.of(&waiting.hash) {
             Some(blobs) => join(&waiting.raw, blobs),
             None => waiting.raw.to_vec(),
@@ -412,6 +552,32 @@ impl Pool {
 
     fn find_payload(&self, payload_hash: &Hash) -> Option<&Waiting> {
         self.waiting.get(self.names.get(payload_hash)?)
+    }
+
+    // Use the same normalized per-gas fee as block selection. Admission and
+    // later on-demand proving are independent of this speculative filter.
+    pub(crate) fn can_stage(&self, hash: &Hash, head: &Header) -> bool {
+        self.places
+            .get(hash)
+            .and_then(|key| self.waiting.get(key))
+            .is_some_and(|item| {
+                item.has_frames && item.max_fee >= next_base_fee(head).unwrap_or(head.base_fee)
+            })
+    }
+
+    pub(crate) fn announcements(&self) -> Vec<(u8, usize, Hash)> {
+        self.waiting
+            .values()
+            .filter_map(Waiting::announcement)
+            .collect()
+    }
+
+    pub(crate) fn announcement(&self, hash: &Hash) -> Option<(u8, usize, Hash)> {
+        self.waiting.get(self.places.get(hash)?)?.announcement()
+    }
+
+    pub(crate) fn may_announce(&self, name: &Hash) -> bool {
+        self.find_payload(name).is_some_and(|item| item.public)
     }
 
     /// Whether the one that other nodes call this is here.
@@ -484,6 +650,13 @@ impl Pool {
         }
         let key = (transaction.sender, transaction.nonce);
         let ahead = transaction.nonce - nonce;
+        let public = transaction
+            .frames
+            .as_ref()
+            .is_none_or(|frames| ahead == 0 && public_prefix(frames));
+        if offer.from_peer && !public {
+            return Err(PRIVATE_PREFIX.into());
+        }
         if ahead > MOST_AHEAD {
             let before = self.waiting.range((key.0, nonce)..key).count();
             if before as u64 != ahead {
@@ -517,7 +690,11 @@ impl Pool {
             return Err(String::from("transaction underpriced: it offers no tip"));
         }
         let mut new = Waiting {
+            wire_size: offer.raw.len(),
             has_frames: transaction.frames.is_some(),
+            public,
+            admitted_at: rules.fork,
+            frame_fee: transaction.frames.as_ref().map(|tx| tx.max_fee),
             cost,
             payer: None,
             authorities: Vec::new(),
@@ -545,10 +722,23 @@ impl Pool {
         }
         let prices = Prices::after(head, &rules);
         if let Some(frames) = &transaction.frames {
-            let payer = match find_payer(config, head, rules.fork, &prices, state, transaction) {
-                Some(payer) => payer,
-                None => return Err(String::from(NO_PAYER)),
-            };
+            let mut payer = find_payer(
+                config,
+                head,
+                rules.fork,
+                &prices,
+                state,
+                transaction,
+                public,
+            );
+            if public && payer.is_none() {
+                if offer.from_peer {
+                    return Err(PRIVATE_PREFIX.into());
+                }
+                new.public = false;
+                payer = find_payer(config, head, rules.fork, &prices, state, transaction, false);
+            }
+            let payer = payer.ok_or_else(|| String::from(NO_PAYER))?;
             self.check_funds(&key, &payer, &frames.max_fee, state)?;
             if payer == transaction.sender {
                 new.cost = frames.max_fee;
@@ -592,6 +782,9 @@ impl Pool {
         self.taken += 1;
         self.bell.ring();
         self.drop_one(&key);
+        if let Some(blobs) = self.blobs.of(&hash) {
+            new.wire_size = join(&new.raw, blobs).len();
+        }
         self.size += new.raw.len();
         self.with_frames += new.has_frames as usize;
         if let Some((payer, cost)) = &new.payer {
@@ -1036,6 +1229,49 @@ impl Pool {
                 old.push(*key);
             }
         }
+        // Recheck only public frame transactions on a new canonical head.
+        // Private nonce queues must never be promoted just because the head moved.
+        if let Some(rules) = config.rules_at(head.timestamp) {
+            let prices = Prices::after(head, &rules);
+            for (key, item) in &self.waiting {
+                if !item.has_frames || !item.public {
+                    continue;
+                }
+                let valid = key.1 == self.sender(&key.0).0
+                    && Transaction::decode(&item.raw, fork)
+                        .ok()
+                        .is_some_and(|mut tx| {
+                            let Some(frames) = tx.frames.as_mut() else {
+                                return false;
+                            };
+                            if !public_prefix(frames) {
+                                return false;
+                            }
+                            if item.admitted_at == fork {
+                                // All public proofs precede payment and ran on admission.
+                                // Never cache state-dependent approval or verifier bytecode.
+                                for frame in frames
+                                    .frames
+                                    .iter_mut()
+                                    .take_while(|frame| frame.mode == evm::PROOF)
+                                {
+                                    frame.is_proved = Some(true);
+                                }
+                            } else if check(&rules, &tx).is_err()
+                                || !has_right_signatures(&mut tx, fork)
+                                || transaction_hash(&item.raw, fork) != item.hash
+                                || chain::payload_hash(&item.raw, fork) != item.payload_hash
+                            {
+                                return false;
+                            }
+                            find_payer(config, head, fork, &prices, state, &tx, true)
+                                == Some(tx.sender)
+                        });
+                if !valid {
+                    old.push(*key);
+                }
+            }
+        }
         for key in old {
             if let Some(waiting) = self.remove(&key) {
                 self.blobs.mark(&waiting.hash, Some(head.number));
@@ -1124,5 +1360,161 @@ impl Pool {
         }
         let room = waiting.max_fee.checked_sub(base_fee)?;
         Some((std::cmp::min(room, waiting.tip), u64::MAX - waiting.order))
+    }
+}
+
+#[test]
+fn expiry_requires_exact_code_and_is_inclusive() {
+    let sender = [1; 20];
+    let frame = evm::TransactionFrame {
+        mode: VERIFY,
+        flags: 0,
+        to: Some(chain::EXPIRY_VERIFIER),
+        gas: 30_000,
+        state_gas: 0,
+        value: u256::ZERO,
+        data: 1000u64.to_be_bytes().to_vec(),
+        left_out: 0,
+        is_proved: None,
+    };
+    let approve = evm::TransactionFrame {
+        flags: APPROVE_SCOPE,
+        to: None,
+        data: Vec::new(),
+        gas: 70_000,
+        state_gas: 500_000,
+        ..frame.clone()
+    };
+    let mut tx = FrameTransaction {
+        sender,
+        nonce: 0,
+        max_fee: U256::from_u64(1000),
+        max_priority_fee: U256::from_u64(1),
+        signature_hash: [0; 40],
+        frames: vec![frame, approve],
+    };
+    assert!(public_prefix(&tx));
+    tx.frames[1].gas += 1;
+    assert!(!public_prefix(&tx));
+    tx.frames[1].gas -= 1;
+    tx.frames[1].state_gas += 1;
+    assert!(!public_prefix(&tx));
+    tx.frames[1].state_gas -= 1;
+    let fork = Fork::Bogota8288V2;
+    let mut state = State::new();
+    state.insert_account(
+        sender,
+        0,
+        tx.max_fee,
+        vec![0x60, 3, 0x5f, 0x5f, 0xaa],
+        BTreeMap::new(),
+    );
+    assert!(!public_state(&tx, &mut state, fork, 999));
+    state.insert_account(
+        chain::EXPIRY_VERIFIER,
+        0,
+        u256::ZERO,
+        EXPIRY_CODE.to_vec(),
+        BTreeMap::new(),
+    );
+    assert!(public_state(&tx, &mut state, fork, 1000));
+    assert!(!public_state(&tx, &mut state, fork, 1001));
+    let common = evm::Transaction {
+        origin: sender,
+        gas_price: u256::ZERO,
+        blob_hashes: Vec::new(),
+    };
+    let block = Block {
+        chain_id: 1,
+        number: 1,
+        timestamp: 1000,
+        coinbase: [0; 20],
+        gas_limit: 60_000_000,
+        base_fee: u256::ZERO,
+        prev_randao: [0; 32],
+        blob_base_fee: u256::ZERO,
+        slot_number: 1,
+        hashes: Vec::new(),
+        has_all_hashes: true,
+    };
+    state.commit().unwrap();
+    assert!(validate_prefix(&mut state, &block, fork, &tx, &common, true).is_ok());
+}
+
+#[test]
+fn public_deployment_checks_factory_sender_and_initcode() {
+    let fork = Fork::Bogota8288V2;
+    let block = Block {
+        chain_id: 1,
+        number: 1,
+        timestamp: 1000,
+        coinbase: [0; 20],
+        gas_limit: 60_000_000,
+        base_fee: u256::ZERO,
+        prev_randao: [0; 32],
+        blob_base_fee: u256::ZERO,
+        slot_number: 1,
+        hashes: Vec::new(),
+        has_all_hashes: true,
+    };
+    for (prefix, allowed) in [("", true), ("4250", false), ("5f5f5ff050", false)] {
+        // Return a five-byte wallet that approves execution and payment.
+        let init = json::hex(&format!("{prefix}6460035f5faa5f526005601bf3")).unwrap();
+        let mut preimage = vec![0xff];
+        preimage.extend_from_slice(&FACTORY);
+        preimage.extend_from_slice(&[0; 32]);
+        preimage.extend_from_slice(&hashes::keccak256(&init));
+        let sender: Address = hashes::keccak256(&preimage)[12..].try_into().unwrap();
+        let deploy = evm::TransactionFrame {
+            mode: 0,
+            flags: 0,
+            to: Some(FACTORY),
+            gas: 70_000,
+            state_gas: 500_000,
+            value: u256::ZERO,
+            data: [&[0; 32][..], &init].concat(),
+            left_out: 0,
+            is_proved: None,
+        };
+        let approve = evm::TransactionFrame {
+            mode: VERIFY,
+            flags: APPROVE_SCOPE,
+            to: None,
+            data: Vec::new(),
+            gas: 30_000,
+            state_gas: 0,
+            ..deploy.clone()
+        };
+        let mut tx = FrameTransaction {
+            sender,
+            nonce: 0,
+            max_fee: U256::from_u64(1000),
+            max_priority_fee: U256::from_u64(1),
+            signature_hash: [0; 40],
+            frames: vec![deploy, approve],
+        };
+        assert!(public_prefix(&tx));
+        tx.frames[0].data[0] = 1;
+        assert!(!public_prefix(&tx));
+        tx.frames[0].data[0] = 0;
+        let mut state = State::new();
+        state.insert_account(sender, 0, tx.max_fee, Vec::new(), BTreeMap::new());
+        assert!(!public_state(&tx, &mut state, fork, 1000));
+        state.insert_account(
+            FACTORY,
+            1,
+            u256::ZERO,
+            FACTORY_CODE.to_vec(),
+            BTreeMap::new(),
+        );
+        state.commit().unwrap();
+        assert!(public_state(&tx, &mut state, fork, 1000));
+        let common = evm::Transaction {
+            origin: sender,
+            gas_price: u256::ZERO,
+            blob_hashes: Vec::new(),
+        };
+        let result = validate_prefix(&mut state, &block, fork, &tx, &common, true);
+        assert_eq!(result.is_ok(), allowed, "{prefix} {result:?}");
     }
 }

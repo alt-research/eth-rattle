@@ -150,7 +150,8 @@ pub(crate) struct Job {
     pub combining: Combining,
     /// Whether the consensus layer has it. Then it stays the same.
     pub is_fetched: bool,
-    since: Instant,
+    pub(crate) since: Instant,
+    pub(crate) proof_window: Duration,
     /// When somebody last began to make a better one, and how many transactions the pool
     /// had taken until then.
     begun: Option<(Instant, u64)>,
@@ -281,6 +282,8 @@ pub struct Node {
     /// From how many signatures on a block of this node's own gets one proof for them. Never,
     /// if this is nothing.
     pub combine_from: Option<usize>,
+    pub(crate) preproof: Option<crate::combine::Staging>,
+    pub(crate) timing: crate::combine::Timing,
     /// Which transactions of the pool have run on the state after the head already.
     tried: Tried,
     /// Whether somebody calls `start_build` all the time.
@@ -516,7 +519,9 @@ impl Node {
             counts: Counts::new(),
             pool: Pool::new(seen),
             jobs: Vec::new(),
+            preproof: None,
             combine_from: None,
+            timing: crate::combine::Timing::default(),
             tried: Tried::default(),
             has_builder: false,
             slow: BTreeSet::new(),
@@ -1031,6 +1036,11 @@ impl Node {
         self.set_head(hash);
         self.clean_pool();
         Ok(hash)
+    }
+
+    /// Bounded by the pool limit. A new connection has no prior inventory.
+    pub fn pool_announcements(&self) -> Vec<(u8, usize, Hash)> {
+        self.pool.announcements()
     }
 
     /// The transactions that wait, with their senders, nonces and whether one
@@ -2029,7 +2039,11 @@ impl Node {
         if self.jobs.len() >= MOST_JOBS {
             self.jobs.remove(0);
         }
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
         self.jobs.push(Job {
+            proof_window: crate::combine::window(wanted.timestamp, now),
             id,
             parent: self.head,
             wanted,
@@ -2374,16 +2388,18 @@ impl Node {
             .pool
             .add(&self.config, header, state, offer, are_checked)?;
         if let (Some(hash), true) = (added, self.pool.taken > before) {
+            if let Some(staging) = &mut self.preproof
+                && self.pool.can_stage(&hash, header)
+            {
+                staging.accept(offer);
+            }
             self.events.add(Event::Waits(hash));
-            if !self.peers.is_empty() {
-                if let Some(name) = self.pool.payload_hash(&hash) {
-                    if let Some(whole) = self.pool.find_whole(&name) {
-                        let kind = if whole[0] < 0xc0 { whole[0] } else { 0 };
-                        self.fresh.push((kind, whole.len(), name));
-                        if let Some(teller) = &self.teller {
-                            teller.unpark();
-                        }
-                    }
+            if !self.peers.is_empty()
+                && let Some(item) = self.pool.announcement(&hash)
+            {
+                self.fresh.push(item);
+                if let Some(teller) = &self.teller {
+                    teller.unpark();
                 }
             }
         }
@@ -2393,7 +2409,9 @@ impl Node {
     /// The type and size of each transaction that has come since the last call, and
     /// what other nodes call it.
     pub fn take_fresh(&mut self) -> Vec<(u8, usize, Hash)> {
-        std::mem::take(&mut self.fresh)
+        let mut fresh = std::mem::take(&mut self.fresh);
+        fresh.retain(|(_, _, hash)| self.pool.may_announce(hash));
+        fresh
     }
 
     /// Whether blobs have a proof for each cell in the fork of the head.

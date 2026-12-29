@@ -1390,6 +1390,130 @@ They agreed on the block hash, transaction, receipt and state roots, gas used an
 proof-related header fields. Both clients returned the proof via the V3 body methods.
 This run used a driver in place of a consensus client.
 
+### Protocol 13 builder regression
+
+A separate run used the signed eth-cl-rattle beacon integration test with both
+the combined Heze fork and the separate proof fork. Both ran four slots from
+genesis with alternating builders and 12 transactions per slot. The other EL
+rejected a modified proof with a recomputed header before accepting the valid
+block. This used local Engine endpoints and the patched Nethermind above.
+
+One 72-signature fixture produced the following results with leanVM-rattle
+b2f385e. The rate-2 proof matched Ethereum.LeanPq 0.26.0 byte for byte. The
+times are individual local arm64 samples after setup, excluding verification.
+
+| Log inverse rate | Proof bytes | Proving time |
+|---|---:|---:|
+| 1 | 314,840 | 3.992 s |
+| 2 | 232,856 | 4.451 s |
+| 3 | 201,344 | 5.403 s |
+| 4 | 184,248 | 8.177 s |
+
+The original transactions occupied 496,668 bytes. The builder returned 9,228
+bytes of transactions plus 232,856 proof bytes. A separate 18-signature case
+kept all 124,167 bytes inline. The earlier 161,896-byte proof alone exceeded
+the inline size. These numbers exclude transport framing and compression.
+
+The `protocol_13_elided_frame_commitment` vector is shared with eth-cl-rattle's
+`payload_hash` tests. It covers an explicit message, a zero message, duplicate
+claims, the signing digest and the header commitment. The expected digest and
+commitment were independently checked with Python hashlib and Keccak-256.
+
+### Protocol 13 proof sync and finality
+
+A loopback minimal Heze network enabled EIP-8288 from genesis. It used 9-second
+slots, 8 slots per epoch, three eth-cl-rattle nodes and a single validator
+process with 64 test keys on A. A built on eth-rattle with `--combine 3`.
+B imported on the locally adapted Nethermind #16469 at d521d325 with leanVM 13.
+C started from genesis on eth-rattle at slot 11. Within the next three seconds
+both heads matched A and B at the next sample.
+
+All 43 slots produced blocks. A and B agreed on every execution hash, state
+root and proof commitment sampled at heights 1–43. C agreed from height 11
+onward. Four batches of 12 transactions at slots 1, 8, 15 and 22 each supplied
+72 claims. Rate 2 took 4.41–4.71 seconds with roughly 5.97 seconds available.
+Proof sizes were 232856, 234008, 233048 and 232472 bytes. Each node finalized
+epoch 3. The finalized bid at slot 24 referenced the same parent execution
+hash as the finalized EL block at height 23. A logged six warnings about
+uncovered vote subnets. This short run does not establish WAN stability or
+validator diversity.
+
+A separate empty full-sync EL received only the head hash through Engine.
+It downloaded the first 37 blocks from A over eth/74 in 1.12 seconds including
+the readback checks. In independent four-block tests each client supplied the
+other from genesis. All proof bytes read back through Bodies V3 matched the
+source. The Nethermind receiver also got a finalized hash through fork choice.
+This isolates proof retrieval from CL delivery through newPayloadV7.
+
+| Approximate window for 72 claims | Builder result | Proof bytes |
+|---|---|---:|
+| 1.49 s | Inline | 0 |
+| 4.68 s | Rate 1 | 314840 |
+| 7.00 s | Rate 2 | 232856 |
+
+Both clients accepted all three payloads. The windows are measurements on one
+machine. See `eth::proof_tests` for wire cases and `combine::tests` for
+deterministic scheduling checks.
+
+### Protocol 13 across two hosts
+
+The LAN test used three Rattle CL/EL pairs, with A and the delayed follower C
+on macOS arm64 and B on Linux x86-64. A and B each ran a validator process
+managing 32 distinct validator indices. Both received 12 transactions with 72
+signatures each slot through direct RPC. This exercises execution, gossip of
+blocks, catch-up and finality. Transaction propagation was outside this test.
+Nine-second slots left approximately six seconds for local proof work.
+
+The first run used the shared verifier before timing recovery was added.
+All 48 loaded slots produced blocks. Each host proposed 24. A included 21
+aggregates, B kept all signatures inline. The 576 receipts agreed, all with
+success status. The late node matched both heads about 2.2 seconds after
+starting at slot 11. All three nodes finalized epoch 4, with the slot 32
+bid parent matching finalized execution block 31. Empty EL mirrors on the
+other host synced 20 blocks in 3.61 seconds and 46 in 4.70 seconds. The latter
+included 20 non-empty proofs. The driver compared V3 proof digests after sync.
+
+A second chain used different validators and the updated scheduler. The 36
+loaded slots all produced blocks. A proposed 23 and B proposed 13. All 432
+receipts succeeded. All nodes agreed on the finalized epoch 2 checkpoint
+and execution block 15. A fresh remote EL synced 33 blocks including ten
+proofs in 4.13 seconds. The runs overlapped and competed for CPU alongside
+local regression tests. After
+both rates missed their windows, A retried at slot 24 in 5.076 seconds and
+included another proof at slot 25 in 5.012 seconds. B's attempts took about
+13 seconds. A separate Engine run on B demonstrated a valid aggregate with
+a 21-second window. Successful production at nine seconds on B depended on
+inline fallback. Both runs logged warnings about uncovered vote subnets.
+
+The real-proof regression `wrong_proofs_with_the_right_hashes` checks changed
+messages, changed keys and noncanonical input order. `verifier_tests` exercises
+a different dependency type in synchronous and worker verification without
+enabling a new scheme on chain.
+
+### Revision 3 sidecar tests
+
+Run the protocol and builder tests with Cargo on Linux or macOS.
+
+```sh
+cargo test --release -p client --bin client revision3
+cargo test --release -p node --test combined
+```
+
+For the ignored live test, set `RATTLE_TEST_SOCKET` to the relay path,
+`RATTLE_TEST_REGION` to the 32-byte hex region, `RATTLE_TEST_BACKEND`
+to the enabled GPU policy and `RATTLE_TEST_RECORDS` to a file of at least 72
+distinct public test records. Each record contains a 40-byte public key,
+40-byte resolved message and 6,772-byte signature, in that order.
+
+```sh
+cargo test --release -p client --bin client live_partial -- --ignored --nocapture
+```
+
+This test sends real signatures to the configured service. It checks selection
+of the full leaf, a subset and a subset with additions. It also checks that
+each proof fails against a statement missing one claim. The Cargo tests do
+not establish a formal proof for the new client or the external GPU service.
+
 ### Earlier EIP-8288 results
 
 The following hashes, proof builds and fixture counts describe the earlier experiment

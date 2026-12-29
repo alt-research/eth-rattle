@@ -139,17 +139,57 @@ state gas for that prefix.
 
 ### An experiment: EIP-8288
 
-[EIP-8288](https://eips.ethereum.org/EIPS/eip-8288) lets a block leave out the leanSPHINCS
-signatures of its transactions, 6,772 bytes each, and come with one proof for all of them. It
-isn't planned for any fork, and may still change a lot. No network and no consensus client has it.
-What is here follows two drafts of December 2026,
-[EIPs #12787](https://github.com/ethereum/EIPs/pull/12787) and
-[execution specs #4052](https://github.com/ethereum/execution-specs/pull/4052), on top of the
-rules of hegota-devnet-1. The names in the Engine API are from
-[execution APIs #1028](https://github.com/ethereum/execution-apis/pull/1028).
+This experimental [EIP-8288](https://eips.ethereum.org/EIPS/eip-8288) profile uses
+the proof-frame design of [EIPs #12787](https://github.com/ethereum/EIPs/pull/12787)
+and [execution specs #4052](https://github.com/ethereum/execution-specs/pull/4052)
+on hegota-devnet-1. The wire parameters below are specific to the local leanVM
+protocol 13 network. The public mode-5 dependency triples and other leanVM versions
+are incompatible. [Engine #1028](https://github.com/ethereum/execution-apis/pull/1028)
+and [CL #5858](https://github.com/ethereum/consensus-specs/pull/5858) describe transport.
 
-A network has these rules if `config` in its genesis file has `"eip8288": true`, from its
-`bogotaTime` on. All other networks run as before.
+| Protocol 13 field | Encoding |
+|---|---|
+| Eligible type-6 frame | Mode 3, no flags, leanSPHINCS verifier at `0x81a3`, zero value and state gas, at least 23,600 execution gas including warm access |
+| Inline data | `28 28` in hex, 40-byte nonzero key, 40-byte message, 6,772-byte signature |
+| Elided data | Set flag `0x40`, keep the claim, replace the signature with its four-byte big-endian length `00 00 1a 74` |
+| Signing digest | SHAKE256 with 40 bytes of output over the type byte and RLP signing encoding with proof lengths. An all-zero 40-byte message resolves to the digest. Its first 32 bytes identify the transaction. |
+| `blockDepsHash` | Keccak-256 of the concatenated, byte-sorted, distinct `resolved_message ++ key` pairs of elided frames only, at most 87,381 pairs |
+| `dependencyProofHash` | Keccak-256 of the bare aggregate, at most 1 MiB. The proof is empty exactly when nothing is elided. |
+
+The [proposal at a5743469](https://github.com/ethereum/EIPs/blob/a57434695ae54070b00e6976cf06a1df7417eaed/EIPS/eip-8288.md)
+specifies aggregation version 1, 32-byte messages and keys, 7,740-byte signatures
+and a warm call cost of 13,300. Those values are incompatible with this network.
+An aggregate has no version tag. Its bytes never select the verifier.
+
+The chain pins `BLOCK_VERIFIER` for this experimental fork. Import reconstructs
+the elided dependencies, checks both header commitments and passes the exact
+ordered set to `Check::start_with`. The builder checks the result against its
+original selection through the same [ProofVerifier](../crates/aggregate/src/lib.rs)
+interface. The interface requires an ordered dependency type and bounds on size
+and count. Empty, duplicate or unordered inputs fail before backend dispatch.
+The chain handles blocks without elisions separately. Only the leanVM adapter
+converts the consensus message-first list to a key-first list for the prover.
+
+A future scheme would need a fork rule for extracting and committing its public
+inputs and an implementation that verifies the complete statement. A generic
+dependency would have to bind its verification key as well as its data. See
+[the batching proposal](https://github.com/ethereum/EIPs/pull/12664),
+[key authentication](https://github.com/ethereum/EIPs/pull/12667) and the
+[discussion of polynomial openings](https://ethereum-magicians.org/t/eip-8288-frame-type-for-pq-sig-and-stark-aggregation/28723/16).
+No generic proof scheme is activated here.
+
+On hegota-devnet-1, `config.eip8288Time` activates protocol 13 at a Unix timestamp.
+`config.frameGasTime` independently activates the EIP-8141 base of 9,000 on both
+the intrinsic and floor paths. Neither time may precede `bogotaTime`. A shared time
+makes one fork. The legacy `eip8288: true` activates aggregation at `bogotaTime`
+unless an explicit activation time is present. False conflicts with an explicit
+activation time. Omitting `frameGasTime` keeps the old price for historical replay.
+Match the proof time to the CL epoch boundary. All EL participants must agree on
+the gas schedule even when they use the same Engine versions.
+
+Use `frame_signing_hash` to hash an already stripped EIP-8141 signing preimage.
+This function cannot produce an executable transaction. Pool decoding requires
+full signatures. Block decoding permits elision only for eligible P13 claims.
 
 | What | Where |
 |---|---|
@@ -159,10 +199,37 @@ A network has these rules if `config` in its genesis file has `"eip8288": true`,
 | `engine_newPayloadV7`, `engine_getPayloadV8` and `engine_getPayloadBodies…V3` with `dependencyProof` | [engine/lib.rs](../crates/engine/src/lib.rs), [node/answer.rs](../crates/node/src/answer.rs) |
 | One proof for the blocks that this client makes, if it runs with `--combine SIGNATURES` | [node/combine.rs](../crates/node/src/combine.rs) |
 
-The EIP-8288 pool allows 300,000 execution gas and 500,000 state gas through payment
-approval, including the PROOF frames. A non-delegating contract wallet may queue up
-to 16 consecutive frame transactions. These are local limits on admission to the pool.
-The node checks blocks independently of what it has seen in the pool.
+The public pool limits the prefix through combined sender approval to 100,000
+execution gas and 500,000 state gas, including optional expiry and deployment.
+It requires the current nonce and revalidates approvals on head changes.
+Announcements and pooled transaction replies share this policy. Local P13
+builders may keep private prefixes up to 300,000 execution gas and up to 16
+consecutive transactions per non-delegating wallet. The admission limit of
+16 distinct eligible dependencies per transaction does not limit block import.
+
+Complete public P13 transactions use the existing execution peers.
+The client sends NewPooledTransactionHashes, serves GetPooledTransactions
+by payload hash and admits replies under the usual public pool rules.
+The first gossip cycle for a new connection, including a reconnection,
+takes a bounded snapshot of the public pool. The existing per-peer known
+set suppresses duplicates. A disconnect retires outstanding requests for
+that peer before another connection with the same key can be registered.
+P13 does not negotiate eth/75 or exchange pending aggregate proofs.
+
+Use `--listen` and/or `--peers` for execution networking. A local builder
+can use `--combine 3 --proof-sidecar PATH --proof-backend cuda` with a
+Revision 3 service for this execution genesis. GPU work and the private
+Unix socket are independent of transaction propagation.
+
+Proof-enabled builds use `engine_forkchoiceUpdatedV4` and the four-argument
+`engine_newPayloadV7`. The private five-argument extension is rejected.
+No inclusion list or consensus votes are needed to prepare or reuse proofs.
+
+[draft8288](../crates/chain/src/draft8288.rs) implements isolated mode-5
+candidate execution with caller-supplied commitment and verification parameters.
+It charges every declaration, resolves zero messages and keeps original bytes
+visible to the EVM. The public draft leaves `DEPS_HASH` and `AGGREGATED_VK`
+unassigned. There is no production default or P13 conversion for this API.
 
 On disk a packed block carries the proof after the sender and transaction metadata.
 The checksum covers the proof. For these blocks the last index field holds both the
@@ -181,9 +248,124 @@ however many signatures there are.
 | 64 | 433 kB | 8.4 s, 332 kB | 14.2 s, 185 kB |
 | 128, from four proofs of 32 | 867 kB | 13.4 s, 352 kB | 25.9 s, 193 kB |
 
-So a block gets smaller from about 25 signatures on with a small proof, and from about 50 with a
-fast one. The client makes small ones up to 40 signatures. Until the proof is ready, whoever
-fetches the block gets it with all signatures.
+The table above compares the two extremes of the prover. With `--combine N`, the
+builder waits for at least N new distinct dependencies (minimum one). It counts repeated
+frames separately when estimating the bytes saved. It skips work below 150,000 bytes
+of estimated removable signature data. The builder estimates the time left at
+job creation from the payload timestamp, then uses a monotonic clock. Engine
+does not promise a fetch time. The estimate is capped at 24 seconds. A timestamp
+more than 24 seconds in the past gets an 8-second replay window.
+
+The local scheduler reserves 250 ms for assembly and verification. It estimates
+cost from distinct claims, reuse of an earlier proof and an exponentially
+weighted average of measured prover times. It tries log inverse rate 4 for up
+to 40 claims, then 2 or 1 if the estimated savings cover the larger proof and
+the work fits. A replacement must save bytes compared with both the inline
+payload and any usable partial proof, including encoded transactions and proof.
+Fetching freezes the best available payload without waiting for a running prover.
+A slow measurement can prevent any later measurement on a fixed workload.
+After 60 seconds without fresh data the scheduler can retry a job that fits
+the cold estimate. Repeated misses double this interval up to 16 minutes.
+A timely retry replaces the stale estimate. An in-flight proof may still
+finish after fetch and update timing, without changing the returned payload.
+These heuristics have no effect on block validity.
+
+### Revision 3 GPU sidecar
+
+The Rust client defaults to local proving with `--combine N`. An operator may
+explicitly delegate speculative work on a protocol 13 development chain.
+
+```sh
+client --genesis genesis.json --data el --combine 3 \
+  --proof-sidecar /private/relay.sock --proof-backend metal
+```
+
+Use a private directory for the Unix socket. Configure the existing leanVM-gpu
+sidecar with its own mTLS identity, upstream and expected server name. The
+coordinator must allow the EL genesis block hash as its 32-byte region,
+generation 1, protocol 13 and the requested GPU policy (`metal` or `cuda`).
+The client pins the guest, format, limits and recursive capabilities in
+[revision3.rs](../bin/client/src/revision3.rs). The integration uses the
+recursive subset of revision 3. It does not require resumable sessions,
+proof references or pipelining.
+
+**Privacy**. Enabling the socket authorizes sending resolved messages, public
+keys and signatures of admitted transactions to the upstream before inclusion.
+This includes transactions later evicted, replaced or omitted from a block.
+Only use this with a trusted operator and permitted transaction flow.
+
+* After admission, a bounded queue keeps up to 512 distinct claims. It drains
+  a full leaf of 256 immediately. A partial leaf waits at least 250 ms and
+  for a 50 ms gap since the last new claim, with a 450 ms age cap. Duplicate
+  claims do not extend that wait. A worker sends
+  `PRE3` without holding the node lock. Staging skips frames priced below
+  the next base fee. Each pass has 2.5 seconds. A speculative recursive
+  join needs at least 1.4 seconds left or it yields to the build queue.
+  After an order, speculative work stops for that parent.
+* The worker prioritizes available builds between batches. A running batch
+  can delay selection. Each connection holds up to 32 tickets. A new session
+  starts on overflow, and the builder can upload missing claims from the
+  actual candidate. `SEL3` uses the ticket occurrence order, including zero
+  bits for discarded claims. The block commitment keeps its own sorted order.
+* The remote path uses rate 2 and the remaining block window with a 250 ms
+  reserve. It does not train the CPU cost estimate. A session failure drops
+  all tickets. The 500 ms background backoff does not block a new order.
+  A fetched, superseded,
+  expired or wrong-parent result cannot replace the candidate.
+* Both providers return untrusted bytes. The EL checks them locally against
+  its exact dependencies. Only smaller payloads qualify. If the provider is
+  unavailable, the builder retains the best existing payload, initially the
+  complete inline one. Fetch never waits on the socket or starts a CPU retry.
+
+With a sidecar, [the EL proof cache](../bin/client/src/revision3/reuse.rs)
+retains up to 16 locally verified results across parent changes and TLS
+reconnects. The client pins its chain and P13 protocol on creation. A fork
+change clears the cache and session. A new parent clears speculative
+selection and ordering state. Only an exact match of sorted resolved claims
+can supply a cached result directly. On partial matches the client chooses
+children by newly covered claims, keeping each full statement and proof,
+and proves any missing claims. It verifies the resulting AGG3 proof for
+the exact target. A failed join may retry from signatures within the
+original deadline. Cached results never bypass transaction execution.
+
+With `RATTLE_P13_DIR` set, a 53-byte `builder` file from the CL allows the
+client to skip speculative pool proofs for another proposer. `PLAN13`
+records the decision. Only an unexpired record for this parent and the
+immediately following slot applies. Missing or invalid hints preserve
+normal preparation. Even a wrong hint cannot prevent the builder from
+proving on demand.
+
+`JOIN13` links a recursive output to its input proof hashes.
+`REUSE13 warm=1` means a verified proof was ready at selection.
+`early=1` means it was ready before the build order.
+
+A nonzero `PRE3` tree count identifies reported GPU leaf work. A cached
+`SEL3` may correctly report zero trees. Background trees are cumulative per
+session. Use the verified proof hash and candidate hash to check actual
+inclusion against the canonical body and header. A published candidate alone
+does not establish inclusion.
+
+### Dependency proof exchange
+
+On chains configured for the experiment the client offers eth/74 alongside
+69–71. The [EIP-8512 draft](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-8512.md)
+uses separate messages 0x16 and 0x17 indexed by block hash. The client checks
+the request ID, message kind, position, size and header commitment before using
+any entry. A malformed answer is discarded as a whole and the peer disconnected.
+An empty string can mean an empty proof or an unavailable proof, depending on
+the header. A short reply covers a prefix. The full sync path can get bodies
+and proofs from different peers and retries missing proofs before execution.
+The normal block validation path verifies the aggregate against the claims.
+Trusted historical backfill can skip proofs for blocks it does not execute.
+
+Replies stop adding entries at a soft 2 MiB or 64 items. Each connection has
+a 4 MiB budget per second with a minimum charge of 256 KiB per lookup batch.
+The experimental network supports the proof exchange subset. It reserves the
+eth/72–73 cells messages, accepts shared and indexed requests and serves empty
+cell sets. It skips type-3 gossip on these connections. Full sparse blob pool
+support requires further work under [EIP-8070](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-8070.md)
+and [EIP-8408](https://github.com/ethereum/EIPs/blob/master/EIPS/eip-8408.md).
+See [the interoperability tests](TESTS.md#protocol-13-proof-sync-and-finality).
 
 The proofs of this repository say that leanVM-rattle has no undefined behavior either. They don't
 say that nobody can make leanVM accept a wrong proof. That rests on leanVM's design, which is
@@ -191,12 +373,10 @@ still under review.
 
 What is missing:
 
-- Other nodes can't ask for the proof, since no message between them has it. A block without its
-  proof isn't invalid, but it waits until the consensus client brings the proof.
 - If a block leaves the chain, its transactions without signatures don't go back to the pool.
 - The rule for a proof from another version of leanVM. This takes only those of its protocol
   version 13, as in the package `py-lean-pq` 0.26.0.
-- Shared proofs in the pool, which the EIP allows (eth/75).
+- Shared proof propagation for pending transactions under the proposed [eth/75 split](https://github.com/ethereum/EIPs/pull/12784).
 
 ## Before the merge
 

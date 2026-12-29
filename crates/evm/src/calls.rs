@@ -617,7 +617,9 @@ impl<'a> Evm<'a> {
             return Err(Halt);
         }
         // What checks a proof can call nothing that looks at the state.
-        if self.is_pure() && (!is_precompile(self.fork, &to) || is_ecrecover(&to)) {
+        if (self.is_pure() || self.frames.is_some_and(|run| run.public_validation))
+            && (!is_precompile(self.fork, &to) || is_ecrecover(&to))
+        {
             return Err(Halt);
         }
         // What doesn't depend on the account is charged before it is read, so

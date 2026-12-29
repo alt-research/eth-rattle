@@ -569,6 +569,15 @@ fn forkchoice(
     news: &mut Vec<String>,
 ) -> Answer {
     let choice = read_forkchoice(parameter(parameters, 0, "the forkchoice")?)?;
+    // Even a head-only update must not expose the experimental V5
+    // inclusion-list response on a proof fork.
+    if version == 5
+        && node.block(&choice.head).is_some_and(|b| {
+            matches!(b.fork, evm::Fork::Bogota8288 | evm::Fork::Bogota8288V2)
+        })
+    {
+        return Err(PayloadError::UnsupportedFork.into());
+    }
     if let (Some(columns), true) = (parameters.get(2), version >= 4) {
         // This node always wants all of them.
         if *columns != Json::Null {

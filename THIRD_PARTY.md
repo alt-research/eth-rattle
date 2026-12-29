@@ -34,3 +34,5 @@ into them.
 - **Rattle**, with its standard library, which ends up in the programs that you build and in
   those of the releases, whose archives have all these licenses. It is under the
   [Apache License 2.0](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/LICENSE).
+- [EIP-8141 transaction hash vectors](https://github.com/ethereum/EIPs/blob/master/assets/eip-8141/transaction-hash-vectors.json)
+  from ethereum/EIPs, under [CC0](https://creativecommons.org/publicdomain/zero/1.0/), used only in tests.

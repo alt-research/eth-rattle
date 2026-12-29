@@ -154,6 +154,13 @@ impl Announced {
         next
     }
 
+    pub fn disconnected(&mut self, node: &PublicKey) -> Vec<(Hash, Source)> {
+        for item in self.items.values_mut() {
+            item.others.retain(|source| source.node != *node);
+        }
+        self.late(|key| key != node)
+    }
+
     /// Forgets everything, for a node that can't use transactions now.
     pub fn clear(&mut self) {
         self.items.clear();
@@ -164,6 +171,20 @@ impl Announced {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reconnect_does_not_inherit_pending_requests() {
+        let mut a = Announced::default();
+        let h = [7; 32];
+        let p = source(1);
+        assert!(a.announce(&h, p));
+        a.ask(1, &p.node, &[h]);
+        assert!(a.disconnected(&p.node).is_empty());
+        assert!(a.announce(&h, p));
+        a.ask(2, &p.node, &[h]);
+        assert!(!a.announce(&h, source(2)));
+        assert_eq!(a.disconnected(&p.node), vec![(h, source(2))]);
+    }
 
     fn source(node: u8) -> Source {
         Source {

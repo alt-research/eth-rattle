@@ -1,5 +1,5 @@
 // The messages between execution clients: those of every connection, and those of
-// `eth` in the versions 69 to 71.
+// `eth` in the versions 69 to 71 and the experimental proof network (74).
 
 use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
@@ -29,6 +29,13 @@ pub const RANGE: u64 = ETH + 17;
 pub const GET_ACCESS_LISTS: u64 = ETH + 18;
 pub const ACCESS_LISTS: u64 = ETH + 19;
 
+pub const GET_CELLS: u64 = ETH + 0x14;
+pub const CELLS: u64 = ETH + 0x15;
+pub const GET_DEPENDENCY_PROOFS: u64 = ETH + 0x16;
+pub const DEPENDENCY_PROOFS: u64 = ETH + 0x17;
+
+/// Only negotiate eth/74 on the experimental networks that configure EIP-8288.
+pub const PROOF_VERSIONS: [u64; 4] = [69, 70, 71, 74];
 /// The versions of `eth` that this node speaks.
 pub const VERSIONS: [u64; 3] = [69, 70, 71];
 const BASE_VERSION: u64 = 5;
@@ -46,7 +53,12 @@ impl Agreed {
     /// Where the numbers of `snap` start on the connection.
     fn snap_start(&self) -> u64 {
         // Version 71 has brought the access lists.
-        ETH + if self.eth >= 71 { 20 } else { 18 }
+        ETH + match self.eth {
+            74.. => 24,
+            72..=73 => 22,
+            71 => 20,
+            _ => 18,
+        }
     }
 
     /// The number of a message on the connection, if both know such a message.
@@ -105,8 +117,18 @@ fn to_text(bytes: &[u8]) -> String {
 impl Hello {
     /// `snap` has the versions of that, which may be none.
     pub fn encode(name: &str, snap: &[u64], port: u64, key: &PublicKey) -> Vec<u8> {
+        Self::encode_for(name, snap, port, key, &VERSIONS)
+    }
+
+    pub fn encode_for(
+        name: &str,
+        snap: &[u64],
+        port: u64,
+        key: &PublicKey,
+        eth: &[u64],
+    ) -> Vec<u8> {
         let mut protocols = Vec::new();
-        let all: [(&str, &[u64]); 2] = [("eth", &VERSIONS), ("snap", snap)];
+        let all: [(&str, &[u64]); 2] = [("eth", eth), ("snap", snap)];
         for (name, versions) in all {
             for version in versions {
                 let mut one = Vec::new();
@@ -161,8 +183,12 @@ impl Hello {
     /// What both speak, if this node has named these versions of `snap`. Without `eth`
     /// there is nothing to say.
     pub fn agreed(&self, snap: &[u64]) -> Option<Agreed> {
+        self.agreed_for(snap, &VERSIONS)
+    }
+
+    pub fn agreed_for(&self, snap: &[u64], eth: &[u64]) -> Option<Agreed> {
         Some(Agreed {
-            eth: self.newest("eth", &VERSIONS)?,
+            eth: self.newest("eth", eth)?,
             snap: self.newest("snap", snap),
         })
     }
@@ -491,6 +517,10 @@ pub fn transactions(payload: &[u8], is_answer: bool) -> Result<Vec<Vec<u8>>, Rlp
 
 /// The type, size and hash of each transaction that a node has.
 pub fn announce(transactions: &[(u8, usize, Hash)]) -> Vec<u8> {
+    announce_for(transactions, 71)
+}
+
+pub fn announce_for(transactions: &[(u8, usize, Hash)], version: u64) -> Vec<u8> {
     let (mut kinds, mut sizes, mut hashes) = (Vec::new(), Vec::new(), Vec::new());
     for (kind, size, hash) in transactions {
         kinds.push(*kind);
@@ -501,14 +531,37 @@ pub fn announce(transactions: &[(u8, usize, Hash)]) -> Vec<u8> {
     put_bytes(&mut fields, &kinds);
     put_list(&mut fields, &sizes);
     put_list(&mut fields, &hashes);
+    if version >= 72 {
+        put_bytes(&mut fields, &[0; 16]);
+    }
     list(&fields)
 }
 
 pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, usize, Hash)>, RlpError> {
-    let mut fields = Reader::new(payload).list()?;
+    read_announcement_for(payload, 71)
+}
+
+pub fn read_announcement_for(
+    payload: &[u8],
+    version: u64,
+) -> Result<Vec<(u8, usize, Hash)>, RlpError> {
+    let mut fields = Reader::of_list(payload)?;
     let kinds = fields.bytes()?;
     let mut sizes = fields.list()?;
     let mut hashes = fields.list()?;
+    if version >= 72 {
+        // EIP-8070 calls a non-blob mask nil. Accept both an empty string
+        // and the all-zero B_16 emitted by fixed-width implementations.
+        let mask = fields.bytes()?;
+        if kinds.contains(&3) {
+            if mask.len() != 16 {
+                return Err(RlpError::WrongLength);
+            }
+        } else if !mask.is_empty() && mask != [0; 16] {
+            return Err(RlpError::WrongLength);
+        }
+        fields.finish()?;
+    }
     let mut out = Vec::new();
     for kind in kinds.iter().take(MOST_ANNOUNCED) {
         out.push((*kind, sizes.u64()? as usize, hashes.hash()?));
@@ -518,6 +571,110 @@ pub fn read_announcement(payload: &[u8]) -> Result<Vec<(u8, usize, Hash)>, RlpEr
         hashes.finish()?;
     }
     Ok(out)
+}
+
+pub fn put_dependency_proof(out: &mut Vec<u8>, proof: &[u8]) {
+    put_bytes(out, proof);
+}
+
+/// EIP-8512 responses cover a prefix. Keep missing entries in place and
+/// authenticate the entire response before exposing any of it to the caller.
+pub fn dependency_proofs<'a>(
+    payload: &'a [u8],
+    expected: &[Hash],
+    max_size: usize,
+) -> Result<Vec<Option<&'a [u8]>>, RlpError> {
+    let mut fields = Reader::of_list(payload)?;
+    fields.u64()?;
+    let mut proofs = fields.list()?;
+    fields.finish()?;
+    let mut out = Vec::new();
+    while !proofs.is_empty() {
+        let hash = expected.get(out.len()).ok_or(RlpError::WrongLength)?;
+        let proof = proofs.bytes()?;
+        if proof.len() > max_size {
+            return Err(RlpError::WrongLength);
+        }
+        if hashes::keccak256(proof) == *hash {
+            out.push(Some(proof));
+        } else if proof.is_empty() {
+            out.push(None);
+        } else {
+            return Err(RlpError::WrongLength);
+        }
+    }
+    Ok(out)
+}
+
+/// Validate even the unserved suffix of requests, with a hard resource cap.
+pub fn proof_request(payload: &[u8], limit: usize) -> Result<(u64, Vec<Hash>), RlpError> {
+    let mut fields = Reader::of_list(payload)?;
+    let id = fields.u64()?;
+    let mut items = fields.list()?;
+    fields.finish()?;
+    let mut hashes = Vec::new();
+    while !items.is_empty() {
+        if hashes.len() == limit {
+            return Err(RlpError::WrongLength);
+        }
+        hashes.push(items.hash()?);
+    }
+    Ok((id, hashes))
+}
+
+/// The proof devnet does not advertise sparse blobs. Return no cells in the
+/// same request form, including the indexed EIP-8408 mask table if requested.
+pub fn no_cells(payload: &[u8]) -> Result<Vec<u8>, RlpError> {
+    let mut fields = Reader::of_list(payload)?;
+    let id = fields.u64()?;
+    let mut items = fields.list()?;
+    let mut hashes = Vec::new();
+    // Only the indexed form makes the 64-hash limit mandatory. Shared
+    // requests can exceed the recommendation and need no hash storage.
+    let indexed = fields.next_is_list();
+    while !items.is_empty() {
+        let hash = items.hash()?;
+        if indexed {
+            if hashes.len() == 64 {
+                return Err(RlpError::WrongLength);
+            }
+            hashes.push(hash);
+        }
+    }
+    let mut out = Vec::new();
+    put_u64(&mut out, id);
+    put_list(&mut out, &[]);
+    put_list(&mut out, &[]);
+    if indexed {
+        let mut table = fields.list()?;
+        let ids = fields.bytes()?;
+        if ids.is_empty() || ids.len() != hashes.len() {
+            return Err(RlpError::WrongLength);
+        }
+        let mut masks = Vec::new();
+        for (i, &index) in ids.iter().enumerate() {
+            if hashes[..i].contains(&hashes[i]) || index as usize > masks.len() {
+                return Err(RlpError::WrongLength);
+            }
+            if index as usize == masks.len() {
+                let mask = table.bytes()?;
+                if mask.len() != 16 || masks.contains(&mask) {
+                    return Err(RlpError::WrongLength);
+                }
+                masks.push(mask);
+            }
+        }
+        table.finish()?;
+        put_list(&mut out, &[]);
+        put_bytes(&mut out, &[]);
+    } else {
+        if fields.bytes()?.len() != 16 {
+            return Err(RlpError::WrongLength);
+        }
+        put_bytes(&mut out, &[0; 16]);
+    }
+    fields.finish()?;
+    Ok(list(&out))
 }
 
 // The bodies of blocks.
@@ -766,5 +923,119 @@ mod tests {
         assert_eq!(read_enode(&name[..151]), Some(([15; 64], address, None)));
         assert_eq!(read_enode(&format!("{name}x")), None);
         assert_eq!(read_enode("enode://12@10.0.0.1:30303"), None);
+    }
+}
+
+#[cfg(test)]
+mod proof_tests {
+    use super::*;
+    use hashes::keccak256;
+
+    #[test]
+    fn proof_network_negotiation_preserves_snap_offsets() {
+        let bytes = Hello::encode_for("devnet", &[1], 1, &[2; 64], &PROOF_VERSIONS);
+        let hello = Hello::decode(&bytes).unwrap();
+        let new = hello.agreed_for(&[1], &PROOF_VERSIONS).unwrap();
+        let old = hello.agreed(&[1]).unwrap();
+        assert_eq!(new.eth, 74);
+        assert_eq!(old.eth, 71);
+        assert_eq!(new.number_of(GET_DEPENDENCY_PROOFS), Some(0x26));
+        assert_eq!(new.kind_of(0x27), Some(DEPENDENCY_PROOFS));
+        assert_eq!(old.number_of(GET_DEPENDENCY_PROOFS), None);
+        assert_eq!(old.kind_of(0x24), Some(snap::GET_ACCOUNTS));
+        assert_eq!(new.kind_of(0x28), Some(snap::GET_ACCOUNTS));
+        let hashes = [[1; 32], [2; 32]];
+        let request = ask_for(9, &hashes);
+        assert_eq!(proof_request(&request, 2).unwrap(), (9, hashes.to_vec()));
+        assert!(proof_request(&request, 1).is_err());
+        let mut extra = request;
+        extra.push(0);
+        assert!(proof_request(&extra, 2).is_err());
+    }
+
+    #[test]
+    fn distinguish_empty_missing_and_unserved() {
+        let hashes = [
+            keccak256(&[]),
+            keccak256(&[7]),
+            keccak256(&[8]),
+            keccak256(&[9]),
+        ];
+        // An RLP list with request id 1 and three strings, omitting the fourth.
+        let wire = [0xc5, 1, 0xc3, 0x80, 0x80, 8];
+        let got = dependency_proofs(&wire, &hashes, 1).unwrap();
+        assert_eq!(got, vec![Some(&[][..]), None, Some(&[8][..])]);
+        assert!(dependency_proofs(&wire, &hashes[..2], 1).is_err());
+        assert!(dependency_proofs(&wire, &hashes, 0).is_err());
+        let mut wrong = wire;
+        wrong[5] = 7;
+        assert!(dependency_proofs(&wrong, &hashes, 1).is_err());
+        assert!(dependency_proofs(&[0xc3, 1, 0xc1, 0xc0], &hashes, 1).is_err());
+        assert!(dependency_proofs(&[0xc3, 1, 0xc0, 0x80], &hashes, 1).is_err());
+        assert!(
+            dependency_proofs(&[0xc2, 1, 0xc0], &hashes, 1)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn shared_cell_requests_can_exceed_the_indexed_limit() {
+        let mut req = vec![1];
+        let mut hashes = Vec::new();
+        for i in 0..65 {
+            put_bytes(&mut hashes, &[i; 32]);
+        }
+        put_list(&mut req, &hashes);
+        let mut shared = req.clone();
+        put_bytes(&mut shared, &[1; 16]);
+        assert!(no_cells(&list(&shared)).is_ok());
+        let mut masks = Vec::new();
+        put_bytes(&mut masks, &[1; 16]);
+        put_list(&mut req, &masks);
+        put_bytes(&mut req, &[0; 65]);
+        assert!(no_cells(&list(&req)).is_err());
+    }
+
+    #[test]
+    fn non_blob_announcements_allow_a_nil_mask() {
+        let mut fields = vec![6, 0xc1, 100];
+        let mut hashes = Vec::new();
+        put_bytes(&mut hashes, &[1; 32]);
+        put_list(&mut fields, &hashes);
+        put_bytes(&mut fields, &[]);
+        assert_eq!(
+            read_announcement_for(&list(&fields), 74).unwrap(),
+            [(6, 100, [1; 32])]
+        );
+        fields[0] = 3;
+        assert!(read_announcement_for(&list(&fields), 74).is_err());
+    }
+
+    #[test]
+    fn sparse_messages_are_distinct_from_proofs() {
+        let txs = [(6, 100, [1; 32])];
+        assert_eq!(
+            read_announcement_for(&announce_for(&txs, 74), 74).unwrap(),
+            txs
+        );
+        assert!(read_announcement_for(&announce(&txs), 74).is_err());
+        let mut req = vec![1];
+        let mut hashes = Vec::new();
+        put_bytes(&mut hashes, &[1; 32]);
+        put_list(&mut req, &hashes);
+        let mut shared = req.clone();
+        put_bytes(&mut shared, &[1; 16]);
+        assert!(no_cells(&list(&shared)).is_ok());
+        let mut masks = Vec::new();
+        put_bytes(&mut masks, &[1; 16]);
+        put_list(&mut req, &masks);
+        req.push(0);
+        assert_eq!(
+            no_cells(&list(&req)).unwrap(),
+            [0xc5, 1, 0xc0, 0xc0, 0xc0, 0x80]
+        );
+        *req.last_mut().unwrap() = 1;
+        assert!(no_cells(&list(&req)).is_err());
     }
 }

@@ -50,7 +50,8 @@ impl<'a> Evm<'a> {
         let is_pure = self.is_pure();
         let is_old = self.fork < Fork::London;
         // Most of the time, this is the only check before an instruction.
-        let is_special = is_pure || is_old || only_one;
+        let public = self.frames.is_some_and(|run| run.public_validation);
+        let is_special = is_pure || is_old || only_one || public;
         let has_push0 = self.fork >= Fork::Shanghai;
         let mut is_first = true;
         // No instruction changes the code that runs.
@@ -88,8 +89,12 @@ impl<'a> Evm<'a> {
             if is_special {
                 let is_over = only_one && !is_first;
                 is_first = false;
-                let is_refused =
-                    (is_pure && !is_pure_instruction(op)) || (is_old && self.fork < added_in(op));
+                let is_refused = (is_pure && !is_pure_instruction(op))
+                    || (is_old && self.fork < added_in(op))
+                    || (public
+                        && (matches!(op,0x31|0x3a..=0x3c|0x3f..=0x45|0x47..=0x48|0x4a..=0x4b|0xf0..=0xf2|0xf4|0xff)
+                            || (op == 0xf5 && depth != 0)
+                            || (op == 0x5a && code.get(pc + 1) != Some(&0xfa))));
                 if is_over || is_refused {
                     frame.pc = pc;
                     frame.gas.left = left;

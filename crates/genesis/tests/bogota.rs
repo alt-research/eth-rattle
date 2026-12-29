@@ -46,3 +46,41 @@ fn can_be_named() {
     assert_eq!(last_fork(r#""hegotaDevnet": 1,"#, &[]), Ok(Fork::Bogota1));
     assert!(last_fork(r#""hegotaDevnet": 2,"#, &[]).is_err());
 }
+
+#[test]
+fn independent_frame_upgrades() {
+    let schedule = |options: &str| {
+        let text = format!(
+            r#"{{"config":{{"chainId":7,"terminalTotalDifficulty":0,
+            "bogotaTime":10,"hegotaDevnet":1,"blobSchedule":{{"bogota":{{"max":33}}}},{options}}},
+            "gasLimit":"0x1c9c380","alloc":{{}}}}"#
+        );
+        genesis::read(&json::parse(text.as_bytes()).unwrap()).map(|v| v.0)
+    };
+    let c = schedule(r#""eip8288":true,"eip8288Time":"0x14","frameGasTime":30"#).unwrap();
+    for (t, f) in [
+        (19, Fork::Bogota1),
+        (20, Fork::Bogota8288),
+        (29, Fork::Bogota8288),
+        (30, Fork::Bogota8288V2),
+    ] {
+        let r = c.rules_at(t).unwrap();
+        assert_eq!((r.fork, r.blob_max), (f, 33));
+    }
+    let gas_first = schedule(r#""eip8288Time":21,"frameGasTime":11"#).unwrap();
+    assert_eq!(gas_first.rules_at(11).unwrap().fork, Fork::Bogota9000);
+    assert_eq!(gas_first.rules_at(21).unwrap().fork, Fork::Bogota8288V2);
+    let both = schedule(r#""eip8288Time":10,"frameGasTime":10"#).unwrap();
+    assert_eq!(both.forks.iter().filter(|(t, _)| *t == 10).count(), 1);
+    assert_eq!(both.rules_at(10).unwrap().fork, Fork::Bogota8288V2);
+    let legacy = schedule(r#""eip8288":true"#).unwrap();
+    assert_eq!(legacy.rules_at(10).unwrap().fork, Fork::Bogota8288);
+    for bad in [
+        r#""eip8288Time":9"#,
+        r#""frameGasTime":8"#,
+        r#""eip8288":false,"eip8288Time":10"#,
+        r#""eip8288":"true""#,
+    ] {
+        assert!(schedule(bad).is_err(), "{bad}");
+    }
+}

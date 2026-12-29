@@ -141,10 +141,16 @@ struct Pace {
     lacked: Option<(u64, Instant)>,
 }
 
+struct Pending {
+    proof: bool,
+    answer: Option<Vec<u8>>,
+}
+
 pub struct Peer {
     pub key: PublicKey,
     name: String,
     agreed: Agreed,
+    handshake_fork: ForkId,
     /// The connection, for ending it.
     stream: TcpStream,
     outbox: Mutex<Outbox>,
@@ -154,9 +160,10 @@ pub struct Peer {
     range: Mutex<(u64, u64)>,
     paces: Mutex<[Pace; 2]>,
     /// The requests that wait for an answer, and the answers that have come.
-    answers: Mutex<BTreeMap<u64, Option<Vec<u8>>>>,
+    answers: Mutex<BTreeMap<u64, Pending>>,
     trouble: AtomicUsize,
     is_gone: AtomicBool,
+    needs_pool: AtomicBool,
     was_called: bool,
     address: SocketAddr,
     own_address: SocketAddr,
@@ -455,14 +462,24 @@ impl Peer {
         is_enough: impl Fn(u64) -> bool,
     ) -> Option<Vec<u8>> {
         let id = network.next_request.fetch_add(1, Ordering::SeqCst) as u64;
-        lock(&self.answers).insert(id, None);
+        lock(&self.answers).insert(
+            id,
+            Pending {
+                proof: kind == eth::GET_DEPENDENCY_PROOFS,
+                answer: None,
+            },
+        );
         let mut found = None;
         if self.send(kind, &payload(id)) {
             let start = Instant::now();
             let mut looked = 0;
             while self.is_here() {
                 let time = start.elapsed().as_millis() as u64;
-                if time >= ANSWER_TIME || matches!(lock(&self.answers).get(&id), Some(Some(_))) {
+                if time >= ANSWER_TIME
+                    || lock(&self.answers)
+                        .get(&id)
+                        .is_some_and(|p| p.answer.is_some())
+                {
                     break;
                 }
                 if time >= looked + 100 {
@@ -474,8 +491,8 @@ impl Peer {
                 pause(2);
             }
         }
-        if let Some(Some(answer)) = lock(&self.answers).remove(&id) {
-            found = Some(answer);
+        if let Some(pending) = lock(&self.answers).remove(&id) {
+            found = pending.answer;
         }
         found
     }
@@ -759,7 +776,18 @@ impl Network {
         } else {
             &snap::VERSIONS
         };
-        let hello = Hello::encode(&node::client_name(), versions, self.port, &self.key.public);
+        let eth_versions: &[u64] = if self.config.has_combined_proofs() {
+            &eth::PROOF_VERSIONS
+        } else {
+            &eth::VERSIONS
+        };
+        let hello = Hello::encode_for(
+            &node::client_name(),
+            versions,
+            self.port,
+            &self.key.public,
+            eth_versions,
+        );
         let frame = line.sender.seal(eth::HELLO, &hello);
         write_in_time(&mut line.stream, &frame, end)?;
         let (kind, payload) = read_message(&mut stream, &mut receiver, end)?;
@@ -780,9 +808,9 @@ impl Network {
             let _ = write_in_time(&mut line.stream, &frame, end);
             Err(broken(why))
         };
-        let agreed = match hello.agreed(versions) {
+        let agreed = match hello.agreed_for(versions, eth_versions) {
             Some(agreed) => agreed,
-            None => return say_goodbye(USELESS, "it speaks no version of eth from 69 to 71"),
+            None => return say_goodbye(USELESS, "no common eth version"),
         };
         let address = stream.peer_addr()?;
         if let Some((reason, why)) = self.refusal(&self.peers(), key, &address.ip(), was_called) {
@@ -806,7 +834,10 @@ impl Network {
                 _ => return Err(broken("it doesn't start with its status")),
             }
         };
-        if status.network != own.network || status.first != own.first {
+        if status.version != agreed.eth
+            || status.network != own.network
+            || status.first != own.first
+        {
             return Err(broken("it is in another network"));
         }
         if !self.forks.has(&status.fork) {
@@ -815,6 +846,7 @@ impl Network {
         receiver.most = MOST_MESSAGE;
 
         let peer = Arc::new(Peer {
+            handshake_fork: status.fork,
             key: *key,
             name: hello.name,
             agreed,
@@ -826,6 +858,7 @@ impl Network {
             answers: Mutex::new(BTreeMap::new()),
             trouble: AtomicUsize::new(0),
             is_gone: AtomicBool::new(false),
+            needs_pool: AtomicBool::new(true),
             was_called,
             address,
             own_address: stream.local_addr()?,
@@ -876,7 +909,10 @@ impl Network {
         let mut peers = lock(&self.peers);
         peers.retain(|other| other.key != *key);
         shared.node().peers = neighbors(&peers);
+        // Retire requests before another connection can reuse this public key.
+        let retry = lock(&self.announced).disconnected(key);
         drop(peers);
+        self.ask_next(shared, retry);
         if let Err(error) = result {
             tell(&[format!(
                 "peer {} {} has left: {error}",
@@ -904,6 +940,7 @@ impl Network {
         // had to wait, so would what it sends itself.
         let turn = || lock_within(&self.serving, MOST_TURN);
         let mut checked = Checked::default();
+        let mut budget = ServeBudget::default();
         while peer.is_here() {
             let (number, payload) = read_message(stream, receiver, in_seconds(PATIENCE))?;
             let kind = peer
@@ -918,14 +955,20 @@ impl Network {
                 eth::HEADERS
                 | eth::BODIES
                 | eth::RECEIPTS
+                | eth::DEPENDENCY_PROOFS
                 | eth::ACCESS_LISTS
                 | snap::ACCOUNTS
                 | snap::SLOTS
                 | snap::CODES
                 | snap::NODES => {
                     let id = eth::answer_id(&payload).map_err(wrong)?;
-                    if let Some(answer) = lock(&peer.answers).get_mut(&id) {
-                        *answer = Some(payload);
+                    if let Some(pending) = lock(&peer.answers).get_mut(&id) {
+                        if pending.proof != (kind == eth::DEPENDENCY_PROOFS) {
+                            return Err(against_rules("wrong response type for proof request"));
+                        }
+                        if pending.answer.is_none() {
+                            pending.answer = Some(payload);
+                        }
                     }
                 }
                 eth::RANGE => {
@@ -940,6 +983,35 @@ impl Network {
                     let (id, hashes) = eth::read_ask_for(&payload, MOST_ITEMS).map_err(wrong)?;
                     let items = bodies_for(shared, &hashes);
                     peer.answer(eth::BODIES, &eth::answer(id, &items));
+                }
+                eth::GET_DEPENDENCY_PROOFS => {
+                    let (id, hashes) = eth::proof_request(&payload, MOST_ITEMS).map_err(wrong)?;
+                    let mut items = Vec::new();
+                    let available = budget.available();
+                    for hash in hashes.iter().take(BODIES_AT_ONCE) {
+                        if items.len() >= MOST_ANSWER || items.len() >= available {
+                            break;
+                        }
+                        let proof = match shared.node_after_others().combined_proof(hash) {
+                            Ok(proof) => proof.unwrap_or_default(),
+                            Err(problem) => {
+                                tell(&[problem]);
+                                break;
+                            }
+                        };
+                        eth::put_dependency_proof(&mut items, &proof);
+                    }
+                    if items.len() > hashes.len() {
+                        tell(&[format!(
+                            "eth/74 serving {} encoded proof bytes",
+                            items.len()
+                        )]);
+                    }
+                    budget.charge(items.len());
+                    peer.answer(eth::DEPENDENCY_PROOFS, &eth::answer(id, &items));
+                }
+                eth::GET_CELLS => {
+                    peer.answer(eth::CELLS, &eth::no_cells(&payload).map_err(wrong)?);
                 }
                 eth::GET_RECEIPTS => {
                     let version = peer.agreed.eth;
@@ -988,7 +1060,8 @@ impl Network {
                     peer.answer(snap::LISTS, &eth::answer(id, &items));
                 }
                 eth::NEW_TRANSACTIONS => {
-                    let announced = eth::read_announcement(&payload).map_err(wrong)?;
+                    let announced =
+                        eth::read_announcement_for(&payload, peer.agreed.eth).map_err(wrong)?;
                     self.want(shared, peer, &announced);
                 }
                 eth::GET_TRANSACTIONS => {
@@ -1026,7 +1099,7 @@ impl Network {
                 return;
             }
             for (kind, size, hash) in announced {
-                if !node.has_payload(hash) {
+                if !(peer.agreed.eth >= 72 && *kind == 3) && !node.has_payload(hash) {
                     missing.push((*kind, *size, *hash));
                 }
             }
@@ -1113,7 +1186,7 @@ impl Network {
             if !names.insert(name) {
                 continue;
             }
-            let fork = {
+            let (fork, same_fork) = {
                 let node = shared.node_after_others();
                 if node.is_behind {
                     return Ok(());
@@ -1123,15 +1196,23 @@ impl Network {
                     lock(&self.announced).done(&name, false);
                     continue;
                 }
-                node.fork()
+                let head = node.head_header();
+                (
+                    node.fork(),
+                    self.fork_at(head.number, head.timestamp) == peer.handshake_fork,
+                )
             };
             // Finding out who has signed it takes most of the time, and needs no node.
             checked.wait();
             checked.all += 1;
-            let mut offer = match Offer::read(&raw, fork) {
+            let mut offer = match Offer::from_peer(&raw, fork) {
                 Ok(offer) => offer,
-                Err(_) => {
+                Err(reason) => {
                     checked.refused += 1;
+                    lock(&self.announced).done(&name, false);
+                    if same_fork && matches!(reason, node::Rejection::InvalidFrame(_)) {
+                        return Err("invalid frame transaction under shared fork rules");
+                    }
                     continue;
                 }
             };
@@ -1201,12 +1282,24 @@ impl Network {
                     noted = names;
                 }
             }
-            let (fresh, oldest, head, hash, to_call) = {
+            let (fresh, inventory, oldest, head, hash, to_call) = {
                 let mut node = shared.node();
                 let fresh = node.take_fresh();
+                // Share one metadata-only snapshot across concurrent handshakes.
+                // Snapshot and fresh drain are atomic with respect to admission.
+                let inventory = (!node.is_behind
+                    && peers.iter().any(|p| p.needs_pool.load(Ordering::Relaxed)))
+                .then(|| node.pool_announcements());
                 let to_call = node.to_call.replace(Vec::new());
                 let head = node.head_header();
-                (fresh, node.oldest(), head.number, head.hash, to_call)
+                (
+                    fresh,
+                    inventory,
+                    node.oldest(),
+                    head.number,
+                    head.hash,
+                    to_call,
+                )
             };
             for name in &to_call.unwrap_or_default() {
                 if let Some((key, address, _)) = read_name(name) {
@@ -1219,8 +1312,14 @@ impl Network {
             for peer in &peers {
                 let mut new = Vec::new();
                 let is_picky = lock(&self.picky).contains(&peer.key);
-                for transaction in &fresh {
-                    if is_picky && has_frames_and_blobs(transaction.0, transaction.1) {
+                let replay = inventory
+                    .as_ref()
+                    .filter(|_| peer.needs_pool.swap(false, Ordering::Relaxed));
+                // A snapshot includes all still-public fresh transactions.
+                for transaction in replay.unwrap_or(&fresh) {
+                    if (peer.agreed.eth >= 72 && transaction.0 == 3)
+                        || (is_picky && has_frames_and_blobs(transaction.0, transaction.1))
+                    {
                         continue;
                     }
                     if peer.remember(&transaction.2) {
@@ -1228,7 +1327,16 @@ impl Network {
                     }
                 }
                 for part in new.chunks(MOST_ITEMS) {
-                    peer.send(eth::NEW_TRANSACTIONS, &eth::announce(part));
+                    if !peer.send(
+                        eth::NEW_TRANSACTIONS,
+                        &eth::announce_for(part, peer.agreed.eth),
+                    ) {
+                        let mut known = lock(&peer.has);
+                        for (_, _, hash) in part {
+                            known.remove(hash);
+                        }
+                        peer.needs_pool.store(true, Ordering::Relaxed);
+                    }
                 }
             }
             // Once in an epoch, as the version 69 has it.
@@ -1701,8 +1809,13 @@ impl Network {
         is_run: bool,
     ) -> usize {
         let count = headers.len();
-        let groups = count.div_ceil(BODIES_AT_ONCE);
+        // Limit the extra proof memory in the ready queue to 8 MiB per group.
+        let needs_proofs = is_run && self.config.has_combined_proofs();
+        let group_size = if needs_proofs { 8 } else { BODIES_AT_ONCE };
+        let groups = count.div_ceil(group_size);
         let work = Arc::new(Work {
+            group_size,
+            needs_proofs,
             headers,
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
@@ -1783,7 +1896,7 @@ impl Network {
     fn fetch(&self, work: &Work) {
         loop {
             let group = work.next.fetch_add(1, Ordering::SeqCst);
-            let first = group * BODIES_AT_ONCE;
+            let first = group * work.group_size;
             if first >= work.headers.len() {
                 return;
             }
@@ -1793,7 +1906,7 @@ impl Network {
                 }
                 pause(5);
             }
-            let end = std::cmp::min(first + BODIES_AT_ONCE, work.headers.len());
+            let end = std::cmp::min(first + work.group_size, work.headers.len());
             let wanted = &work.headers[first..end];
             let mut payloads = Vec::with_capacity(wanted.len());
             while payloads.len() < wanted.len() {
@@ -1811,8 +1924,84 @@ impl Network {
                     pause(200);
                 }
             }
+            // Historical bodies below a trusted snap pivot are never re-executed.
+            if work.needs_proofs && !self.fetch_proofs(work, wanted, &mut payloads) {
+                return;
+            }
             lock(&work.ready).insert(group, payloads);
         }
+    }
+
+    /// A body may have come from an older peer. Fetch the corresponding proofs
+    /// independently, retaining verified entries across partial and sparse answers.
+    fn fetch_proofs(&self, work: &Work, wanted: &[Wanted], payloads: &mut [Payload]) -> bool {
+        let mut missing = Vec::new();
+        for (i, block) in wanted.iter().enumerate() {
+            if !self
+                .config
+                .rules_at(block.header.timestamp)
+                .is_some_and(|rules| rules.fork >= chain::Rules::BOGOTA8288.fork)
+            {
+                continue;
+            }
+            let hash = block.header.combined_proof_hash;
+            if hash == chain::NO_BYTES {
+                payloads[i].combined_proof = Some(Vec::new());
+            } else {
+                missing.push(i);
+            }
+        }
+        while !missing.is_empty() {
+            let before = missing.len();
+            for peer in self.peers() {
+                if work.is_over.load(Ordering::SeqCst) {
+                    return false;
+                }
+                if peer.agreed.eth < 74 || !peer.is_here() {
+                    continue;
+                }
+                let hashes: Vec<_> = missing.iter().map(|&i| wanted[i].header.hash).collect();
+                let expected: Vec<_> = missing
+                    .iter()
+                    .map(|&i| wanted[i].header.combined_proof_hash)
+                    .collect();
+                let Some(answer) = peer.ask_until(
+                    self,
+                    eth::GET_DEPENDENCY_PROOFS,
+                    |id| eth::ask_for(id, &hashes),
+                    |ms| work.is_over.load(Ordering::SeqCst) || ms >= 3000,
+                ) else {
+                    continue;
+                };
+                let Ok(items) = eth::dependency_proofs(&answer, &expected, chain::MOST_PROOF_SIZE)
+                else {
+                    peer.leave();
+                    continue;
+                };
+                for (&i, item) in missing.iter().zip(items) {
+                    if let Some(proof) = item {
+                        payloads[i].combined_proof = Some(proof.to_vec());
+                        tell(&[format!(
+                            "eth/74 received {} proof bytes for block {}",
+                            proof.len(),
+                            payloads[i].number
+                        )]);
+                        *lock(&work.last) = Instant::now();
+                    }
+                }
+                missing.retain(|&i| payloads[i].combined_proof.is_none());
+                if missing.is_empty() {
+                    return true;
+                }
+            }
+            if work.is_over.load(Ordering::SeqCst) {
+                return false;
+            }
+            if missing.len() == before {
+                pause(500);
+            }
+        }
+        true
     }
 
     /// Asks a node for the next blocks of a group. Returns whether any came.
@@ -1877,8 +2066,35 @@ pub struct Wanted {
     raw: Vec<u8>,
 }
 
+/// Fixed per-connection one-second budget. Charge small/empty lookups too.
+/// Excess requests receive a zero-length prefix, never fabricated missing entries.
+#[derive(Default)]
+struct ServeBudget {
+    since: Option<Instant>,
+    spent: usize,
+}
+
+impl ServeBudget {
+    fn available(&mut self) -> usize {
+        if self
+            .since
+            .is_none_or(|t| t.elapsed() >= Duration::from_secs(1))
+        {
+            self.since = Some(Instant::now());
+            self.spent = 0;
+        }
+        (4usize << 20).saturating_sub(self.spent)
+    }
+
+    fn charge(&mut self, bytes: usize) {
+        self.spent = self.spent.saturating_add(bytes.max(256 << 10));
+    }
+}
+
 /// Blocks that several threads get and one runs.
 struct Work {
+    group_size: usize,
+    needs_proofs: bool,
     headers: Vec<Wanted>,
     /// The next group to get.
     next: AtomicUsize,
@@ -2208,6 +2424,9 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
     let mut out = Vec::new();
     for hash in hashes {
         if let Some(raw) = node.whole_transaction(hash) {
+            if peer.agreed.eth >= 72 && raw.first() == Some(&3) {
+                continue;
+            }
             peer.remember(hash);
             if has_frames_and_blobs(raw[0], raw.len()) {
                 *lock(&peer.given) = Some(Instant::now());
@@ -2224,6 +2443,21 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn empty_proof_lookups_also_consume_the_serving_budget() {
+        let mut budget = ServeBudget::default();
+        assert_eq!(budget.available(), 4 << 20);
+        budget.charge(2 << 20);
+        for _ in 0..8 {
+            budget.charge(0);
+        }
+        assert_eq!(budget.available(), 0);
+        budget.charge(1 << 20);
+        assert_eq!(budget.available(), 0);
+        budget.since = Some(Instant::now() - Duration::from_secs(2));
+        assert_eq!(budget.available(), 4 << 20);
+    }
 
     fn contact(number: usize, ip: &str, is_fixed: bool) -> Contact {
         let mut key = [0; 64];

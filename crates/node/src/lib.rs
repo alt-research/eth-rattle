@@ -32,7 +32,7 @@ pub use answer::{
     respond_to_consensus,
 };
 pub use blobs::has_right_proofs;
-pub use combine::Combiner;
+pub use combine::{Combiner, LocalProofProvider, ProofProvider, ProofReceipt};
 pub use disk::View as DiskView;
 pub use events::Subscriptions;
 pub use evm::{Copier, Filler, Flat};
@@ -40,7 +40,7 @@ pub use forks::Forks;
 pub use heal::{Healer, Missing, Part, Parts};
 pub use metrics::metrics;
 pub use node::{Builder, Choice, Forget, Neighbor, Node, Save, Saved, Status};
-pub use offer::Offer;
+pub use offer::{Offer, Rejection};
 pub use pool::may_pass;
 pub use quick::Quick;
 pub use states::{FlatPlace, Lacking, Round, has_all, slim, whole};

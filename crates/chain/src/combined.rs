@@ -1,7 +1,7 @@
 // EIP-8288: a block can leave out signatures of its transactions, and comes with one proof
 // for all of them. Neither its header nor its transactions have that proof, only its hash.
 
-use aggregate::Check;
+use aggregate::{Check, LeanVm13, ProofVerifier};
 use evm::{Fork, Hash, Signed};
 use hashes::keccak256;
 use trie::ordered_root;
@@ -12,10 +12,13 @@ use crate::error::Error;
 use crate::header::Header;
 use crate::transaction::{Transaction, leave_out};
 
+/// Consensus selection shared by import and the local builder on Bogota8288.
+pub const BLOCK_VERIFIER: LeanVm13 = LeanVm13;
+
 /// How many bytes the proof can have.
-pub const MOST_PROOF_SIZE: usize = 1 << 20;
+pub const MOST_PROOF_SIZE: usize = LeanVm13::MAX_BYTES;
 /// How much signed messages it can be about.
-const MOST_SIGNED: usize = 87_381;
+const MOST_SIGNED: usize = LeanVm13::MAX_DEPENDENCIES;
 
 /// The hash of no bytes, for a block without such a proof.
 pub const NO_BYTES: Hash = [
@@ -114,7 +117,9 @@ pub(crate) fn check_left_out(
         _ if all.is_empty() => Ok(None),
         CombinedProof::Checked => Ok(None),
         CombinedProof::Missing => Err(Error::MissingProof),
-        CombinedProof::Given(proof) => Ok(Some(Check::start(proof.to_vec(), all))),
+        CombinedProof::Given(proof) => {
+            Ok(Some(Check::start_with(BLOCK_VERIFIER, proof.to_vec(), all)))
+        }
     }
 }
 
@@ -122,6 +127,12 @@ impl Built {
     /// The signatures that one proof can be about, with what they say, each once and in
     /// order.
     pub fn signatures(&self) -> Vec<(Signed, Vec<u8>)> {
+        self.signatures_and_count().0
+    }
+
+    /// Distinct claims for the prover and the number of frames they can shorten.
+    /// One explicit message may occur in several transactions.
+    pub fn signatures_and_count(&self) -> (Vec<(Signed, Vec<u8>)>, usize) {
         let mut found = Vec::new();
         for raw in &self.transactions {
             if let Ok(Transaction {
@@ -138,9 +149,10 @@ impl Built {
                 }
             }
         }
+        let count = found.len();
         found.sort();
         found.dedup_by(|a, b| a.0 == b.0);
-        found
+        (found, count)
     }
 
     /// The same block without the signatures of `all`, which is in order, and with the one

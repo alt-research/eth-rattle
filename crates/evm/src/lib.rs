@@ -36,9 +36,9 @@ pub use env::{Block, Fork, Transaction};
 pub use fill::Filler;
 pub use flat::Flat;
 pub use frames::{
-    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, ELIDED, FrameError, FrameReceipt,
+    APPROVE_EXECUTION, APPROVE_SCOPE, ATOMIC_BATCH, DEP_VERIFY, ELIDED, FrameError, FrameReceipt,
     FrameTransaction, PROOF, SENDER, SIGNED, Signed, TransactionFrame, VERIFY, claim_size,
-    is_signature_verifier, run_frames,
+    is_signature_verifier, run_frames, validate_prefix,
 };
 pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,

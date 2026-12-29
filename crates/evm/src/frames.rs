@@ -18,6 +18,8 @@ use crate::{Address, Halt, Hash, gas, warm_precompiles};
 pub const VERIFY: u8 = 1;
 pub const SENDER: u8 = 2;
 pub const PROOF: u8 = 3;
+/// Reserved for the isolated mode-5 draft interpreter.
+pub const DEP_VERIFY: u8 = 5;
 
 // What a frame's flags say.
 pub const APPROVE_PAYMENT: u8 = 1;
@@ -142,6 +144,8 @@ pub struct FrameReceipt {
 /// The frame under way, with those before it.
 #[derive(Clone, Copy)]
 pub struct FrameRun<'a> {
+    /// Policy only. Block execution never sets this flag.
+    pub public_validation: bool,
     pub transaction: &'a FrameTransaction,
     pub current: usize,
     pub claims: &'a [Claim],
@@ -240,6 +244,11 @@ impl FrameTransaction {
         Some(claim)
     }
 
+    /// The EIP-7851 default account is resolved by the protocol.
+    pub fn uses_protocol_default(fork: Fork, code: &[u8]) -> bool {
+        fork >= Fork::Bogota1 && code == keyless_delegation_to(&DEFAULT_ACCOUNT)
+    }
+
     /// Checks the proofs that the protocol checks itself, which takes no state, so
     /// that it needn't be done while the transaction runs. `spend` gets the gas for
     /// each and says whether to check it now.
@@ -255,9 +264,13 @@ impl FrameTransaction {
                     // Reject an underfunded proof even when the precheck budget is spent.
                     if fork >= Fork::Bogota8288 && gas > 0 && frame.gas < gas::WARM_ACCESS + gas {
                         self.frames[i].is_proved = Some(false);
+                        return;
                     } else if gas > 0 && frame.gas >= gas && spend(gas) {
                         let is_proved = holds(fork, &verifier, frame, &claim);
                         self.frames[i].is_proved = Some(is_proved);
+                        if !is_proved {
+                            return;
+                        }
                     }
                 }
             }
@@ -381,6 +394,8 @@ const HALTED: Ended = Ended {
 };
 
 struct Runner<'a> {
+    public_validation: bool,
+    stop_at_payment: bool,
     state: &'a mut State,
     block: &'a Block,
     fork: Fork,
@@ -402,10 +417,45 @@ pub fn run_frames(
     common: &Transaction,
     max_cost: U256,
 ) -> Result<Vec<FrameReceipt>, FrameError> {
+    run(state, block, fork, transaction, common, max_cost, None)
+}
+
+/// Check a pool prefix with the entire original transaction visible to FRAMEPARAM.
+/// The private builder can accept a wider prefix than the public network.
+pub fn validate_prefix(
+    state: &mut State,
+    block: &Block,
+    fork: Fork,
+    transaction: &FrameTransaction,
+    common: &Transaction,
+    public: bool,
+) -> Result<Vec<FrameReceipt>, FrameError> {
+    run(
+        state,
+        block,
+        fork,
+        transaction,
+        common,
+        transaction.max_fee,
+        Some(public),
+    )
+}
+
+fn run(
+    state: &mut State,
+    block: &Block,
+    fork: Fork,
+    transaction: &FrameTransaction,
+    common: &Transaction,
+    max_cost: U256,
+    prefix: Option<bool>,
+) -> Result<Vec<FrameReceipt>, FrameError> {
     state.start_frames(transaction.frames.len());
     state.warm_address(&transaction.sender);
     let claims = transaction.claims(fork).ok_or(FrameError::Proof)?;
     let mut runner = Runner {
+        stop_at_payment: prefix.is_some(),
+        public_validation: prefix == Some(true),
         state,
         block,
         fork,
@@ -462,6 +512,16 @@ impl<'a> Runner<'a> {
             }
             self.state.clear_transient();
             self.state.set_pool(frame.state_gas);
+            if frame.mode == DEP_VERIFY {
+                // The draft adapter sets this only after checking the entire
+                // statement. An ordinary transaction cannot declare mode 5.
+                if frame.is_proved != Some(true) || self.fork != Fork::Bogota9000 {
+                    return Err(FrameError::Proof);
+                }
+                self.end(SUCCESS, frame.gas, Vec::new());
+                index += 1;
+                continue;
+            }
             if frame.mode == PROOF {
                 if !self.proves(index, frame) {
                     return Err(FrameError::Proof);
@@ -473,6 +533,9 @@ impl<'a> Runner<'a> {
 
             let ended = self.run_frame(index, frame);
             let logs = self.state.take_logs();
+            if self.public_validation && !ended.success {
+                return Err(FrameError::Verification);
+            }
             if ended.success {
                 self.state
                     .set_state_gas(index, frame.state_gas - self.state.pool());
@@ -494,6 +557,9 @@ impl<'a> Runner<'a> {
                 if is_skipping {
                     batch = None;
                 }
+            }
+            if self.stop_at_payment && self.state.approval().payer.is_some() {
+                break;
             }
             if is_last {
                 batch = None;
@@ -539,6 +605,10 @@ impl<'a> Runner<'a> {
             transaction: &common,
             fork: self.fork,
             frames: Some(FrameRun {
+                // The pool has checked the exact expiry runtime. Only that contract
+                // can inspect TIMESTAMP during public validation.
+                public_validation: self.public_validation
+                    && !(frame.mode == VERIFY && frame.flags == 0),
                 transaction: self.transaction,
                 current: index,
                 claims: &self.claims,
@@ -672,8 +742,7 @@ impl<'a> Runner<'a> {
     /// An ordinary EIP-7702 delegation to the same address follows it as usual.
     fn is_keyed(&mut self, address: &Address) -> bool {
         let code = self.state.code_of(address);
-        self.fork >= Fork::Bogota1
-            && self.state.code(code).bytes == keyless_delegation_to(&DEFAULT_ACCOUNT)
+        FrameTransaction::uses_protocol_default(self.fork, &self.state.code(code).bytes)
     }
 
     /// Reads one of the slots with an account's key, for the price of SLOAD.
@@ -814,6 +883,7 @@ impl<'a> Runner<'a> {
             transaction: self.common,
             fork: self.fork,
             frames: Some(FrameRun {
+                public_validation: self.public_validation,
                 transaction: self.transaction,
                 current: index,
                 claims: &self.claims,
@@ -1092,7 +1162,7 @@ impl<'a> Evm<'a> {
             0x07 => U256::from_bool(frame.flags & ATOMIC_BATCH != 0),
             0x08 => frame.value,
             0x09 => U256::from_u64(frame.state_gas),
-            0x0a => U256::from_u64(run.receipts[index].gas),
+            0x0a if !run.public_validation => U256::from_u64(run.receipts[index].gas),
             0x0b => U256::from_u64(self.state.state_gas(index)),
             _ => return Err(Halt),
         })

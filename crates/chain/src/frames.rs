@@ -26,7 +26,7 @@ const SIGNATURE_BYTE_FLOOR_GAS: u64 = 48;
 
 /// A contract that fails once some time has passed. A frame that calls it has
 /// to have a fixed form, so that everybody can see when the transaction ends.
-const EXPIRY_VERIFIER: Address = [
+pub const EXPIRY_VERIFIER: Address = [
     0x81, 0x41, 0x3f, 0x0c, 0xf1, 0x2e, 0x9b, 0x6a, 0x49, 0xb1, 0xd0, 0x43, 0x9e, 0x08, 0x1c, 0x57,
     0x7d, 0x57, 0xff, 0xff,
 ];
@@ -54,6 +54,14 @@ impl Limits {
 
 /// Checks what takes neither the block nor the state.
 pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, TransactionError> {
+    frame_limits(fork, transaction, None)
+}
+
+pub(crate) fn frame_limits(
+    fork: Fork,
+    transaction: &Transaction,
+    draft: Option<u64>,
+) -> Result<Limits, TransactionError> {
     let sender = transaction.sender;
     let inner = match &transaction.frames {
         Some(inner) => inner,
@@ -80,8 +88,13 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         return wrong("their number");
     }
 
-    // Both Hegotá devnets keep the Amsterdam base price.
-    let mut intrinsic = BASE_GAS_SINCE_AMSTERDAM + FRAME_GAS * frames.len() as u64;
+    // The ECDSA recovery allowance is absent from both sides of the new price.
+    let base = match fork {
+        Fork::Bogota9000 | Fork::Bogota8288V2 => 9_000,
+        _ => BASE_GAS_SINCE_AMSTERDAM,
+    };
+    let base = base + draft.unwrap_or_default();
+    let mut intrinsic = base + FRAME_GAS * frames.len() as u64;
     let mut size = 0;
     let mut signatures = 0;
     let mut gas = 0u64;
@@ -90,6 +103,9 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
     let mut i = 0;
     while i < frames.len() {
         let frame = &frames[i];
+        if frame.mode > PROOF && draft.is_none() {
+            return wrong("mode");
+        }
         // Reject oversized components before summing them. Even when the
         // sum would overflow, this is a gas limit error on devnet-1.
         if fork >= Fork::Bogota1 && (frame.gas > GAS_CAP || frame.state_gas > WHOLE_GAS_CAP) {
@@ -161,9 +177,8 @@ pub fn check_frames(fork: Fork, transaction: &Transaction) -> Result<Limits, Tra
         size += frame_size(frame) as u64;
         i += 1;
     }
-    let floor = BASE_GAS_SINCE_AMSTERDAM
-        + FRAME_BYTE_FLOOR_GAS * (size - signatures)
-        + SIGNATURE_BYTE_FLOOR_GAS * signatures;
+    let floor =
+        base + FRAME_BYTE_FLOOR_GAS * (size - signatures) + SIGNATURE_BYTE_FLOOR_GAS * signatures;
     if gas > GAS_CAP || intrinsic + gas > GAS_CAP || floor > GAS_CAP {
         return Err(TransactionError::GasOverCap);
     }
@@ -293,6 +308,18 @@ pub fn execute_frames(
     used: &mut Usage,
 ) -> Result<Receipt, TransactionError> {
     let limits = check_frames(rules.fork, transaction)?;
+    execute_with_limits(state, block, rules, transaction, frames, used, limits)
+}
+
+pub(crate) fn execute_with_limits(
+    state: &mut State,
+    block: &Block,
+    rules: &Rules,
+    transaction: &Transaction,
+    frames: &FrameTransaction,
+    used: &mut Usage,
+    limits: Limits,
+) -> Result<Receipt, TransactionError> {
     if transaction.chain_id != Some(block.chain_id) {
         return Err(TransactionError::ChainId);
     }

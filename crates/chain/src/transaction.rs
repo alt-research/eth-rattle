@@ -164,6 +164,16 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     if raw.is_empty() || raw[0] != 6 {
         return keccak256(raw);
     }
+    if fork >= Fork::Bogota1 {
+        return frame_signing_hash(raw, fork).map_or_else(
+            || keccak256(raw),
+            |wide| {
+                let mut signed = [0; 32];
+                signed.copy_from_slice(&wide[..32]);
+                signed
+            },
+        );
+    }
     let frames = match Transaction::decode_in_block(raw, fork) {
         Ok(Transaction {
             frames: Some(frames),
@@ -173,9 +183,7 @@ pub fn transaction_hash(raw: &[u8], fork: Fork) -> Hash {
     };
     let mut signed = [0u8; 32];
     signed.copy_from_slice(&frames.signature_hash[..32]);
-    if fork >= Fork::Bogota1 {
-        return signed;
-    }
+
     let mut proofs = Vec::new();
     for frame in &frames.frames {
         if frame.mode == PROOF {
@@ -230,7 +238,7 @@ impl Transaction {
     /// Reads a block transaction whose proof may be covered by EIP-8288.
     pub fn decode_in_block(bytes: &[u8], fork: Fork) -> Result<Transaction, TransactionError> {
         if bytes.first() == Some(&6) && fork >= Fork::Bogota8288 {
-            return decode_frames(&bytes[1..], fork, true);
+            return decode_frames(&bytes[1..], fork, FrameForm::Block);
         }
         Transaction::decode(bytes, fork)
     }
@@ -255,7 +263,7 @@ impl Transaction {
         match bytes[0] {
             0xc0..=0xff => decode_legacy(bytes, fork, known),
             kind if !has_type(fork, kind) => Err(TransactionError::Type),
-            6 => decode_frames(&bytes[1..], fork, false),
+            6 => decode_frames(&bytes[1..], fork, FrameForm::Complete),
             kind => decode_typed(kind, &bytes[1..], known),
         }
     }
@@ -451,12 +459,39 @@ fn decode_authorization(mut item: Reader) -> Result<Authorization, TransactionEr
     ))
 }
 
-/// Reads a transaction of EIP-8141, which may lack proofs if `can_lack`. Those that it has
-/// aren't checked here.
+#[derive(Clone, Copy)]
+enum FrameForm {
+    Draft,
+    Complete,
+    Block,
+    Projection,
+}
+
+/// EIP-8141 signing digest, including for an already stripped signing preimage.
+/// This API never returns an executable transaction or authorizes an omitted proof.
+pub fn frame_signing_hash(raw: &[u8], fork: Fork) -> Option<[u8; 40]> {
+    if fork < Fork::Bogota1 || raw.first() != Some(&6) {
+        return None;
+    }
+    Some(
+        decode_frames(&raw[1..], fork, FrameForm::Projection)
+            .ok()?
+            .frames?
+            .signature_hash,
+    )
+}
+
+pub(crate) fn draft_frames(raw: &[u8]) -> Result<Transaction, TransactionError> {
+    if raw.first() != Some(&6) {
+        return Err(TransactionError::Type);
+    }
+    decode_frames(&raw[1..], Fork::Bogota9000, FrameForm::Draft)
+}
+
 fn decode_frames(
     bytes: &[u8],
     fork: Fork,
-    can_lack: bool,
+    form: FrameForm,
 ) -> Result<Transaction, TransactionError> {
     let mut reader = Reader::of_list(bytes)?;
     let chain_id = reader.u64()?;
@@ -468,7 +503,7 @@ fn decode_frames(
     let mut items = reader.list()?;
     let mut frames = Vec::new();
     while !items.is_empty() {
-        frames.push(decode_frame(items.list()?, fork, can_lack)?);
+        frames.push(decode_frame(items.list()?, fork, form)?);
     }
     let mut fees = reader.list()?;
     let max_fee = fees.u256()?;
@@ -491,7 +526,10 @@ fn decode_frames(
     };
     for frame in &transaction.frames {
         // Until now, only those without their proofs count as proved.
-        if frame.is_proved.is_some() && !transaction.can_leave_out(fork, frame) {
+        if !matches!(form, FrameForm::Projection)
+            && frame.is_proved.is_some()
+            && !transaction.can_leave_out(fork, frame)
+        {
             return Err(TransactionError::Frames("a frame without its proof"));
         }
     }
@@ -518,15 +556,20 @@ fn decode_frames(
 fn decode_frame(
     mut item: Reader,
     fork: Fork,
-    can_lack: bool,
+    form: FrameForm,
 ) -> Result<TransactionFrame, TransactionError> {
     let mode = item.u64()?;
     let mut flags = item.u64()?;
-    let lacks_proof = can_lack && mode == PROOF as u64 && flags == ELIDED as u64;
+    let lacks_proof = matches!(form, FrameForm::Block | FrameForm::Projection)
+        && mode == PROOF as u64
+        && flags == ELIDED as u64;
     if lacks_proof {
         flags = 0;
     }
-    if mode > PROOF as u64 || flags > 7 {
+    if (mode > PROOF as u64
+        && !(matches!(form, FrameForm::Draft) && mode == crate::draft8288::MODE as u64))
+        || flags > 7
+    {
         return Err(TransactionError::Frames("mode or flags"));
     }
     let to = item.optional_address()?;

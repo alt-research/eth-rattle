@@ -5,6 +5,7 @@
 //            [--listen ADDRESS:PORT] [--public ADDRESS] [--peers ENODE,...]
 //            [--import CHAIN.rlp] [--sync full|snap] [--history BLOCKS]
 //            [--testing on|off] [--combine SIGNATURES] [--flat auto|on|off]
+//            [--proof-sidecar PATH --proof-backend metal|cuda]
 //
 // The last file has encoded blocks one after another, as geth's `export` writes
 // them. The client runs them first, and starts with the last one.
@@ -27,8 +28,9 @@
 // should allow.
 //
 // With `--combine`, blocks that the client makes get one proof for all their signatures of
-// leanSPHINCS, from so many on (EIP-8288). This takes all processors for seconds, and only
-// a test network whose genesis file has `eip8288` allows such blocks.
+// leanSPHINCS, from so many on (EIP-8288). Only a test network whose genesis file has
+// `eip8288` allows such blocks. CPU proving is the default. Enabling a sidecar
+// sends accepted claims and signatures to its upstream, even before inclusion.
 
 mod announced;
 mod discovery;
@@ -37,6 +39,7 @@ mod door;
 mod http;
 mod lists;
 mod network;
+mod revision3;
 mod serve;
 mod socket;
 mod sync;
@@ -137,6 +140,8 @@ struct Options {
     /// How many blocks before that state it gets.
     history: usize,
     combine_from: Option<usize>,
+    sidecar: Option<String>,
+    backend: Option<u32>,
 }
 
 /// What all connections use.
@@ -165,6 +170,7 @@ struct Shared {
     readers: Readers,
     quick: Arc<Quick>,
     /// Rings when there may be a block to make, or something to rehearse.
+    combiner: std::sync::OnceLock<thread::Thread>,
     bell: Arc<Bell>,
     config: Config,
     /// What users may call this machine.
@@ -634,7 +640,12 @@ fn make_blocks(shared: &Shared) {
         };
         if let Some(mut builder) = builder {
             match builder.run() {
-                Ok(built) => shared.node().end_build(&builder, built),
+                Ok(built) => {
+                    shared.node().end_build(&builder, built);
+                    if let Some(worker) = shared.combiner.get() {
+                        worker.unpark();
+                    }
+                }
                 Err(problem) => {
                     shared.node().counts.failed_builds += 1;
                     tell(&[problem]);
@@ -647,16 +658,72 @@ fn make_blocks(shared: &Shared) {
 }
 
 /// Makes one proof for the signatures of the blocks that `make_blocks` makes (EIP-8288),
-/// with all processors. This doesn't hold the node.
-fn combine(shared: &Shared) {
+/// prioritizing a build over queued pool batches. Proving runs outside the node lock.
+fn combine(shared: &Shared, mut sidecar: Option<revision3::Client>) {
+    let _ = shared.combiner.set(thread::current());
     loop {
-        thread::sleep(Duration::from_millis(20));
-        let combiner = shared.node_after_others().start_combine();
-        if let Some(combiner) = combiner {
-            match combiner.run() {
-                Ok(combined) => shared.node().end_combine(&combiner, combined),
-                Err(problem) => tell(&[problem]),
+        // Wake immediately on a new build. Keep a timeout for pool work.
+        thread::park_timeout(Duration::from_millis(20));
+        let (job, batch, parent, height, fork) = {
+            let mut node = shared.node_after_others();
+            let job = node.start_combine();
+            let batch = if job.is_none() {
+                node.take_staged()
+            } else {
+                None
+            };
+            (
+                job,
+                batch,
+                node.head_header().hash,
+                node.head_header().slot_number,
+                node.fork() as u32,
+            )
+        };
+        if let Some(client) = &mut sidecar {
+            client.observe(parent, fork);
+        }
+        if let Some(job) = job {
+            let pickup = job.ordered().elapsed().as_micros();
+            let result = match &mut sidecar {
+                Some(client) => job.run_with(client),
+                None => job.run(),
+            };
+            match result {
+                Ok(combined) => {
+                    let len = combined.proof.len();
+                    let proof = to_hex(&hashes::keccak256(&combined.proof));
+                    let published = shared.node().end_combine(&job, combined);
+                    if sidecar.is_some() {
+                        tell(&[format!(
+                            "BUILD13 proof={proof} pickup_us={pickup} total_us={} receipt={}",
+                            job.ordered().elapsed().as_micros(),
+                            u8::from(
+                                sidecar
+                                    .as_ref()
+                                    .and_then(node::ProofProvider::receipt)
+                                    .is_some()
+                            )
+                        )]);
+                    }
+                    tell(&[format!(
+                        "{}, proof {len} bytes verified={proof} published={}",
+                        job.description(),
+                        published
+                            .as_ref()
+                            .map(|h| to_hex(h))
+                            .unwrap_or_else(|| "no".into())
+                    )]);
+                }
+                Err(reason) => {
+                    if let Some(client) = &mut sidecar {
+                        client.reset();
+                    }
+                    tell(&[format!("{} keeping inline: {reason}", job.description())]);
+                }
             }
+        } else if let Some(client) = &mut sidecar {
+            client.advance(batch.as_deref(), height);
         }
     }
 }
@@ -905,6 +972,8 @@ fn options(arguments: &[String]) -> Option<Options> {
         flat: Wish::Off,
         history: usize::MAX,
         combine_from: None,
+        sidecar: None,
+        backend: None,
     };
     let mut i = 1;
     while i < arguments.len() {
@@ -943,10 +1012,23 @@ fn options(arguments: &[String]) -> Option<Options> {
                 }
             }
             "--history" => options.history = value.parse().ok()?,
+            "--proof-sidecar" if !value.is_empty() => options.sidecar = Some(value),
+            "--proof-backend" => {
+                options.backend = Some(match value.as_str() {
+                    "metal" => 1,
+                    "cuda" => 2,
+                    _ => return None,
+                })
+            }
             "--combine" => options.combine_from = Some(value.parse().ok()?),
             _ => return None,
         }
         i += 2;
+    }
+    if options.sidecar.is_some() != options.backend.is_some()
+        || (options.sidecar.is_some() && options.combine_from.is_none())
+    {
+        return None;
     }
     if options.genesis.is_empty() || options.data.is_empty() {
         return None;
@@ -1170,7 +1252,20 @@ fn run(options: &Options) -> Result<(), String> {
         // Otherwise the first block with such a proof would take seconds.
         thread::spawn(|| aggregate::prepare(processors()));
     }
+    let sidecar = options
+        .sidecar
+        .as_ref()
+        .zip(options.backend)
+        .map(|(path, backend)| {
+            tell(&[format!(
+                "revision 3 GPU policy={backend}, forwarding accepted proof claims to {path}"
+            )]);
+            revision3::Client::new(path.clone(), first.header.hash, backend)
+        });
     let (mut node, order) = Node::open(config, first, &options.data)?;
+    if sidecar.is_some() {
+        node.enable_staging();
+    }
     node.is_for_tests = options.is_for_tests;
     let folder = format!("{}/flat", options.data);
     if options.flat == Wish::Off {
@@ -1244,6 +1339,7 @@ fn run(options: &Options) -> Result<(), String> {
         busy: Arc::clone(&node.busy),
         config: node.config.clone(),
         quick: Arc::clone(node.quick()),
+        combiner: std::sync::OnceLock::new(),
         bell: Arc::clone(node.bell()),
         readers: Readers::new(Arc::clone(node.crew()), Arc::clone(node.seen())),
         node: Mutex::new(node),
@@ -1273,7 +1369,7 @@ fn run(options: &Options) -> Result<(), String> {
     if options.combine_from.is_some() {
         shared.node().combine_from = options.combine_from;
         let other = Arc::clone(&shared);
-        needed(thread::spawn(move || combine(&other)));
+        needed(thread::spawn(move || combine(&other, sidecar)));
     }
     let other = Arc::clone(&shared);
     thread::spawn(move || rehearse(&other));
@@ -1297,7 +1393,7 @@ fn main() {
                  \x20             [--listen ADDRESS:PORT] [--public ADDRESS]\n\
                  \x20             [--peers ENODE,...] [--import CHAIN.rlp]\n\
                  \x20             [--sync full|snap] [--history BLOCKS]\n\
-                 \x20             [--testing on|off] [--combine SIGNATURES] [--flat auto|on|off]"
+                 \x20             [--testing on|off] [--combine SIGNATURES] [--flat auto|on|off] [--proof-sidecar PATH --proof-backend metal|cuda]"
             );
             std::process::exit(2);
         }

@@ -244,8 +244,8 @@ fn is_for(version: u64, fork: Fork) -> bool {
         Fork::Prague | Fork::Osaka => version == 4,
         Fork::Amsterdam => version == 5,
         // The test networks of this fork have no lists of transactions, and use version 5.
-        Fork::Bogota | Fork::Bogota1 => version == 5 || version == 6,
-        Fork::Bogota8288 => version == 7,
+        Fork::Bogota | Fork::Bogota1 | Fork::Bogota9000 => version == 5 || version == 6,
+        Fork::Bogota8288 | Fork::Bogota8288V2 => version == 7,
         // Blocks from before the merge come from no consensus layer.
         _ => false,
     }
@@ -468,7 +468,8 @@ fn can_ask_for(version: u64, fork: Fork) -> bool {
         Fork::Shanghai => version == 2,
         Fork::Cancun | Fork::Prague | Fork::Osaka => version == 3,
         Fork::Amsterdam => version == 4,
-        Fork::Bogota | Fork::Bogota1 | Fork::Bogota8288 => version == 4 || version == 5,
+        Fork::Bogota | Fork::Bogota1 | Fork::Bogota9000 => version == 4 || version == 5,
+        Fork::Bogota8288 | Fork::Bogota8288V2 => version == 4,
         _ => false,
     }
 }
@@ -553,8 +554,24 @@ pub fn gives(version: u64, fork: Fork) -> bool {
         Fork::Cancun => version == 3,
         Fork::Prague => version == 4,
         Fork::Osaka => version == 5,
-        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 => version == 6,
-        Fork::Bogota8288 => version == 8,
+        Fork::Amsterdam | Fork::Bogota | Fork::Bogota1 | Fork::Bogota9000 => version == 6,
+        Fork::Bogota8288 | Fork::Bogota8288V2 => version == 8,
         _ => false,
+    }
+}
+
+#[test]
+fn gas_repricing_does_not_change_engine_versions() {
+    for (fork, new, get) in [
+        (Fork::Bogota9000, 6, 6),
+        (Fork::Bogota8288, 7, 8),
+        (Fork::Bogota8288V2, 7, 8),
+    ] {
+        assert!(can_ask_for(4, fork));
+        assert_eq!(can_ask_for(5, fork), fork == Fork::Bogota9000);
+        for version in 6..=8 {
+            assert_eq!(is_for(version, fork), version == new);
+            assert_eq!(gives(version, fork), version == get);
+        }
     }
 }
