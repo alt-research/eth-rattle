@@ -41,6 +41,29 @@ pub fn make_record(
     number: u64,
     random: &mut Random,
 ) -> Vec<u8> {
+    let endpoint = (!place.ip.is_unspecified()).then_some(place);
+    signed_record(key, endpoint, fork, number, random)
+}
+
+/// Some discovery-only bootnodes need the UDP fields even before we know our address.
+/// Keep the unspecified IP so no peer takes its own loopback for our address.
+pub fn make_boot_record(
+    key: &Key,
+    place: &Place,
+    fork: &ForkId,
+    number: u64,
+    random: &mut Random,
+) -> Vec<u8> {
+    signed_record(key, Some(place), fork, number, random)
+}
+
+fn signed_record(
+    key: &Key,
+    endpoint: Option<&Place>,
+    fork: &ForkId,
+    number: u64,
+    random: &mut Random,
+) -> Vec<u8> {
     let mut content = Vec::new();
     put_u64(&mut content, number);
     put_bytes(&mut content, b"eth");
@@ -53,21 +76,19 @@ pub fn make_record(
     put_bytes(&mut content, b"id");
     put_bytes(&mut content, b"v4");
     // The names have to be in order.
-    let names: [&[u8]; 3] = match place.ip {
-        IpAddr::V4(_) => [b"ip", b"tcp", b"udp"],
-        IpAddr::V6(_) => [b"ip6", b"tcp6", b"udp6"],
-    };
-    let has_place = !place.ip.is_unspecified();
-    if has_place {
-        put_bytes(&mut content, names[0]);
+    let six = endpoint.is_some_and(|place| place.ip.is_ipv6());
+    if let Some(place) = endpoint {
+        put_bytes(&mut content, if six { b"ip6" } else { b"ip" });
         put_ip(&mut content, &place.ip);
     }
     put_bytes(&mut content, b"secp256k1");
     put_bytes(&mut content, &shorten(&key.public));
-    if has_place {
-        put_bytes(&mut content, names[1]);
-        put_u64(&mut content, place.tcp as u64);
-        put_bytes(&mut content, names[2]);
+    if let Some(place) = endpoint {
+        if !place.ip.is_unspecified() {
+            put_bytes(&mut content, if six { b"tcp6" } else { b"tcp" });
+            put_u64(&mut content, place.tcp as u64);
+        }
+        put_bytes(&mut content, if six { b"udp6" } else { b"udp" });
         put_u64(&mut content, place.udp as u64);
     }
     sign_record(key, &content, random)
@@ -201,7 +222,7 @@ impl Record {
     /// Where the node can be asked, if it says so.
     pub fn place(&self) -> Option<Place> {
         let ip = self.ip?;
-        if self.udp == 0 {
+        if ip.to_canonical().is_unspecified() || self.udp == 0 {
             return None;
         }
         Some(Place {

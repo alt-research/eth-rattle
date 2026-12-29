@@ -307,17 +307,26 @@ impl Table {
             Some(at) => at,
             None => return,
         };
-        let record = if number < common.record_number {
-            common.record.clone()
+        let request = &self.requests[at];
+        let record = if number >= common.record_number {
+            &[][..]
+        } else if number == 0
+            && self.first.iter().any(|seed| {
+                seed.key == request.key
+                    && seed.place.tcp == 0
+                    && SocketAddr::new(seed.place.ip, seed.place.udp) == *from
+            })
+        {
+            common.boot_record.as_deref().unwrap_or(&common.record)
         } else {
-            Vec::new()
+            &common.record
         };
         let nonce = fresh_nonce(&mut common.random);
         let made = log_in(
             &common.network.key,
             &self.requests[at].key,
             &packet.head,
-            &record,
+            record,
             &nonce,
             &self.requests[at].message,
             &mut common.random,
@@ -529,7 +538,14 @@ impl Table {
             }
             if let Some(record) = &entry.record {
                 let is_near = is_wanted[steps(id, &self.own_id) as usize];
-                if is_there && is_near && is_plausible(&entry.place.ip, to) {
+                if is_there
+                    && is_near
+                    && record.place().is_some_and(|place| {
+                        place.ip == entry.place.ip
+                            && place.udp == entry.place.udp
+                            && is_plausible(&place.ip, to)
+                    })
+                {
                     out.push(record.bytes.clone());
                 }
             }
@@ -591,10 +607,18 @@ impl Table {
     /// Takes a record that came from `from`. For `most_tried` see `add`.
     fn learn(&mut self, common: &Common, record: Record, from: &IpAddr, most_tried: usize) {
         let id = keccak256(&record.key);
-        let place = match record.place() {
-            Some(place) if is_plausible(&place.ip, from) => Some(place),
-            _ => None,
-        };
+        if record.ip.is_some_and(|ip| !is_plausible(&ip, from)) {
+            return;
+        }
+        if self
+            .nodes
+            .get(&id)
+            .and_then(|entry| entry.record.as_ref())
+            .is_some_and(|known| record.number <= known.number)
+        {
+            return;
+        }
+        let place = record.place();
         // The table has room for few of the nodes of all networks, and those of this
         // one are rare. The record has their signature.
         if let (Some(place), true) = (&place, id != self.own_id) {
@@ -602,10 +626,6 @@ impl Table {
         }
         let place = place.filter(|place| place.udp > LOWEST_PORT);
         if let Some(entry) = self.nodes.get_mut(&id) {
-            let known = entry.record.as_ref().map_or(0, |record| record.number);
-            if entry.record.is_some() && record.number <= known {
-                return;
-            }
             if let Some(place) = place {
                 if (place.ip, place.udp) != (entry.place.ip, entry.place.udp) {
                     entry.answered = None;
