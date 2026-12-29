@@ -5,6 +5,7 @@ use rlp::{Reader, RlpError, put_bytes, put_list, put_u64};
 
 use crate::rlpx::PublicKey;
 use crate::snap;
+use crate::snappy::expand;
 
 type Hash = [u8; 32];
 
@@ -168,14 +169,26 @@ impl Hello {
     }
 }
 
-/// Why a node ends a connection, as a number.
+/// Why a node ends a connection, as a number. ethrex packs it before the hello too, although
+/// messages are packed only after that. Packed bytes start with their length, so they would
+/// look like another reason with something behind it.
 pub fn read_reason(payload: &[u8]) -> u64 {
+    plain_reason(payload).unwrap_or_else(|_| match expand(payload, MOST_OF_A_REASON) {
+        Ok(payload) => plain_reason(&payload).unwrap_or(0),
+        Err(_) => 0,
+    })
+}
+
+const MOST_OF_A_REASON: usize = 64;
+
+fn plain_reason(payload: &[u8]) -> Result<u64, RlpError> {
     let mut reader = Reader::new(payload);
     let found = match reader.next_is_list() {
-        true => reader.list().and_then(|mut fields| fields.u64()),
-        false => reader.u64(),
+        true => reader.list()?.u64()?,
+        false => reader.u64()?,
     };
-    found.unwrap_or(0)
+    reader.finish()?;
+    Ok(found)
 }
 
 pub fn reason(number: u64) -> Vec<u8> {
@@ -594,6 +607,7 @@ pub fn read_enode(text: &str) -> Option<(PublicKey, &str, Option<u16>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::snappy::shrink;
 
     /// A transaction of type 0 is a list, and one with a type is a string that begins with it.
     #[test]
@@ -657,6 +671,10 @@ mod tests {
         let read = read_announcement(&announce(&announced));
         assert_eq!(read, Ok(announced.to_vec()));
         assert_eq!((read_reason(&reason(4)), read_reason(&[4])), (4, 4));
+        // Packed, as ethrex sends "too many peers" before the hello
+        assert_eq!(read_reason(&[2, 4, 0xc1, 4]), 4);
+        assert_eq!(read_reason(&shrink(&reason(0x10))), 0x10);
+        assert_eq!((read_reason(&[]), read_reason(&[2, 4, 0xc1])), (0, 0));
 
         let body = Body {
             transactions: vec![vec![0xc1, 5], vec![2, 0xc1, 5]],
