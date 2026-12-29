@@ -964,6 +964,23 @@ With 32 processors, the block had to run 5 of its 267 transactions again, and 24
 the helper threads have less time, and the gain comes mostly from reading each transaction just
 before it runs.
 
+### Fewer threads than processors
+
+Threads that wait for each other can cost more than they bring. With more threads than processors, the
+system stops some that have a result, and the block waits for them. Now an eighth of the processors
+stays free for the block and what else it needs. More threads start only when many reads had to wait for
+the disk. Several threads also list and add what a block has changed, for the root of the state.
+
+120 blocks of mainnet on 29 December 2026, with 16 processors, six rounds in turns. The state was a
+small one, with only what these blocks need, and in memory. A state of full size on a slow disk wasn't
+measured with this version:
+
+| On average | Block | Block and choice of the head |
+|---|---|---|
+| v0.3.1 | 27.1 ms | 27.8 ms |
+| Now | 19.1 ms | 19.7 ms |
+| ethrex 35.0.0 | 16.7 ms | 21.2 ms |
+
 ### The longest transactions
 
 After that, a block took about as long as its longest transaction, and those check proofs of
