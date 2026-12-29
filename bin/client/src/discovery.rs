@@ -26,6 +26,8 @@ pub const BUCKET_SIZE: usize = 16;
 pub const MOST_NODES: usize = 16;
 /// How many nodes are asked for more at once.
 pub const ASKED_AT_ONCE: usize = 3;
+/// Leave time for the other node to ping us and receive our pong, as in geth.
+const BOND_TIME: u64 = 500;
 /// How long a packet counts, in seconds.
 const LIFETIME: u64 = 20;
 /// After so many missing answers in a row, a node is forgotten.
@@ -76,6 +78,8 @@ struct Entry {
     failures: u32,
     /// The request for its record.
     request: Option<Hash>,
+    /// When to ask for its record, or to try once more if the packets crossed.
+    ask_record_at: Option<Instant>,
     /// The number of the record that is known, if one is.
     record: Option<u64>,
     /// When it was last asked for other nodes, and how many it may still name.
@@ -210,6 +214,7 @@ fn add_node(
             ping: None,
             failures: 0,
             request: None,
+            ask_record_at: None,
             record: None,
             asked: None,
             left: 0,
@@ -393,7 +398,15 @@ impl Discovery {
         }
         let mut pinged = Vec::new();
         let mut gone = Vec::new();
+        let mut records = Vec::new();
+        let now = Instant::now();
         for (key, entry) in self.nodes.iter_mut() {
+            if entry.ask_record_at.is_some_and(|at| now >= at) && records.len() < 30 {
+                entry.ask_record_at = None;
+                if entry.is_proved() {
+                    records.push((*key, entry.place));
+                }
+            }
             if let Some((_, time, _)) = entry.ping {
                 if !is_past(time, ANSWER_TIME) {
                     continue;
@@ -411,6 +424,15 @@ impl Discovery {
         }
         for key in gone {
             self.nodes.remove(&key);
+        }
+        for (key, place) in records {
+            let hash = self.send(&Packet::AskRecord, &place);
+            if let Some(entry) = self.nodes.get_mut(&key) {
+                if entry.request.is_none() {
+                    entry.ask_record_at = Some(Instant::now() + Duration::from_millis(ANSWER_TIME));
+                }
+                entry.request = Some(hash);
+            }
         }
         for (key, place) in pinged {
             self.ping(&key, &place);
@@ -461,6 +483,14 @@ impl Discovery {
             target = *self.common.network.public();
         }
         for node in self.nearest(&keccak256(&target), ASKED_AT_ONCE) {
+            if self
+                .nodes
+                .get(&node.key)
+                .and_then(|entry| entry.answered)
+                .is_none_or(|time| !is_past(time, BOND_TIME))
+            {
+                continue;
+            }
             self.send(&Packet::Find(target), &node.place);
             if let Some(entry) = self.nodes.get_mut(&node.key) {
                 entry.asked = Some(Instant::now());
@@ -549,13 +579,16 @@ impl Discovery {
             }
             Packet::Record { request, record } => {
                 let entry = match self.nodes.get_mut(&key) {
-                    Some(entry) if entry.request == Some(request) => entry,
+                    Some(entry) if entry.request == Some(request) && entry.place.ip == place.ip => {
+                        entry
+                    }
                     _ => return,
                 };
-                entry.request = None;
                 let ip = entry.place.ip;
                 if let Some(record) = Record::read(&record) {
                     if record.key == key {
+                        entry.request = None;
+                        entry.ask_record_at = None;
                         entry.record = Some(record.number);
                         self.common.add_contact(&record, &ip);
                     }
@@ -597,10 +630,8 @@ impl Discovery {
             self.common.learn_place(shared, &place.ip, &seen);
         }
         if is_new {
-            let hash = self.send(&Packet::AskRecord, &place);
-            if let Some(entry) = self.nodes.get_mut(key) {
-                entry.request = Some(hash);
-            }
+            entry.request = None;
+            entry.ask_record_at = Some(Instant::now() + Duration::from_millis(BOND_TIME));
         }
     }
 }
