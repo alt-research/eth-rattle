@@ -847,7 +847,7 @@ fn remove_others(folder: &str, summary: &Summary) -> Result<(), Error> {
             let is_mine = ["pieces-", "table-", "run-"]
                 .iter()
                 .any(|start| name.starts_with(start));
-            if is_mine && name != pieces && name != table {
+            if layout::obsolete(is_mine, name == pieces, name == table) {
                 std::fs::remove_file(format!("{folder}/{name}"))?;
             }
         }
@@ -954,18 +954,26 @@ impl Disk {
         let table =
             Table::open(&table_path(folder, summary.table), summary.buckets).map_err(fail)?;
         let size = size_of(&pieces).map_err(fail)?;
-        let end = layout::recovery_end(summary.merged, summary.end, size)
-            .ok_or_else(|| format!("{folder}: invalid committed piece range"))?;
-        if Some(size_of(&table.file).map_err(fail)?) != layout::table_size(summary.buckets) {
-            return Err(format!("{folder}: wrong table length"));
-        }
+        let bytes = size_of(&table.file).map_err(fail)?;
+        let (from, end, trim) = layout::restart(&summary, size, bytes).ok_or_else(|| {
+            if layout::table_size(summary.buckets) != Some(bytes) {
+                format!("{folder}: wrong table length")
+            } else {
+                format!("{folder}: invalid committed piece range")
+            }
+        })?;
         // Parse the pending index before changing either generation. If the
         // committed records are damaged, keep all the evidence for recovery.
         let mut recent = Lists::default();
-        if summary.merged < end {
-            recent.add(places_in(&pieces, summary.merged, end).map_err(fail)?);
+        if from < end {
+            recent.add(places_in(&pieces, from, end).map_err(fail)?);
         }
-        if size > end {
+        // A process can die between rename and directory sync. Make the
+        // observed name durable before retiring either generation.
+        File::open(folder)
+            .and_then(|dir| dir.sync_all())
+            .map_err(fail)?;
+        if trim {
             pieces.set_len(end).map_err(fail)?;
         }
         remove_others(folder, &summary).map_err(fail)?;
@@ -1546,6 +1554,9 @@ impl Disk {
         )
         .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
         let table = Table::open(&table_path(&self.folder, next.table), next.buckets)?;
+        if layout::restart(&next, size_of(&self.pieces)?, size_of(&table.file)?).is_none() {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
         if !self.is_copy {
             write_head(&self.folder, &next, &self.label)?;
         }
@@ -1656,6 +1667,7 @@ mod tests {
     mod migration;
     mod placement;
     mod positions;
+    mod recovery;
     mod switching;
     mod tail;
 

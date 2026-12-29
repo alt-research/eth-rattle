@@ -190,6 +190,31 @@ the file system, the thread scheduler or the surrounding node locks.
 [Tests](crates/disk/src/tests/switching.rs) race building with saving
 and deliver results in both orders, including after a directory reopens.
 
+### Restarting an index switch
+
+The candidate table and the table selected by the published head go
+through the same [checked restart plan](crates/disk/src/layout.rt). It
+requires the exact table size, validates the committed range, and says
+which suffix to read and whether to trim. A failed scan or directory
+sync returns before any recovery truncation or unlink.
+
+The [recovery lemmas](crates/disk/proofs/Recovery.antt) show that the
+plan is idempotent after trimming and that cleanup excludes both live
+names. In the publication model the rename can leave either head
+until directory sync. The old files must survive until then. Reopening
+syncs the observed directory before cleanup, so the model also covers a
+second interruption. For a merge with a newer saved tail, `replay`
+composes the two prefix scans with placement. Both tables give the same
+logical answers even though their replay intervals differ.
+
+These are conditional guarantees about a single migration. The model
+assumes ordered file operations, atomic replacement, working syncs,
+faithful names and bytes, valid committed records, and the sorting and
+read premises above. Length checks do not detect same-size corruption.
+[Crash images](crates/disk/src/tests/recovery.rs) and [syscall
+injection](tools/power_cuts/faults.py) exercise the I/O implementation.
+The proofs do not establish filesystem or device behaviour.
+
 ### Trie nodes and flat reads
 
 The [trie codec](crates/trie/src/codec.rt) has total contracts for splitting

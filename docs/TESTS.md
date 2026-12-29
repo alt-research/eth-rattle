@@ -1628,6 +1628,12 @@ is visible to a restarted process, but an actual power loss before that
 sync could leave either name. A process kill does not discard the kernel's
 page cache. The image tests model selected lost writes separately.
 
+The driver also takes the merge image after that failed directory sync,
+adds an uncommitted tail and interrupts recovery itself. It checks EIO
+and SIGKILL at directory sync, truncation and unlink. No cleanup may
+precede the sync. After each interruption the selected index must open,
+accept another commit and open again.
+
 ### A second review
 
 On 27 December 2026, six reviews went through one part each: the EVM, the rules for blocks, the

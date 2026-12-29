@@ -239,3 +239,18 @@ next_index h old new count bound captured =
   cond (eqb h.1 old.0 && eqb h.2 old.1 && eqb new.0 (h.1 + 1) &&
     eqb bound captured && leb h.4 bound && leb bound h.5 && leb h.3 count)
     (Some (h.0, new.0, new.1, count, bound, h.5, h.6)) None
+
+-- A published head describes the exact length of the table. Only the
+-- pieces file may have an uncommitted suffix.
+abbrev pub restart : IndexHead → ℕ → ℕ → Option (ℕ × ℕ × Bool)
+restart h pieces bytes =
+  elim (table_size h.2) [
+    None ↦ None
+  | Some expected ↦ elim (recovery_end h.4 h.5 pieces) [
+      None ↦ None
+    | Some end ↦ cond (eqb expected bytes) (Some (h.4, end, ltb end pieces)) None
+    ]
+  ]
+
+abbrev pub obsolete : Bool → Bool → Bool → Bool
+obsolete managed pieces table = cond (pieces || table) false managed
