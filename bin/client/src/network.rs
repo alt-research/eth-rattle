@@ -2009,6 +2009,11 @@ fn read_in_time(stream: &mut TcpStream, out: &mut [u8], end: Instant) -> std::io
             Ok(0) => return Err(broken("it has hung up")),
             Ok(count) => done += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            // The writer briefly makes both handles nonblocking.
+            #[cfg(target_vendor = "apple")]
+            Err(error) if error.kind() == ErrorKind::WouldBlock && Instant::now() < end => {
+                pause(1);
+            }
             Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                 return Err(broken("it was silent for too long"));
             }
@@ -2018,18 +2023,44 @@ fn read_in_time(stream: &mut TcpStream, out: &mut [u8], end: Instant) -> std::io
     Ok(())
 }
 
-/// The same for writing.
+// On Darwin each wait for space gets the full socket timeout again. A single
+// blocking write can therefore outlive the message as long as space keeps opening up.
+#[cfg(target_vendor = "apple")]
+fn write_some(stream: &mut TcpStream, bytes: &[u8], end: Instant) -> std::io::Result<usize> {
+    let mut wait = Duration::from_millis(1);
+    loop {
+        time_until(end)?;
+        stream.set_nonblocking(true)?;
+        let result = stream.write(bytes);
+        stream.set_nonblocking(false)?;
+        match result {
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {
+                thread::sleep(wait.min(time_until(end)?));
+                wait = (wait + wait).min(Duration::from_millis(8));
+            }
+            _ => return result,
+        }
+    }
+}
+
+#[cfg(not(target_vendor = "apple"))]
+fn write_some(stream: &mut TcpStream, bytes: &[u8], end: Instant) -> std::io::Result<usize> {
+    stream.set_write_timeout(Some(time_until(end)?))?;
+    stream.write(bytes)
+}
+
+/// Writes a whole message by the same deadline, even if it takes several writes.
 fn write_in_time(stream: &mut TcpStream, bytes: &[u8], end: Instant) -> std::io::Result<()> {
     let mut done = 0;
     while done < bytes.len() {
-        stream.set_write_timeout(Some(time_until(end)?))?;
-        match stream.write(&bytes[done..]) {
+        match write_some(stream, &bytes[done..], end) {
             Ok(0) => return Err(broken("it has hung up")),
             Ok(count) => done += count,
             Err(error) if error.kind() == ErrorKind::Interrupted => (),
             Err(error) => return Err(error),
         }
     }
+    time_until(end)?;
     Ok(())
 }
 
@@ -2362,6 +2393,25 @@ mod tests {
         assert!(contacts[MOST_CONTACTS - 1].key == contact(5000, "10.0.0.1", false).key);
         add_contact(&mut contacts, contact(5002, "10.0.0.1", true));
         assert_eq!(contacts.len(), MOST_CONTACTS + 1);
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn a_read_can_wait_while_the_writer_is_nonblocking() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut other, _) = listener.accept().unwrap();
+        let writer = stream.try_clone().unwrap();
+        writer.set_nonblocking(true).unwrap();
+        let reply = thread::spawn(move || {
+            pause(50);
+            writer.set_nonblocking(false).unwrap();
+            other.write_all(&[42]).unwrap();
+        });
+        let mut byte = [0];
+        read_in_time(&mut stream, &mut byte, in_seconds(2)).unwrap();
+        assert_eq!(byte, [42]);
+        reply.join().unwrap();
     }
 
     /// The time is for the whole message, also if the other side takes a little of it now and
