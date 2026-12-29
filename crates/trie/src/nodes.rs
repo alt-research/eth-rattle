@@ -1332,14 +1332,6 @@ impl Nodes {
         self.encoded.is_empty() && self.late.is_empty()
     }
 
-    /// Checks that an extension leads to a branch, as it has to.
-    fn check_branch(&mut self, link: &Link, depth: usize, length: usize) -> Result<(), TrieError> {
-        match self.checked(link, depth, length)? {
-            Some(Node::Branch(_)) => Ok(()),
-            _ => Err(TrieError::Node),
-        }
-    }
-
     /// The value at a key, if there is one.
     pub fn get(&mut self, root: &Hash, key: &[u8]) -> Result<Option<Vec<u8>>, TrieError> {
         match self.find(root, key)? {
@@ -1651,6 +1643,86 @@ mod tests {
     use super::*;
     use crate::whole::Trie;
     use crate::{codec::put_link, compact, listed};
+
+    #[test]
+    fn splitting_an_extension_seeds_only_the_original_digit() {
+        let mut nodes = Nodes::new();
+        let original = Link::Hash([7; 32], Near(42));
+        for digit in 0..16u8 {
+            for tail in [vec![], vec![0], vec![5, 0, 15], vec![9; 61]] {
+                let slots = nodes.seed(digit, &tail, original.clone()).unwrap();
+                assert_eq!(slots.len(), 16);
+                for (i, link) in slots.iter().enumerate() {
+                    if i != digit as usize {
+                        assert_eq!(link, &Link::Empty);
+                    } else if tail.is_empty() {
+                        assert!(matches!(link, Link::Hash(_, Near(42))));
+                        assert_eq!(link, &original);
+                    } else {
+                        let Some(Node::Extension(got, next)) = nodes.node(link).unwrap() else {
+                            panic!("expected the original suffix");
+                        };
+                        assert_eq!(got, tail);
+                        assert_eq!(next, original);
+                        assert!(matches!(next, Link::Hash(_, Near(42))));
+                    }
+                }
+            }
+        }
+        assert_eq!(nodes.seed(16, &[0], original), Err(TrieError::Node));
+    }
+
+    #[test]
+    fn collapse_requires_the_untouched_siblings_record() {
+        let mut nodes = Nodes::new();
+        let left = (vec![0x1f], vec![1; 40]);
+        let right = (vec![0xef], vec![2; 40]);
+        let root = nodes
+            .update(&EMPTY_ROOT, vec![left.clone(), right.clone()])
+            .unwrap();
+        let drop_right = vec![(right.0.clone(), Vec::new())];
+        let mut replay = Nodes::new();
+        for bytes in nodes.proof(&root, &right.0).unwrap() {
+            replay.add(bytes);
+        }
+        let old_left = nodes.proof(&root, &left.0).unwrap().pop().unwrap();
+        assert_eq!(
+            replay.update(&root, drop_right.clone()),
+            Err(TrieError::Missing(keccak256(&old_left)))
+        );
+        replay.add(old_left.clone());
+        replay.start_uses();
+        let after = replay.update(&root, drop_right.clone()).unwrap();
+        let witness = replay.take_uses().unwrap();
+        assert_eq!(
+            witness.iter().filter(|bytes| **bytes == old_left).count(),
+            1
+        );
+        let mut independent = Nodes::new();
+        for bytes in witness {
+            independent.add(bytes);
+        }
+        assert_eq!(independent.update(&root, drop_right), Ok(after));
+        let mut fresh = Trie::new();
+        fresh.insert(&left.0, left.1);
+        assert_eq!(after, fresh.root());
+        assert_eq!(replay.get(&root, &right.0), Ok(Some(right.1)));
+    }
+
+    #[test]
+    fn collapse_checks_the_remaining_key_width() {
+        let mut nodes = Nodes::new();
+        let mut links = vec![Link::Empty; 16];
+        links[4] = nodes.store(&Node::Leaf(vec![0, 1], vec![1; 40], Near(0)));
+        links[9] = nodes.store(&Node::Leaf(vec![0], vec![2; 40], Near(0)));
+        let parent = nodes.store(&Node::Branch(links));
+        let root = nodes.root_of(parent);
+        assert_eq!(
+            nodes.update(&root, vec![(vec![0x90], vec![])]),
+            Err(TrieError::Node)
+        );
+        assert_eq!(nodes.get(&root, &[0x90]), Ok(Some(vec![2; 40])));
+    }
 
     /// Compare the *actual* mutable sweep to independent rebuilds of each
     /// subtree. Equal replies keep their place, even on an explicit rewrite.

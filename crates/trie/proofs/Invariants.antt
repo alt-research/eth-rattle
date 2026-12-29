@@ -1,7 +1,7 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Prim.Native.Nat use ◌+◌, ◌≤◌, ◌<◌
+from Prim.Native.Nat use ◌+◌, ◌-◌, ◌≤◌, ◌<◌
 from Rattle.trie.crate.given use
   codec-nibbles-given, codec-pack_into-given, codec-any_place-given, codec-put_words-given,
   codec-shared-given, codec-span-given, codec-earlier-given, codec-put_branch-given, codec-occupied-given
@@ -10,12 +10,13 @@ from Rattle.trie.crate.given use wire-children-given
 from Rattle.trie.specs.Wire use children
 from Rattle.trie.specs use partition
 from Rattle.trie.specs use nibbles, pack, any_place, words, common, span, before, fields, occupied
-from native.List use length
+from native.List use length, replicate
+from std.Option use none
 from std.List use [], ◌++◌
 from std.Path use ◌≡◌
 
 from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden
-from Rattle.trie.crate.given use nodes-change-leaves-given, nodes-change-impl-Nodes-change_children-given
+from Rattle.trie.crate.given use nodes-change-vacant-given, nodes-change-leaves-given, nodes-change-impl-Nodes-change_children-given
 from Rattle.trie.specs.Change use merge, Sweep
 
 abbrev pub codec-nibbles {𝓁} : codec-nibbles-given {𝓁, _}
@@ -95,4 +96,10 @@ nodes-change-impl-Nodes-change_children g = record {
   loop-digit = λ now. (now.digit ≤ 16) × (length now.args.links.old ≡ 16)
     × (length now.links.old ≡ 16)
     × Sweep now.depth now.args.edits.now now.args.links.old now.digit now.rest.now now.links.old now.changed;
+}
+
+abbrev pub nodes-change-vacant {𝓁} : nodes-change-vacant-given {𝓁, _}
+nodes-change-vacant = record {
+  loop-i-measure = λ now. 16 - now.i;
+  loop-i = λ now. (now.i ≤ 16) × (now.links ≡ replicate now.i none) × (length now.links ≡ now.i);
 }

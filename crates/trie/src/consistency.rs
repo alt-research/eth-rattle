@@ -179,3 +179,52 @@ fn disk_extension_splits_and_rejoins_at_each_digit() {
     drop(nodes);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A single batch can split a path and then collapse that very fork.
+/// The only survivor may be a new leaf or another compressed path.
+#[test]
+fn split_then_collapse_in_one_batch() {
+    let left = vec![0; 32];
+    let mut right = left.clone();
+    right[31] = 1;
+    let mut original = Map::new();
+    let mut nodes = Nodes::new();
+    let root = edit(
+        &mut nodes,
+        EMPTY_ROOT,
+        &mut original,
+        vec![(left.clone(), vec![1; 40]), (right.clone(), vec![2; 40])],
+    );
+    for at in 0..63 {
+        let mut outside = left.clone();
+        outside[at / 2] = if at % 2 == 0 { 0xf0 } else { 0x0f };
+        let mut second = outside.clone();
+        second[31] |= 2;
+        for pair in [false, true] {
+            let mut state = original.clone();
+            let mut batch = vec![
+                (outside.clone(), vec![]),
+                (left.clone(), vec![]),
+                (second.clone(), vec![6; 40]),
+                (outside.clone(), vec![9]),
+                (right.clone(), vec![]),
+            ];
+            if !pair {
+                batch.push((second.clone(), vec![]));
+            }
+            nodes.start_trial();
+            nodes.start_uses();
+            let wanted = edit(&mut nodes, root, &mut state, batch.clone());
+            let witness = nodes.take_uses().unwrap();
+            nodes.end_trial();
+            let mut independent = Nodes::new();
+            for raw in witness {
+                independent.add(raw);
+            }
+            assert_eq!(independent.update(&root, batch), Ok(wanted));
+            check(&mut independent, &wanted, &state, &left);
+            check(&mut independent, &wanted, &state, &outside);
+            check(&mut nodes, &root, &original, &left);
+        }
+    }
+}

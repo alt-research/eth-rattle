@@ -47,7 +47,7 @@ patch enc cache (suc fuel) depth prefix xs (b ∷ bs) =
   assemble enc depth prefix (apply xs batch)
     (λ d path. patch enc cache fuel (suc depth) path (group depth d xs) (group depth d batch))
 
-all-here : (depth d : ℕ) (xs : List Binding) → shared depth d xs ≡ true → group depth d xs ≡ xs
+pub all-here : (depth d : ℕ) (xs : List Binding) → shared depth d xs ≡ true → group depth d xs ≡ xs
 all-here _ _ [] _ = refl
 all-here depth d (x ∷ xs) ok =
   let more : shared depth d xs ≡ true = grind ok in

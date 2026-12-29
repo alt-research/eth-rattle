@@ -1,0 +1,137 @@
+-- One physical extension represents several steps in State.node.
+-- Prove that skipping exactly those steps preserves the pending digits.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb
+from native.List use take, drop, get_or, length, take-add, take-append-drop, drop-drop, get_or-drop, length-append
+from Rattle.trie.specs use nibbles, Form, Reference, branch, extension, leaf, prepend
+from Rattle.trie.specs.State use Bytes, Binding, Encoding, digit, shared, node
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.crate.proofs.Replay use covers
+from Rattle.trie.crate.proofs.Image use Digest, diverged, tab, next, address
+from Rattle.trie.crate.proofs.Wire use encoding
+use Rattle.trie.crate.proofs.Links as links
+from std.Option use some, none, Option
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Bool use true, false, cond
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+first : (d : ℕ) (p key : Bytes) → take (suc (length p)) key ≡ d ∷ p →
+  (get_or key 0 0 ≡ d) × (take (length p) (drop 1 key) ≡ p)
+first _ _ [] bad = absurd (grind bad)
+first _ _ (_ ∷ _) hit = grind hit
+
+pub peel : (depth d : ℕ) (p : Bytes) (xs : List Binding) → covers depth (d ∷ p) xs →
+  (shared depth d xs ≡ true) × covers (suc depth) p xs
+peel _ _ _ [] _ = (refl, tt)
+peel depth d p (x ∷ xs) path =
+  let key = nibbles x.key in
+  let one = first d p (drop depth key) path.0 in
+  let rest = peel depth d p xs path.1 in
+  let digit-here : digit x depth ≡ d = grind (one.0, get_or-drop depth key 0 0) in
+  (grind (digit-here, rest.0), (grind (one.1, drop-drop 1 depth key), rest.1))
+
+pub skip : (enc : Encoding) (n depth : ℕ) (above p : Bytes) (x y : Binding) (xs : List Binding) →
+  let rows = x ∷ y ∷ xs in covers depth p rows →
+  node enc (n + length p) depth above rows ≡ node enc n (depth + length p) (above ++ p) rows
+skip enc n depth above [] x y xs _ = grind (append-nil above)
+skip enc n depth above (d ∷ p) x y xs path =
+  let rows = x ∷ y ∷ xs in
+  let right = peel depth d p rows path in
+  let head : digit x depth ≡ d = grind right.0 in
+  let follow : shared depth (digit x depth) (y ∷ xs) ≡ true = grind (right.0, head) in
+  let more = skip enc n (suc depth) (above ++ [ d ]) p x y xs right.1 in
+  let step : suc depth + length p ≡ depth + length (d ∷ p) = omega in
+  grind (follow, head, more, step, append_assoc above [ d ] p)
+
+-- The first non-shared digit emits a fork, preceded by a single
+-- extension when the shared path is nonempty.
+abbrev pub front : Digest → Bytes → Form → Form
+front _ [] f = f
+front digest (d ∷ ds) f = extension (d ∷ ds) (links.store digest (encode f))
+
+abbrev pub split-node : Digest → ℕ → ℕ → Bytes → List Binding → Form
+split-node digest n depth p xs =
+  front digest p (branch (tab 16 (next digest n (depth + length p) xs)))
+
+present : (d : ℕ) (ds a b : Bytes) → cond (eqb (length (d ∷ ds)) 0) a b ≡ b
+present d ds a b = grind
+
+pub canonical : (digest : Digest) (n depth : ℕ) (p : Bytes) (x y : Binding) (xs : List Binding) →
+  let rows = x ∷ y ∷ xs in let at = depth + length p in
+  covers depth p rows → shared at (digit x at) (y ∷ xs) ≡ false →
+  node (encoding digest) (suc n + length p) depth [] rows ≡ encode (split-node digest n depth p rows)
+canonical digest n depth [] x y xs path apart =
+  skip (encoding digest) (suc n) depth [] [] x y xs path
+    ∙ diverged digest n (depth + 0) [] x y xs apart
+canonical digest n depth (d ∷ ds) x y xs path apart =
+  let p = d ∷ ds in
+  skip (encoding digest) (suc n) depth [] p x y xs path
+    ∙ diverged digest n (depth + length p) p x y xs apart
+    ∙ present d ds (encode (branch (tab 16 (next digest n (depth + length p) (x ∷ y ∷ xs)))))
+      (encode (split-node digest n depth p (x ∷ y ∷ xs)))
+
+-- A nonempty prefix spliced onto either a branch or an extension
+-- produces exactly one extension. There is no nested extension.
+pub wrap : (digest : Digest) (d : ℕ) (ds q : Bytes) (ls : List Reference) →
+  let f = branch ls in
+  let child = front digest q f in
+  prepend (d ∷ ds) (some child) (links.store digest (encode child))
+    ≡ some (front digest ((d ∷ ds) ++ q) f)
+wrap digest d ds [] ls = rw (append-nil ds) refl
+wrap digest d ds (_ ∷ _) ls = refl
+
+-- The logical form exposed by one successful read. For two or more
+-- keys q stops at the first fork and is empty at an uncompressed fork.
+abbrev pub Surface : Digest → ℕ → ℕ → List Binding → Option Form → Type 0
+Surface _ _ _ [] f = f ≡ none
+Surface _ _ depth (b ∷ []) f = f ≡ some (leaf (drop depth (nibbles b.key)) b.value)
+Surface digest fuel depth (x ∷ y ∷ xs) f =
+  let rows = x ∷ y ∷ xs in
+  (q : Bytes) × (n : ℕ) × (fuel ≡ suc n + length q) × covers depth q rows ×
+    (shared (depth + length q) (digit x (depth + length q)) (y ∷ xs) ≡ false) ×
+    (f ≡ some (split-node digest n depth q rows))
+
+abbrev pub link : Digest → Option Form → Reference
+link _ none = none
+link digest (some f) = links.store digest (encode f)
+
+abbrev pub actual : Digest → ℕ → ℕ → List Binding → Reference
+actual digest n depth rows = address digest 1 rows (node (encoding digest) n depth [] rows)
+
+pub represents : (digest : Digest) (n depth : ℕ) (xs : List Binding) (f : Option Form) →
+  Surface digest n depth xs f → link digest f ≡ actual digest n depth xs
+represents digest n depth [] f hit = rw hit refl
+represents digest n depth (x ∷ []) f hit = rw hit refl
+represents digest n depth (x ∷ y ∷ xs) f hit =
+  let eq = canonical digest hit.1 depth hit.0 x y xs hit.3 hit.4 in
+  rw (hit.5, hit.2) (ap (links.store digest) (sym eq))
+
+combined : (depth : ℕ) (p q : Bytes) (xs : List Binding) →
+  covers depth p xs → covers (depth + length p) q xs → covers depth (p ++ q) xs
+combined _ _ _ [] _ _ = tt
+combined depth p q (x ∷ xs) left right =
+  let ds = nibbles x.key in
+  (grind (left.0, right.0, length-append p q, take-add (length p) (length q) (drop depth ds),
+          drop-drop (length p) depth ds), combined depth p q xs left.1 right.1)
+
+-- Reattach a prefix to the actual decoded child. In the multiple-key
+-- case the divergence stays at the same absolute depth.
+pub reattach : (digest : Digest) (n depth : ℕ) (p : Bytes) (xs : List Binding) (f : Option Form) →
+  0 < length p → covers depth p xs → Surface digest n (depth + length p) xs f →
+  Surface digest (n + length p) depth xs (prepend p f (link digest f))
+reattach digest n depth p [] f _ _ empty = rw empty refl
+reattach digest n depth p (x ∷ []) f _ path single =
+  let key = nibbles x.key in
+  let merged : p ++ drop (depth + length p) key ≡ drop depth key =
+    grind (path.0, drop-drop (length p) depth key, take-append-drop (length p) (drop depth key)) in
+  rw single (ap (λ ds. some (leaf ds x.value)) merged)
+reattach _ _ _ [] (_ ∷ _ ∷ _) _ bad _ _ = absurd (omega bad)
+reattach digest n depth (d ∷ ds) (x ∷ y ∷ xs) f nonempty path below =
+  let p = d ∷ ds in
+  let q = below.0 in
+  let rows = x ∷ y ∷ xs in
+  let at : depth + length (p ++ q) ≡ depth + length p + length q = omega (length-append p q) in
+  let ls = tab 16 (next digest below.1 (depth + length p + length q) rows) in
+  (p ++ q, below.1, omega (below.2, length-append p q), combined depth p q rows path below.3,
+   rw at below.4, rw below.5 (wrap digest d ds q ls ∙
+     ap (λ k. some (front digest (p ++ q) (branch (tab 16 (next digest below.1 k rows))))) (sym at)))

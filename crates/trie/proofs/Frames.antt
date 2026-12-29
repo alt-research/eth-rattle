@@ -30,14 +30,14 @@ from std.Path use ◌≡◌, ap, sym, refl, ◌∙◌
 abbrev pub Names : Digest → Form → Reference → Type 0
 Names digest form r = (h : Bytes) → r ≡ hashed h → h ≡ digest (encode form)
 
-stored : (digest : Digest) (form : Form) (r : Reference) → Stored form r →
+pub stored : (digest : Digest) (form : Form) (r : Reference) → Stored form r →
   Names digest form r → r ≡ links.store digest (encode form)
 stored digest form r contract names = grind (contract.1, names contract.0)
 
 abbrev Need : Type 1
 Need = ℕ → List Row → Reference → Type 0
 
-abbrev Calls : Need → {depth : ℕ} {source : List Row} {old : List Reference}
+abbrev pub Calls : Need → {depth : ℕ} {source : List Row} {old : List Reference}
   {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
   Sweep depth source old i pending now mask → Type 0
 Calls _ start = ⊤
@@ -74,10 +74,10 @@ end digest fuel depth xs r (inr single) =
   let form = leaf (drop depth (nibbles x.key)) x.value in
   rw single.1 (stored digest form r single.2.0 single.2.1)
 
-abbrev Below : Type 1
+abbrev pub Below : Type 1
 Below = List Binding → List Binding → Reference → Type 0
 
-abbrev Step : Digest → ℕ → ℕ → Below → Below
+abbrev pub Step : Digest → ℕ → ℕ → Below → Below
 Step digest n depth below xs edits r =
   (old : List Reference) × (new : List Reference) × (mask : ℕ) ×
   (old ≡ tab 16 (next digest n depth xs)) ×
@@ -87,7 +87,7 @@ Step digest n depth below xs edits r =
   ((x : Binding) × (y : Binding) × (tail : List Binding) ×
     (apply xs edits ≡ x ∷ y ∷ tail) × (shared depth (digit x depth) (y ∷ tail) ≡ false))
 
-abbrev Context : ℕ → ℕ → List Binding → List Binding → Type 0
+abbrev pub Context : ℕ → ℕ → List Binding → List Binding → Type 0
 Context fuel depth xs edits = (fuel + depth ≡ 64) × ordered [] xs × changes edits ×
   ((path : Bytes) × follows depth path (apply xs edits))
 
@@ -100,11 +100,11 @@ Frames digest (suc n) depth xs edits r =
 
 -- The height parameter decreases at every child call. The logical
 -- return is a link even at depth zero, before Nodes::root_of.
-abbrev target : Digest → roots.Cache → ℕ → ℕ → Below
+abbrev pub target : Digest → roots.Cache → ℕ → ℕ → Below
 target digest cache fuel depth xs edits r =
   r ≡ address digest 1 (apply xs edits) (updates.rebuild digest cache fuel depth [] xs edits)
 
-below-root : (digest : Digest) (depth : ℕ) (xs : List Binding) (raw : Bytes) →
+pub below-root : (digest : Digest) (depth : ℕ) (xs : List Binding) (raw : Bytes) →
   address digest 1 xs raw ≡ address digest (suc depth) xs raw
 below-root _ _ [] _ = refl
 below-root _ _ (_ ∷ _) _ = grind
@@ -113,7 +113,7 @@ nonempty : (digest : Digest) (xs : List Binding) (x y : Binding) (tail : List Bi
   xs ≡ x ∷ y ∷ tail → links.store digest raw ≡ address digest 1 xs raw
 nonempty digest xs x y tail raw shape = rw shape refl
 
-step : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+pub step : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
   (n depth : ℕ) (below : Below) →
   ((xs edits : List Binding) (r : Reference) → below xs edits r → target digest cache n (suc depth) xs edits r) →
   (xs edits : List Binding) (r : Reference) → Context (suc n) depth xs edits →
@@ -136,7 +136,7 @@ step digest cache sound n depth below ih xs edits r ctx frame =
   matches ∙ nonempty digest (apply xs edits) shape.0 shape.1 shape.2
     (node (encoding digest) (suc n) depth [] (apply xs edits)) shape.3
 
-model : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+pub model : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
   (fuel depth : ℕ) (xs edits : List Binding) (r : Reference) → Context fuel depth xs edits →
   r ≡ address digest 1 (apply xs edits) (node (encoding digest) fuel depth [] (apply xs edits)) →
   target digest cache fuel depth xs edits r
@@ -158,7 +158,7 @@ recursive digest cache sound (suc n) depth xs edits r frame =
         (recursive digest cache sound n (suc depth)) xs edits r frame.0 fork
     ])
 
-finish : (digest : Digest) (xs : List Binding) →
+pub finish : (digest : Digest) (xs : List Binding) →
   let raw = node (encoding digest) 64 0 [] xs in
   links.finish digest (digest [ 128 ]) (address digest 1 xs raw) ≡ digest raw
 finish _ [] = refl

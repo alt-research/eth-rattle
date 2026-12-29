@@ -1,0 +1,125 @@
+-- A deletion that misses an extension has no effect even if the same
+-- batch splits that extension. The batch must have been normalized first.
+from Prim.Native.Nat use ℕ, min, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use drop, take, length, take-take, length-take_of_le
+from Rattle.trie.specs use Row, nibbles, common, partition
+from Rattle.trie.specs.State use Binding, Bytes, apply, ordered, lookup, write
+from Rattle.trie.crate.proofs.Leaves use unique, later
+from Rattle.trie.crate.proofs.Replay use covers
+from Rattle.trie.crate.proofs.Rewrite use aligned, selected, shortest, partition-correct
+from Rattle.trie.crate.proofs.Runs use expand
+from Rattle.trie.crate.proofs.Paths use changes, tied, irreflexive, untouched, nonempty, ordered-write, state-depth
+from Rattle.trie.crate.proofs.Steps use prefix
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use some
+from std.Path use ◌≡◌, refl, ◌∙◌
+
+abbrev skip : Bytes → ℕ → Binding → Bool
+skip p depth b =
+  eqb (length b.value) 0 && ltb (common p (drop depth (nibbles b.key))) (length p)
+
+abbrev pub keep : Bytes → ℕ → List Binding → List Binding
+keep _ _ [] = []
+keep p depth (b ∷ bs) = cond (skip p depth b) [] [ b ] ++ keep p depth bs
+
+pub expanded : (p : Bytes) (depth : ℕ) (bs : List Binding) →
+  selected p depth (expand bs) ≡ expand (keep p depth bs)
+expanded _ _ [] = refl
+expanded p depth (b ∷ bs) = grind (expanded p depth bs)
+
+pub valid : (p : Bytes) (depth : ℕ) (bs : List Binding) → changes bs → changes (keep p depth bs)
+valid _ _ [] _ = tt
+valid p depth (b ∷ bs) ok = grind (valid p depth bs ok.1, ok.0)
+
+room : (depth : ℕ) (bs : List Binding) → depth ≤ 64 → changes bs → aligned depth (expand bs)
+room _ [] _ _ = tt
+room depth (b ∷ bs) bound ok =
+  (omega (bound, state-depth b.key ok.0.0), room depth bs bound ok.1)
+
+-- No key that will be discarded occurs in the current state.
+abbrev Safe : Bytes → ℕ → List Binding → List Binding → Type 0
+Safe _ _ _ [] = ⊤
+Safe p depth xs (b ∷ bs) =
+  (skip p depth b ≡ true → lookup b.key xs ≡ []) × Safe p depth xs bs
+
+outside : (p : Bytes) (depth : ℕ) (xs : List Binding) (b : Binding) →
+  covers depth p xs → skip p depth b ≡ true → lookup b.key xs ≡ []
+outside _ _ [] _ _ _ = refl
+outside p depth (x ∷ xs) b path miss =
+  let part = drop depth (nibbles x.key) in
+  let other : ¬ (b.key ≡ x.key) = λ equal.
+    absurd (grind (miss, equal, path.0, same-prefix p part path.0)) in
+  grind (other, tied b.key x.key, outside p depth xs b path.1 miss)
+  where
+    same-prefix : (a b : Bytes) → take (length a) b ≡ a → common a b ≡ length a
+    same-prefix [] _ _ = refl
+    same-prefix (_ ∷ _) [] bad = absurd (grind bad)
+    same-prefix (x ∷ xs) (y ∷ ys) hit = grind (hit, same-prefix xs ys (grind hit))
+
+safe : (p : Bytes) (depth : ℕ) (xs bs : List Binding) → covers depth p xs → Safe p depth xs bs
+safe _ _ _ [] _ = tt
+safe p depth xs (b ∷ bs) path = (outside p depth xs b path, safe p depth xs bs path)
+
+preserved : (p : Bytes) (depth : ℕ) (xs : List Binding) (b : Binding) (bs : List Binding) →
+  Safe p depth xs bs → ordered [] xs → later b.key bs → Safe p depth (write b xs) bs
+preserved _ _ _ _ [] _ _ _ = tt
+preserved p depth xs b (c ∷ cs) clean ok next =
+  let distinct : ¬ (c.key ≡ b.key) = λ eq. absurd (grind (eq, next.0, irreflexive b.key)) in
+  (λ miss. untouched [] c.key b xs ok distinct ∙ clean.0 miss,
+   preserved p depth xs b cs clean.1 ok next.1)
+
+absent : (prev : Bytes) (b : Binding) (xs : List Binding) →
+  ordered prev xs → length b.value ≡ 0 → lookup b.key xs ≡ [] → write b xs ≡ xs
+absent _ b [] _ erase _ = grind erase
+absent prev b (x ∷ xs) ok erase miss =
+  grind (ok.2, erase, miss, absent x.key b xs ok.5 erase)
+
+apply-kept : (p : Bytes) (depth : ℕ) (xs bs : List Binding) →
+  ordered [] xs → changes bs → unique bs → Safe p depth xs bs →
+  apply xs (keep p depth bs) ≡ apply xs bs
+apply-kept _ _ _ [] _ _ _ _ = refl
+apply-kept p depth xs (b ∷ bs) ok valid distinct safe =
+  let next = ordered-write [] b xs (nonempty b.key valid.0.0) valid.0 ok in
+  let same : skip p depth b ≡ true → write b xs ≡ xs =
+    λ miss. absent [] b xs ok (grind miss) (safe.0 miss) in
+  let ih = apply-kept p depth (write b xs) bs next valid.1 distinct.1
+    (preserved p depth xs b bs safe.1 ok distinct.0) in
+  grind (same, ih)
+
+pub preserves : (p : Bytes) (depth : ℕ) (xs bs : List Binding) →
+  ordered [] xs → changes bs → unique bs → covers depth p xs →
+  apply xs (keep p depth bs) ≡ apply xs bs
+preserves p depth xs bs ok valid distinct path = apply-kept p depth xs bs ok valid distinct (safe p depth xs bs path)
+
+-- The prefix that survives splitting covers every retained edit.
+initial : (p key : Bytes) (n : ℕ) → n ≤ common p key → take n key ≡ take n p
+initial p key n bound =
+  let size = common p key in
+  let shorter : min n size ≡ n = omega bound in
+  grind (take-take n size p, take-take n size key, (prefix p key).2, shorter)
+
+agree : (p : Bytes) (depth n : ℕ) (bs : List Binding) →
+  n ≤ shortest p depth (expand bs) → (n ≤ length p) → covers depth (take n p) bs
+agree _ _ _ [] _ _ = tt
+agree p depth n (b ∷ bs) all width =
+  let key = drop depth (nibbles b.key) in
+  let kept = initial p key n (omega all) in
+  (grind (kept, length-take_of_le n p width), agree p depth n bs (omega all) width)
+
+-- The pair returned by rewrite::partition drives both the recursive
+-- update slice and the number of digits skipped at the next call.
+pub partitioned : (p : Bytes) (depth : ℕ) (xs edits : List Binding) (rows : List Row) (n : ℕ) →
+  depth ≤ 64 → ordered [] xs → changes edits → unique edits → covers depth p xs →
+  partition p depth (expand edits) [] (length p) ≡ some (rows, n) →
+  let chosen = keep p depth edits in
+  (rows ≡ expand chosen) × (apply xs chosen ≡ apply xs edits) ×
+  (n ≤ length p) × covers depth (take n p) chosen
+partitioned p depth xs edits rows n bound ok valid distinct path result =
+  let actual = partition-correct p depth (expand edits) (room depth edits bound valid) in
+  let same = expanded p depth edits in
+  let size : n ≤ length p = grind (actual, result) in
+  (grind (actual, result, same), preserves p depth xs edits ok valid distinct path,
+   size, agree p depth n (keep p depth edits) (grind (actual, result, same)) size)

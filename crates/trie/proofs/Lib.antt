@@ -30,5 +30,9 @@ pub mod Carry
 pub mod Writeback
 pub mod Branch
 pub mod Frames
+pub mod Filter
+pub mod Spine
+pub mod Compressed
+pub mod Seed
 
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)

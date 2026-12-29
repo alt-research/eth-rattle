@@ -2,13 +2,14 @@
 -- comparison used to decide whether a recursive return changes its parent.
 from Prim.Native.Nat use ℕ, bit_or, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
 from native.Bool use eqb
-from native.List use take, drop, length, get_elem?, set
-from Rattle.trie.specs use Row, Reference, equal, before, span, Form, inline, occupied, hashed, small, branch
+from native.List use take, drop, length, get_elem?, set, replicate
+from Rattle.trie.specs use Row, Reference, equal, before, span, Form, inline, occupied, hashed, small, branch, extension, prepend, split
 from Rattle.trie.specs.Wire use encode
 from std.Bool use Bool, true, false, cond
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Option use Option, none, some
 from std.Path use ◌≡◌
+from std.Logic use ◌⊎◌
 
 abbrev pub same : Reference → Reference → Bool
 same none none = true
@@ -74,3 +75,39 @@ Stored form r = (h : List ℕ) × (r ≡ cond (inline (length (encode form))) (s
 
 abbrev pub Fork : List Reference → Reference → Type 0
 Fork links r = 1 < (occupied 0 0 0 links).0 → Stored (branch links) r
+
+-- Prefix attachment may reuse a reference, absorb a decoded child,
+-- or erase an empty subtree. The decoded child is a local observation.
+abbrev pub Placed : Option Form → Reference → Type 0
+Placed none r = r ≡ none
+Placed (some f) r = Stored f r
+
+abbrev pub Attached : List ℕ → Reference → Reference → Type 0
+Attached path link r = ((path ≡ []) × (r ≡ link)) ⊎
+  ((0 < length path) × ((child : Option Form) × (child ≡ none → link ≡ none)
+    × (link ≡ none → child ≡ none) × Placed (prepend path child link) r))
+
+abbrev pub Collapsed : List Reference → Reference → Type 0
+Collapsed ls r = (occupied 0 0 0 ls).0 ≡ 1 →
+  let d = (occupied 0 0 0 ls).1 in
+  (d < 16) × ((child : Reference) × (get_elem? ls d ≡ some child) × Attached [ d ] child r)
+
+-- Splitting an extension creates a private table with just one old
+-- edge. An empty tail must reuse its child directly.
+abbrev pub blanks : List Reference
+blanks = replicate 16 none
+
+abbrev pub Seed : ℕ → List ℕ → Reference → List Reference → Type 0
+Seed d tail next ls = (d < 16) × ((r : Reference) ×
+  (ls ≡ set blanks d r) ×
+  (tail ≡ [] → r ≡ next) × (0 < length tail → Stored (extension tail next) r))
+
+-- The sweep of a new fork starts with the original edge, consumes the
+-- filtered edits at the split depth, then reattaches only the prefix.
+abbrev pub Split : List ℕ → ℕ → Reference → List Row → ℕ → Reference → Type 0
+Split path at next rows depth r =
+  (p : List ℕ) × (d : ℕ) × (tail : List ℕ) ×
+  (split path at ≡ some (p, d, tail)) ×
+  (old : List Reference) × Seed d tail next old ×
+  (child : Reference) × (new : List Reference) × (mask : ℕ) ×
+  Swept depth rows old new mask × Fork new child × Collapsed new child × Attached p child r

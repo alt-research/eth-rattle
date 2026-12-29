@@ -6,11 +6,11 @@ from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-
 from Rattle.trie.crate.needs use
   nodes-change-impl-Nodes-change_children-loop-digit-init-goal,
   nodes-change-impl-Nodes-change_children-loop-digit-preserved-goal
-from Rattle.trie.specs.Change use Sweep, start, skip, kept, changed, Swept, deleted
+from Rattle.trie.specs.Change use Sweep, start, skip, kept, changed, Swept, deleted, Stored
 from Rattle.trie.specs use span, Reference, partition
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
 from native.Nat use pow-le-pow_right
-from native.List use take, length, get_elem?, get_elem?-eq-get_or, set, set-get_or
+from native.List use take, length, replicate-append-replicate, get_elem?, get_elem?-eq-get_or, set, set-get_or
 from std.List use List, []
 from std.Logic use inl, inr
 from std.Option use some, none
@@ -19,7 +19,7 @@ use Rattle.trie.crate.proofs.Carry as carry
 from Rattle.trie.crate.proofs.Writeback use reuse
 use Rattle.trie.crate.proofs.Links as links
 use Rattle.trie.crate.needs as needs
-from std.Path use ◌≡◌
+from std.Path use ◌≡◌, sym, subst
 
 -- Every digit fits in the 32-bit mask. The implementation shifts in
 -- a machine word, whereas the specification uses mathematical powers.
@@ -144,3 +144,41 @@ mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
           grind (reuse idle.2, kept-old.1.2, old kept-old.1.0 kept-old.1.1)
       | inr fresh ↦ fresh
       ])
+
+  pub nodes-change-impl-Nodes-change_branch-returns-clause-fresh :
+    needs.nodes-change-impl-Nodes-change_branch-returns-clause-fresh-goal {𝓁}
+  nodes-change-impl-Nodes-change_branch-returns-clause-fresh generics known = λ fresh r success.
+    let mask = known.in_ok-changed.field-0 in
+    let new = known.borrow-deref_mut.new in
+    let done : Swept known.args.depth known.args.edits.now known.args.links new mask =
+      grind (known.deref_mut.ensures, known.change_children-changed.ensures.done mask known.in_ok-changed.is) in
+    (new, mask, done,
+      elim (known.finish_branch.ensures.fork r success) [
+        inl reused ↦ absurd (grind (fresh, reused.1.1))
+      | inr stored ↦ stored
+      ],
+      elim (known.finish_branch.ensures.collapse r success) [
+        inl reused ↦ absurd (grind (fresh, reused.1.1))
+      | inr single ↦ single
+      ])
+
+  pub nodes-change-impl-Nodes-seed-returns-clause-seeded :
+    needs.nodes-change-impl-Nodes-seed-returns-clause-seeded-goal {𝓁}
+  nodes-change-impl-Nodes-seed-returns-clause-seeded generics known = λ ls ok.
+    let child = known.if-is_empty.value in
+    let size = known.is_empty.ensures.value in
+    (known.if-digit-ge16.is, (child,
+      grind (ok, known.deref_mut.ensures, known.end-value, known.vacant-links.ensures.value),
+      grind known,
+      λ nonempty. elim known.if-is_empty.branch [
+        inl direct ↦ absurd (grind (size, nonempty, direct.if-is_empty.is))
+      | inr wrapped ↦
+          subst (λ f. Stored f child) wrapped.suffix.ensures.value
+            (subst (Stored wrapped.suffix.result) (sym wrapped.value-is) wrapped.store-deref_mut.ensures.stored)
+      ]))
+
+pub nodes-change-vacant-loop-i-preserved {𝓁} : needs.nodes-change-vacant-loop-i-preserved-goal {𝓁}
+unfolding native.List.replicate
+nodes-change-vacant-loop-i-preserved known =
+  let blank : Reference = none in
+  grind (known, replicate-append-replicate known.loop-i.i 1 blank)

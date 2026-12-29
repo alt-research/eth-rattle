@@ -265,13 +265,40 @@ discharges that last premise recursively for consecutive surviving
 branches ending in leaves or empty subtrees. It covers inline children,
 hashed children and the final conversion from link to root hash.
 
-The recursive theorem is conditional on the observed frames. It requires
-a resolved cache, last-write normalization, well-formed 32-byte keys,
-matching terminal forms and hashes that name their canonical encodings.
-The contracts do not establish all those observations for every execution.
-In particular, the proof of the local compressed-path operations above
-does not yet supply a complete trace through arbitrary extension splits,
-collapses or the fresh subtree builder. [Whole-trie comparisons](crates/trie/src/consistency.rs)
+### Compressed trie updates
+
+An extension can skip many digits. A split at the very first digit
+can also create a branch without consuming any prefix. The
+[compressed update theorem](crates/trie/proofs/Compressed.antt)
+therefore counts physical update frames separately from the remaining
+digits. Given a `Run`, `Compressed.root` proves the same `RootIs` statement
+as `Frames.root` for updates that alternate forks and compressed paths.
+
+- [Filter.partitioned](crates/trie/proofs/Filter.antt) relates the
+  retained slice to the original batch. Removing deletions outside
+  an existing extension preserves the updated map when the old keys
+  share the path and the edits are sorted and distinct. Normalization
+  matters if a batch inserts and then deletes a previously absent key.
+- The client contract for `split_change` records the cut, initial table,
+  child sweep and prefix attachment. [Seed.table](crates/trie/proofs/Seed.antt)
+  recovers the canonical initial table from the old fork and suffix.
+  Only the original edge is populated. An empty suffix reuses its link.
+- [Spine.reattach](crates/trie/proofs/Spine.antt) proves that joining
+  a prefix to a leaf, extension or fork produces the canonical form
+  at the original depth. For a unary branch the digit comes from the
+  occupancy scan. The implementation uses the decoded survivor directly,
+  including when it must first check an untouched sibling for a witness.
+  When the whole extension matches, the update also uses the children
+  of the checked branch directly.
+
+These are conditional results. A run supplies the actual sweeps and
+local shape and read-back evidence. The proof assumes a resolved cache,
+last-write normalization, well-formed 32-byte keys, correct prefix coverage
+and hashes that name their canonical encodings. It derives the recursive
+answers. The contracts do not yet construct a complete run from every
+execution of `Nodes::change`. This includes connecting the fresh subtree
+builder to the model and establishing the read-back conditions for the
+mutable store. [Whole-trie comparisons](crates/trie/src/consistency.rs)
 exercise these paths. The disk, scheduler, lookup loop, Keccak and the
 complete Ethereum block transition remain outside this equivalence result.
 
