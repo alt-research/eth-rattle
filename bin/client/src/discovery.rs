@@ -269,7 +269,7 @@ impl Common {
     }
 
     pub fn send(&self, bytes: &[u8], to: &SocketAddr) {
-        let ip = match to.ip() {
+        let ip = match to.ip().to_canonical() {
             IpAddr::V4(ip) if self.is_for_both => IpAddr::V6(ip.to_ipv6_mapped()),
             ip => ip,
         };
@@ -310,9 +310,13 @@ impl Discovery {
         network: Arc<Network>,
         socket: UdpSocket,
         place: Place,
-        first: Vec<Found>,
+        mut first: Vec<Found>,
         seed: [u8; 32],
     ) -> Discovery {
+        // Received packets use the short form, including replies to mapped IPv4 seeds.
+        for node in &mut first {
+            node.place.ip = node.place.ip.to_canonical();
+        }
         let own_id = keccak256(network.public());
         let newer = Table::new(network.public(), first.clone());
         let is_for_both = socket.local_addr().is_ok_and(|own| own.is_ipv6());

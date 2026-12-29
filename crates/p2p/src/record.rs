@@ -221,8 +221,8 @@ impl Record {
 
     /// Where the node can be asked, if it says so.
     pub fn place(&self) -> Option<Place> {
-        let ip = self.ip?;
-        if ip.to_canonical().is_unspecified() || self.udp == 0 {
+        let ip = self.ip?.to_canonical();
+        if ip.is_unspecified() || self.udp == 0 {
             return None;
         }
         Some(Place {
@@ -272,6 +272,22 @@ pub(crate) mod tests {
                 assert_eq!(Record::read(&changed), None, "byte {at}");
             }
         }
+        let local = Ipv4Addr::LOCALHOST;
+        let mapped = Place {
+            ip: IpAddr::V6(local.to_ipv6_mapped()),
+            udp: 30303,
+            tcp: 30304,
+        };
+        let made = make_record(&key, &mapped, &fork, 5, &mut random);
+        let record = Record::read(&made).unwrap();
+        assert_eq!(record.ip, Some(mapped.ip));
+        assert_eq!(
+            record.place(),
+            Some(Place {
+                ip: IpAddr::V4(local),
+                ..mapped
+            })
+        );
         let nowhere = Place {
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             udp: 1,

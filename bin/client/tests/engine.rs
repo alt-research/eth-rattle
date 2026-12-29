@@ -776,14 +776,16 @@ fn discovery_before_learning_our_address() {
     let mut random = Random::new([17; 32]);
     let boot = Key::fresh(&mut random);
     let id = keccak256(&boot.public);
-    for (listen, bind, tcp, known) in [
-        ("0.0.0.0:0", "127.0.0.1:0", 0, 0),
-        ("[::]:0", "[::1]:0", 0, 0),
-        ("0.0.0.0:0", "127.0.0.1:0", 0, 1),
-        ("0.0.0.0:0", "127.0.0.1:0", 30303, 0),
-        ("127.0.0.1:0", "127.0.0.1:0", 0, 0),
+    for (listen, seed_ip, tcp, known) in [
+        ("0.0.0.0:0", "127.0.0.1", 0, 0),
+        ("0.0.0.0:0", "::ffff:127.0.0.1", 0, 0),
+        ("[::]:0", "::1", 0, 0),
+        ("0.0.0.0:0", "127.0.0.1", 0, 1),
+        ("0.0.0.0:0", "127.0.0.1", 30303, 0),
+        ("127.0.0.1:0", "127.0.0.1", 0, 0),
     ] {
-        let socket = UdpSocket::bind(bind).unwrap();
+        let ip: std::net::IpAddr = seed_ip.parse().unwrap();
+        let socket = UdpSocket::bind((ip.to_canonical(), 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -791,7 +793,7 @@ fn discovery_before_learning_our_address() {
         let seed = format!(
             "enode://{}@{}?discport={}",
             &to_hex(&boot.public)[2..],
-            SocketAddr::new(addr.ip(), tcp),
+            SocketAddr::new(ip, tcp),
             addr.port()
         );
         let client = Client::start_with(
