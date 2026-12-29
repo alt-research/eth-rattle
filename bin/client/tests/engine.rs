@@ -911,6 +911,64 @@ fn finds_other_nodes() {
     });
 }
 
+/// A v4 bootnode must receive our pong before it answers requests for its record.
+#[test]
+fn waits_for_the_reverse_ping() {
+    use p2p::discovery::{Packet, Place, Signed};
+    let mut random = Random::new([27; 32]);
+    let key = Key::fresh(&mut random);
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let addr = socket.local_addr().unwrap();
+    let boot = format!(
+        "enode://{}@127.0.0.1:0?discport={}",
+        &to_hex(&key.public)[2..],
+        addr.port()
+    );
+    let _client = Client::start_with(
+        folder("reverse-ping"),
+        GENESIS,
+        &["--listen", "127.0.0.1:0", "--peers", &boot],
+    );
+    let end = Instant::now() + Duration::from_secs(8);
+    let receive = || loop {
+        assert!(Instant::now() < end, "no v4 answer");
+        let mut bytes = [0; 1500];
+        let (n, from) = socket.recv_from(&mut bytes).unwrap();
+        if let Some(signed) = Signed::open(&bytes[..n]) {
+            return (signed, from);
+        }
+    };
+    let (first, from) = receive();
+    assert!(matches!(first.packet, Packet::Ping { .. }));
+    let place = |at: SocketAddr| Place {
+        ip: at.ip(),
+        udp: at.port(),
+        tcp: 0,
+    };
+    let mut send = |packet: Packet| {
+        let (hash, bytes) = packet.seal(&key, &place(addr), &place(from), now() + 20, &mut random);
+        socket.send_to(&bytes, from).unwrap();
+        hash
+    };
+    send(Packet::Pong {
+        ping: first.hash,
+        seen: None,
+        number: Some(1),
+    });
+    let ping = send(Packet::Ping {
+        tcp: 0,
+        number: Some(1),
+    });
+    assert!(matches!(receive().0.packet, Packet::Pong{ping:answer,..} if answer==ping));
+    // Lose the first request. There must be another without waiting for the next ping.
+    for _ in 0..2 {
+        while !matches!(receive().0.packet, Packet::AskRecord) {}
+    }
+}
+
 /// Takes the part of a node that the client doesn't know yet, and asks for its record.
 #[test]
 fn speaks_the_newer_discovery() {
