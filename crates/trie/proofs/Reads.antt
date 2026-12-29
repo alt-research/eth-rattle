@@ -1,0 +1,102 @@
+-- One account trie or one storage trie. Keys here are the canonical
+-- 32-byte keys. The flat view keeps only versions of the requested key.
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from Rattle.flat.specs use Version, visible, overlay, fast
+from Rattle.trie.specs.State use Binding, Bytes, ordered, before, write, lookup
+from Rattle.trie.crate.proofs.Paths use change, ordered-write, nonempty, last-write, untouched, tied, irreflexive
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, reverse-append
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl
+
+pub record Edit : Type 0 where
+  pub number : ℕ
+  pub binding : Binding
+
+abbrev pub valid : List Edit → Type 0
+valid [] = ⊤
+valid (e ∷ es) = change e.binding × valid es
+
+-- The head is the last write. Apply older writes first, skipping edits
+-- beyond the requested snapshot. Equal heights keep the last write.
+abbrev pub at-height : ℕ → List Binding → List Edit → List Binding
+at-height _ base [] = base
+at-height n base (e ∷ es) =
+  let old = at-height n base es in
+  cond (leb e.number n) (write e.binding old) old
+
+sorted : (n : ℕ) (base : List Binding) (es : List Edit) →
+  ordered [] base → valid es → ordered [] (at-height n base es)
+sorted _ _ [] ok _ = ok
+sorted n base (e ∷ es) ok edits =
+  let prior = sorted n base es ok edits.1 in
+  grind (prior, ordered-write [] e.binding (at-height n base es)
+    (nonempty e.binding.key edits.0.0) edits.0 prior)
+
+-- Account and slot encodings differ. A deleted value has no encoding.
+abbrev pub value : (Bytes → Bytes) → Bytes → Option Bytes
+value _ [] = none
+value encode (b ∷ bs) = some (encode (b ∷ bs))
+
+abbrev pub version : (Bytes → Bytes) → Edit → Version
+version encode e = record { number = e.number; value = value encode e.binding.value; }
+
+abbrev pub versions : (Bytes → Bytes) → Bytes → List Edit → List Version
+versions _ _ [] = []
+versions encode k (e ∷ es) =
+  let old = versions encode k es in
+  cond (before k e.binding.key) old
+    (cond (before e.binding.key k) old (old ++ [ version encode e ]))
+
+-- The outer option is availability. A known answer can itself be an
+-- absent account or a zero slot. Checked reads always consult the trie.
+abbrev pub choose {ℓ} : {A : Type ℓ} → Option A → A → A
+choose none trie = trie
+choose (some x) _ = x
+
+appended : (n : ℕ) (vs : List Version) (v : Version) →
+  visible n (vs ++ [ v ]) ≡ cond (leb v.number n) (some v) (visible n vs)
+appended n vs v = rw (reverse-append vs [ v ]) refl
+
+pub read-agrees : (encode : Bytes → Bytes) (n : ℕ) (k : Bytes)
+  (base : List Binding) (es : List Edit) → ordered [] base → valid es →
+  choose (overlay (visible n (versions encode k es))) (value encode (lookup k base)) ≡
+    value encode (lookup k (at-height n base es))
+read-agrees _ _ _ _ [] _ _ = refl
+read-agrees encode n k base (e ∷ es) ok edits =
+  let old = at-height n base es in
+  let prior = sorted n base es ok edits.1 in
+  let same : k ≡ e.binding.key → lookup k (write e.binding old) ≡ e.binding.value =
+    λ eq. rw eq (last-write [] e.binding old prior) in
+  grind (read-agrees encode n k base es ok edits.1, appended n (versions encode k es) (version encode e),
+    same, tied k e.binding.key, irreflexive k, untouched [] k e.binding old prior)
+
+pub fallback {ℓ} : {A : Type ℓ} → (checked : Bool) (trie : A) →
+  choose (fast checked none) trie ≡ trie
+fallback false _ = refl
+fallback true _ = refl
+
+pub known {ℓ} : {A : Type ℓ} → (checked : Bool) (flat trie : A) → flat ≡ trie →
+  choose (fast checked (some flat)) trie ≡ trie
+known false _ _ equal = equal
+known true _ _ _ = refl
+
+-- Flat::put can drop the previous write at the very same height.
+pub coalesce : (n : ℕ) (vs : List Version) (u v : Version) → u.number ≡ v.number →
+  visible n ((vs ++ [ u ]) ++ [ v ]) ≡ visible n (vs ++ [ v ])
+coalesce n vs u v equal =
+  grind (equal, appended n (vs ++ [ u ]) v, appended n vs u, appended n vs v)
+
+-- Specialize A to an optional account or a slot value. Require the decoder
+-- to agree only at this lookup, not on arbitrary malformed bytes. When the
+-- decoder declines, fallback applies even without an encoding hypothesis.
+pub decoded-read {ℓ} : {A : Type ℓ} → (encode : Bytes → Bytes)
+  (decode : Option Bytes → Option A) (checked : Bool) (n : ℕ) (k : Bytes)
+  (base : List Binding) (es : List Edit) (trie : A) → ordered [] base → valid es →
+  decode (value encode (lookup k (at-height n base es))) ≡ some trie →
+  choose (fast checked (decode (choose (overlay (visible n (versions encode k es)))
+    (value encode (lookup k base))))) trie ≡ trie
+decoded-read encode decode checked n k base es trie ok edits decodes =
+  rw (read-agrees encode n k base es ok edits) (rw decodes (known checked trie trie refl))

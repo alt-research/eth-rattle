@@ -80,9 +80,177 @@ file selection, I/O, crash recovery, RLP extraction, the complete scanner or the
 absence of writes. [Offline inspection](docs/OPERATING.md#offline-inspection)
 describes the operational checks. A label is treated as bytes in the proofs.
 
-For stable Rust, `crates/disk/build.rs` removes the single-line contract annotations
-from the same source. Rattle reads that source directly. Only the Rattle build is
-covered by the proofs.
+### Trie nodes and flat reads
+
+The [trie codec](crates/trie/src/codec.rt) has total contracts for splitting
+keys into nibbles, packing and decoding paths, and choosing the child
+reference. The [path lemmas](crates/trie/proofs/Paths.antt) prove the path
+round trip for valid digits and the 64-digit depth for a 32-byte key.
+A child shorter than 32 bytes goes inline. A root is always hashed.
+
+A v4 disk piece can hold a list followed by position hints. The list fits
+in a piece, so its payload length takes at most three bytes. For a complete
+list whose announced extent matches its length, the
+[position lemmas](crates/trie/proofs/Positions.antt) prove that appending,
+replacing or omitting the hints preserves the exact list bytes. This
+preserves the input to any digest, the child reference and, given the same
+nodes in the same order, the exported proof or witness. No injectivity
+assumption on hashes is needed. This does not prove that a disk read finds
+the right piece, that the contents of the list are valid, or that traversal
+visits the right nodes. Code stored under its own hash can resemble a list
+with a suffix. The guard that keeps such code intact is tested separately.
+
+The [flat read functions](crates/flat/src/visible.rt) have total contracts
+for selecting the last visible version, distinguishing a deletion from a
+miss, and deciding when to bypass the trie. The
+[read lemmas](crates/trie/proofs/Reads.antt) relate them to
+[an ordered map](crates/trie/specs/State.antt) for one account or storage
+trie. Start with the same base, apply the same history of valid changes,
+and project the changes for one key into its flat versions. At any cutoff,
+the flat answer equals the encoded map lookup. A later deletion hides the
+base. Keeping only the last write at the same height preserves the answer.
+If the decoder agrees at this lookup, the decoded read agrees too. A miss
+in the fast path or a checked read takes its result from the trie.
+
+These statements assume matching snapshots, key identities and histories.
+They do not prove the account and slot codecs, the projection into the
+index, its persistence or concurrent updates, or that the implementation
+of trie traversal and updates realizes the map. The deep database check
+still compares the two stored representations at runtime.
+
+### Traversal and incremental state roots
+
+For a single state or storage trie, keys are 32 bytes, entries are ordered
+and distinct, and no stored value is empty. An empty write deletes the key.
+The [reference function](crates/trie/specs/State.antt) takes RLP and the
+digest as parameters. The ordered-map proofs need no hash injectivity.
+
+- [Point reads](crates/trie/proofs/Walk.antt) follow the selected nibble
+  at each depth, including the digits in an extension. Checking the suffix
+  at a leaf gives exactly the map lookup. Distinct keys cannot still share
+  a path after 64 steps. [Ordered traversal](crates/trie/proofs/Scan.antt)
+  visits each entry once in key order. A prefix below the lower bound can
+  be skipped safely.
+- [Partitioning](crates/trie/proofs/Runs.antt) proves that on paths sorted
+  by the current digit, each run consumes exactly one child's changes.
+  Its remainder is the input for the next digit. The argument allows
+  tombstones. [Distribution](crates/trie/proofs/Buckets.antt) proves that
+  applying the edits before or after partitioning gives the same entries
+  for each child, including when writes repeat.
+- [Incremental encoding](crates/trie/proofs/Roots.antt) reuses clean
+  subtrees and recursively encodes changed ones. The logical post-state
+  determines which paths collapse and where the next branch is. Assuming
+  that each reused encoding is correct at its depth and prefix, the
+  resulting bytes agree with rebuilding from all entries. The
+  [link lemmas](crates/trie/proofs/Links.antt) cover child references,
+  the branch payload with the RLP empty final field, and hashing even a
+  short root. [Batch.update](crates/trie/proofs/Batch.antt) relates this
+  root to the original batch whenever sorting and deduplication preserve
+  the last write at every key.
+
+The distinction between a logical set of entries and a cached subtree,
+and the argument from equal reads to equal roots, follow
+[evm-rattle's Trie proofs](https://github.com/alt-research/evm-rattle/tree/e917654463e1754c625f648e96a56879e480676c/trie).
+Here the entries are ordered and the client updates whole batches.
+
+The [executable helpers](crates/trie/src/codec.rt) have total contracts
+for key width and routing, prefix length and comparison, path joining
+and packing, partition lengths, child counts and branch payloads.
+[Steps](crates/trie/proofs/Steps.antt) relates path decisions and reads
+after edits to the model. The client rejects mixed widths and changes
+sent to the wrong partition.
+
+### Disk reads, cache entries and compressed paths
+
+The [disk reader](crates/disk/src/lib.rs) uses the contracted
+[layout functions](crates/disk/src/layout.rt) when checking a position
+or reading a piece from the index. `hint_start` bounds the read by the
+committed end. Given the bytes returned by the read and the offset of
+the record in that buffer, [exact-piece](crates/disk/proofs/Lib.antt)
+proves that a successful extraction excludes readahead and header bytes.
+It checks the full 32-byte name, the four recorded size bytes and the
+24-bit size in the position. This name locates the record. The content
+digest is checked separately.
+
+The [cache functions](crates/trie/src/access.rt) operate directly on
+the slot used by `Nodes::raw`. A partial key determines the candidate
+index. Only a full key match permits a hit. On a generation change the
+slot keeps the canonical node and drops its old hints. A failed digest
+check leaves the previous occupant untouched. Code uses its full content
+hash even when the storage name is different. A trie node must match
+the digest of its canonical list, including on the uncached walk path.
+
+[Cache.root](crates/trie/proofs/Cache.antt) supplies the clean-subtree
+premise of [Batch.update](crates/trie/proofs/Batch.antt) for a trace of
+successful resolutions. It assumes valid starting entries, the supplied
+digest of the canonical bytes and that the observed encoding is the
+expected one if their digests agree. This last condition is local to the
+observed reads. There is no global axiom about hash collisions. The
+invariant is preserved by hits and by fills with complete v4 records.
+
+The [rewrite functions](crates/trie/src/rewrite.rt) check depths, select
+edits that affect an extension, split a path at the shared prefix and
+rejoin a surviving child. The [rewrite proofs](crates/trie/proofs/Rewrite.antt)
+show that a skipped deletion cannot occur below the extension, a split
+preserves all digits and prefix fusion preserves the encoding. The leaf
+and branch cases agree with the reference node at the corresponding
+depth. A retained branch reference must name the supplied branch.
+
+### From RLP bytes through an update and a lookup
+
+[Image.roundtrip](crates/trie/proofs/Image.antt) is the end-to-end
+statement for one state or storage trie. Start with distinct, ordered
+32-byte keys and a batch of writes. For any 32-byte query, the recursive
+update gives the same root as rebuilding from the resulting map.
+Walking the encoded records at that root returns the last value written
+to the key or its original value if it was untouched. The empty byte
+string represents absence, including after a deletion.
+
+The statement has four parts.
+
+1. [RLP frames](crates/rlp/specs/Frames.antt). A string or list with a
+   payload length that fits in 64 bits parses back to the same payload,
+   whole item and untouched suffix. This covers literal bytes, short
+   lengths and all eight long length widths. The [executable functions](crates/rlp/src/frame.rt)
+   write those encodings and classify headers for both the general reader
+   and the trie.
+2. [Node encoding](crates/trie/proofs/Wire.antt). On valid forms,
+   decoding inverts encoding. Hash links carry 32 bytes and inline links
+   carry a short list. An extension has a nonempty path and child.
+   A branch has 16 children and a trailing empty string. The strict
+   reader rejects a suffix. The disk parser returns the offset at which
+   positions begin. This round trip concerns logical nodes, excluding
+   the positions themselves.
+3. [Recursive update](crates/trie/proofs/Updates.antt). Rebuilding dirty
+   children and emitting the [concrete node encoding](crates/trie/src/wire.rt)
+   at each level agrees with the incremental model. Empty slots contribute
+   the RLP empty string. The root is hashed even when its list is short.
+4. [Recursive lookup](crates/trie/proofs/Replay.antt). Each step uses the
+   strict decoder and the same routing decision as lookup and proof
+   collection. Extensions consume a matching prefix and require a branch.
+   An absent key and a failed read have different results. The image
+   proof derives the structural invariant for this walk from local
+   read-back conditions. Its conservative bound is 129 steps, allowing
+   two records per nibble and a final leaf or empty child.
+
+The theorem assumes the old cache satisfies [Resolved](crates/trie/proofs/Cache.antt),
+that normalization retains the last write for each key, and that the
+new canonical frames are valid and readable at their references
+(`Image.Saved`). In particular it assumes the correspondence of a
+digest with the bytes read under that digest for the observations used.
+It does not assume the result of a post-update query.
+
+Rattle checks total contracts on the framing, node codec and routing
+functions used in the client. The recursive proof composes their models.
+It does not establish that every run of the mutable `Nodes::change`
+recursion, the lookup loop, the file system or the parallel scheduler
+satisfies the model and its storage premises. [Whole-trie comparisons](crates/trie/src/consistency.rs)
+exercise this integration. No claim here covers a complete Ethereum
+block transition or the correctness of Keccak itself.
+
+For stable Rust, the disk, flat, RLP and trie build scripts strip the
+Rattle annotations from the same sources. Only Rattle builds carry the
+proofs.
 
 ### What is not covered
 

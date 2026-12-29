@@ -1,0 +1,68 @@
+// The disk key locates a piece. Admission depends on the expected content
+// hash, which can differ from that key for separately named contract code.
+use super::codec;
+use super::nodes::Cached;
+
+#[total]
+pub(super) fn checked(raw: Vec<u8>, expected: &[u8; 32], actual: &[u8; 32]) -> Option<Vec<u8>>
+    ensures { result ≡ specs.admit raw expected.now actual.now }
+{
+    if expected == actual {
+        Some(raw)
+    } else {
+        None
+    }
+}
+
+/// Only a complete key match may reuse or change the slot.
+#[total]
+pub(super) fn hit(slot: &mut Option<Cached>, key: &[u8; 32], moves: u32) -> bool
+    ensures found { result ≡ specs.hit key.now slot.old }
+    ensures effect { slot.new ≡ specs.probe key.now moves slot.old }
+{
+    let Some(cached) = slot else {
+        return false;
+    };
+    if cached.hash != *key {
+        return false;
+    }
+    if cached.moves != moves {
+        let size = codec::canonical(&cached.raw).len();
+        cached.raw.truncate(size);
+        cached.moves = moves;
+    }
+    true
+}
+
+/// Fetch failures return before this step. A digest mismatch must also
+/// leave the previous resident in the slot, including its generation.
+#[total]
+pub(super) fn fill(
+    slot: &mut Option<Cached>,
+    hash: [u8; 32],
+    moves: u32,
+    raw: Vec<u8>,
+    actual: &[u8; 32],
+) -> bool
+    ensures success { result ≡ specs.equal hash actual.now }
+    ensures effect { slot.new ≡ specs.fill slot.old hash moves raw actual.now }
+{
+    let Some(raw) = checked(raw, &hash, actual) else {
+        return false;
+    };
+    *slot = Some(Cached { hash, moves, raw });
+    true
+}
+
+/// The low three bytes choose a candidate, never its identity.
+#[total]
+pub(super) fn index(hash: &[u8; 32], slots: usize) -> Option<usize>
+    ensures { result ≡ specs.index hash.now slots }
+    ensures bound { (i : ℕ) → result ≡ Some i → i < slots }
+{
+    if slots == 0 {
+        return None;
+    }
+    let low = hash[0] as usize + hash[1] as usize * 256 + hash[2] as usize * 65536;
+    Some(low % slots)
+}

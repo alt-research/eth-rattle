@@ -1,0 +1,94 @@
+-- Reference model for the state and storage tries only. The caller supplies
+-- the hash, RLP byte-string and RLP list operations. This specification does
+-- not assume that different inputs always give different hashes.
+from Prim.Native.Nat use ℕ, suc, zero, ◌<◌
+from Rattle.trie.specs use child, compact, nibbles
+pub from Rattle.trie.specs use before
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from std.Bool use Bool, true, false, cond, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
+from RattleGenerated.Prelude use ⊤
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+pub record Encoding : Type 0 where
+  pub digest : Bytes → Bytes
+  pub string : Bytes → Bytes
+  pub list : Bytes → Bytes
+
+-- A finite map is represented by distinct, ascending 32-byte keys.
+-- Empty values in an update delete the key.
+pub record Binding : Type 0 where
+  pub key : Bytes
+  pub value : Bytes
+
+abbrev pub bytes : Bytes → Type 0
+bytes [] = ⊤
+bytes (b ∷ rest) = b < 256 × bytes rest
+
+abbrev pub ordered : Bytes → List Binding → Type 0
+ordered _ [] = ⊤
+ordered prev (b ∷ tail) =
+  (length b.key ≡ 32) × bytes b.key × (0 < length b.value) × bytes b.value
+  × (before prev b.key ≡ true) × ordered b.key tail
+
+abbrev pub emit : Binding → List Binding → List Binding
+emit b xs = cond (eqb (length b.value) 0) xs (b ∷ xs)
+
+abbrev pub write : Binding → List Binding → List Binding
+write b [] = emit b []
+write b (x ∷ xs) =
+  cond (before b.key x.key) (emit b (x ∷ xs))
+    (cond (before x.key b.key) (x ∷ write b xs) (emit b xs))
+
+abbrev pub apply : List Binding → List Binding → List Binding
+apply state [] = state
+apply state (b ∷ changes) = apply (write b state) changes
+
+-- Split ordered keys by their digit at a specified depth. All keys have the
+-- same length so the seventeenth field of a branch is always empty.
+abbrev pub digit : Binding → ℕ → ℕ
+digit b depth = get_or (nibbles b.key) depth 0
+
+abbrev pub group : ℕ → ℕ → List Binding → List Binding
+group _ _ [] = []
+group depth d (b ∷ xs) =
+  cond (eqb (digit b depth) d) [ b ] [] ++ group depth d xs
+
+abbrev pub shared : ℕ → ℕ → List Binding → Bool
+shared _ _ [] = true
+shared depth d (b ∷ xs) =
+  eqb (digit b depth) d && shared depth d xs
+
+abbrev pub slots : ℕ → (ℕ → Bytes) → Bytes
+slots zero _ = []
+slots (suc i) f = slots i f ++ f i
+
+-- While all remaining keys have one common digit, accumulate it into a
+-- single extension. Each descent spends one of the key's 64 nibbles.
+abbrev pub node : Encoding → ℕ → ℕ → Bytes → List Binding → Bytes
+node enc _ _ _ [] = enc.string []
+node enc _ depth _ (b ∷ []) =
+  enc.list (enc.string (compact (drop depth (nibbles b.key)) true) ++ enc.string b.value)
+node enc zero _ _ (_ ∷ _ ∷ _) = []
+node enc (suc fuel) depth prefix (b ∷ c ∷ tail) =
+  let rows = b ∷ c ∷ tail in
+  let first = digit b depth in
+  let field = λ (d : ℕ). child enc.digest (node enc fuel (suc depth) [] (group depth d rows)) in
+  let branch = enc.list (slots 16 field ++ enc.string []) in
+  cond (shared depth first (c ∷ tail))
+    (node enc fuel (suc depth) (prefix ++ [ first ]) rows)
+    (cond (eqb (length prefix) 0) branch
+      (enc.list (enc.string (compact prefix false) ++ child enc.digest branch)))
+
+abbrev pub root : Encoding → List Binding → Bytes
+root enc state = enc.digest (node enc 64 0 [] state)
+
+-- The empty byte string denotes absence, never a stored value.
+abbrev pub lookup : Bytes → List Binding → Bytes
+lookup _ [] = []
+lookup k (x ∷ xs) =
+  cond (before k x.key) [] (cond (before x.key k) (lookup k xs) x.value)

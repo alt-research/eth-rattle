@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rlp.crate.given use frame-leading-given
+from Rattle.rlp.specs use leading
+from native.List use length
+from Prim.Native.Nat use ◌+◌
+from std.Path use ◌≡◌
+
+abbrev pub frame-leading {𝓁} : frame-leading-given {𝓁, _}
+frame-leading = record {
+  loop-b = λ now. (now.n + leading now.b-iterator ≡ leading now.args.bytes.now)
+    × (now.n + length now.b-iterator ≡ length now.args.bytes.now);
+}

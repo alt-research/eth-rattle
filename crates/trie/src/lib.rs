@@ -4,12 +4,46 @@
 // `Nodes` keeps tries that change, such as the state. `Walk` goes over a range of
 // entries, and `check_range` checks one that somebody else has sent.
 
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod access;
+#[cfg(cargo_build)]
+mod access {
+    include!(concat!(env!("OUT_DIR"), "/access.rs"));
+}
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod codec;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
+#[cfg(cargo_build)]
+mod codec {
+    include!(concat!(env!("OUT_DIR"), "/codec.rs"));
+}
+#[cfg(test)]
+mod consistency;
 mod map;
 mod nodes;
 mod range;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod rewrite;
+#[cfg(cargo_build)]
+mod rewrite {
+    include!(concat!(env!("OUT_DIR"), "/rewrite.rs"));
+}
 #[cfg(test)]
 mod whole;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod wire;
+#[cfg(cargo_build)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/wire.rs"));
+}
 
+use codec::{compact, nibbles};
 use hashes::{keccak256, keccak256_many};
 use rlp::{put_bytes, put_list};
 
@@ -163,11 +197,11 @@ fn encode_above(entries: &[(Vec<u8>, &Leaf)], depth: usize) -> Vec<u8> {
         } else if end - start == 1 {
             match entries[start].1 {
                 Leaf::Short(raw) => payload.extend_from_slice(raw),
-                Leaf::Hash(hash) => put_bytes(&mut payload, hash),
+                Leaf::Hash(hash) => codec::put_hash(&mut payload, hash),
             }
         } else {
             match nodes.next() {
-                Some((_, Some(hash))) => put_bytes(&mut payload, hash),
+                Some((_, Some(hash))) => codec::put_hash(&mut payload, hash),
                 Some((raw, None)) => payload.extend_from_slice(raw),
                 None => (),
             }
@@ -181,45 +215,18 @@ fn encode_above(entries: &[(Vec<u8>, &Leaf)], depth: usize) -> Vec<u8> {
 fn hash_long(nodes: &[Vec<u8>]) -> Vec<Option<[u8; 32]>> {
     let mut long: Vec<&[u8]> = Vec::with_capacity(nodes.len());
     for node in nodes {
-        if node.len() >= 32 {
+        if !codec::inline(node.len()) {
             long.push(node);
         }
     }
     let mut hashes = keccak256_many(&long).into_iter();
     let mut out = Vec::with_capacity(nodes.len());
     for node in nodes {
-        out.push(if node.len() >= 32 {
+        out.push(if !codec::inline(node.len()) {
             hashes.next()
         } else {
             None
         });
-    }
-    out
-}
-
-fn nibbles(bytes: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(2 * bytes.len());
-    for &byte in bytes {
-        out.push(byte >> 4);
-        out.push(byte & 15);
-    }
-    out
-}
-
-/// Packs nibbles two to a byte, after a flag for an odd count and for a leaf.
-fn compact(path: &[u8], is_leaf: bool) -> Vec<u8> {
-    let flag = if is_leaf { 0x20 } else { 0 };
-    let mut out = Vec::with_capacity(path.len() / 2 + 1);
-    let mut i = 0;
-    if path.len() % 2 == 1 {
-        out.push(flag | 0x10 | path[0]);
-        i = 1;
-    } else {
-        out.push(flag);
-    }
-    while i < path.len() {
-        out.push(path[i] << 4 | path[i + 1]);
-        i += 2;
     }
     out
 }
@@ -232,10 +239,8 @@ fn listed(payload: &[u8]) -> Vec<u8> {
 
 /// A node inside another one: itself if it is short, and else its hash.
 fn put_child(out: &mut Vec<u8>, node: &[u8]) {
-    if node.len() < 32 {
-        out.extend_from_slice(node);
-    } else {
-        put_bytes(out, &keccak256(node));
+    if !codec::put_inline(out, node) {
+        codec::put_hash(out, &keccak256(node));
     }
 }
 

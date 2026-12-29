@@ -1,0 +1,67 @@
+-- Both change_branch and build consume the current slice from the left.
+-- The only ordering needed here is by the current nibble. In particular
+-- no hypothesis rules out a deletion (an entry with an empty value).
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌, ◌+◌
+from native.Bool use leb
+from native.List use length, take, drop, take-nil, drop-nil
+from Rattle.trie.specs use Row, nibbles, span
+from Rattle.trie.specs.State use Binding, Bytes, digit, group, ordered
+from Rattle.trie.crate.proofs.Paths use state-depth, valid-path
+from Rattle.trie.crate.proofs.Walk use follows
+from Rattle.trie.crate.proofs.Scan use after, bounded, lower
+from RattleGenerated.Prelude use ⊤
+from std.Bool use cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl
+
+abbrev pub expand : List Binding → List Row
+expand [] = []
+expand (b ∷ bs) = record { path = nibbles b.key; value = b.value; } ∷ expand bs
+
+abbrev pub ranked : ℕ → List Binding → Type 0
+ranked _ [] = ⊤
+ranked depth (x ∷ xs) = (depth < length (nibbles x.key)) × (digit x depth < 16)
+  × lower depth (digit x depth) xs × ranked depth xs
+
+pub ranks : (depth : ℕ) (prev prefix : Bytes) (xs : List Binding) → depth < 64 →
+  ordered prev xs → follows depth prefix xs → ranked depth xs
+ranks _ _ _ [] _ _ _ = tt
+ranks depth prev prefix (x ∷ xs) room ok path =
+  (omega (room, state-depth x.key ok.0), bounded depth (nibbles x.key) (valid-path x.key ok.1),
+   after depth x.key prefix xs ok.5 path.0 path.1, ranks depth x.key prefix xs room ok.5 path.1)
+
+abbrev pub rest : ℕ → ℕ → List Binding → List Binding
+rest _ _ [] = []
+rest depth d (x ∷ xs) = cond (leb d (digit x depth)) [ x ] [] ++ rest depth d xs
+
+pub initial : (depth : ℕ) (xs : List Binding) → rest depth 0 xs ≡ xs
+initial _ [] = refl
+initial depth (_ ∷ xs) = grind (initial depth xs)
+
+pub done : (depth : ℕ) (xs : List Binding) → ranked depth xs → rest depth 16 xs ≡ []
+done _ [] _ = refl
+done depth (_ ∷ xs) ok = grind (done depth xs ok.3, ok.1)
+
+past : (depth d n : ℕ) (xs : List Binding) → d < n → lower depth n xs →
+  (group depth d xs ≡ []) × (rest depth d xs ≡ rest depth (suc d) xs)
+past _ _ _ [] _ _ = (refl, refl)
+past depth d n (_ ∷ xs) lt ok =
+  let ih = past depth d n xs lt ok.1 in
+  grind (lt, ok.0, ih.0, ih.1)
+
+-- The slice passed to the recursive call contains all and only the
+-- entries of this child. The next iteration starts with exactly the rest.
+pub run : (depth d : ℕ) (xs : List Binding) → ranked depth xs →
+  let rows = expand (rest depth d xs) in
+  let n = span depth d rows in
+  (take n rows ≡ expand (group depth d xs)) × (drop n rows ≡ expand (rest depth (suc d) xs))
+run _ _ [] _ = (refl, refl)
+run depth d (x ∷ xs) ok =
+  let ih = run depth d xs ok.3 in
+  let rows = expand (rest depth d xs) in
+  let n = span depth d rows in
+  let next : 1 + n ≡ suc n = omega in
+  let later : d < digit x depth →
+        (group depth d xs ≡ []) × (rest depth d xs ≡ rest depth (suc d) xs) =
+    λ lt. past depth d (digit x depth) xs lt ok.2 in
+  grind (ok.0, ih.0, ih.1, later, next)

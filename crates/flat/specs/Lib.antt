@@ -1,0 +1,24 @@
+from Prim.Native.Nat use ℕ
+from native.Bool use leb
+from std.Bool use Bool, cond
+from std.List use List, [], ◌∷◌, reverse
+from std.Option use Option, some, none
+
+pub record Version : Type 0 where
+  pub number : ℕ
+  pub value : Option (List ℕ)
+
+abbrev pub first : ℕ → List Version → Option Version
+first n [] = none
+first n (v ∷ vs) = cond (leb v.number n) (some v) (first n vs)
+
+abbrev pub visible : ℕ → List Version → Option Version
+visible n versions = first n (reverse versions)
+
+-- None falls back to the base. Some none means a known deletion.
+abbrev pub overlay : Option Version → Option (Option (List ℕ))
+overlay none = none
+overlay (some v) = some v.value
+
+abbrev pub fast {ℓ} : {A : Type ℓ} → Bool → Option A → Option A
+fast checked found = cond checked none found

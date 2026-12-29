@@ -1,0 +1,318 @@
+// Ethereum's hex-prefix path encoding and child references.
+
+use super::nodes::Link;
+
+/// A non-root node is embedded only if its whole RLP fits in fewer than 32 bytes.
+#[total]
+pub fn inline(size: usize) -> bool
+    ensures { result ≡ specs.inline size }
+{
+    size < 32
+}
+
+/// Leave the buffer untouched when the caller still needs to hash the node.
+#[total]
+pub fn put_inline(out: &mut Vec<u8>, node: &[u8]) -> bool
+    ensures wrote { result ≡ specs.inline (length node.now) }
+    ensures payload { out.new ≡ cond result (out.old ++ node.now) out.old }
+{
+    if inline(node.len()) {
+        out.extend_from_slice(node);
+        true
+    } else {
+        false
+    }
+}
+
+/// A reference to a node not stored inline is an RLP string of exactly 32 bytes.
+#[total]
+pub fn put_hash(out: &mut Vec<u8>, hash: &[u8; 32])
+    ensures { out.new ≡ out.old ++ specs.reference hash.now }
+{
+    out.push(0xa0);
+    out.extend_from_slice(hash);
+}
+
+/// Two nibbles per byte, high first.
+#[total]
+pub fn nibbles(bytes: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.nibbles bytes.now }
+{
+    let mut out = Vec::with_capacity(bytes.len().saturating_mul(2));
+    for &byte in bytes {
+        out.push(byte / 16);
+        out.push(byte % 16);
+    }
+    out
+}
+
+/// An odd path shares its first byte with the flag. Even paths need a zero low nibble.
+#[total]
+pub fn compact(path: &[u8], is_leaf: bool) -> Vec<u8>
+    ensures { result ≡ specs.compact path.now is_leaf }
+{
+    let flag: u8 = if is_leaf { 2 } else { 0 };
+    let mut out = Vec::with_capacity(path.len() / 2 + 1);
+    let pending = if path.len() % 2 == 0 {
+        out.push(16 * flag);
+        None
+    } else {
+        Some(flag + 1)
+    };
+    pack_into(&mut out, path, pending);
+    out
+}
+
+#[total]
+fn pack_into(out: &mut Vec<u8>, path: &[u8], initial: Option<u8>)
+    ensures { out.new ≡ out.old ++ specs.pack initial path.now }
+{
+    let mut pending = initial;
+    for &digit in path {
+        if let Some(hi) = pending {
+            out.push(((hi as u16 * 16 + digit as u16) % 256) as u8);
+            pending = None;
+        } else {
+            pending = Some(digit);
+        }
+    }
+}
+
+/// Returns the leaf flag and how many nibbles of the first byte to skip.
+#[total]
+pub fn header(first: u8) -> Option<(bool, usize)>
+    ensures { result ≡ specs.header first }
+{
+    if first >= 64 {
+        return None;
+    }
+    if first % 32 < 16 {
+        if first % 16 != 0 {
+            return None;
+        }
+        return Some((first >= 32, 2));
+    }
+    Some((first >= 32, 1))
+}
+
+/// Expand a compact path. Reject unknown flags and nonzero even-path padding.
+#[total]
+pub fn decode(packed: &[u8]) -> Option<(bool, Vec<u8>)>
+    ensures { result ≡ specs.decode packed.now }
+{
+    let first = *packed.first()?;
+    let (leaf, skip) = header(first)?;
+    Some((leaf, nibbles(packed)[skip..].to_vec()))
+}
+
+/// A disk piece has a 24-bit size. Its first list therefore has at most
+/// three length bytes. Zero means there is no such canonical list prefix.
+#[total]
+fn announced(tag: u8, a: u8, b: u8, c: u8) -> usize
+    ensures { result ≡ specs.announced tag a b c }
+{
+    if tag < 192 {
+        0
+    } else if tag < 248 {
+        tag as usize - 191
+    } else if tag == 248 && a >= 56 {
+        2 + a as usize
+    } else if tag == 249 && a > 0 {
+        3 + a as usize * 256 + b as usize
+    } else if tag == 250 && a > 0 {
+        4 + a as usize * 65536 + b as usize * 256 + c as usize
+    } else {
+        0
+    }
+}
+
+#[total]
+fn byte(raw: &[u8], i: usize) -> u8
+    ensures { result ≡ specs.byte raw.now i }
+{
+    if i < raw.len() { raw[i] } else { 0 }
+}
+
+/// Keep the original input on a truncated or non-canonical length. Node
+/// decoding still checks the contents and the number of position words.
+#[total]
+pub fn canonical(raw: &[u8]) -> &[u8]
+    ensures { result.now ≡ specs.canonical raw.now }
+{
+    let end = announced(byte(raw, 0), byte(raw, 1), byte(raw, 2), byte(raw, 3));
+    if end == 0 || end > raw.len() { raw } else { raw.split_at(end).0 }
+}
+
+#[total]
+fn any_place(places: &[u64]) -> bool
+    ensures { result ≡ specs.any_place places.now }
+{
+    for &place in places {
+        if place != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+#[total]
+fn put_words(out: &mut Vec<u8>, places: &[u64])
+    ensures { out.new ≡ out.old ++ specs.words places.now }
+{
+    for &place in places {
+        out.extend_from_slice(&place.to_le_bytes());
+    }
+}
+
+/// Once there is a nonzero hint, every position has a word, including zero.
+#[total]
+pub fn put_places(out: &mut Vec<u8>, places: &[u64])
+    ensures { out.new ≡ specs.placed out.old places.now }
+{
+    if any_place(places) {
+        put_words(out, places);
+    }
+}
+
+/// The common path consumed by an extension or by a split during an update.
+#[total]
+pub fn shared(a: &[u8], b: &[u8]) -> usize
+    ensures { result ≡ specs.common a.now b.now }
+{
+    let mut count = 0;
+    let mut remaining = b;
+    for &digit in a {
+        let Some((&next, tail)) = remaining.split_first() else {
+            break;
+        };
+        if digit != next {
+            break;
+        }
+        remaining = tail;
+        count += 1;
+    }
+    count
+}
+
+#[total]
+pub fn joined(a: &[u8], b: &[u8]) -> Vec<u8>
+    ensures { result ≡ a.now ++ b.now }
+{
+    let mut out = a.to_vec();
+    out.extend_from_slice(b);
+    out
+}
+
+/// A short path is not an entry for any of the sixteen groups.
+#[total]
+pub fn span(entries: &[super::Entry], depth: usize, nibble: u8) -> usize
+    ensures { result ≡ specs.span depth nibble entries.now }
+    ensures bound { result ≤ length entries.now }
+{
+    let mut count = 0;
+    for entry in entries {
+        if depth >= entry.path.len() || entry.path[depth] != nibble {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Compare a subtree prefix with the equally long prefix of the start key.
+#[total]
+pub fn earlier(a: &[u8], b: &[u8]) -> bool
+    ensures { result ≡ specs.before a.now b.now }
+{
+    let mut remaining = b;
+    for &digit in a {
+        let Some((&next, tail)) = remaining.split_first() else {
+            return false;
+        };
+        if digit != next {
+            return digit < next;
+        }
+        remaining = tail;
+    }
+    !remaining.is_empty()
+}
+
+/// The key returned by a walk has no compact-path flags.
+#[total]
+pub fn packed(path: &[u8]) -> Vec<u8>
+    ensures { result ≡ specs.pack None path.now }
+{
+    let mut out = Vec::with_capacity(path.len() / 2);
+    pack_into(&mut out, path, None);
+    out
+}
+
+/// A reference in a parent never contains the location of the child.
+#[total]
+pub fn put_link(out: &mut Vec<u8>, link: &Link)
+    ensures { out.new ≡ out.old ++ specs.field link.now }
+{
+    match link {
+        Link::Empty => out.push(0x80),
+        Link::Hash(hash, _) => put_hash(out, hash),
+        Link::Inline(raw) => out.extend_from_slice(raw),
+    }
+}
+
+/// The seventeenth field is empty for fixed-length state and storage keys.
+#[total]
+pub fn put_branch(out: &mut Vec<u8>, links: &[Link])
+    ensures { out.new ≡ out.old ++ specs.fields links.now ++ [ 128 ] }
+{
+    for link in links {
+        put_link(out, link);
+    }
+    out.push(0x80);
+}
+
+/// After deletions, a branch with one child collapses into that path.
+// Keep the index explicit for the occupied loop invariant.
+#[allow(clippy::explicit_counter_loop)]
+#[total]
+pub fn occupied(links: &[Link]) -> (usize, usize)
+    ensures { result ≡ specs.occupied 0 0 0 links.now }
+    ensures bound { result.0 ≡ 1 → result.1 < length links.now }
+{
+    let mut count = 0;
+    let mut last = 0;
+    let mut at = 0;
+    for link in links {
+        if !matches!(link, Link::Empty) {
+            count += 1;
+            last = at;
+        }
+        at += 1;
+    }
+    (count, last)
+}
+
+/// All updates in one trie have the same key width. A worker may
+/// consume the first nibble only if it has received that partition.
+#[total]
+pub fn fits(key: &[u8], size: usize, part: Option<usize>) -> bool
+    ensures { result ≡ specs.fits key.now size part }
+{
+    if key.len() != size {
+        return false;
+    }
+    match part {
+        None => true,
+        Some(d) => !key.is_empty() && (key[0] / 16) as usize == d,
+    }
+}
+
+#[total]
+pub fn copy_link(link: &Link) -> Link
+    ensures { result ≡ link.now }
+{
+    match link {
+        Link::Empty => Link::Empty,
+        Link::Hash(hash, near) => Link::Hash(*hash, *near),
+        Link::Inline(raw) => Link::Inline(raw.to_vec()),
+    }
+}
