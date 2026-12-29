@@ -1,0 +1,96 @@
+// Pure steps of Nodes::change and Nodes::prefixed. The caller looks up
+// records and stores the result. No disk effects occur inside these steps.
+use super::codec::{joined, shared};
+use super::Entry;
+use super::nodes::{Link, Node};
+
+/// An extension must leave room for the branch that follows it.
+/// Subtraction after the guard avoids overflow in depth + path length.
+#[total]
+pub(super) fn fits(node: &Node, depth: usize, width: usize) -> bool
+    ensures { result ≡ specs.at_depth node.now depth width }
+{
+    if depth > width {
+        return false;
+    }
+    match node {
+        Node::Leaf(path, _, _) => path.len() == width - depth,
+        Node::Extension(path, _) => !path.is_empty() && path.len() < width - depth,
+        Node::Branch(_) => depth < width,
+    }
+}
+
+/// A deletion outside the extension cannot affect it. All other edits
+/// contribute their common prefix to the next split.
+#[total]
+pub(super) fn agreement(path: &[u8], rest: &[u8], remove: bool) -> Option<usize>
+    ensures { result ≡ specs.agreement path.now rest.now remove }
+{
+    let n = shared(path, rest);
+    if remove && n < path.len() {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+/// The selected digit sits between the path left above a new branch and
+/// the suffix leading from that branch to the original child.
+#[total]
+pub(super) fn split(path: &[u8], at: usize) -> Option<(&[u8], u8, &[u8])>
+    ensures cut { (p : _) → result ≡ Some p → specs.split path.now at ≡ Some (p.0.now, p.1, p.2.now) }
+    ensures invalid { result ≡ None → specs.split path.now at ≡ None }
+{
+    if at >= path.len() {
+        return None;
+    }
+    let digit = path[at];
+    if digit >= 16 {
+        return None;
+    }
+    Some((path.split_at(at).0, digit, path.split_at(at + 1).1))
+}
+
+/// Reattach a nonempty path. The child link is needed only at a branch.
+/// Leaf storage hints are carried through unchanged.
+#[total]
+pub(super) fn prepend(path: &[u8], child: Option<Node>, link: &Link) -> Option<Node>
+    ensures { result ≡ specs.prepend path.now child link.now }
+{
+    match child {
+        None => None,
+        Some(Node::Leaf(rest, value, near)) => Some(Node::Leaf(joined(path, &rest), value, near)),
+        Some(Node::Extension(rest, next)) => Some(Node::Extension(joined(path, &rest), next)),
+        Some(Node::Branch(_)) => {
+            let next = match link {
+                Link::Empty => Link::Empty,
+                Link::Hash(hash, near) => Link::Hash(*hash, *near),
+                Link::Inline(raw) => Link::Inline(raw.to_vec()),
+            };
+            Some(Node::Extension(path.to_vec(), next))
+        }
+    }
+}
+
+/// Retain the edits that can change this subtree, in order. The minimum
+/// agreement is the split point, or the whole path if every edit follows it.
+#[total]
+pub(super) fn partition(path: &[u8], depth: usize, edits: &[Entry]) -> Option<(Vec<Entry>, usize)>
+    ensures { result ≡ specs.partition path.now depth edits.now [] (length path.now) }
+{
+    let mut kept = Vec::new();
+    let mut agreed = path.len();
+    for edit in edits {
+        if depth > edit.path.len() {
+            return None;
+        }
+        let rest = edit.path.split_at(depth).1;
+        if let Some(count) = agreement(path, rest, edit.value.is_empty()) {
+            if count < agreed {
+                agreed = count;
+            }
+            kept.push(Entry { path: edit.path.to_vec(), value: edit.value.to_vec() });
+        }
+    }
+    Some((kept, agreed))
+}

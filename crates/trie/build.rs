@@ -1,18 +1,20 @@
-// Rattle reads src/codec.rt directly. Keep the same function bodies for stable Rust.
+// Rattle reads the .rt files directly. Keep the same function bodies for stable Rust.
 use std::{env, fs, path::PathBuf};
 
 fn main() {
-    println!("cargo::rerun-if-changed=src/codec.rt");
     println!("cargo::rustc-check-cfg=cfg(cargo_build)");
     println!("cargo::rustc-cfg=cargo_build");
-    let source = fs::read_to_string("src/codec.rt").unwrap();
-    let mut rust = String::new();
-    for line in source.lines() {
-        if line != "#[total]" && !line.starts_with("    ensures ") {
-            rust.push_str(line);
-            rust.push('\n');
+    for name in ["codec", "access", "rewrite"] {
+        println!("cargo::rerun-if-changed=src/{name}.rt");
+        let source = fs::read_to_string(format!("src/{name}.rt")).unwrap();
+        let mut rust = String::new();
+        for line in source.lines() {
+            if line != "#[total]" && !line.starts_with("    ensures ") {
+                rust.push_str(line);
+                rust.push('\n');
+            }
         }
+        let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+        fs::write(out.join(format!("{name}.rs")), rust).unwrap();
     }
-    let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
-    fs::write(out.join("codec.rs"), rust).unwrap();
 }

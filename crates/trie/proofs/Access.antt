@@ -1,0 +1,18 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Access ⦃this_target : ThisTarget⦄ where
+
+from Rattle.trie.crate.needs use access-hit-returns-clause-effect-goal
+from Rattle.trie.specs use canonical, extent
+from Rattle.trie.specs.State use Bytes
+from native.List use length, take, length-take_of_le, take-length
+from Prim.Native.Nat use ◌≤◌
+from std.Path use ◌≡◌
+
+pub trim : (raw : Bytes) → take (length (canonical raw)) raw ≡ canonical raw
+trim raw =
+  let full : extent raw ≤ length raw → length (take (extent raw) raw) ≡ extent raw =
+    λ fits. length-take_of_le (extent raw) raw fits in
+  grind (full, take-length raw)
+
+pub access-hit-returns-clause-effect {𝓁} : access-hit-returns-clause-effect-goal {𝓁}
+access-hit-returns-clause-effect known = grind (known, trim known.fields_of-cached.raw)

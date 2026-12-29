@@ -1,0 +1,134 @@
+-- The hash function is a parameter. Records are located by hints or
+-- ordinary table lookup, but the same content check follows either one.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.trie.specs use Cached, admit, canonical, entry, equal, fill, hit, index, placed, probe
+from Rattle.trie.specs.State use Binding, Bytes, Encoding, apply, node, ordered
+from Rattle.trie.crate.proofs.Positions use Complete, roundtrip, strip
+from Rattle.trie.crate.proofs.Roots use Cache, Sound, next-root
+from Rattle.trie.crate.proofs.Paths use changes
+from Rattle.trie.crate.proofs.Batch use RootIs, SameWrites, update
+from RattleGenerated.Prelude use ⊤
+from std.Bool use cond, false, true
+from std.List use List, [], append-nil
+from std.Option use Option, some, none
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+-- Includes separately named code. The lookup name is deliberately
+-- absent: admission compares the actual digest with the expected one.
+pub checked : (expected actual raw : Bytes) →
+  admit raw expected actual ≡ some raw → actual ≡ expected
+checked expected actual raw ok = grind (same_bytes expected actual, ok)
+
+pub rejected : (old : Option Cached) (key actual raw : Bytes) (epoch : ℕ) → ¬ (actual ≡ key) →
+  (admit raw key actual ≡ none) × (fill old key epoch raw actual ≡ old)
+rejected old key actual raw epoch bad = grind (same_bytes key actual, bad)
+
+pub miss : (key : Bytes) (epoch : ℕ) (old : Option Cached) →
+  hit key old ≡ false → probe key epoch old ≡ old
+miss _ _ none _ = refl
+miss key epoch (some c) absent = grind absent
+
+-- A slot index, including an index collision, supplies no evidence
+-- about which digest the entry represents.
+pub collision : (slots : ℕ) (key : Bytes) (c : Cached) (epoch : ℕ) →
+  index key slots ≡ index c.hash slots → ¬ (key ≡ c.hash) →
+  (hit key (some c) ≡ false) × (probe key epoch (some c) ≡ some c)
+collision _ key c epoch _ diff = grind (same_bytes c.hash key, diff)
+
+pub current : (c : Cached) → probe c.hash c.moves (some c) ≡ some c
+current c = grind (same_bytes c.hash c.hash)
+
+pub moved : (key raw hints : Bytes) (then now : ℕ) → Complete raw → ¬ (then ≡ now) →
+  probe key now (some (entry key then (placed raw hints))) ≡ some (entry key now raw)
+moved key raw hints then now complete changed =
+  grind (same_bytes key key, changed, roundtrip raw hints complete)
+
+-- The invariant records the result of authenticating a node at insertion.
+-- Stability under projection follows for every complete v4 record.
+abbrev pub Valid : (Bytes → Bytes) → Option Cached → Type 0
+Valid _ none = ⊤
+Valid digest (some c) =
+  (digest (canonical c.raw) ≡ c.hash) × (canonical (canonical c.raw) ≡ canonical c.raw)
+
+pub valid-piece : (digest : Bytes → Bytes) (raw hints : Bytes) (epoch : ℕ) → Complete raw →
+  Valid digest (some (entry (digest raw) epoch (placed raw hints)))
+valid-piece digest raw hints epoch complete =
+  let stable : canonical raw ≡ raw = sym (ap canonical (append-nil raw)) ∙ strip raw [] complete in
+  grind (stable, roundtrip raw hints complete)
+
+pub valid-probe : (digest : Bytes → Bytes) (key : Bytes) (epoch : ℕ) (old : Option Cached) →
+  Valid digest old → Valid digest (probe key epoch old)
+valid-probe _ _ _ none ok = ok
+valid-probe digest key epoch (some c) ok = grind (ok, ok.0, ok.1)
+
+pub valid-fill : (digest : Bytes → Bytes) (key raw hints : Bytes) (epoch : ℕ) (old : Option Cached) →
+  Valid digest old → Complete raw →
+  Valid digest (fill old key epoch (placed raw hints) (digest (canonical (placed raw hints))))
+valid-fill digest key raw hints epoch old ok complete =
+  grind (ok, valid-piece digest raw hints epoch complete, same_bytes key (digest raw), roundtrip raw hints complete)
+
+-- Only successful reads supply bytes. A missing or rejected record must
+-- not turn the previous occupant of the slot into an answer.
+abbrev content : Option Cached → Option Bytes
+content none = none
+content (some c) = some (canonical c.raw)
+
+abbrev disk : (Bytes → Bytes) → Bytes → Option Bytes → Option Bytes
+disk _ _ none = none
+disk digest key (some raw) =
+  let bytes = canonical raw in admit bytes key (digest bytes)
+
+abbrev pub read : (Bytes → Bytes) → Bytes → ℕ → Option Cached → Option Bytes → Option Bytes
+read digest key epoch old piece =
+  cond (hit key old) (content (probe key epoch old)) (disk digest key piece)
+
+disk-sound : (digest : Bytes → Bytes) (key result : Bytes) (piece : Option Bytes) →
+  disk digest key piece ≡ some result → digest result ≡ key
+disk-sound _ _ _ none bad = absurd (grind bad)
+disk-sound digest key result (some raw) ok =
+  grind (ok, same_bytes key (digest (canonical raw)))
+
+pub read-sound : (digest : Bytes → Bytes) (key result : Bytes) (epoch : ℕ)
+  (old : Option Cached) (piece : Option Bytes) → Valid digest old →
+  read digest key epoch old piece ≡ some result → digest result ≡ key
+read-sound digest key result _ none piece _ ok = disk-sound digest key result piece ok
+read-sound digest key result epoch (some c) piece valid ok =
+  grind (ok, valid.0, valid.1, same_bytes c.hash key, disk-sound digest key result piece)
+
+-- A trace describes a successful resolution in each clean-subtree
+-- context of Roots.Sound. Only the observed preimage needs to be unique.
+pub record Observation : Type 0 where
+  pub epoch : ℕ
+  pub old : Option Cached
+  pub piece : Option Bytes
+
+abbrev pub Trace : Type 0
+Trace = ℕ → ℕ → Bytes → List Binding → Observation
+
+abbrev pub Resolved : Encoding → Trace → Cache → Type 0
+Resolved enc trace cache = (fuel depth : ℕ) (prefix : Bytes) (xs : List Binding) → ordered [] xs →
+  let o = trace fuel depth prefix xs in
+  let expected = node enc fuel depth prefix xs in
+  let result = cache fuel depth prefix xs in
+  Valid enc.digest o.old × (read enc.digest (enc.digest expected) o.epoch o.old o.piece ≡ some result)
+    × (enc.digest result ≡ enc.digest expected → result ≡ expected)
+
+pub sound : (enc : Encoding) (trace : Trace) (cache : Cache) → Resolved enc trace cache → Sound enc cache
+sound enc trace cache ok fuel depth prefix xs ordered-xs =
+  let o = trace fuel depth prefix xs in
+  let known = ok fuel depth prefix xs ordered-xs in
+  known.2 (read-sound enc.digest (enc.digest (node enc fuel depth prefix xs))
+    (cache fuel depth prefix xs) o.epoch o.old o.piece known.0 known.1)
+
+pub root : (enc : Encoding) (trace : Trace) (cache : Cache) → Resolved enc trace cache →
+  (xs input sorted : List Binding) → ordered [] xs → changes input → changes sorted →
+  SameWrites input sorted → RootIs enc (apply xs input) (next-root enc cache xs sorted)
+root enc trace cache ok = update enc cache (sound enc trace cache ok)
+
+-- Relate the checked fill used on the cached path to the immediate read
+-- used by a walk. Failed fills leave the old cell intact (rejected above).
+pub published : (digest : Bytes → Bytes) (old : Option Cached) (key raw : Bytes) (epoch : ℕ) →
+  let actual = digest (canonical raw) in
+  cond (equal key actual) (content (fill old key epoch raw actual)) none ≡ disk digest key (some raw)
+published digest old key raw epoch = grind

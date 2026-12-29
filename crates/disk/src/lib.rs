@@ -118,11 +118,6 @@ impl Slot {
     fn size(&self) -> usize {
         self.place as usize & MAX_SIZE
     }
-
-    // A hint can point to the right hash but give the wrong number of bytes.
-    fn matches(&self, prefix: &[u8], hash: &Hash) -> bool {
-        prefix[..4] == (self.size() as u32).to_le_bytes() && prefix[4..] == hash[..]
-    }
 }
 
 fn key_of(hash: &Hash) -> u64 {
@@ -1174,37 +1169,29 @@ impl Disk {
         Ok(None)
     }
 
-    /// Whether an older version has left this entry from before a crash.
-    fn is_stale(&self, slot: &Slot) -> bool {
-        slot.start() + (PREFIX + slot.size()) as u64 > self.summary.end
-    }
-
-    /// Whether the piece at a place has this hash and the expected size.
+    /// A slot can be stale after a crash, and a hint can be wrong.
     fn is_at(&self, slot: &Slot, hash: &Hash) -> Result<bool, Error> {
-        if self.is_stale(slot) {
+        let Some(start) = layout::hint_start(slot.place, self.summary.end) else {
             return Ok(false);
-        }
+        };
         self.need(slot);
         let mut bytes = [0; PREFIX];
-        read_at(&self.pieces, slot.start(), &mut bytes)?;
-        Ok(slot.matches(&bytes, hash))
+        read_at(&self.pieces, start, &mut bytes)?;
+        Ok(layout::matches(slot.place, &bytes, hash))
     }
 
     /// Read the prefix and the piece together, checking both size and hash.
     fn piece_at(&self, slot: &Slot, hash: &Hash) -> Result<Option<Vec<u8>>, Error> {
-        if self.is_stale(slot) {
+        let Some(start) = layout::hint_start(slot.place, self.summary.end) else {
             return Ok(None);
-        }
+        };
         self.need(slot);
-        let (start, size) = (slot.start(), PREFIX + slot.size());
+        let size = PREFIX + slot.size();
         let first = self.first_with(start, size);
         let at = (start - first) as usize;
         let mut bytes = vec![0; at + size];
         read_at(&self.pieces, first, &mut bytes)?;
-        if !slot.matches(&bytes[at..at + PREFIX], hash) {
-            return Ok(None);
-        }
-        Ok(Some(bytes.split_off(at + PREFIX)))
+        Ok(layout::extract(bytes, at, slot.place, hash))
     }
 
     /// Where to start to read a piece, so that the system has those before it in memory after
@@ -1690,6 +1677,35 @@ mod tests {
         drop(disk);
         check(&Disk::open(&place).unwrap().0, 0, 100);
         std::fs::remove_dir_all(&place).unwrap();
+    }
+
+    #[test]
+    fn extracts_only_a_complete_matching_piece() {
+        let hash = [7; 32];
+        let place = (3 << 24) | 4;
+        for at in [0, 1, 63, 4095] {
+            let mut bytes = vec![0xab; at];
+            bytes.extend_from_slice(&4u32.to_le_bytes());
+            bytes.extend_from_slice(&hash);
+            bytes.extend_from_slice(b"node");
+            assert_eq!(
+                layout::extract(bytes.clone(), at, place, &hash),
+                Some(b"node".to_vec())
+            );
+            assert_eq!(
+                layout::extract(bytes.clone(), usize::MAX, place, &hash),
+                None
+            );
+            for i in 0..36 {
+                bytes[at + i] ^= 1;
+                assert_eq!(layout::extract(bytes.clone(), at, place, &hash), None);
+                bytes[at + i] ^= 1;
+            }
+            bytes.push(1);
+            assert_eq!(layout::extract(bytes.clone(), at, place, &hash), None);
+            bytes.truncate(at + 39);
+            assert_eq!(layout::extract(bytes, at, place, &hash), None);
+        }
     }
 
     /// Somebody who knows where a piece was gets it, also if it isn't there any more.

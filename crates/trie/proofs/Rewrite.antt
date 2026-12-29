@@ -1,0 +1,129 @@
+-- Compressed paths account for several logical descent steps at once.
+-- Interpret the very Form constructed by rewrite::prepend at the point
+-- where the parent will encode it. Positions are absent from Form.
+from Prim.Native.Nat use ℕ, suc, min, ◌+◌, ◌<◌, ◌≤◌
+from native.Bool use eqb, ltb
+from native.List use length, length-append, length-take_of_le, take, drop, get_or, take-append-drop, drop-drop, drop-eq-get_or-cons
+from Rattle.trie.specs use
+  Form, leaf, extension, branch, Reference, field, fields, child, compact, common, nibbles,
+  agreement, split, prepend, partition, Row
+from Rattle.trie.specs.State use Bytes, Binding, Encoding, node, group, digit, shared
+from Rattle.trie.crate.proofs.Links use links, payload
+from RattleGenerated.Prelude use ⊤
+from std.Bool use cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+-- Dropping a deletion on an extension mismatch cannot remove a key
+-- below that extension, whatever comes after the path.
+covers : (p rest : Bytes) → common p (p ++ rest) ≡ length p
+covers [] _ = refl
+covers (_ ∷ xs) rest = grind (covers xs rest)
+
+pub disjoint : (p key rest : Bytes) → agreement p key true ≡ none → ¬ (key ≡ p ++ rest)
+disjoint p key rest skip = grind (skip, covers p rest)
+
+pub insertion : (p key : Bytes) → agreement p key false ≡ some (common p key)
+insertion _ _ = refl
+
+-- Reconstructing the extension from the two paths and the intervening
+-- branch edge neither consumes a digit twice nor drops one.
+pub recover : (path : Bytes) (at : ℕ) (prefix : Bytes) (d : ℕ) (tail : Bytes) →
+  split path at ≡ some (prefix, d, tail) →
+  (length prefix ≡ at) × (d < 16) × (path ≡ prefix ++ d ∷ tail)
+recover path at prefix d tail ok =
+  let room : at < length path = grind ok in
+  let more : at + 1 ≡ suc at = omega in
+  grind (ok, more, drop-eq-get_or-cons path at 0 room, take-append-drop at path,
+    length-take_of_le at path (omega room))
+
+abbrev branch-bytes : Encoding → List Reference → Bytes
+branch-bytes enc rs = enc.list (fields rs ++ [ 128 ])
+
+abbrev pub encode : Encoding → Bytes → Option Form → Bytes
+encode enc _ none = enc.string []
+encode enc p (some (leaf rest value)) =
+  enc.list (enc.string (compact (p ++ rest) true) ++ enc.string value)
+encode enc p (some (extension rest next)) =
+  enc.list (enc.string (compact (p ++ rest) false) ++ field next)
+encode enc p (some (branch rs)) =
+  let raw = branch-bytes enc rs in
+  cond (eqb (length p) 0) raw
+    (enc.list (enc.string (compact p false) ++ child enc.digest raw))
+
+-- Collapsing onto a branch keeps a reference to it, so require that
+-- the reference names the supplied branch. A leaf or extension is
+-- spliced directly and needs no assumption on the discarded link.
+abbrev pub Names : Encoding → Option Form → Reference → Type 0
+Names _ none _ = ⊤
+Names _ (some (leaf _ _)) _ = ⊤
+Names _ (some (extension _ _)) _ = ⊤
+Names enc (some (branch rs)) link = field link ≡ child enc.digest (branch-bytes enc rs)
+
+pub fusion : (enc : Encoding) (above p : Bytes) (form : Option Form) (link : Reference) →
+  0 < length p → Names enc form link →
+  encode enc above (prepend p form link) ≡ encode enc (above ++ p) form
+fusion _ _ _ none _ _ _ = refl
+fusion enc above p (some (leaf rest value)) _ _ _ = grind (append_assoc)
+fusion enc above p (some (extension rest next)) _ _ _ = grind (append_assoc)
+fusion enc above p (some (branch rs)) link nonempty named =
+  grind (length-append above p, nonempty, named)
+
+-- At a singleton the concatenated suffix is exactly the one emitted
+-- by State.node at the original depth.
+pub collapse-leaf : (enc : Encoding) (fuel depth : ℕ) (p : Bytes) (b : Binding) (link : Reference) →
+  take (length p) (drop depth (nibbles b.key)) ≡ p →
+  encode enc [] (prepend p (some (leaf (drop (depth + length p) (nibbles b.key)) b.value)) link) ≡
+    node enc fuel depth [] [ b ]
+collapse-leaf enc fuel depth p b link path =
+  let key = nibbles b.key in
+  grind (path, drop-drop (length p) depth key, take-append-drop (length p) (drop depth key))
+
+-- For two or more keys that diverge here, recover State.node with its
+-- pending extension, using the very children and payload of #62.
+pub collapse-branch : (enc : Encoding) (fuel depth : ℕ) (p : Bytes)
+  (x y : Binding) (xs : List Binding) (link : Reference) →
+  let rows = x ∷ y ∷ xs in
+  let below = λ (i : ℕ). node enc fuel (suc depth) [] (group depth i rows) in
+  let form = some (branch (links 16 enc.digest below)) in
+  enc.string [] ≡ [ 128 ] → 0 < length p → shared depth (digit x depth) (y ∷ xs) ≡ false →
+  Names enc form link →
+  encode enc [] (prepend p form link) ≡ node enc (suc fuel) depth p rows
+collapse-branch enc fuel depth p x y xs link empty nonempty diverge named =
+  let below = λ (i : ℕ). node enc fuel (suc depth) [] (group depth i (x ∷ y ∷ xs)) in
+  let form = some (branch (links 16 enc.digest below)) in
+  fusion enc [] p form link nonempty named ∙
+    grind (diverge, payload enc below empty)
+
+-- The implementation folds from the left into a vector. Specify the
+-- result independently as a stable filter and the minimum over that filter.
+abbrev pub aligned : ℕ → List Row → Type 0
+aligned _ [] = ⊤
+aligned depth (x ∷ xs) = (depth ≤ length x.path) × aligned depth xs
+
+abbrev pub selected : Bytes → ℕ → List Row → List Row
+selected _ _ [] = []
+selected path depth (x ∷ xs) =
+  let skip = eqb (length x.value) 0 && ltb (common path (drop depth x.path)) (length path) in
+  cond skip [] [ x ] ++ selected path depth xs
+
+abbrev pub shortest : Bytes → ℕ → List Row → ℕ
+shortest p _ [] = length p
+shortest p depth (x ∷ xs) = min (common p (drop depth x.path)) (shortest p depth xs)
+
+plan : (p : Bytes) (depth : ℕ) (xs kept : List Row) (n : ℕ) → aligned depth xs → n ≤ length p →
+  partition p depth xs kept n ≡
+    some (kept ++ selected p depth xs, min n (shortest p depth (selected p depth xs)))
+plan p _ [] kept n _ bound = grind (append-nil kept, bound)
+plan p depth (x ∷ xs) kept n ok bound =
+  let count = common p (drop depth x.path) in
+  let left = plan p depth xs kept n ok.1 bound in
+  let right = plan p depth xs (kept ++ [ x ]) (min count n) ok.1 (omega bound) in
+  let combine : (k : ℕ) → min (min count n) k ≡ min n (min count k) = λ k. omega in
+  grind (left, right, ok.0, append_assoc, combine (shortest p depth (selected p depth xs)))
+
+pub partition-correct : (p : Bytes) (depth : ℕ) (xs : List Row) → aligned depth xs →
+  partition p depth xs [] (length p) ≡
+    some (selected p depth xs, min (length p) (shortest p depth (selected p depth xs)))
+partition-correct p depth xs ok = plan p depth xs [] (length p) ok (omega)
