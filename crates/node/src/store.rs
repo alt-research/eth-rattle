@@ -39,6 +39,7 @@ use rlp::{Reader, RlpError, put_bytes, put_list, put_u64, size_of_bytes};
 use threads::{Begun, Crew, Work};
 
 use crate::places::START_SIZE;
+use crate::restart;
 
 /// How many blocks `Store::open` checks at most. All but so many are surely on the disk.
 const CHECKED: usize = 1024;
@@ -686,23 +687,27 @@ impl Store {
         let synced_at = last.iter().rposition(is_synced);
         // The block of the state on disk was safe before the state was, so without it the files
         // are damaged. All blocks after that place may still be good, and the state is of no use
-        // without them. So nothing may be cut off then.
-        let check_state = |index: &File, end: u64| -> Result<(), String> {
-            match synced {
-                Some(hash) if synced_at.is_none() && hash != first => {
-                    if has_line(index, end, hash).map_err(fail)? {
-                        return Ok(());
-                    }
+        // without them. So nothing may be cut off then. The block is among the last lines, or
+        // before the damaged place, or all there is to a start is the first block: the state is
+        // after it, or there is none, and the caller makes sure of the first one again.
+        let is_first = synced.is_none_or(|hash| *hash == *first);
+        let keeps_state = |index: &File, cut: usize, end: u64| -> Result<bool, String> {
+            let before = match synced {
+                Some(hash) if synced_at.is_none() && !is_first => {
+                    has_line(index, end, hash).map_err(fail)?
                 }
-                _ => return Ok(()),
-            }
-            let path = index_in(folder);
-            Err(format!(
-                "{path}: damaged from byte {end} on, before the block of the state on disk"
-            ))
+                _ => false,
+            };
+            Ok(restart::may_cut(synced_at, cut, is_first, before))
         };
-        if index.metadata().map_err(fail)?.len() > good || size > end {
-            check_state(&index, good)?;
+        let damaged = |end: u64| {
+            let path = index_in(folder);
+            format!("{path}: damaged from byte {end} on, before the block of the state on disk")
+        };
+        if (index.metadata().map_err(fail)?.len() > good || size > end)
+            && !keeps_state(&index, last.len(), good)?
+        {
+            return Err(damaged(good));
         }
         let mut files = Files {
             folder: String::from(folder),
@@ -721,7 +726,7 @@ impl Store {
         files.cut().map_err(fail)?;
         // If the power fails, the computer may have written a line and not yet its block.
         // Those before the last `sync` are safe.
-        let safe = synced_at.map_or(0, |index| index + 1);
+        let safe = restart::safe_at(synced_at, last.len());
         if let Some(next) = last.get(safe) {
             files.safe.end = next.place.start;
             files.safe.index_end = next.place.line;
@@ -731,15 +736,17 @@ impl Store {
         let check = |_: &mut (), index: usize| files.is_whole(&last[safe + index]);
         let count = threads::processors();
         let checks = threads::share_out(last.len() - safe, count, || (), check);
-        let mut good = safe;
+        let mut whole = Vec::with_capacity(last.len() - safe);
         for is_whole in checks {
-            if !is_whole.map_err(fail)? {
-                break;
-            }
-            good += 1;
+            whole.push(is_whole.map_err(fail)?);
         }
+        // The first line whose block isn't whole ends the files, if the block of the state on
+        // disk stays.
+        let good = safe + restart::whole_prefix(&whole);
         if let Some(next) = last.get(good) {
-            check_state(&files.index, next.place.line)?;
+            if !keeps_state(&files.index, good, next.place.line)? {
+                return Err(damaged(next.place.line));
+            }
             files.end = next.place.start;
             files.index_end = next.place.line;
             files.cut().map_err(fail)?;
@@ -1781,6 +1788,211 @@ mod tests {
         add(&mut store, 10);
         drop(store);
         assert_eq!(reopened(folder), [1, 2, 3, 4, 5, 6, 10]);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The three decisions of a start, named exactly: where nothing is sure to be on the disk,
+    /// how many whole lines stay, and when a cut may lose nothing.
+    #[test]
+    fn decides_what_a_start_keeps() {
+        assert_eq!(restart::safe_at(None, 5), 0);
+        assert_eq!(restart::safe_at(Some(0), 5), 1);
+        assert_eq!(restart::safe_at(Some(4), 5), 5);
+        // Outside the last lines, nothing counts on it.
+        assert_eq!(restart::safe_at(Some(5), 5), 0);
+        assert_eq!(restart::safe_at(Some(usize::MAX), 5), 0);
+        assert_eq!(restart::whole_prefix(&[]), 0);
+        assert_eq!(restart::whole_prefix(&[true, true, false, true]), 2);
+        assert_eq!(restart::whole_prefix(&[true, true]), 2);
+        assert_eq!(restart::whole_prefix(&[false]), 0);
+        // The block of the state on disk is before the cut, or the first block, or before
+        // the last lines.
+        assert!(restart::may_cut(Some(3), 4, false, false));
+        assert!(!restart::may_cut(Some(3), 3, false, false));
+        assert!(!restart::may_cut(None, 4, false, false));
+        assert!(restart::may_cut(None, 4, true, false));
+        assert!(restart::may_cut(None, 4, false, true));
+    }
+
+    /// A start keeps the block of the state on disk however the files look, and cuts them at
+    /// the first line after it that isn't whole. Before that block it cuts nothing.
+    #[test]
+    fn keeps_the_block_of_the_state() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        for number in 1..=6 {
+            add(&mut store, number);
+        }
+        drop(store);
+        let records = open(folder).1;
+        let read = || [blocks_in, index_in].map(|path| std::fs::read(path(folder)).unwrap());
+        let whole = read();
+        let hash = |at: usize| keccak256(&records[at].header);
+        let (first, state) = (hash(0), hash(3));
+        // How many lines a start keeps with the state after the fourth block, or whether it
+        // refuses because that would lose the block of the state.
+        let count = |synced: Option<&Hash>| -> Result<usize, String> {
+            let mut count = 0;
+            let each = |some: Vec<Record>| {
+                count += some.len();
+                Ok(())
+            };
+            Store::open(folder, synced, &first, each).map(|_| count)
+        };
+        let restore = || {
+            std::fs::write(blocks_in(folder), &whole[0]).unwrap();
+            std::fs::write(index_in(folder), &whole[1]).unwrap();
+        };
+
+        // The block file ends in a block after the state's, or a line there is torn, or a
+        // block there isn't whole: the files end where that line starts.
+        for kept in 4..6 {
+            let (end, line) = (records[kept].place.start, records[kept].place.line);
+            std::fs::write(blocks_in(folder), &whole[0][..end as usize + 3]).unwrap();
+            assert_eq!(count(Some(&state)), Ok(kept));
+            assert_eq!(
+                (read()[0].len(), read()[1].len()),
+                (end as usize, line as usize)
+            );
+            restore();
+            let mut index = whole[1].clone();
+            index[line as usize + 1] = 0xff;
+            std::fs::write(index_in(folder), &index).unwrap();
+            assert_eq!(count(Some(&state)), Ok(kept));
+            assert_eq!(
+                (read()[0].len(), read()[1].len()),
+                (end as usize, line as usize)
+            );
+            restore();
+            let mut blocks = whole[0].clone();
+            blocks[end as usize + 3] ^= 0xff;
+            std::fs::write(blocks_in(folder), &blocks).unwrap();
+            assert_eq!(count(Some(&state)), Ok(kept));
+            assert_eq!(
+                (read()[0].len(), read()[1].len()),
+                (end as usize, line as usize)
+            );
+            restore();
+        }
+        // The block file ends before the state's block, or a line before it is torn. That
+        // would lose the block of the state, so nothing is cut off and the node can't start.
+        for kept in [0, 2, 3] {
+            let (end, line) = (records[kept].place.start, records[kept].place.line);
+            std::fs::write(blocks_in(folder), &whole[0][..end as usize]).unwrap();
+            let problem = count(Some(&state)).err().unwrap();
+            assert!(
+                problem.contains(&format!("from byte {line} on")),
+                "{problem}"
+            );
+            assert_eq!(
+                (read()[0].len(), read()[1].len()),
+                (end as usize, whole[1].len())
+            );
+            restore();
+            let mut index = whole[1].clone();
+            index[line as usize + 1] = 0xff;
+            std::fs::write(index_in(folder), &index).unwrap();
+            assert!(count(Some(&state)).is_err());
+            assert_eq!(read(), [whole[0].clone(), index]);
+            restore();
+        }
+        // The state is after the last block, or after one with nothing damaged after it.
+        assert_eq!(count(Some(&hash(5))), Ok(6));
+        assert_eq!(count(Some(&state)), Ok(6));
+        // The state is after a block that isn't there, and a cut would lose it.
+        let mut blocks = whole[0].clone();
+        let at = records[4].place.start as usize + 3;
+        blocks[at] ^= 0xff;
+        std::fs::write(blocks_in(folder), &blocks).unwrap();
+        assert!(count(Some(&[7; 32])).is_err());
+        assert_eq!(read()[0].len(), whole[0].len());
+        restore();
+        // The state is after the first block, and nothing is left of the index: the caller adds
+        // it again, whatever the other file holds.
+        std::fs::write(index_in(folder), []).unwrap();
+        assert_eq!(count(Some(&first)), Ok(0));
+        assert_eq!(read(), [vec![], vec![]]);
+        std::fs::write(blocks_in(folder), &whole[0]).unwrap();
+        assert!(count(Some(&hash(1))).is_err());
+        assert_eq!(read()[0].len(), whole[0].len());
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    /// The block of the state is before the last lines a start checks. It has to be before
+    /// the damaged place then, and that is looked for in the whole index.
+    #[test]
+    fn finds_the_state_before_the_last_lines() {
+        let folder = std::env::temp_dir().join(format!("eth-rattle-before-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        let folder = folder.to_str().unwrap();
+        let (mut store, _) = open(folder);
+        let count = CHECKED + 100;
+        for number in 0..count as u16 {
+            let header = [0xc2, (number >> 8) as u8, (number & 0xff) as u8];
+            let block = chain::encode_block(&header, &[vec![0x02, 0xc1, 1]], None);
+            store
+                .add(&header, Fork::Osaka, &block, Some(&ran(&[7; 5], &[], &[])))
+                .unwrap();
+        }
+        drop(store);
+        let records = open(folder).1;
+        assert_eq!(records.len(), count);
+        assert!(records[10].place.line < records[count - CHECKED].place.line);
+        let read = || [blocks_in, index_in].map(|path| std::fs::read(path(folder)).unwrap());
+        let whole = read();
+        let first = keccak256(&records[0].header);
+        let state = keccak256(&records[10].header);
+        let count = |synced: Option<&Hash>| -> Result<usize, String> {
+            let mut count = 0;
+            let each = |some: Vec<Record>| {
+                count += some.len();
+                Ok(())
+            };
+            Store::open(folder, synced, &first, each).map(|_| count)
+        };
+        let restore = || {
+            std::fs::write(blocks_in(folder), &whole[0]).unwrap();
+            std::fs::write(index_in(folder), &whole[1]).unwrap();
+        };
+        // Nothing is damaged: all stay.
+        assert_eq!(count(Some(&state)), Ok(records.len()));
+        // A line of the last thousand is torn, or a block there isn't whole: the rest goes,
+        // and the block of the state is found before the damaged place.
+        for kept in [CHECKED + 60, CHECKED + 90] {
+            let (end, line) = (records[kept].place.start, records[kept].place.line);
+            let mut index = whole[1].clone();
+            index[line as usize + 1] = 0xff;
+            std::fs::write(index_in(folder), &index).unwrap();
+            assert_eq!(count(Some(&state)), Ok(kept));
+            assert_eq!(
+                (read()[0].len(), read()[1].len()),
+                (end as usize, line as usize)
+            );
+            restore();
+            let mut blocks = whole[0].clone();
+            blocks[end as usize + 3] ^= 0xff;
+            std::fs::write(blocks_in(folder), &blocks).unwrap();
+            assert_eq!(count(Some(&state)), Ok(kept));
+            assert_eq!(
+                (read()[0].len(), read()[1].len()),
+                (end as usize, line as usize)
+            );
+            restore();
+        }
+        // A line before the block of the state is torn: nothing is cut off.
+        let line = records[5].place.line as usize;
+        let mut index = whole[1].clone();
+        index[line + 1] = 0xff;
+        std::fs::write(index_in(folder), &index).unwrap();
+        assert!(
+            count(Some(&state))
+                .err()
+                .unwrap()
+                .contains(&format!("from byte {line} on"))
+        );
+        assert_eq!(read(), [whole[0].clone(), index]);
         std::fs::remove_dir_all(folder).unwrap();
     }
 

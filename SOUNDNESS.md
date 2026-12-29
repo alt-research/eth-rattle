@@ -254,6 +254,38 @@ and [syscall injection](tools/power_cuts/faults.py) check for a commit
 with and without a new table, or about what a device does when it loses
 power.
 
+### Starting the block store
+
+`blocks/index` has a line for each block, which says where its block is in
+`blocks/all`. A start reads the lines until one is torn or names bytes that
+the block file doesn't hold, and cuts the rest off. Then it trusts only what a
+sync made safe: [`safe_at`](crates/node/src/restart.rt) is the first line
+after the block whose state is on the disk, and from there
+[`whole_prefix`](crates/node/src/restart.rt) counts the lines whose blocks
+are whole. Before either cut, [`may_cut`](crates/node/src/restart.rt) says
+whether the block of the state on disk stays: it is among the last lines
+before the cut, or it is before them, or all there is to a start is the first
+block. The three contracts prove exactly these predicates.
+
+The [restart lemmas](crates/node/proofs/Restart.antt) show what that gives.
+Every line a start keeps after the safe mark is whole, and the first it lets
+go isn't. A start that finds the block of the state among the last lines cuts
+after it, whatever the lines after it hold. That block was made safe by a sync
+before the state was saved, so its line and those before it are whole however
+the node was stopped: a start keeps them and the whole ones after them.
+Whatever a start keeps, it keeps the block of the state too, unless that is
+the first block or lies before the last lines, and a start that would lose it
+refuses. When the block lies before the last lines, a start finds it in the
+whole index and cuts at the first line after it that isn't whole.
+
+The model takes which lines are whole and where the index is damaged as
+observations on the files, and the search for a block before the last lines as
+faithful. It says nothing about the order of the file operations, about what a
+device does when it loses power, or about the blocks before the safe mark,
+which a start doesn't read. [Images](crates/node/src/store.rs) and the
+[node tests](crates/node/tests/chains/cuts.rs) cut the files as a power cut
+would.
+
 ### Trie nodes and flat reads
 
 The [trie codec](crates/trie/src/codec.rt) has total contracts for splitting

@@ -1,6 +1,7 @@
 // An abrupt exit at a named boundary, without unwinding the node or its
 // writers. Loss of unsynced bytes is tested separately in the disk crate.
 use super::*;
+use rlp::Reader;
 use std::fs;
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, Stdio};
@@ -178,6 +179,9 @@ fn restart_at_storage_boundaries() {
         "copy-cleaned",
     ] {
         let dir = interrupted(cut);
+        if cut == "save-started" {
+            torn(&dir, &chain);
+        }
         let folder = dir.join("0");
         let folder = folder.to_str().unwrap();
         let old = matches!(cut, "save-started" | "save-failed");
@@ -219,37 +223,113 @@ fn restart_at_storage_boundaries() {
             }
         }
         println!("{cut}: saved {saved}, restored {head}");
-
-        // Continue from the recovered chain, including any unconfirmed
-        // blocks the first cut lost. Check an independent witness replay.
-        for i in head + 1..=192 {
-            assert_eq!(node.insert(chain.blocks[i].payload.clone()), Status::Valid);
-        }
-        let hash = chain.hash(192);
-        assert!(
-            node.choose(&Forkchoice {
-                head: hash,
-                safe: hash,
-                finalized: hash
-            }) == Choice::Taken
-        );
-        let bytes = &chain.blocks[192].payload.block;
-        let witness = node.witness(&chain.hash(191), bytes).unwrap().unwrap();
-        let headers = witness
-            .headers
-            .iter()
-            .map(|raw| Header::decode(raw, &chain.config).unwrap().0)
-            .collect();
-        let parent = Head::from_witness(headers, witness.nodes, witness.codes).unwrap();
-        let replay = chain::execute_block(&chain.config, &parent, bytes).unwrap();
-        assert_eq!(replay.header.hash, hash);
-        assert!(node.save().unwrap());
-        drop(node);
-        let mut node = open(folder, true);
-        assert_eq!(node.head, hash);
-        assert_eq!(node.saved(), 192);
-        same_state(&mut node, &chain, 192);
-        drop(node);
+        goes_on(node, &chain, head, folder);
         fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+// Where each line of the index starts, and where its block does.
+fn places(index: &[u8]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut reader = Reader::new(index);
+    while !reader.is_empty() {
+        let line = (index.len() - reader.rest().len()) as u64;
+        let mut fields = reader.list().unwrap();
+        fields.raw().unwrap();
+        out.push((line, fields.u64().unwrap()));
+    }
+    out
+}
+
+// Continue from the recovered chain, including any unconfirmed blocks the cut lost. Check
+// an independent witness replay, then a save and a restart from there.
+fn goes_on(node: Node, chain: &Chain, head: usize, folder: &str) {
+    let mut node = node;
+    for i in head + 1..=192 {
+        assert_eq!(node.insert(chain.blocks[i].payload.clone()), Status::Valid);
+    }
+    let hash = chain.hash(192);
+    assert!(
+        node.choose(&Forkchoice {
+            head: hash,
+            safe: hash,
+            finalized: hash
+        }) == Choice::Taken
+    );
+    let bytes = &chain.blocks[192].payload.block;
+    let witness = node.witness(&chain.hash(191), bytes).unwrap().unwrap();
+    let headers = witness
+        .headers
+        .iter()
+        .map(|raw| Header::decode(raw, &chain.config).unwrap().0)
+        .collect();
+    let parent = Head::from_witness(headers, witness.nodes, witness.codes).unwrap();
+    let replay = chain::execute_block(&chain.config, &parent, bytes).unwrap();
+    assert_eq!(replay.header.hash, hash);
+    assert!(node.save().unwrap());
+    drop(node);
+    let mut node = open(folder, true);
+    assert_eq!(node.head, hash);
+    assert_eq!(node.saved(), 192);
+    same_state(&mut node, chain, 192);
+}
+
+// The computer lost what it hadn't written when the power failed: a block file ends in the
+// middle of a block, or the index in the middle of a line. The state on disk is after block
+// 64. A start keeps that block and the whole ones after it, and goes on from them. When the
+// damage is before it, nothing is cut off and the node doesn't start.
+fn torn(dir: &Path, chain: &Chain) {
+    let origin = dir.join("0");
+    let [blocks, index] =
+        ["all", "index"].map(|name| fs::read(origin.join("blocks").join(name)).unwrap());
+    let places = places(&index);
+    assert_eq!(places.len(), 129);
+    let (config, first) = start(true);
+    let piece = |file: &str, len: usize| match file {
+        "all" => &blocks[..len],
+        _ => &index[..len],
+    };
+    for (cut, file, len) in [
+        (1, "all", places[1].1 as usize + 3),
+        (63, "all", places[63].1 as usize + 3),
+        (64, "all", places[64].1 as usize + 3),
+        (64, "index", places[64].0 as usize + 1),
+    ] {
+        let folder = dir.join(format!("refused-{file}-{cut}"));
+        copy_folder(&origin, &folder);
+        let path = folder.join("blocks").join(file);
+        fs::write(&path, piece(file, len)).unwrap();
+        let problem = Node::open(config.clone(), first.clone(), folder.to_str().unwrap())
+            .err()
+            .unwrap();
+        assert!(
+            problem.contains("before the block of the state on disk"),
+            "{problem}"
+        );
+        assert_eq!(fs::metadata(&path).unwrap().len(), len as u64);
+        fs::remove_dir_all(folder).unwrap();
+    }
+    for cut in [65, 100, 128] {
+        for file in ["all", "index"] {
+            let folder = dir.join(format!("torn-{file}-{cut}"));
+            copy_folder(&origin, &folder);
+            let (line, start) = places[cut];
+            let len = match file {
+                "all" => start as usize + 3,
+                _ => line as usize + 1,
+            };
+            fs::write(folder.join("blocks").join(file), piece(file, len)).unwrap();
+            let folder = folder.to_str().unwrap();
+            let mut node = open(folder, true);
+            assert_eq!(node.saved(), 64, "{file} cut at {cut}");
+            let head = node.head_header().number as usize;
+            assert_eq!(head, cut - 1, "{file} cut at {cut}");
+            assert_eq!(node.head, chain.hash(head));
+            same_state(&mut node, chain, 64);
+            same_state(&mut node, chain, head);
+            println!("torn {file} at {cut}: saved 64, restored {head}");
+            goes_on(node, chain, head, folder);
+            fs::remove_dir_all(folder).unwrap();
+        }
     }
 }
