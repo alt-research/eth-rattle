@@ -254,3 +254,12 @@ restart h pieces bytes =
 
 abbrev pub obsolete : Bool → Bool → Bool → Bool
 obsolete managed pieces table = cond (pieces || table) false managed
+
+-- Before a head names an extent, the file has to hold all of it. What
+-- an aborted writer left beyond it is cut off before the data is synced.
+abbrev pub spare : ℕ → ℕ → ℕ → Option Bool
+spare merged end available =
+  elim (recovery_end merged end available) [
+    None ↦ None
+  | Some keep ↦ Some (ltb keep available)
+  ]

@@ -1351,13 +1351,9 @@ impl Disk {
         self.flush()?;
         // A failed background save may have written more than this retry.
         let size = size_of(&self.pieces).map_err(|e| self.fail(e))?;
-        if layout::recovery_end(self.summary.merged, self.end, size).is_none() {
-            return Err(format!(
-                "{}: invalid piece range before commit",
-                self.folder
-            ));
-        }
-        if size > self.end {
+        let cut = layout::spare(self.summary.merged, self.end, size)
+            .ok_or_else(|| format!("{}: invalid piece range before commit", self.folder))?;
+        if cut {
             self.pieces.set_len(self.end).map_err(|e| self.fail(e))?;
         }
         self.pieces.sync_all().map_err(|e| self.fail(e))?;
@@ -1667,6 +1663,7 @@ mod tests {
     mod migration;
     mod placement;
     mod positions;
+    mod publication;
     mod recovery;
     mod switching;
     mod tail;
