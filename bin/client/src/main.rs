@@ -1130,11 +1130,11 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         }
     }
     if let (Some(own), Some((_, local))) = (own, &listener) {
+        // Discovery has the same port, but for UDP.
+        let socket = UdpSocket::bind(local).map_err(|error| format!("{local}: {error}"))?;
         let name = network.enode(&own);
         tell(&[format!("other nodes can connect to {name}")]);
         shared.node().enode = Some(name);
-        // Discovery has the same port, but for UDP.
-        let socket = UdpSocket::bind(local).map_err(|error| format!("{local}: {error}"))?;
         let place = Place {
             ip: own.ip(),
             udp: own.port(),
@@ -1275,10 +1275,6 @@ fn run(options: &Options, check: Option<&mut node::CheckReport>) -> Result<(), S
     };
     let engine = bind(&options.engine)?;
     let rpc = bind(&options.rpc)?;
-    tell(&[format!(
-        "the consensus client can connect to {}, and users to {}",
-        options.engine, options.rpc
-    )]);
     let mut names = Vec::new();
     for name in options.hosts.split(',') {
         if !name.trim().is_empty() {
@@ -1311,6 +1307,11 @@ fn run(options: &Options, check: Option<&mut node::CheckReport>) -> Result<(), S
     needed(thread::spawn(move || listen(other, engine, true)));
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || listen(other, rpc, false)));
+    // Callers may send their first request as soon as they see this line.
+    tell(&[format!(
+        "the consensus client can connect to {}, and users to {}",
+        options.engine, options.rpc
+    )]);
     let other = Arc::clone(&shared);
     needed(thread::spawn(move || tidy(&other)));
     shared.node().saves_apart = true;

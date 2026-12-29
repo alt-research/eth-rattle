@@ -840,9 +840,9 @@ fn discovery_before_learning_our_address() {
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
-    let first = Client::start_with(folder("first"), GENESIS, &["--listen", &next_address()]);
+    let first = Client::start_with(folder("first"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let start = |folder_name: &str, peer: &str| {
-        let options = ["--listen", &next_address(), "--peers", peer];
+        let options = ["--listen", "127.0.0.1:0", "--peers", peer];
         Client::start_with(folder(folder_name), GENESIS, &options)
     };
     let second = start("second", &enode(&first));
@@ -886,7 +886,7 @@ fn finds_other_nodes() {
     }
 
     // A fourth has nobody to call until its owner names one.
-    let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
+    let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", "127.0.0.1:0"]);
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
     let wrong = fourth.engine("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
     assert!(wrong.get("error").is_some());
@@ -904,7 +904,7 @@ fn finds_other_nodes() {
         std::fs::read_to_string(&path).is_ok_and(|names| names.contains(&name))
     });
     fourth.stop();
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let again = Client::start_with(fourth.folder.clone(), GENESIS, &options);
     wait_until("it has forgotten the node", &|| {
         again.text("net_peerCount", "[]") != "0x0"
@@ -972,7 +972,7 @@ fn waits_for_the_reverse_ping() {
 /// Takes the part of a node that the client doesn't know yet, and asks for its record.
 #[test]
 fn speaks_the_newer_discovery() {
-    let client = Client::start_with(folder("newer"), GENESIS, &["--listen", &next_address()]);
+    let client = Client::start_with(folder("newer"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let name = enode(&client);
     let (key, address) = name["enode://".len()..].split_once('@').unwrap();
     let key: [u8; 64] = hex(&format!("0x{key}")).unwrap().try_into().unwrap();
@@ -1055,7 +1055,7 @@ fn speaks_the_newer_discovery() {
 /// One client has the blocks, and the other is only told of the last one.
 #[test]
 fn gets_blocks_and_transactions_from_others() {
-    let maker = Client::start_with(folder("server"), GENESIS, &["--listen", &next_address()]);
+    let maker = Client::start_with(folder("server"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let mut last = Json::Null;
@@ -1112,7 +1112,7 @@ fn gets_blocks_and_transactions_from_others() {
 /// Blobs go from one client to the other, and from there to its consensus client.
 #[test]
 fn gets_blobs_from_others() {
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let client = Client::start_with(folder("blobs"), GENESIS_1, &options);
     let info = client.user("admin_nodeInfo", "[]");
     let name = at(&info, &["result", "enode"]).text().unwrap();
