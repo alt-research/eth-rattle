@@ -1,7 +1,7 @@
 // Blocks that nobody will ever add to a chain, to see what calls would do one
 // after another.
 
-use evm::{ETHER, Fork, Hash, State};
+use evm::{ETHER, Fork, Hash, State, TRACE_SIZE, Trace, TraceOptions};
 use rlp::{put_bytes, put_list, put_u64, put_u256};
 use u256::U256;
 
@@ -290,9 +290,13 @@ fn simulate_call(
         is_signed: false,
     };
     let (block, rules) = (&run.block, &run.rules);
-    let (mut receipt, trial) =
-        try_transaction(state, block, rules, &transaction, limits, &mut run.used)
-            .map_err(SimulationError::Transaction)?;
+    // Only a trace says why a call has failed. This one keeps nothing else.
+    let options = TraceOptions::default();
+    state.trace = Some(Box::new(Trace::new(&options, TRACE_SIZE, 0)));
+    let result = try_transaction(state, block, rules, &transaction, limits, &mut run.used);
+    let trace = state.trace.take().unwrap_or_default();
+    let (mut receipt, mut trial) = result.map_err(SimulationError::Transaction)?;
+    trial.problem = trace.calls.first().and_then(|call| call.error.clone());
     if wanted.shows_ether && fork < Fork::Amsterdam {
         // The chain has no logs of ether that moves.
         let mut logs = Vec::with_capacity(receipt.logs.len());

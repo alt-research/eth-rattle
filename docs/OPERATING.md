@@ -181,11 +181,13 @@ the bucket count and walks the framing of merged and pending pieces. Snap progre
 is reported as a byte count. It leaves the bytes uninterpreted.
 
 It recognizes the old `blocks` and `index` files and the current `blocks/all` and
-`blocks/index` layout. Both packed and unpacked records can occur in the same
-file. It checks genesis and saved block identity, the block headers against the
-index, record extents, stored checksums where present and lengths after Snappy
-expansion. It reads one record at a time. An index payload over 16 MiB, a block
-over 1 GiB or a packed part requiring over 1 GiB is refused.
+`blocks/index` layout. It doesn't look at `blocks/head`, which names the block that
+was chosen last. A start without that file, or with a damaged one, takes the last
+block. Both packed and unpacked records can occur in the same file. It checks
+genesis and saved block identity, the block headers against the index, record
+extents, stored checksums where present and lengths after Snappy expansion. It reads
+one record at a time. An index payload over 16 MiB, a block over 1 GiB or a packed
+part requiring over 1 GiB is refused.
 
 For a packed block with N transactions, the fourth part can be empty, contain
 20N bytes of sender addresses, 32N bytes of transaction hashes, or both arrays

@@ -173,3 +173,81 @@ fn old_blocks_leave_the_memory_and_come_back() {
     check(&mut node, old);
     let _ = std::fs::remove_dir_all(folder);
 }
+
+/// What users see after a restart is the block that was chosen last, not the last one that came.
+#[test]
+fn a_restart_keeps_the_chosen_head() {
+    let folder = std::env::temp_dir().join(format!("eth-rattle-chosen-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&folder);
+    let folder = folder.to_str().unwrap();
+    let commit = |node: &mut Node, number: u64, transactions: &str| {
+        let time = 1_800_000_000 + 12 * number;
+        let made = ask(
+            node,
+            "testing_commitBlockV1",
+            &format!(
+                "[{{\"timestamp\":\"{time:#x}\",\"prevRandao\":\"{NO_BLOCK}\",\
+                 \"suggestedFeeRecipient\":\"0x{}\",\"withdrawals\":[],\
+                 \"parentBeaconBlockRoot\":\"{NO_BLOCK}\",\"slotNumber\":\"{number:#x}\",\
+                 \"targetGasLimit\":\"0x3938700\"}},[{transactions}]]",
+                "fe".repeat(20),
+            ),
+        );
+        String::from(made.text().unwrap())
+    };
+    let mut node = open(folder);
+    let mut hashes = Vec::new();
+    for number in 1..=3 {
+        let raw = format!("\"{}\"", to_hex(&transfer(number - 1)));
+        hashes.push(commit(&mut node, number, &raw));
+    }
+    choose(&mut node, &hashes[1]);
+    let sibling = commit(&mut node, 3, "");
+    assert_ne!(sibling, hashes[2]);
+    let head = |node: &mut Node| {
+        let count = ask(
+            node,
+            "eth_getTransactionCount",
+            &format!("[\"{SENDER}\",\"latest\"]"),
+        );
+        (to_hex(&node.head_header().hash), write(&count))
+    };
+    let (first, second) = (
+        (hashes[2].clone(), String::from("\"0x3\"")),
+        (sibling.clone(), String::from("\"0x2\"")),
+    );
+    assert_eq!(head(&mut node), second);
+    // Each is the last one that came or the first, and has to be there after two restarts.
+    for (hash, wanted) in [
+        (&hashes[2], &first),
+        (&sibling, &second),
+        (&hashes[2], &first),
+    ] {
+        choose(&mut node, hash);
+        for _ in 0..2 {
+            drop(node);
+            node = open(folder);
+            assert_eq!(head(&mut node), *wanted);
+        }
+    }
+    // A block that came and wasn't chosen doesn't become the head either.
+    choose(&mut node, &hashes[1]);
+    drop(node);
+    node = open(folder);
+    assert_eq!(node.head_header().number, 2);
+    choose(&mut node, &hashes[2]);
+    drop(node);
+
+    // Without the file, or with a damaged one, it is the last one that came.
+    let file = format!("{folder}/blocks/head");
+    let good = std::fs::read(&file).unwrap();
+    let mut wrong = good.clone();
+    wrong[5] ^= 1;
+    for bytes in [&wrong[..], &good[..20], &[]] {
+        std::fs::write(&file, bytes).unwrap();
+        assert_eq!(head(&mut open(folder)), second);
+    }
+    std::fs::write(&file, &good).unwrap();
+    assert_eq!(head(&mut open(folder)), first);
+    let _ = std::fs::remove_dir_all(folder);
+}

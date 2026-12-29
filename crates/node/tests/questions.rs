@@ -205,3 +205,30 @@ fn calls_run_without_the_node() {
     }
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Whoever reads that a call has too little gas tries again with more.
+#[test]
+fn simulations_say_why_a_call_has_failed() {
+    let (mut node, folder) = open("reasons");
+    let address = "0x00000000000000000000000000000000000000aa";
+    for (code, wanted) in [
+        ("0xfe", "invalid opcode: INVALID"),
+        ("0x01", "stack underflow (0 <=> 2)"),
+        ("0x5f56", "invalid jump destination"),
+        ("0x5b5f56", "out of gas"),
+        ("0x5f5ffd", "execution reverted"),
+    ] {
+        let parameters = format!(
+            r#"[{{"blockStateCalls":[{{"stateOverrides":{{"{address}":{{"code":"{code}"}}}},
+            "calls":[{{"gas":"0x186a0","to":"{address}"}},{{"gas":"0x186a0","to":"0x{}"}}]}}]}}]"#,
+            "bb".repeat(20)
+        );
+        let answer = respond(&mut node, "eth_simulateV1", &parameters);
+        let calls = answer.get("result").map(Json::items).unwrap()[0].get("calls");
+        let calls = calls.map(Json::items).unwrap();
+        let error = calls[0].get("error").unwrap();
+        assert_eq!(error.get("message").and_then(Json::text), Some(wanted));
+        assert!(calls[1].get("error").is_none());
+    }
+    let _ = std::fs::remove_dir_all(folder);
+}
