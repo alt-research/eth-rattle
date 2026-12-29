@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Storage ⦃this_target : ThisTarget⦄ where
+
+use Rattle.trie.crate.needs as needs
+from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden
+from std.List use [], ◌∷◌, append-nil
+from std.Logic use inl, inr
+from std.Path use ◌∙◌, sym
+
+pub nodes-change-put_known-returns-clause-appended {𝓁} :
+  needs.nodes-change-put_known-returns-clause-appended-goal {𝓁}
+nodes-change-put_known-returns-clause-appended known =
+  elim known.after-match-node.branch [
+    inl no-word ↦ ([], no-word.end-out ∙ sym (append-nil known.args.out.old))
+  | inr (inl table) ↦ (table.split_at.result.0.now, table.put_places.ensures.value)
+  | inr (inr direct) ↦ ([ direct.after-match-node-2.near.now.field-0 ], direct.put_places-2.ensures.value)
+  ]
+
+pub nodes-change-impl-Nodes-store-returns-clause-stored {𝓁} :
+  ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ →
+  ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ →
+  needs.nodes-change-impl-Nodes-store-returns-clause-stored-goal {𝓁}
+nodes-change-impl-Nodes-store-returns-clause-stored generics known =
+  let packet = known.prepare-raw.ensures in
+  elim known.match-key.branch [
+    inl short ↦ ([], grind (short.in-None.is, short.value-is, packet.small, packet.inline_bytes))
+  | inr long ↦ (long.in-Some.field-0, grind (long.in-Some.is, long.value-is, packet.small))
+  ]

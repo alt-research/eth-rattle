@@ -38,5 +38,8 @@ pub mod Construction
 pub mod Endpoints
 pub mod Fresh
 pub mod Accepted
+pub mod Storage
+pub mod Readback
+pub mod Retained
 
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)

@@ -7,6 +7,7 @@ from Rattle.trie.crate.given use
   codec-shared-given, codec-span-given, codec-earlier-given, codec-put_branch-given, codec-occupied-given
 from Rattle.trie.crate.given use rewrite-partition-given
 from Rattle.trie.crate.given use wire-children-given
+from Rattle.trie.crate.given use nodes-change-put_known-given
 from Rattle.trie.specs.Wire use children
 from Rattle.trie.specs use partition
 from Rattle.trie.specs use nibbles, pack, any_place, words, common, span, before, fields, occupied
@@ -113,4 +114,9 @@ abbrev pub nodes-change-impl-Nodes-build_node {𝓁} :
 nodes-change-impl-Nodes-build_node g = record {
   loop-digit = λ now. (now.digit ≤ 16) ×
     Trace now.depth now.args.entries.now (slots now.digit now.rest.now now.links);
+}
+
+abbrev pub nodes-change-put_known {𝓁} : nodes-change-put_known-given {𝓁, _}
+nodes-change-put_known = record {
+  loop-link = λ now. now.count + length now.link-iterator ≤ 16;
 }

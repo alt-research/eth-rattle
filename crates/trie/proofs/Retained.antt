@@ -1,0 +1,209 @@
+-- Discharge the earlier per-record Written premise using the physical
+-- representation at a key, separately for a walk and a cached read.
+from Prim.Native.Nat use ℕ
+from native.List use length
+from Rattle.trie.specs use Cached, Form, Reference, placed
+from Rattle.trie.specs.Wire use encode, strict
+from Rattle.trie.specs.State use Binding, Bytes, bytes, lookup, ordered, apply
+from Rattle.trie.crate.proofs.Batch use RootIs, SameWrites
+from Rattle.trie.crate.proofs.Image use Digest, Layout, Written, transfer, materialize, empty-prefix, top
+from Rattle.trie.crate.proofs.Replay use Store, Represents, lookup-encoded, run
+from Rattle.trie.crate.proofs.Wire use encoding, Valid, decode-encode
+from Rattle.trie.crate.proofs.Positions use Complete
+from Rattle.trie.crate.proofs.Readback use Table, Available, Consistent, Compatible, memory, read, resolve, reopen, save, retained, publish, exposed
+from Rattle.trie.crate.proofs.Paths use changes
+use Rattle.trie.crate.proofs.Fresh as fresh
+use Rattle.trie.crate.proofs.Compressed as compressed
+use Rattle.trie.crate.proofs.Cache as cache
+use Rattle.trie.crate.proofs.Roots as roots
+use Rattle.trie.crate.proofs.Updates as updates
+use Rattle.trie.crate.proofs.Links as links
+from RattleGenerated.Prelude use ⊤
+from std.Option use Option, some, none
+from std.List use List, [], ◌∷◌
+from std.Bool use Bool, true, false
+from std.Logic use Empty, inl
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+-- The slot contains what the actual cache index selected for this
+-- lookup. Multiple keys can select the same slot.
+pub record View : Type 0 where
+  pub table : Table
+  pub epoch : ℕ
+  pub slot : Bytes → Option Cached
+
+abbrev pub backed : Digest → View → Bool → Reference → Form → Type 0
+backed _ _ _ none _ = Empty
+backed _ _ _ (some (false, raw)) f = (raw ≡ encode f) × Valid f
+backed digest view cached (some (true, key)) f =
+  let body = encode f in let c = view.table key in
+  (key ≡ digest body) × Valid f × Complete body × Available body c ×
+    (cached ≡ true → memory c ≡ none → Consistent (digest body) body (view.slot key))
+
+abbrev value : Option Bytes → Bytes
+value none = []
+value (some raw) = raw
+
+abbrev pub reader : Digest → View → Bool → Store
+reader _ _ _ none = []
+reader _ _ _ (some (false, raw)) = raw
+reader digest view cached (some (true, key)) =
+  value (read digest cached key view.epoch (view.slot key) (view.table key))
+
+pub written : (digest : Digest) (view : View) (cached : Bool) (ref : Reference) (f : Form) →
+  backed digest view cached ref f → Written (reader digest view cached) ref f
+written _ _ _ none _ bad = elim bad [ ]
+written _ _ _ (some (false, _)) _ inline = inline
+written digest view cached (some (true, key)) f had =
+  let lookup = λ (k : Bytes). read digest cached k view.epoch (view.slot key) (view.table key) in
+  let found = ap lookup had.0 ∙ resolve digest cached (encode f) (view.table key)
+      view.epoch (view.slot key) had.2 had.3 had.4 in
+  (ap value found, had.1)
+
+abbrev pub restart : View → (Bytes → Bytes) → View
+restart view places = record {
+  table = λ key. reopen (save (view.table key) (places key));
+  epoch = 0;
+  slot = λ _. none;
+}
+
+-- The new placement may differ on every edge. A published root and
+-- every reachable child are read back through a cold cache.
+pub durable : (digest : Digest) (view : View) (places : Bytes → Bytes) (cached : Bool)
+  (ref : Reference) (f : Form) → backed digest view false ref f →
+  backed digest (restart view places) cached ref f
+durable _ _ _ _ none _ bad = elim bad [ ]
+durable _ _ _ _ (some (false, _)) _ inline = inline
+durable digest view places cached (some (true, key)) f old =
+  (old.0, old.1, old.2, retained (encode f) (view.table key) (places key) old.2 old.3, λ _ _. tt)
+
+-- The old theorem requires an exact read-back for each reachable form.
+-- Instantiate it from the memory/file observations and cache agreement.
+abbrev pub Ready : Digest → View → Bool → List Binding → Type 0
+Ready digest view cached xs = Layout digest (backed digest view cached) 64 0 0 [] xs
+
+pub lookup-at : (digest : Digest) (view : View) (cached : Bool) (xs : List Binding) (hash key : Bytes) →
+  length key ≡ 32 → bytes key → RootIs (encoding digest) xs hash →
+  Ready digest view cached xs →
+  run 129 (reader digest view cached) key 0 false (updates.top xs hash) ≡ some (lookup key xs)
+lookup-at digest view cached xs hash key size valid root ready =
+  let store = reader digest view cached in
+  let saved = transfer digest (backed digest view cached) (Written store) (written digest view cached)
+    64 0 0 [] xs ready in
+  let image = materialize digest store 64 0 0 [] xs refl refl root.0 (empty-prefix 0 xs) saved 128 (omega) in
+  let present = subst (Represents 129 store 0 false xs) (top digest xs hash root.1) image in
+  lookup-encoded 129 store key xs (updates.top xs hash) size valid root.0 present
+
+pub restarted : (digest : Digest) (view : View) (places : Bytes → Bytes) (cached : Bool) (xs : List Binding) →
+  Ready digest view false xs → Ready digest (restart view places) cached xs
+restarted digest view places cached xs =
+  transfer digest (backed digest view false) (backed digest (restart view places) cached)
+    (durable digest view places cached) 64 0 0 [] xs
+
+-- Both an inline child and a hashed child decode to the form required
+-- by the compressed update when the child is reattached.
+abbrev pub decode : Digest → View → Bool → compressed.Read
+decode _ _ _ none = none
+decode digest view cached (some name) = strict (reader digest view cached (some name))
+
+pub decoded : (digest : Digest) (view : View) (cached : Bool) (ref : Reference) (f : Form) →
+  backed digest view cached ref f → decode digest view cached ref ≡ some f
+decoded _ _ _ none _ bad = elim bad [ ]
+decoded digest view cached (some name) f ready =
+  let proof = written digest view cached (some name) f ready in
+  ap strict proof.0 ∙ decode-encode f proof.1
+
+-- Publishing into an existing parent needs agreement only where an
+-- insertion would be ignored. Unchanged children can live solely on disk.
+abbrev pub CompatibleAt : View → Reference → Form → Type 0
+CompatibleAt _ none _ = Empty
+CompatibleAt _ (some (false, _)) _ = ⊤
+CompatibleAt view (some (true, key)) f = Compatible (encode f) (view.table key)
+
+abbrev pub Source : Digest → View → Reference → Form → Type 0
+Source digest view ref f = backed digest view true ref f × CompatibleAt view ref f
+
+-- Combine prepare's physical postcondition with the observed key and
+-- private insertion. No slot invariant is needed for this record.
+pub registered : (digest : Digest) (view : View) (key raw : Bytes) (f : Form) →
+  key ≡ digest (encode f) → Valid f → Complete (encode f) →
+  ((ps : Bytes) × (raw ≡ placed (encode f) ps)) →
+  (view.table key).own ≡ some raw → Compatible (encode f) (view.table key) →
+  Source digest view (some (true, key)) f
+registered digest view key raw f name valid complete packet local compatible =
+  ((name, valid, complete, inl (packet.0, grind (local, packet.1)),
+    λ _ miss. absurd (grind (miss, local))), compatible)
+
+abbrev pub publish-to : View → Bool → View
+publish-to view split = record {
+  table = λ key. publish split (view.table key);
+  epoch = view.epoch;
+  slot = view.slot;
+}
+
+uncached : (digest : Digest) (view : View) (ref : Reference) (f : Form) →
+  Source digest view ref f → backed digest view false ref f
+uncached _ _ none _ bad = elim bad.0 [ ]
+uncached _ _ (some (false, _)) _ source = source.0
+uncached _ _ (some (true, _)) _ source =
+  (source.0.0, source.0.1, source.0.2, source.0.3, λ bad. absurd (grind bad))
+
+published : (digest : Digest) (view : View) (split : Bool) (ref : Reference) (f : Form) →
+  Source digest view ref f → backed digest (publish-to view split) false ref f
+published _ _ _ none _ bad = elim bad.0 [ ]
+published _ _ _ (some (false, _)) _ source = source.0
+published digest view split (some (true, key)) f source =
+  (source.0.0, source.0.1, source.0.2, exposed (encode f) split (view.table key) source.0.3 source.1,
+    λ bad. absurd (grind bad))
+
+abbrev pub Prepared : Digest → View → List Binding → Type 0
+Prepared digest view = Layout digest (Source digest view) 64 0 0 []
+
+abbrev pub Answers : Digest → View → List Binding → Bytes → Bytes → Type 0
+Answers digest view xs hash key =
+  (run 129 (reader digest view true) key 0 false (updates.top xs hash) ≡ some (lookup key xs)) ×
+  (run 129 (reader digest view false) key 0 false (updates.top xs hash) ≡ some (lookup key xs))
+
+-- Read the worker's own root before publication, walk the parent after
+-- publication, and read the same root again after saving and reopening.
+abbrev pub Lifecycle : Digest → View → Bool → (Bytes → Bytes) → List Binding → Bytes → Bytes → Type 0
+Lifecycle digest view split places xs hash key =
+  let parent = publish-to view split in
+  Answers digest view xs hash key ×
+  (run 129 (reader digest parent false) key 0 false (updates.top xs hash) ≡ some (lookup key xs)) ×
+  Answers digest (restart parent places) xs hash key
+
+pub lifecycle : (digest : Digest) (view : View) (split : Bool) (places : Bytes → Bytes)
+  (xs : List Binding) (hash key : Bytes) →
+  length key ≡ 32 → bytes key → RootIs (encoding digest) xs hash →
+  Prepared digest view xs → Lifecycle digest view split places xs hash key
+lifecycle digest view split places xs hash key size valid root source =
+  let parent = publish-to view split in
+  let active = transfer digest (Source digest view) (backed digest view true)
+    (λ _ _ obs. obs.0) 64 0 0 [] xs source in
+  let once = transfer digest (Source digest view) (backed digest view false)
+    (uncached digest view) 64 0 0 [] xs source in
+  let shared = transfer digest (Source digest view) (backed digest parent false)
+    (published digest view split) 64 0 0 [] xs source in
+  let answer = λ (s : View) (cached : Bool). lookup-at digest s cached xs hash key size valid root in
+  let cold = λ (flag : Bool). answer (restart parent places) flag (restarted digest parent places flag xs shared) in
+  ((answer view true active, answer view false once), answer parent false shared, (cold true, cold false))
+
+pub fresh-read : (digest : Digest) (view : View) (split : Bool) (places : Bytes → Bytes)
+  (xs : List Binding) (r : Reference) (key : Bytes) →
+  length key ≡ 32 → bytes key → ordered [] xs → fresh.Built digest 0 xs r →
+  Prepared digest view xs →
+  Lifecycle digest view split places xs (links.finish digest (digest [ 128 ]) r) key
+fresh-read digest view split places xs r key size good ok made source =
+  lifecycle digest view split places xs _ key size good (fresh.root digest xs r ok made) source
+
+pub changed-read : (digest : Digest) (trace : cache.Trace) (old : roots.Cache) →
+  cache.Resolved (encoding digest) trace old → (xs input edits : List Binding) →
+  changes input → SameWrites input edits → (r : Reference) (count : ℕ) →
+  compressed.Run digest count 64 0 xs edits r →
+  (view : View) (split : Bool) (places : Bytes → Bytes) (key : Bytes) →
+  length key ≡ 32 → bytes key → Prepared digest view (apply xs input) →
+  Lifecycle digest view split places (apply xs input) (links.finish digest (digest [ 128 ]) r) key
+changed-read digest trace old ready xs input edits valid same r count update view split places key size good source =
+  let root = compressed.root digest trace old ready xs input edits valid same r count update in
+  lifecycle digest view split places (apply xs input) _ key size good root source

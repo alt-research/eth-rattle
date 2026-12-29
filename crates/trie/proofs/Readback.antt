@@ -1,0 +1,224 @@
+-- One key of a worker, the two shared memory layers and the backing
+-- file. The map for a different key need not be inspected.
+from Prim.Native.Nat use ℕ
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.trie.specs use Cached, canonical, equal, placed, entry, fill, hit, probe
+from Rattle.trie.specs.State use Bytes
+from Rattle.trie.crate.proofs.Positions use Complete, roundtrip, strip
+from Rattle.trie.crate.proofs.Image use Digest
+use Rattle.trie.crate.proofs.Cache as cache
+from std.List use [], append-nil
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, true, false, cond
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+abbrev Piece : Type 0
+Piece = Option Bytes
+
+pub record Copies : Type 0 where
+  pub own : Piece
+  pub base : Piece
+  pub late : Piece
+  pub disk : Piece
+
+abbrev first : Piece → Piece → Piece
+first none rest = rest
+first (some raw) _ = some raw
+
+abbrev pub shared : Copies → Piece
+shared c = first c.base c.late
+
+abbrev pub memory : Copies → Piece
+memory c = first c.own (shared c)
+
+-- Only the worker view changes. Publishing inserts into the base when
+-- it is exclusive, or into the later layer while a reader holds it.
+abbrev pub write : Copies → Bytes → Bytes → Copies
+write c body places = record { own = some (placed body places); base = c.base; late = c.late; disk = c.disk }
+
+abbrev pub publish : Bool → Copies → Copies
+publish false c = record {
+  own = none; base = first (shared c) c.own; late = none; disk = c.disk
+}
+publish true c = record {
+  own = none; base = c.base;
+  late = first c.late (elim c.base [ none ↦ c.own | some _ ↦ none ]);
+  disk = c.disk
+}
+
+abbrev pub settle : Copies → Copies
+settle c = record { own = c.own; base = shared c; late = none; disk = c.disk }
+
+-- Successful physical publication installs the canonical frame with
+-- the destination's positions. The caller can still read memory.
+abbrev store : Piece → Piece → Bytes → Piece
+store none disk _ = disk
+store (some raw) _ places = some (placed (canonical raw) places)
+
+abbrev pub save : Copies → Bytes → Copies
+save c places = record { own = c.own; base = c.base; late = c.late; disk = store (memory c) c.disk places }
+
+abbrev pub reopen : Copies → Copies
+reopen c = record { own = none; base = none; late = none; disk = c.disk }
+
+-- Duplicate insertions may keep the existing record, with different
+-- position words. Require agreement only for a retained duplicate.
+abbrev pub Holds : Bytes → Piece → Type 0
+Holds body piece = (places : Bytes) × (piece ≡ some (placed body places))
+
+abbrev pub Available : Bytes → Copies → Type 0
+Available body c = Holds body (memory c) ⊎ ((memory c ≡ none) × Holds body c.disk)
+
+pub private-write : (c : Copies) (body positions : Bytes) → Holds body (memory (write c body positions))
+private-write _ _ positions = (positions, refl)
+
+-- On publication the parent may have either the old or the new record.
+pub published : (body : Bytes) (split : Bool) (c : Copies) → Holds body c.own →
+  ((shared c ≡ none) ⊎ Holds body (shared c)) → Holds body (memory (publish split c))
+published body true c local existing =
+  elim existing [
+    inl vacant ↦ (local.0, grind (vacant, local.1))
+  | inr old ↦ (old.0, grind old.1)
+  ]
+published body false c local existing =
+  elim existing [
+    inl vacant ↦ (local.0, grind (vacant, local.1))
+  | inr old ↦ (old.0, grind old.1)
+  ]
+
+pub settled : (body : Bytes) (c : Copies) →
+  Available body c → Available body (settle c)
+settled body c live =
+  let stable : memory (settle c) ≡ memory c = grind in
+  rw stable live
+
+pub saved : (body : Bytes) (c : Copies) (places : Bytes) →
+  Complete body → Holds body (memory c) → Holds body (save c places).disk
+saved body c places complete held =
+  (places, rw (held.1, roundtrip body held.0 complete) refl)
+
+pub reopened : (body : Bytes) (c : Copies) → Holds body c.disk → Available body (reopen c)
+reopened body c persisted = inr (refl, persisted)
+
+-- Agreement is required only for a matching cache key. A different key
+-- in the same physical slot places no obligation on its bytes.
+abbrev pub Consistent : Bytes → Bytes → Option Cached → Type 0
+Consistent _ _ none = ⊤
+Consistent key body (some c) = c.hash ≡ key → canonical c.raw ≡ body
+
+abbrev pub warm : Bytes → Bytes → Bytes → ℕ → Option Cached
+warm key body positions epoch = some (entry key epoch (placed body positions))
+
+pub consistent : (key body positions : Bytes) (epoch : ℕ) → Complete body →
+  Consistent key body (warm key body positions epoch)
+consistent _ body positions _ full = λ _. roundtrip body positions full
+
+stable : (body : Bytes) → Complete body → canonical body ≡ body
+stable body ok = sym (ap canonical (append-nil body)) ∙ strip body [] ok
+
+pub moved : (key body : Bytes) (epoch : ℕ) (old : Option Cached) →
+  Complete body → Consistent key body old → Consistent key body (probe key epoch old)
+moved _ _ _ none _ _ = tt
+moved key body epoch (some c) full valid =
+  grind (same_bytes c.hash key, valid, stable body full)
+
+pub filled : (digest : Digest) (body places : Bytes) (epoch : ℕ) (old : Option Cached) →
+  Complete body →
+  let key = digest body in let raw = placed body places in
+  fill old key epoch raw (digest (canonical raw)) ≡ warm key body places epoch
+filled digest body places epoch old full =
+  grind (roundtrip body places full, same_bytes (digest body) (digest body))
+
+-- Cached reads use the existing verified hit and admission logic. Walks
+-- bypass the slot. Both consult memory before asking the file.
+abbrev pub read : Digest → Bool → Bytes → ℕ → Option Cached → Copies → Piece
+read digest use-cache key epoch slot c =
+  elim (memory c) [
+    some raw ↦ some (canonical raw)
+  | none ↦ cache.read digest key epoch (cond use-cache slot none) c.disk
+  ]
+
+from-disk : (digest : Digest) (body places : Bytes) (epoch : ℕ) (slot : Option Cached) →
+  Complete body → Consistent (digest body) body slot →
+  cache.read digest (digest body) epoch slot (some (placed body places)) ≡ some body
+from-disk digest body places epoch none full _ =
+  grind (roundtrip body places full, same_bytes (digest body) (digest body))
+from-disk digest body places epoch (some c) full valid =
+  let key = digest body in
+  grind (roundtrip body places full, stable body full, valid, same_bytes c.hash key, same_bytes key key)
+
+pub correct : (digest : Digest) (body : Bytes) (c : Copies) (epoch : ℕ) (slot : Option Cached) →
+  Complete body → Available body c → Consistent (digest body) body slot →
+  (read digest true (digest body) epoch slot c ≡ some body) ×
+  (read digest false (digest body) epoch slot c ≡ some body)
+correct digest body c epoch slot full (inl held) valid =
+  grind (held.1, roundtrip body held.0 full)
+correct digest body c epoch slot full (inr file) valid =
+  grind (file.0, file.1.1, from-disk digest body file.1.0 epoch slot full valid,
+    from-disk digest body file.1.0 epoch none full tt)
+
+-- A fresh view has no old slot. An unchanged child that was already
+-- on disk needs no additional write.
+pub retained : (body : Bytes) (c : Copies) (places : Bytes) →
+  Complete body → Available body c → Available body (reopen (save c places))
+retained body c places full (inl held) = reopened body (save c places) (saved body c places full held)
+retained body c places full (inr old) =
+  reopened body (save c places) (old.1.0, grind (old.0, old.1.1))
+
+-- Moving the backing file must not expose a stale hint as payload.
+pub relocated : (body : Bytes) (c : Copies) (places : Bytes) →
+  Complete body → Holds body c.disk → Holds body (store c.disk none places)
+relocated body c places full disk = (places, rw (disk.1, roundtrip body disk.0 full) refl)
+
+-- A cached read can also be answered in memory. Only the file path
+-- needs a condition on an existing cache entry.
+pub resolve : (digest : Digest) (cached : Bool) (body : Bytes) (c : Copies)
+  (epoch : ℕ) (slot : Option Cached) →
+  Complete body → Available body c →
+  (cached ≡ true → memory c ≡ none → Consistent (digest body) body slot) →
+  read digest cached (digest body) epoch slot c ≡ some body
+resolve digest cached body c epoch slot full (inl held) _ = grind (held.1, roundtrip body held.0 full)
+resolve digest false body c epoch slot full (inr file) _ =
+  (correct digest body c epoch none full (inr file) tt).1
+resolve digest true body c epoch slot full (inr file) fresh =
+  (correct digest body c epoch slot full (inr file) (fresh refl file.0)).0
+
+-- Changes to another key cannot change this observation. This is a
+-- pointwise map law, independent of where the hash table keeps its keys.
+abbrev pub Table : Type 0
+Table = Bytes → Copies
+
+abbrev pub insert : Table → Bytes → Bytes → Bytes → Table
+insert m key body hints q = cond (equal q key) (write (m q) body hints) (m q)
+
+pub latest : (m : Table) (key body hints : Bytes) →
+  Holds body (memory (insert m key body hints key))
+latest m key body hints =
+  (hints, grind (same_bytes key key, (private-write (m key) body hints).1))
+
+pub unaffected : (m : Table) (key body hints q : Bytes) →
+  ¬ (q ≡ key) → insert m key body hints q ≡ m q
+unaffected _ key _ _ q other = grind (other, same_bytes q key)
+
+-- With no private entry, publishing is a no-op at this key. When
+-- both sides hold it, the existing representation wins.
+abbrev pub Compatible : Bytes → Copies → Type 0
+Compatible body c = ¬ (c.own ≡ none) → (shared c ≡ none) ⊎ Holds body (shared c)
+
+pub exposed : (body : Bytes) (split : Bool) (c : Copies) →
+  Available body c → Compatible body c → Available body (publish split c)
+exposed body split c available compatible =
+  let absent : c.own ≡ none → memory (publish split c) ≡ memory c = λ miss. grind miss in
+  let same : c.own ≡ none → Available body (publish split c) = λ miss.
+    let file : (publish split c).disk ≡ c.disk = grind in
+    rw (absent miss, file) available in
+  let present : ¬ (c.own ≡ none) → Available body (publish split c) = λ live.
+    let in-memory : Holds body c.own =
+      elim available [
+        inl held ↦ (held.0, grind (held.1, live))
+      | inr disk ↦ absurd (grind (live, disk.0))
+      ] in
+    inl (published body split c in-memory (compatible live)) in
+  grind only (same, present)

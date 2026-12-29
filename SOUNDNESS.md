@@ -321,11 +321,40 @@ forms submitted to the store. It needs no old cache or assumed recursive
 answers. The surrounding update theorem still requires normalization
 of writes, a resolved cache, prefix coverage and local read-back evidence.
 The contracts do not construct a complete run from every execution of
-`Nodes::change`. Establishing read-back after changes to the mutable
-store remains open. The functional claims concern returned results.
-They do not prove termination, disk persistence, scheduling, the Keccak
-implementation or a complete block transition. [Whole-trie comparisons](crates/trie/src/consistency.rs)
-exercise the shared builder through updates and range checks.
+`Nodes::change`.
+
+### Reading a new root
+
+The [store](crates/trie/src/nodes/change.rt) prepares inline bytes or a
+record whose only addition to the encoded form is a sequence of position
+words. [Relocation](crates/trie/src/codec.rt) replaces those words on v4
+frames. The read model takes a worker's private record first. Applying
+it to a particular read or save requires that operation to consult the
+same view, including any unpublished records.
+
+[Readback](crates/trie/proofs/Readback.antt) models the private, shared,
+deferred and disk records observed at one key. It proves that writing
+one key leaves others alone, publication and settlement retain the
+canonical bytes, and saving and reopening preserve them under new
+positions. A duplicate retained by the parent must agree on the canonical
+bytes. A cache slot must agree only if it is consulted and its key matches.
+
+[Retained](crates/trie/proofs/Retained.antt) derives the earlier
+`Image.Saved` condition from these local observations. `registered`
+uses the prepared record, its key and the observed private insertion.
+For each reachable link, `Prepared` requires a valid inline encoding
+or a complete frame under the expected digest in the visible layer.
+Given this layout, `fresh-read` and `changed-read` give the ordered-map
+answer for a 32-byte key in the worker, after publication to the parent
+with the cache bypassed, and after a successful save and cold reopen.
+An absent key is a successful lookup with no value.
+
+These results depend on observations of the maps, hashes and file.
+They do not prove the implementation of the hash tables, the lifetime
+of shared snapshots, disk persistence, scheduling, Keccak or a complete
+block transition. The [regressions](crates/trie/src/consistency.rs)
+exercise the Rust walk, witness collection, old roots and reopened
+files. Termination of the full update remains open.
 
 For stable Rust, the disk, flat, RLP and trie build scripts strip the
 Rattle annotations from the same sources. Only Rattle builds carry the
