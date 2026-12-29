@@ -33,6 +33,94 @@ fn program() -> String {
     std::env::var("CLIENT").unwrap_or(String::from(env!("CARGO_BIN_EXE_client")))
 }
 
+#[test]
+fn announces_the_assigned_rpc_ports() {
+    let client = Client::start("assigned-ports");
+    for address in [&client.engine, &client.rpc] {
+        let address = address.parse::<SocketAddr>().unwrap();
+        assert!(address.ip().is_loopback());
+        assert_ne!(address.port(), 0);
+    }
+    assert_ne!(client.engine, client.rpc);
+    assert_eq!(client.text("eth_chainId", "[]"), "0x539");
+    let reply = client.engine("engine_exchangeCapabilities", "[[]]");
+    assert!(!at(&reply, &["result"]).items().is_empty());
+}
+
+#[test]
+fn invalid_genesis_is_not_retried() {
+    let invalid = GenesisFile::new("invalid", "{");
+    let mut attempts = 0;
+    let result = Client::try_start(folder("invalid"), &invalid, |_| {
+        attempts += 1;
+        assert_eq!(attempts, 1, "retried an invalid genesis");
+    });
+    let failure = result.err().expect("accepted an invalid genesis");
+    assert_eq!(failure.status.code(), Some(1));
+    let expected = format!("{}: not valid JSON at byte 1", &*invalid);
+    assert!(
+        failure.error.lines().any(|line| line == expected),
+        "{}",
+        failure.error
+    );
+}
+
+#[test]
+fn recognizes_only_a_bind_conflict() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let error = TcpListener::bind(address).unwrap_err();
+    assert!(legacy_bind_conflict(&format!("{address}: {error}")));
+    assert!(!legacy_bind_conflict(&format!("genesis.json: {error}")));
+    assert!(!legacy_bind_conflict(&format!(
+        "{address}: not valid JSON at byte 1"
+    )));
+    assert!(!legacy_bind_conflict(&format!(
+        "{address}: {}",
+        std::io::Error::from_raw_os_error(2)
+    )));
+}
+
+/// The first RPC can be sent as soon as the client announces its ports.
+#[test]
+fn no_ready_message_when_a_peer_port_is_taken() {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for address in [tcp.local_addr().unwrap(), udp.local_addr().unwrap()] {
+        let path = folder("busy-peer-port");
+        let mut command = Command::new(program());
+        command
+            .args(["--genesis", GENESIS, "--data", path.to_str().unwrap()])
+            .args(["--engine", "127.0.0.1:0", "--rpc", "127.0.0.1:0"])
+            .args(["--listen", &address.to_string()]);
+        let result = startup(&mut command, Instant::now() + Duration::from_secs(5));
+        let failure = match result {
+            Err(failure) => failure,
+            Ok((mut process, _, _)) => {
+                abort_start(&mut process);
+                panic!("announced readiness with {address} in use");
+            }
+        };
+        std::fs::remove_dir_all(path).unwrap();
+        assert!(
+            failure.address_in_use(std::env::var_os("CLIENT").is_some()),
+            "{}",
+            failure.error
+        );
+        assert!(
+            failure.error.contains(&address.to_string()),
+            "{}",
+            failure.error
+        );
+        assert!(
+            !failure.log.contains("other nodes can connect to")
+                && !failure.log.contains("the consensus client can connect to"),
+            "{}",
+            failure.log
+        );
+    }
+}
+
 /// A second client would destroy what the first one writes.
 #[test]
 fn keeps_others_from_its_folder() {
@@ -104,16 +192,14 @@ fn finds_code_that_is_also_a_node() {
     let start = "\"alloc\": {";
     let more = format!("{start}\"{account}\": {{\"balance\": \"0x0\", \"code\": \"0xc22001\"}},");
     assert_eq!(text.matches(start).count(), 1);
-    let genesis = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("code-node-genesis.json");
-    std::fs::write(&genesis, text.replace(start, &more)).unwrap();
-    let genesis = genesis.to_str().unwrap();
+    let genesis = GenesisFile::new("code-node", &text.replace(start, &more));
 
     let mut made = Vec::new();
     for name in ["code-node", "code-node-other"] {
-        let mut first = Client::start_in(folder(name), genesis);
+        let mut first = Client::start_in(folder(name), &genesis);
         first.stop();
         // Now nothing of the first block is in memory.
-        let client = Client::start_in(first.folder.clone(), genesis);
+        let client = Client::start_in(first.folder.clone(), &genesis);
         first.folder = PathBuf::new();
         let code = client.user("eth_getCode", &format!("[\"{RECEIVER}\",\"latest\"]"));
         assert_eq!(write(at(&code, &["result"])), "\"0xc22001\"");

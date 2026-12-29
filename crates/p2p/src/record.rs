@@ -41,7 +41,7 @@ pub fn make_record(
     number: u64,
     random: &mut Random,
 ) -> Vec<u8> {
-    let endpoint = (!place.ip.is_unspecified()).then_some(place);
+    let endpoint = (!place.ip.to_canonical().is_unspecified()).then_some(place);
     signed_record(key, endpoint, fork, number, random)
 }
 
@@ -84,7 +84,7 @@ fn signed_record(
     put_bytes(&mut content, b"secp256k1");
     put_bytes(&mut content, &shorten(&key.public));
     if let Some(place) = endpoint {
-        if !place.ip.is_unspecified() {
+        if !place.ip.to_canonical().is_unspecified() {
             put_bytes(&mut content, if six { b"tcp6" } else { b"tcp" });
             put_u64(&mut content, place.tcp as u64);
         }
@@ -221,8 +221,8 @@ impl Record {
 
     /// Where the node can be asked, if it says so.
     pub fn place(&self) -> Option<Place> {
-        let ip = self.ip?;
-        if ip.to_canonical().is_unspecified() || self.udp == 0 {
+        let ip = self.ip?.to_canonical();
+        if ip.is_unspecified() || self.udp == 0 {
             return None;
         }
         Some(Place {
@@ -272,6 +272,22 @@ pub(crate) mod tests {
                 assert_eq!(Record::read(&changed), None, "byte {at}");
             }
         }
+        let local = Ipv4Addr::LOCALHOST;
+        let mapped = Place {
+            ip: IpAddr::V6(local.to_ipv6_mapped()),
+            udp: 30303,
+            tcp: 30304,
+        };
+        let made = make_record(&key, &mapped, &fork, 5, &mut random);
+        let record = Record::read(&made).unwrap();
+        assert_eq!(record.ip, Some(mapped.ip));
+        assert_eq!(
+            record.place(),
+            Some(Place {
+                ip: IpAddr::V4(local),
+                ..mapped
+            })
+        );
         let nowhere = Place {
             ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
             udp: 1,
@@ -281,6 +297,27 @@ pub(crate) mod tests {
         let record = Record::read(&made).unwrap();
         assert_eq!((record.place(), record.tcp), (None, 0));
         assert_eq!(record.fork, Some(fork));
+    }
+
+    #[test]
+    fn a_mapped_wildcard_has_no_public_endpoint() {
+        let mut random = Random::new([5; 32]);
+        let key = Key::fresh(&mut random);
+        let fork = ForkId {
+            sum: [0; 4],
+            next: 0,
+        };
+        let place = Place {
+            ip: "::ffff:0.0.0.0".parse().unwrap(),
+            udp: 30303,
+            tcp: 30304,
+        };
+        let made = make_record(&key, &place, &fork, 5, &mut random);
+        let record = Record::read(&made).unwrap();
+        assert_eq!((record.ip, record.udp, record.tcp), (None, 0, 0));
+        let boot = make_boot_record(&key, &place, &fork, 4, &mut random);
+        let boot = Record::read(&boot).unwrap();
+        assert_eq!((boot.place(), boot.udp, boot.tcp), (None, place.udp, 0));
     }
 
     /// A record has to say how it is signed, and addresses have their own lengths.

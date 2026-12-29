@@ -13,7 +13,7 @@ const START: u64 = 36;
 
 /// A client that others can call.
 fn start_open(name: &str) -> Client {
-    Client::start_with(folder(name), GENESIS, &["--listen", &next_address()])
+    Client::start_with(folder(name), GENESIS, &["--listen", "127.0.0.1:0"])
 }
 
 fn count_peers(client: &Client) -> u64 {
@@ -383,7 +383,7 @@ fn slow_readers_hold_up_nobody() {
     assert_eq!(status(&maker.insert(&big)), "VALID");
     let last = extend(&maker, &hash_of(&big), 2..=100);
 
-    let options = ["--listen", &next_address(), "--peers", &enode(&maker)];
+    let options = ["--listen", "127.0.0.1:0", "--peers", &enode(&maker)];
     let client = Client::start_with(folder("slow"), GENESIS, &options);
     client.insert(&big);
     client.choose(&hash_of(&big), "null");
@@ -584,14 +584,12 @@ fn junk_holds_up_nobody() {
 }
 
 /// The first block of a chain with the rules of today's mainnet.
-fn before_amsterdam(name: &str) -> String {
+fn before_amsterdam(name: &str) -> GenesisFile {
     let text = std::fs::read_to_string(GENESIS).unwrap();
     let text = text
         .replace("\"amsterdamTime\": 0,", "")
         .replace("\"bogotaTime\": 1800000030", "\"unusedTime\": 0");
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-genesis.json"));
-    std::fs::write(&path, text).unwrap();
-    String::from(path.to_str().unwrap())
+    GenesisFile::new(name, &text)
 }
 
 /// Nothing is read from the disk to say that blocks have no access lists.
@@ -599,7 +597,7 @@ fn before_amsterdam(name: &str) -> String {
 #[test]
 fn missing_lists_cost_little() {
     let genesis = before_amsterdam("no-lists");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let client = Client::start_with(folder("no-lists"), &genesis, &options);
     let wanted = many(1, 10_000).replace(
         "\"slotNumber\":\"0x1\",\"targetGasLimit\":\"0x3938700\",",
@@ -710,7 +708,7 @@ fn failing_nodes_do_not_stop_a_sync() {
     let server = Client::start_with(
         folder("failing-old"),
         &genesis,
-        &["--listen", &next_address()],
+        &["--listen", "127.0.0.1:0"],
     );
     let last = grow(&server, 1..=80, 5);
     let is_over = Arc::new(AtomicBool::new(false));
@@ -748,11 +746,7 @@ fn failing_nodes_do_not_stop_a_sync() {
 #[test]
 fn crumbs_do_not_hold_up_a_sync() {
     let genesis = genesis("crumbs");
-    let server = Client::start_with(
-        folder("crumbs-old"),
-        &genesis,
-        &["--listen", &next_address()],
-    );
+    let server = Client::start_with(folder("crumbs-old"), &genesis, &["--listen", "127.0.0.1:0"]);
     let last = grow(&server, 1..=80, 200);
     let good = Between::start(
         &server,

@@ -4,8 +4,9 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -147,31 +148,167 @@ fn request(method: &str, parameters: &str) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"{method}\",\"params\":{parameters}}}")
 }
 
-/// A new folder for a client, which no other test has, even if it takes the same name.
-fn folder(name: &str) -> PathBuf {
+/// A new path even when another process runs the same test.
+fn temporary(name: &str) -> PathBuf {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("eth-rattle-{name}-{}-{number}", std::process::id());
-    let folder = std::env::temp_dir().join(name);
+    std::env::temp_dir().join(name)
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder = temporary(name);
     let _ = std::fs::remove_dir_all(&folder);
     folder
 }
 
-/// Waits until a client says that it has its ports, and returns whether it did. To connect
-/// to them would not do: another program may have them.
-fn is_ready(process: &mut Child, end: Instant) -> bool {
-    let output = BufReader::new(process.stdout.take().unwrap());
-    let (sender, receiver) = mpsc::channel();
-    // It goes on reading, so that the client can go on writing.
+/// Several clients may read this file, even after a restart.
+struct GenesisFile(String);
+
+impl GenesisFile {
+    fn new(name: &str, text: &str) -> Self {
+        loop {
+            let mut path = temporary(name);
+            path.add_extension("json");
+            let mut file = match std::fs::File::create_new(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result.unwrap(),
+            };
+            let genesis = Self(path.into_os_string().into_string().unwrap());
+            file.write_all(text.as_bytes()).unwrap();
+            return genesis;
+        }
+    }
+}
+
+impl std::ops::Deref for GenesisFile {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for GenesisFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn generated_genesis_files_are_independent() {
+    let first = GenesisFile::new("same", "first");
+    let second = GenesisFile::new("same", "second");
+    let path = PathBuf::from(&*first);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+    drop(first);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(&*second).unwrap(), "second");
+}
+
+struct StartupFailure {
+    status: ExitStatus,
+    log: String,
+    error: String,
+}
+
+impl StartupFailure {
+    fn address_in_use(&self, external: bool) -> bool {
+        if self.status.code() != Some(1) {
+            return false;
+        }
+        if self.log.lines().any(|line| {
+            line.split_once(' ')
+                .and_then(|(_, message)| message.strip_prefix("address already in use: "))
+                .is_some_and(|address| address.parse::<SocketAddr>().is_ok())
+        }) {
+            return true;
+        }
+        // Older clients only print "<socket address>: <system error>" on stderr.
+        external && self.error.lines().any(legacy_bind_conflict)
+    }
+}
+
+fn legacy_bind_conflict(line: &str) -> bool {
+    let Some((address, error)) = line.split_once(": ") else {
+        return false;
+    };
+    let Some((_, number)) = error.rsplit_once(" (os error ") else {
+        return false;
+    };
+    let Some(code) = number.strip_suffix(')').and_then(|n| n.parse().ok()) else {
+        return false;
+    };
+    address.parse::<SocketAddr>().is_ok()
+        && std::io::Error::from_raw_os_error(code).kind() == std::io::ErrorKind::AddrInUse
+}
+
+// A CLIENT wrapper may have started its own child. Stop the isolated group on failure.
+fn abort_start(process: &mut Child) {
+    let _ = Command::new("kill")
+        .args(["-KILL", "--", &format!("-{}", process.id())])
+        .status();
+    let _ = process.kill();
+    let _ = process.wait();
+}
+
+/// Drain both pipes even after the caller has received the ready message.
+fn read_startup(
+    input: impl Read + Send + 'static,
+    errors: bool,
+    sender: mpsc::SyncSender<(bool, String)>,
+) {
     std::thread::spawn(move || {
-        for line in output.lines().map_while(Result::ok) {
-            if line.contains("the consensus client can connect to") {
-                let _ = sender.send(());
+        for line in BufReader::new(input).lines().map_while(Result::ok) {
+            if errors {
+                eprintln!("{line}");
             }
+            let _ = sender.send((errors, line));
         }
     });
-    let left = end.saturating_duration_since(Instant::now());
-    receiver.recv_timeout(left).is_ok()
+}
+
+/// Wait for the client's own report. Another process may be listening on a busy port.
+fn startup(command: &mut Command, end: Instant) -> Result<(Child, String, String), StartupFailure> {
+    let mut process = command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let (sender, receiver) = mpsc::sync_channel(32);
+    read_startup(process.stdout.take().unwrap(), false, sender.clone());
+    read_startup(process.stderr.take().unwrap(), true, sender);
+    let mut log = String::new();
+    let mut error = String::new();
+    while Instant::now() < end {
+        let left = end.saturating_duration_since(Instant::now());
+        let (errors, line) = match receiver.recv_timeout(left) {
+            Ok(line) => line,
+            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Some(status) = process.try_wait().unwrap() {
+                    return Err(StartupFailure { status, log, error });
+                }
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            }
+        };
+        if !errors
+            && let Some((_, message)) = line.split_once(' ')
+            && let Some(addresses) = message.strip_prefix("the consensus client can connect to ")
+            && let Some((engine, rpc)) = addresses.split_once(", and users to ")
+        {
+            return Ok((process, engine.to_string(), rpc.to_string()));
+        }
+        let text = if errors { &mut error } else { &mut log };
+        if text.len() < 64 * 1024 {
+            text.push_str(&line);
+            text.push('\n');
+        }
+    }
+    abort_start(&mut process);
+    panic!("timed out waiting for client readiness\n{log}{error}");
 }
 
 impl Client {
@@ -185,34 +322,63 @@ impl Client {
     }
 
     fn start_with(folder: PathBuf, genesis: &str, options: &[&str]) -> Client {
-        let built = String::from(env!("CARGO_BIN_EXE_client"));
-        let program = std::env::var("CLIENT").unwrap_or(built);
+        Self::start_using(folder, genesis, |command| {
+            command.args(options);
+        })
+    }
+
+    fn start_using(folder: PathBuf, genesis: &str, configure: impl FnMut(&mut Command)) -> Client {
+        Self::try_start(folder, genesis, configure).unwrap_or_else(|failure| {
+            panic!(
+                "client exited before readiness: {}\n{}{}",
+                failure.status, failure.log, failure.error
+            )
+        })
+    }
+
+    fn try_start(
+        folder: PathBuf,
+        genesis: &str,
+        mut configure: impl FnMut(&mut Command),
+    ) -> Result<Client, StartupFailure> {
+        let external = std::env::var_os("CLIENT");
+        let program = external
+            .as_deref()
+            .unwrap_or(env!("CARGO_BIN_EXE_client").as_ref());
+        // Earlier builds echo port zero instead of reporting the port they got.
+        let address = || match &external {
+            Some(_) => next_address(),
+            None => String::from("127.0.0.1:0"),
+        };
         let end = Instant::now() + Duration::from_secs(60);
         let (process, engine, rpc) = loop {
-            let (engine, rpc) = (next_address(), next_address());
-            let mut process = Command::new(&program)
+            let mut command = Command::new(program);
+            let (engine, rpc) = (address(), address());
+            command
                 .args(["--genesis", genesis, "--data", folder.to_str().unwrap()])
-                .args(["--engine", &engine, "--rpc", &rpc])
-                .args(options)
-                .stdout(Stdio::piped())
-                .spawn()
-                .unwrap();
-            // It ends by itself if something else has one of the ports.
-            if is_ready(&mut process, end) {
-                break (process, engine, rpc);
+                .args(["--engine", &engine, "--rpc", &rpc]);
+            configure(&mut command);
+            match startup(&mut command, end) {
+                Ok((mut process, actual, users))
+                    if external.is_some() && (engine != actual || rpc != users) =>
+                {
+                    abort_start(&mut process);
+                    panic!("expected {engine} and {rpc}, client announced {actual} and {users}");
+                }
+                Ok(ready) => break ready,
+                Err(failure)
+                    if failure.address_in_use(external.is_some()) && Instant::now() < end => {}
+                Err(failure) => return Err(failure),
             }
-            let _ = process.kill();
-            let _ = process.wait();
-            assert!(Instant::now() < end, "it doesn't start");
         };
         let secret = std::fs::read_to_string(folder.join("jwt.hex")).unwrap();
-        Client {
+        Ok(Client {
             process,
             folder,
             engine,
             rpc,
             secret: hex(&secret).unwrap(),
-        }
+        })
     }
 
     fn stop(&mut self) {
@@ -776,14 +942,18 @@ fn discovery_before_learning_our_address() {
     let mut random = Random::new([17; 32]);
     let boot = Key::fresh(&mut random);
     let id = keccak256(&boot.public);
-    for (listen, bind, tcp, known) in [
-        ("0.0.0.0:0", "127.0.0.1:0", 0, 0),
-        ("[::]:0", "[::1]:0", 0, 0),
-        ("0.0.0.0:0", "127.0.0.1:0", 0, 1),
-        ("0.0.0.0:0", "127.0.0.1:0", 30303, 0),
-        ("127.0.0.1:0", "127.0.0.1:0", 0, 0),
+    for (listen, seed_ip, tcp, known) in [
+        ("0.0.0.0:0", "127.0.0.1", 0, 0),
+        ("0.0.0.0:0", "::ffff:127.0.0.1", 0, 0),
+        #[cfg(target_os = "linux")]
+        ("[::ffff:0.0.0.0]:0", "127.0.0.1", 0, 0),
+        ("[::]:0", "::1", 0, 0),
+        ("0.0.0.0:0", "127.0.0.1", 0, 1),
+        ("0.0.0.0:0", "127.0.0.1", 30303, 0),
+        ("127.0.0.1:0", "127.0.0.1", 0, 0),
     ] {
-        let socket = UdpSocket::bind(bind).unwrap();
+        let ip: std::net::IpAddr = seed_ip.parse().unwrap();
+        let socket = UdpSocket::bind((ip.to_canonical(), 0)).unwrap();
         socket
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -791,7 +961,7 @@ fn discovery_before_learning_our_address() {
         let seed = format!(
             "enode://{}@{}?discport={}",
             &to_hex(&boot.public)[2..],
-            SocketAddr::new(addr.ip(), tcp),
+            SocketAddr::new(ip, tcp),
             addr.port()
         );
         let client = Client::start_with(
@@ -800,6 +970,10 @@ fn discovery_before_learning_our_address() {
             &["--listen", listen, "--peers", &seed],
         );
         let own: SocketAddr = enode(&client).split_once('@').unwrap().1.parse().unwrap();
+        assert_eq!(
+            own.ip(),
+            listen.parse::<SocketAddr>().unwrap().ip().to_canonical()
+        );
         let current = Record::read_name(&name(&client, "enr")).unwrap();
         if own.ip().is_unspecified() {
             assert_eq!((current.ip, current.udp, current.tcp), (None, 0, 0));
@@ -837,12 +1011,49 @@ fn discovery_before_learning_our_address() {
     }
 }
 
+#[test]
+fn a_mapped_public_wildcard_still_needs_an_address() {
+    let client = Client::start_with(
+        folder("mapped-wildcard"),
+        GENESIS,
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--public",
+            "[::ffff:0.0.0.0]:30303",
+        ],
+    );
+    assert!(enode(&client).ends_with("@0.0.0.0:30303"));
+    let record = Record::read_name(&name(&client, "enr")).unwrap();
+    assert_eq!((record.ip, record.udp, record.tcp), (None, 0, 0));
+}
+
+/// Keep the port from the successful attempt so the test can check what is advertised.
+fn start_public(public: &str, mut address: impl FnMut() -> String) -> (Client, u16) {
+    let mut listen = String::new();
+    let client = Client::start_using(folder("hidden"), GENESIS, |command| {
+        listen = address();
+        command.args(["--listen", &listen, "--public", public]);
+    });
+    (client, listen.parse::<SocketAddr>().unwrap().port())
+}
+
+#[test]
+fn retries_with_a_new_peer_port() {
+    let busy = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let taken = busy.local_addr().unwrap();
+    let mut first = Some(taken.to_string());
+    let (client, port) = start_public("203.0.113.5", || first.take().unwrap_or_else(next_address));
+    assert_ne!(port, taken.port());
+    assert!(enode(&client).ends_with(&format!("@203.0.113.5:{port}")));
+}
+
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
-    let first = Client::start_with(folder("first"), GENESIS, &["--listen", &next_address()]);
+    let first = Client::start_with(folder("first"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let start = |folder_name: &str, peer: &str| {
-        let options = ["--listen", &next_address(), "--peers", peer];
+        let options = ["--listen", "127.0.0.1:0", "--peers", peer];
         Client::start_with(folder(folder_name), GENESIS, &options)
     };
     let second = start("second", &enode(&first));
@@ -865,14 +1076,9 @@ fn finds_other_nodes() {
     }
 
     // What others are told may be another address than the one where it listens.
-    let listen = next_address();
-    let port = listen.split(':').nth(1).unwrap();
-    for (public, wanted) in [
-        ("203.0.113.5", format!("203.0.113.5:{port}")),
-        ("203.0.113.5:9", String::from("203.0.113.5:9")),
-    ] {
-        let options = ["--listen", &listen, "--public", public];
-        let hidden = Client::start_with(folder("hidden"), GENESIS, &options);
+    for (public, advertised) in [("203.0.113.5", None), ("203.0.113.5:9", Some(9))] {
+        let (hidden, port) = start_public(public, next_address);
+        let wanted = format!("203.0.113.5:{}", advertised.unwrap_or(port));
         assert!(enode(&hidden).ends_with(&format!("@{wanted}")));
         let record = Record::read_name(&name(&hidden, "enr")).unwrap();
         let place = record.place().unwrap();
@@ -886,7 +1092,7 @@ fn finds_other_nodes() {
     }
 
     // A fourth has nobody to call until its owner names one.
-    let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", &next_address()]);
+    let mut fourth = Client::start_with(folder("fourth"), GENESIS, &["--listen", "127.0.0.1:0"]);
     assert_eq!(fourth.text("net_peerCount", "[]"), "0x0");
     let wrong = fourth.engine("admin_addPeer", "[\"enode://00@127.0.0.1:1\"]");
     assert!(wrong.get("error").is_some());
@@ -904,7 +1110,7 @@ fn finds_other_nodes() {
         std::fs::read_to_string(&path).is_ok_and(|names| names.contains(&name))
     });
     fourth.stop();
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let again = Client::start_with(fourth.folder.clone(), GENESIS, &options);
     wait_until("it has forgotten the node", &|| {
         again.text("net_peerCount", "[]") != "0x0"
@@ -972,7 +1178,7 @@ fn waits_for_the_reverse_ping() {
 /// Takes the part of a node that the client doesn't know yet, and asks for its record.
 #[test]
 fn speaks_the_newer_discovery() {
-    let client = Client::start_with(folder("newer"), GENESIS, &["--listen", &next_address()]);
+    let client = Client::start_with(folder("newer"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let name = enode(&client);
     let (key, address) = name["enode://".len()..].split_once('@').unwrap();
     let key: [u8; 64] = hex(&format!("0x{key}")).unwrap().try_into().unwrap();
@@ -1055,7 +1261,7 @@ fn speaks_the_newer_discovery() {
 /// One client has the blocks, and the other is only told of the last one.
 #[test]
 fn gets_blocks_and_transactions_from_others() {
-    let maker = Client::start_with(folder("server"), GENESIS, &["--listen", &next_address()]);
+    let maker = Client::start_with(folder("server"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let first = maker.user("eth_getBlockByNumber", "[\"0x0\",false]");
     let mut parent = String::from(at(&first, &["result", "hash"]).text().unwrap());
     let mut last = Json::Null;
@@ -1112,7 +1318,7 @@ fn gets_blocks_and_transactions_from_others() {
 /// Blobs go from one client to the other, and from there to its consensus client.
 #[test]
 fn gets_blobs_from_others() {
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let client = Client::start_with(folder("blobs"), GENESIS_1, &options);
     let info = client.user("admin_nodeInfo", "[]");
     let name = at(&info, &["result", "enode"]).text().unwrap();
