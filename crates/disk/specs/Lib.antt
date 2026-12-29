@@ -4,7 +4,8 @@ from native.List use length, take, drop, get_elem?
 from std.List use List, [], ◌∷◌, ◌++◌
 from std.Path use ◌≡◌
 from std.Bool use Bool, true, false, ◌||◌
-from Prim.Native.Nat use ◌%◌, ◌-◌, ◌<◌, ◌≤◌
+from native.Bool use ltb
+from Prim.Native.Nat use zero, suc, ◌%◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use None, Option, Some, cond, eqb, leb, ℕ, ◌&&◌, ◌+◌, ◌*◌, ◌/◌
 
 -- v1 and v2 carry bucket bits. v3 and v4 have a separate eighth word.
@@ -167,3 +168,38 @@ pub data Probe : Type 0 where
 
 abbrev pub probe : Slot → ℕ → Probe
 probe s k = cond (eqb s.1 0) stop (cond (eqb s.0 k) check skip)
+
+abbrev pub stored_slot : Slot → List ℕ
+stored_slot s = little_endian 8 s.0 ++ little_endian 8 s.1
+
+abbrev pub before : Slot → Slot → Bool
+before x y = ltb x.0 y.0 || (eqb x.0 y.0 && leb x.1 y.1)
+
+abbrev pub combine : ℕ → List Slot → List Slot → List Slot
+combine _ [] ys = ys
+combine _ (x ∷ xs) [] = x ∷ xs
+combine zero (x ∷ xs) (y ∷ ys) = []
+combine (suc n) (x ∷ xs) (y ∷ ys) =
+  cond (before x y) (x ∷ combine n xs (y ∷ ys)) (y ∷ combine n (x ∷ xs) ys)
+
+abbrev pub merged : List Slot → List Slot → List Slot
+merged xs ys = combine (length xs + length ys) xs ys
+
+-- The last exclusive bound is one greater than the largest possible key.
+abbrev pub beyond : ℕ
+beyond = 18446744073709551616
+
+abbrev pub limit : ℕ → ℕ → ℕ
+limit part parts = cond (eqb parts 0) 0 (part * beyond / parts)
+
+abbrev pub move_bucket : ℕ → ℕ → ℕ → Bool
+move_bucket i n bound = cond (leb beyond bound) (ltb i n) (ltb (i * beyond) (bound * n))
+
+abbrev pub below : ℕ → ℕ → Bool
+below k bound = ltb k bound
+
+abbrev pub place_at : List ℕ → ℕ → ℕ
+place_at bytes i = word bytes (i * 16 + 8)
+
+abbrev pub Full : List ℕ → ℕ → Type 0
+Full bytes n = (i : ℕ) → i < n → 0 < place_at bytes i
