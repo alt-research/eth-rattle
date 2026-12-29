@@ -27,7 +27,11 @@ const DEPOSIT_EVENT: [u8; 32] = [
     0xe7, 0xe1, 0xee, 0x91, 0x2f, 0xc0, 0x88, 0x9a, 0xa7, 0x90, 0x80, 0x3b, 0xe3, 0x90, 0x38, 0xc5,
 ];
 
-const FORKS: [(&str, Rules); 8] = [
+/// When the second fork of the network `step` comes: its first block is the first of Amsterdam.
+const STEP: u64 = 15_000;
+
+const FORKS: [(&str, Rules); 9] = [
+    ("step", Rules::AMSTERDAM),
     ("paris", Rules::PARIS),
     ("shanghai", Rules::SHANGHAI),
     ("cancun", Rules::CANCUN),
@@ -54,6 +58,8 @@ pub struct First {
 pub struct Network {
     pub config: Config,
     pub rules: Rules,
+    /// Those of the first block
+    pub before: Rules,
     pub accounts: Vec<First>,
     keys: Vec<Account>,
     /// Whether the contracts of the protocol only store something, as the real ones do.
@@ -292,8 +298,11 @@ fn some_code(network: &Network, dice: &mut Dice) -> Vec<u8> {
     code.bytes
 }
 
-fn network(rules: Rules, is_plain: bool) -> Network {
+fn network(name: &str, rules: Rules, is_plain: bool) -> Network {
+    let is_step = name == "step";
+    let before = if is_step { Rules::BPO2 } else { rules };
     Network {
+        before,
         config: Config {
             chain_id: 1,
             deposit_contract: MAINNET_DEPOSIT_CONTRACT,
@@ -301,7 +310,10 @@ fn network(rules: Rules, is_plain: bool) -> Network {
             terminal_difficulty: u256::ZERO,
             dao_block: None,
             other_blocks: Vec::new(),
-            forks: vec![(0, rules)],
+            forks: match is_step {
+                true => vec![(0, before), (STEP, rules)],
+                false => vec![(0, rules)],
+            },
             end: None,
         },
         rules,
@@ -368,7 +380,7 @@ fn deposit(dice: &mut Dice) -> Vec<u8> {
 
 /// A first block with some contracts, and room for only a few transactions.
 fn first(network: &mut Network, dice: &mut Dice) -> Head {
-    let fork = network.rules.fork;
+    let fork = network.before.fork;
     let mut accounts = Vec::new();
     let mut add = |address: Address, nonce, balance, code, storage| {
         accounts.push(First {
@@ -431,14 +443,21 @@ fn first(network: &mut Network, dice: &mut Dice) -> Head {
             0 => U256::from_u64(dice.below(20)),
             _ => U256::from_u64(GWEI),
         },
-        timestamp: 12,
-        slot_number: dice.below(3),
+        timestamp: match network.config.forks.len() {
+            1 => 12,
+            _ => STEP - 12 + dice.below(12),
+        },
+        slot_number: if fork >= Fork::Amsterdam {
+            dice.below(3)
+        } else {
+            0
+        },
         requests_hash: requests_hash(&[]),
         ..Header::default()
     };
     if fork >= Fork::Cancun {
         header.excess_blob_gas = BLOB_GAS * dice.below(600);
-        header.blob_gas_used = BLOB_GAS * dice.below(network.rules.blob_max + 1);
+        header.blob_gas_used = BLOB_GAS * dice.below(network.before.blob_max + 1);
     }
     if fork >= Fork::Amsterdam {
         header.access_list_hash = NO_OMMERS;
@@ -683,9 +702,14 @@ impl Case {
             8..12 => self.spoil_header(fork, dice),
             12 => self.header.prev_randao[0] ^= 1,
             14.. => {
-                let mut list = Accesses::decode(&self.list).expect("its own list");
-                spoil_list(&mut list, near, dice);
-                self.list = list.encode();
+                if way >= 17 {
+                    // Anything in its bytes: another order, something twice, a missing part, another place
+                    self.list = crate::hostile::changed(&self.list, dice);
+                } else {
+                    let mut list = Accesses::decode(&self.list).expect("its own list");
+                    spoil_list(&mut list, near, dice);
+                    self.list = list.encode();
+                }
                 self.header.access_list_hash = keccak256(&self.list);
             }
             _ => self.header.gas_used += 1,
@@ -742,7 +766,7 @@ impl Case {
             0 => header.base_fee = header.base_fee.wrapping_add(&u256::ONE),
             1 => header.gas_limit = header.gas_limit - 4000 + dice.below(8000),
             2 => header.gas_limit = dice.below(6000),
-            3 => header.timestamp = 10 + dice.below(5),
+            3 => header.timestamp = header.timestamp - 14 + dice.below(15),
             4 => header.number = dice.below(4),
             5 => header.extra_data = vec![7; 30 + dice.below(5) as usize],
             6 => header.difficulty = u256::ONE,
@@ -794,7 +818,7 @@ impl Round {
         if wanted.is_some_and(|wanted| wanted != name) {
             return None;
         }
-        let mut network = network(rules, is_for_others);
+        let mut network = network(name, rules, is_for_others);
         let head = first(&mut network, dice);
         Round::after(name, network, head, dice)
     }
