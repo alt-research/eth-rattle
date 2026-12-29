@@ -24,11 +24,11 @@ from std.Logic use Empty
 from std.Option use some, none
 from std.Path use ◌≡◌, sym, refl, ap, ap₂, subst, ◌∙◌
 
-abbrev tab : ℕ → (ℕ → Reference) → List Reference
+abbrev pub tab : ℕ → (ℕ → Reference) → List Reference
 tab zero _ = []
 tab (suc n) f = tab n f ++ [ f n ]
 
-width : (n : ℕ) (f : ℕ → Reference) → length (tab n f) ≡ n
+pub width : (n : ℕ) (f : ℕ → Reference) → length (tab n f) ≡ n
 width zero _ = refl
 width (suc n) f = omega (width n f, length-append (tab n f) [ f n ])
 
@@ -41,7 +41,7 @@ at-index (suc n) d f bound =
   let same : n - length (tab n f) ≡ 0 = omega (width n f) in
   grind (left, right, bound, same)
 
-slot : (n d : ℕ) (f : ℕ → Reference) → d < n → get_elem? (tab n f) d ≡ some (f d)
+pub slot : (n d : ℕ) (f : ℕ → Reference) → d < n → get_elem? (tab n f) d ≡ some (f d)
 slot n d f lt = get_elem?-eq-get_or (tab n f) empty {n = d} (omega (width n f, lt))
   ∙ ap some (at-index n d f lt)
 
@@ -57,7 +57,7 @@ address digest depth (_ ∷ _) raw =
 abbrev raw : Digest → ℕ → ℕ → Bytes → List Binding → Bytes
 raw digest = node (encoding digest)
 
-abbrev next : Digest → ℕ → ℕ → List Binding → ℕ → Reference
+abbrev pub next : Digest → ℕ → ℕ → List Binding → ℕ → Reference
 next digest n depth xs i =
   let rows = group depth i xs in
   address digest (suc depth) rows (raw digest n (suc depth) [] rows)

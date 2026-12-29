@@ -33,6 +33,14 @@ use crate::wire::encode as encode_node;
 use crate::{Entry, codec, nibbles, wire};
 use crate::{access, rewrite};
 
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod change;
+#[cfg(cargo_build)]
+mod change {
+    include!(concat!(env!("OUT_DIR"), "/change.rs"));
+}
+
 type Hash = [u8; 32];
 
 /// The root of a trie with no entries.
@@ -1345,60 +1353,12 @@ impl Nodes {
         self.encoded.is_empty() && self.late.is_empty()
     }
 
-    /// A node that nobody needs to know the use of, such as one that has just come.
-    fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError> {
-        match link {
-            Link::Empty => Ok(None),
-            Link::Hash(hash, near) => Ok(Some(decode_held(self.raw(hash, *near)?)?)),
-            Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
-        }
-    }
-
-    /// A node that is `depth` nibbles below the root of a trie whose keys have `length` of
-    /// them. Somebody else may have made it, so it is checked to fit there.
-    fn checked(
-        &mut self,
-        link: &Link,
-        depth: usize,
-        length: usize,
-    ) -> Result<Option<Node>, TrieError> {
-        let node = match link {
-            Link::Empty => return Ok(None),
-            Link::Inline(raw) => decode_node(raw)?,
-            Link::Hash(hash, near) => {
-                self.note_use(hash);
-                let (node, size) = decode_with_size(self.raw(hash, *near)?)?;
-                // A short one belongs inside of the one above it, if there is one.
-                if depth > 0 && codec::inline(size) {
-                    return Err(TrieError::Node);
-                }
-                node
-            }
-        };
-        if rewrite::fits(&node, depth, length) {
-            Ok(Some(node))
-        } else {
-            Err(TrieError::Node)
-        }
-    }
-
     /// Checks that an extension leads to a branch, as it has to.
     fn check_branch(&mut self, link: &Link, depth: usize, length: usize) -> Result<(), TrieError> {
         match self.checked(link, depth, length)? {
             Some(Node::Branch(_)) => Ok(()),
             _ => Err(TrieError::Node),
         }
-    }
-
-    fn store(&mut self, node: &Node) -> Link {
-        let mut raw = encode_node(node);
-        if codec::inline(raw.len()) {
-            return Link::Inline(raw);
-        }
-        let hash = keccak256(&raw);
-        put_known(&mut raw, node);
-        self.keep(hash, raw);
-        Link::Hash(hash, Near::default())
     }
 
     /// The value at a key, if there is one.
@@ -1540,8 +1500,7 @@ impl Nodes {
         let mut links = opened.links.clone().ok_or(TrieError::Node)?;
         let mut changed = 0;
         for Part { nibble, link } in parts {
-            if links[nibble] != link {
-                links[nibble] = link;
+            if change::install(&mut links[nibble], link) {
                 changed |= 1 << nibble;
             }
         }
@@ -1693,8 +1652,7 @@ impl Nodes {
         for (part, new) in parts {
             match &mut links {
                 Some(links) => {
-                    if links[part.nibble] != new {
-                        links[part.nibble] = new;
+                    if change::install(&mut links[part.nibble], new) {
                         changed |= 1 << part.nibble;
                     }
                 }
@@ -1708,148 +1666,15 @@ impl Nodes {
         Ok(self.root_of(whole))
     }
 
-    /// Applies changes, which are sorted and agree on their first `depth`
-    /// nibbles, to the node that those lead to.
-    fn change(&mut self, link: &Link, changes: &[Entry], depth: usize) -> Result<Link, TrieError> {
-        if changes.is_empty() {
-            return Ok(link.clone());
-        }
-        let length = changes[0].path.len();
-        match self.checked(link, depth, length)? {
-            None => {
-                let mut entries = Vec::new();
-                for change in changes {
-                    if !change.value.is_empty() {
-                        entries.push(change.clone());
-                    }
-                }
-                Ok(self.build(&entries, depth))
-            }
-            Some(Node::Leaf(rest, value, _)) => {
-                let path = joined(&changes[0].path[..depth], &rest);
-                if changes.len() == 1 && changes[0].path == path && changes[0].value == value {
-                    return Ok(link.clone());
-                }
-                // Build anew from the leaf and the changes.
-                let mut sorted = BTreeMap::new();
-                sorted.insert(path, value);
-                for change in changes {
-                    sorted.insert(change.path.clone(), change.value.clone());
-                }
-                let mut entries = Vec::new();
-                for (path, value) in sorted {
-                    if !value.is_empty() {
-                        entries.push(Entry { path, value });
-                    }
-                }
-                Ok(self.build(&entries, depth))
-            }
-            Some(Node::Extension(path, next)) => {
-                let (kept, agreed) =
-                    rewrite::partition(&path, depth, changes).ok_or(TrieError::Node)?;
-                if kept.is_empty() {
-                    return Ok(link.clone());
-                }
-                if agreed == path.len() {
-                    self.check_branch(&next, depth + agreed, length)?;
-                    let new = self.change(&next, &kept, depth + agreed)?;
-                    if new == next {
-                        return Ok(link.clone());
-                    }
-                    return self.prefixed(&path, &new);
-                }
-                // Some key leaves the path halfway, so a branch goes there.
-                let (prefix, digit, tail) = rewrite::split(&path, agreed).ok_or(TrieError::Node)?;
-                let mut links = vec![Link::Empty; 16];
-                links[digit as usize] = if tail.is_empty() {
-                    next
-                } else {
-                    self.store(&Node::Extension(tail.to_vec(), next))
-                };
-                let branch = self.change_branch(None, links, &kept, depth + agreed)?;
-                self.prefixed(prefix, &branch)
-            }
-            Some(Node::Branch(links)) => self.change_branch(Some(link), links, changes, depth),
-        }
-    }
-
-    /// The same for a branch, which `link` leads to if it isn't new.
-    fn change_branch(
-        &mut self,
-        link: Option<&Link>,
-        mut links: Vec<Link>,
-        changes: &[Entry],
-        depth: usize,
-    ) -> Result<Link, TrieError> {
-        let mut changed = 0;
-        let mut at = 0;
-        let mut nibble = 0;
-        while nibble < 16 {
-            let start = at;
-            at += codec::span(&changes[start..], depth, nibble as u8);
-            if start < at {
-                let new = self.change(&links[nibble], &changes[start..at], depth + 1)?;
-                if new != links[nibble] {
-                    changed |= 1 << nibble;
-                    links[nibble] = new;
-                }
-            }
-            nibble += 1;
-        }
-        self.finish_branch(link, links, changed, depth, changes[0].path.len())
-    }
-
-    /// The rest of that, once the links are there. Each bit of `changed` says whether one
-    /// of them is new. The keys have `length` nibbles.
-    fn finish_branch(
-        &mut self,
-        link: Option<&Link>,
-        links: Vec<Link>,
-        changed: u32,
-        depth: usize,
-        length: usize,
-    ) -> Result<Link, TrieError> {
-        if let (Some(link), 0) = (link, changed) {
-            return Ok(link.clone());
-        }
-        let (count, last) = codec::occupied(&links);
-        if count == 0 {
-            return Ok(Link::Empty);
-        }
-        if count == 1 {
-            let is_new = link.is_none() || (changed >> last) & 1 == 1;
-            if !is_new {
-                self.checked(&links[last], depth + 1, length)?;
-            }
-            return self.prefixed(&[last as u8], &links[last]);
-        }
-        Ok(self.store(&Node::Branch(links)))
-    }
-
-    /// The node that a link leads to, moved further down by a path.
-    fn prefixed(&mut self, path: &[u8], link: &Link) -> Result<Link, TrieError> {
-        if path.is_empty() {
-            return Ok(link.clone());
-        }
-        match rewrite::prepend(path, self.node(link)?, link) {
-            None => Ok(Link::Empty),
-            Some(node) => Ok(self.store(&node)),
-        }
-    }
-
-    /// Makes a trie's part from entries, which are sorted, differ, and agree on
-    /// their first `depth` nibbles.
-    pub(crate) fn build(&mut self, entries: &[Entry], depth: usize) -> Link {
-        if entries.is_empty() {
-            return Link::Empty;
-        }
+    /// The nonempty part requested by build.
+    fn build_node(&mut self, entries: &[Entry], depth: usize) -> Node {
         let first = &entries[0].path;
         if entries.len() == 1 {
-            return self.store(&Node::Leaf(
+            return Node::Leaf(
                 first[depth..].to_vec(),
                 entries[0].value.clone(),
                 Near::default(),
-            ));
+            );
         }
         // They are sorted, so all of them share what the first and last do.
         let last = &entries[entries.len() - 1].path;
@@ -1857,7 +1682,7 @@ impl Nodes {
         if agreed > 0 {
             let below = self.build(entries, depth + agreed);
             let path = first[depth..depth + agreed].to_vec();
-            return self.store(&Node::Extension(path, below));
+            return Node::Extension(path, below);
         }
         let mut links = Vec::with_capacity(16);
         let mut at = 0;
@@ -1868,7 +1693,7 @@ impl Nodes {
             links.push(self.build(&entries[start..at], depth + 1));
             nibble += 1;
         }
-        self.store(&Node::Branch(links))
+        Node::Branch(links)
     }
 }
 
@@ -1879,6 +1704,179 @@ mod tests {
     use super::*;
     use crate::whole::Trie;
     use crate::{codec::put_link, compact, listed};
+
+    /// Compare the *actual* mutable sweep to independent rebuilds of each
+    /// subtree. Equal replies keep their place, even on an explicit rewrite.
+    #[test]
+    fn writes_back_only_changed_children() {
+        let mut nodes = Nodes::new();
+        let entries = (0..16u8)
+            .map(|d| (vec![d << 4, 7], vec![d + 1; 40]))
+            .collect();
+        let root = nodes.update(&EMPTY_ROOT, entries).unwrap();
+        let Some(Node::Branch(mut links)) = nodes.node(&link_to(&root)).unwrap() else {
+            panic!("expected a full branch");
+        };
+        for (i, child) in links.iter_mut().enumerate() {
+            let Link::Hash(_, near) = child else {
+                panic!("expected a hashed child");
+            };
+            near.0 = 100 + i as u64;
+        }
+        let before = links.clone();
+        let mut edits = Vec::new();
+        let mut expected = 0;
+        for d in (0..16u8).rev() {
+            let key = vec![d << 4, 7];
+            match d % 4 {
+                0 => continue,
+                1 => edits.push((key, vec![d + 1; 40])),
+                2 => {
+                    edits.push((key, Vec::new()));
+                    expected |= 1 << d;
+                }
+                _ => {
+                    edits.push((key.clone(), Vec::new()));
+                    edits.push((key, vec![42; 40]));
+                    edits.push((vec![d << 4, 8], vec![3]));
+                    expected |= 1 << d;
+                }
+            }
+        }
+        let ordered = sorted(edits.clone(), None).unwrap();
+        let mask = nodes.change_children(&mut links, &ordered, 0).unwrap();
+        assert_eq!(mask, expected);
+        for d in 0..16 {
+            let chunk: Vec<Entry> = ordered
+                .iter()
+                .filter(|e| e.path[0] as usize == d)
+                .cloned()
+                .collect();
+            assert_eq!(nodes.change(&before[d], &chunk, 1).unwrap(), links[d]);
+            if mask & (1 << d) == 0 {
+                let Link::Hash(_, near) = &links[d] else {
+                    panic!("lost a child")
+                };
+                assert_eq!(near.0, 100 + d as u64);
+            }
+        }
+        let new_link = nodes
+            .finish_branch(Some(&link_to(&root)), links, mask, 0, 4)
+            .unwrap();
+        let new_root = nodes.root_of(new_link);
+        assert_eq!(nodes.update(&root, edits), Ok(new_root));
+        for d in 0..16u8 {
+            assert_eq!(nodes.get(&root, &[d << 4, 7]), Ok(Some(vec![d + 1; 40])));
+        }
+    }
+
+    #[test]
+    fn leaf_edits_preserve_the_correct_sorted_entries() {
+        for old in 0..5u8 {
+            for mut pattern in 0..243u32 {
+                let mut batch = Vec::new();
+                let mut expected = BTreeMap::new();
+                expected.insert(vec![old], vec![8]);
+                for key in 0..5u8 {
+                    let action = pattern % 3;
+                    pattern /= 3;
+                    if action == 0 {
+                        continue;
+                    }
+                    let value = if action == 1 {
+                        expected.remove(&vec![key]);
+                        Vec::new()
+                    } else {
+                        expected.insert(vec![key], vec![key + 1]);
+                        vec![key + 1]
+                    };
+                    batch.push(Entry {
+                        path: vec![key],
+                        value,
+                    });
+                }
+                let original = Entry {
+                    path: vec![old],
+                    value: vec![8],
+                };
+                let actual = change::leaves(Some(original), &batch);
+                let actual: Vec<_> = actual.into_iter().map(|e| (e.path, e.value)).collect();
+                assert_eq!(actual, expected.into_iter().collect::<Vec<_>>());
+            }
+        }
+    }
+
+    // The zero key has a sibling at every nibble. A single edit
+    // therefore returns through all 64 mutable branch frames.
+    #[test]
+    fn change_all_the_way_back_to_the_root() {
+        let zero = vec![0; 32];
+        let mut siblings = Vec::new();
+        for depth in 0..64 {
+            let mut key = zero.clone();
+            key[depth / 2] = if depth % 2 == 0 { 0x10 } else { 1 };
+            let value = vec![depth as u8 + 1];
+            siblings.push((key, value));
+        }
+        let rebuild = |siblings: &Changes| {
+            let mut trie = Trie::new();
+            for (key, value) in siblings {
+                trie.insert(key, value.clone());
+            }
+            trie
+        };
+        let mut nodes = Nodes::new();
+        let first = nodes.update(&EMPTY_ROOT, siblings.clone()).unwrap();
+        assert_eq!(first, rebuild(&siblings).root());
+        let mut root = first;
+        for size in [1, 32, 33, 1] {
+            let value = vec![7; size];
+            let mut expected = rebuild(&siblings);
+            expected.insert(&zero, value.clone());
+            root = nodes.update(&root, vec![(zero.clone(), value)]).unwrap();
+            assert_eq!(root, expected.root());
+        }
+        assert_eq!(
+            nodes.update(&root, vec![(zero.clone(), Vec::new())]),
+            Ok(first)
+        );
+        let deletes = siblings.into_iter().map(|(k, _)| (k, Vec::new())).collect();
+        let mut last = Trie::new();
+        last.insert(&zero, vec![7]);
+        assert_eq!(nodes.update(&root, deletes), Ok(last.root()));
+        assert_eq!(nodes.get(&root, &zero), Ok(Some(vec![7])));
+        assert_eq!(nodes.get(&first, &zero), Ok(None));
+    }
+
+    #[test]
+    fn a_failed_child_keeps_the_old_root_readable() {
+        let mut nodes = Nodes::new();
+        let left = (vec![0x12], vec![8; 40]);
+        let right = (vec![0xa2], vec![9; 40]);
+        let root = nodes
+            .update(&EMPTY_ROOT, vec![left.clone(), right.clone()])
+            .unwrap();
+        // Supply just the old root and the left side. The first write
+        // completes before the missing right child stops the batch.
+        let mut partial = Nodes::new();
+        for bytes in nodes.proof(&root, &left.0).unwrap() {
+            partial.add(bytes);
+        }
+        let edits = vec![(left.0.clone(), vec![3; 40]), (right.0.clone(), Vec::new())];
+        let before = partial.len();
+        assert!(matches!(
+            partial.update(&root, edits.clone()),
+            Err(TrieError::Missing(_))
+        ));
+        assert!(partial.len() > before);
+        assert_eq!(partial.get(&root, &left.0), Ok(Some(left.1)));
+        for bytes in nodes.proof(&root, &right.0).unwrap() {
+            partial.add(bytes);
+        }
+        let expected = nodes.update(&root, edits.clone()).unwrap();
+        assert_eq!(partial.update(&root, edits), Ok(expected));
+        assert_eq!(partial.get(&root, &right.0), Ok(Some(right.1)));
+    }
 
     #[test]
     fn node_wire_round_trips_and_excludes_disk_hints() {

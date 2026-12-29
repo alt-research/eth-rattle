@@ -1,0 +1,290 @@
+// The recursive update. A parent is a private vector until every child
+// has returned. Only storage access needs the mutable Nodes receiver.
+use super::{
+    Entry, Link, Near, Node, Nodes, TrieError, codec, decode_held, decode_node, decode_with_size,
+    encode_node, keccak256, put_known, rewrite,
+};
+ghost { from Rattle.trie.specs.Change use same, merge, Swept, Prefix, deleted, empty, Stored, Fork };
+
+#[total]
+fn identical(a: &Link, b: &Link) -> bool
+    ensures { result ≡ same a.now b.now }
+{
+    match (a, b) {
+        (Link::Empty, Link::Empty) => true,
+        (Link::Hash(left, _), Link::Hash(right, _)) => left == right,
+        (Link::Inline(left), Link::Inline(right)) => left.as_slice() == right.as_slice(),
+        _ => false,
+    }
+}
+
+/// Equal references keep the old location hint. The logical child after
+/// this call is the returned child in either case.
+#[total]
+pub(super) fn install(slot: &mut Link, next: Link) -> bool
+    ensures value { slot.new ≡ next }
+    ensures changed { (result ≡ false) ↔ (slot.old ≡ next) }
+{
+    if identical(slot, &next) {
+        return false;
+    }
+    *slot = next;
+    true
+}
+
+/// Merge a single old leaf into the already sorted, distinct edits.
+/// Retain the old leaf only if no write replaces or deletes it.
+#[total]
+pub(super) fn leaves(old: Option<Entry>, edits: &[Entry]) -> Vec<Entry>
+    ensures { result ≡ merge old edits.now [] }
+    ensures absent { result ≡ [] → deleted edits.now ≡ true }
+    ensures vacant { old ≡ None → deleted edits.now ≡ true → result ≡ [] }
+{
+    let mut pending = old;
+    let mut out = Vec::with_capacity(edits.len());
+    for edit in edits {
+        if let Some(leaf) = pending.take() {
+            if codec::earlier(&leaf.path, &edit.path) {
+                out.push(leaf);
+            } else if codec::earlier(&edit.path, &leaf.path) {
+                pending = Some(leaf);
+            }
+        }
+        if !edit.value.is_empty() {
+            out.push(Entry { path: edit.path.to_vec(), value: edit.value.to_vec() });
+        }
+    }
+    if let Some(leaf) = pending {
+        out.push(leaf);
+    }
+    out
+}
+
+impl Nodes {
+    /// Decode without recording a witness use, e.g. for a newly built child.
+    pub(super) fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError>
+        ensures vacant { result ≡ Ok None → link.now ≡ None }
+    {
+        match link {
+            Link::Empty => Ok(None),
+            Link::Hash(hash, near) => Ok(Some(decode_held(self.raw(hash, *near)?)?)),
+            Link::Inline(raw) => Ok(Some(decode_node(raw)?)),
+        }
+    }
+
+    /// A node that is `depth` nibbles below the root of a trie whose keys have `length` of
+    /// them. Somebody else may have made it, so it is checked to fit there.
+    pub(super) fn checked(
+        &mut self,
+        link: &Link,
+        depth: usize,
+        length: usize,
+    ) -> Result<Option<Node>, TrieError>
+        ensures present { (n : _) → result ≡ Ok (Some n) → link.now ≢ None }
+        ensures absent { result ≡ Ok None → link.now ≡ None }
+    {
+        let node = match link {
+            Link::Empty => return Ok(None),
+            Link::Inline(raw) => decode_node(raw)?,
+            Link::Hash(hash, near) => {
+                self.note_use(hash);
+                let (node, size) = decode_with_size(self.raw(hash, *near)?)?;
+                // A short one belongs inside of the one above it, if there is one.
+                if depth > 0 && codec::inline(size) {
+                    return Err(TrieError::Node);
+                }
+                node
+            }
+        };
+        if rewrite::fits(&node, depth, length) {
+            Ok(Some(node))
+        } else {
+            Err(TrieError::Node)
+        }
+    }
+
+    pub(super) fn store(&mut self, node: &Node) -> Link
+        ensures { result ≢ None }
+        ensures stored { Stored node.now result }
+    {
+        let mut raw = encode_node(node);
+        if codec::inline(raw.len()) {
+            return Link::Inline(raw);
+        }
+        let hash = keccak256(&raw);
+        put_known(&mut raw, node);
+        self.keep(hash, raw);
+        Link::Hash(hash, Near(0))
+    }
+
+    /// Reuse an unchanged branch, collapse a singleton, or store the
+    /// updated links. Each bit of `changed` names a changed child.
+    pub(super) fn finish_branch(
+        &mut self,
+        link: Option<&Link>,
+        links: Vec<Link>,
+        changed: u32,
+        depth: usize,
+        length: usize,
+    ) -> Result<Link, TrieError>
+        ensures absent { result ≡ Ok None → (empty links ≡ true) ⊎ ((r : _) × (link ≡ Some r) × (r.now ≡ None)) }
+        ensures fork { (r : _) → result ≡ Ok r → ((changed ≡ 0) × ((x : _) × (link ≡ Some x) × (r ≡ x.now))) ⊎ Fork links r }
+    {
+        if let (Some(link), 0) = (link, changed) {
+            return Ok(codec::copy_link(link));
+        }
+        let (count, last) = codec::occupied(&links);
+        if count == 0 {
+            return Ok(Link::Empty);
+        }
+        if count == 1 {
+            if last >= 16 || depth >= length {
+                return Err(TrieError::Node);
+            }
+            let is_new = link.is_none() || (changed >> last) & 1 == 1;
+            if !is_new {
+                self.checked(&links[last], depth + 1, length)?;
+            }
+            return self.prefixed(&[last as u8], &links[last]);
+        }
+        Ok(self.store(&Node::Branch(links)))
+    }
+
+    /// The node that a link leads to, moved further down by a path.
+    fn prefixed(&mut self, path: &[u8], link: &Link) -> Result<Link, TrieError>
+        ensures absent { result ≡ Ok None → link.now ≡ None }
+    {
+        if path.is_empty() {
+            return Ok(codec::copy_link(link));
+        }
+        match rewrite::prepend(path, self.node(link)?, link) {
+            None => Ok(Link::Empty),
+            Some(node) => Ok(self.store(&node)),
+        }
+    }
+
+    /// Makes a trie's part from entries, which are sorted, differ, and agree on
+    /// their first `depth` nibbles.
+    pub(crate) fn build(&mut self, entries: &[Entry], depth: usize) -> Link
+        ensures { (result ≡ None) ↔ (entries.now ≡ []) }
+    {
+        if entries.is_empty() {
+            return Link::Empty;
+        }
+        let node = self.build_node(entries, depth);
+        self.store(&node)
+    }
+
+    /// Empty batches return before the first read, cache touch or store.
+    pub(super) fn change(
+        &mut self,
+        link: &Link,
+        changes: &[Entry],
+        depth: usize,
+    ) -> Result<Link, TrieError>
+        ensures absent { result ≡ Ok None → deleted changes.now ≡ true }
+        ensures vacant { link.now ≡ None → deleted changes.now ≡ true → (r : _) → result ≡ Ok r → r ≡ None }
+        ensures idle { changes.now ≡ [] → (self.new ≡ self.old) × (result ≡ Ok link.now) }
+    {
+        let Some(first) = changes.first() else {
+            return Ok(codec::copy_link(link));
+        };
+        let length = first.path.len();
+        if depth > length {
+            return Err(TrieError::Node);
+        }
+        match self.checked(link, depth, length)? {
+            None => Ok(self.build(&leaves(None, changes), depth)),
+            Some(Node::Leaf(rest, value, _)) => {
+                let path = codec::joined(first.path.split_at(depth).0, &rest);
+                if changes.len() == 1 && first.path == path && first.value == value {
+                    return Ok(codec::copy_link(link));
+                }
+                let old = if value.is_empty() { None } else { Some(Entry { path, value }) };
+                let entries = leaves(old, changes);
+                Ok(self.build(&entries, depth))
+            }
+            Some(Node::Extension(path, next)) => {
+                let (kept, agreed) =
+                    rewrite::partition(&path, depth, changes).ok_or(TrieError::Node)?;
+                if kept.is_empty() {
+                    return Ok(codec::copy_link(link));
+                }
+                if agreed > length - depth {
+                    return Err(TrieError::Node);
+                }
+                if agreed == path.len() {
+                    self.check_branch(&next, depth + agreed, length)?;
+                    let new = self.change(&next, &kept, depth + agreed)?;
+                    if identical(&new, &next) {
+                        return Ok(codec::copy_link(link));
+                    }
+                    return self.prefixed(&path, &new);
+                }
+                let (prefix, digit, tail) = rewrite::split(&path, agreed).ok_or(TrieError::Node)?;
+                let mut links = vec![Link::Empty; 16];
+                let Some(slot) = links.get_mut(digit as usize) else {
+                    return Err(TrieError::Node);
+                };
+                *slot = if tail.is_empty() {
+                    next
+                } else {
+                    self.store(&Node::Extension(tail.to_vec(), next))
+                };
+                let branch = self.change_branch(None, links, &kept, depth + agreed, length)?;
+                self.prefixed(prefix, &branch)
+            }
+            Some(Node::Branch(links)) => self.change_branch(Some(link), links, changes, depth, length),
+        }
+    }
+
+    fn change_branch(
+        &mut self,
+        original: Option<&Link>,
+        mut links: Vec<Link>,
+        edits: &[Entry],
+        depth: usize,
+        length: usize,
+    ) -> Result<Link, TrieError>
+        ensures absent { result ≡ Ok None → (deleted edits.now ≡ true) ⊎ ((r : _) × (original ≡ Some r) × (r.now ≡ None)) }
+        ensures sweep { (r : _) → result ≡ Ok r → (new : _) × (m : _) × Swept depth edits.now links new m × (((x : _) → original ≡ Some x → Fork links x.now) → Fork new r) }
+    {
+        let changed = self.change_children(&mut links, edits, depth)?;
+        self.finish_branch(original, links, changed, depth, length)
+    }
+
+    /// Advance by whole runs. A failed recursive call leaves this child and
+    /// the remaining slots untouched. The caller discards the private vector.
+    pub(super) fn change_children(
+        &mut self,
+        links: &mut [Link],
+        edits: &[Entry],
+        depth: usize,
+    ) -> Result<u32, TrieError>
+        ensures done { (mask : _) → result ≡ Ok mask → Swept depth edits.now links.old links.new mask }
+        ensures stopped { (err : _) → result ≡ Err err → Prefix depth edits.now links.old links.new }
+    {
+        if links.len() != 16 || depth == usize::MAX {
+            return Err(TrieError::Node);
+        }
+        let mut changed = 0u32;
+        let mut rest = edits;
+        let mut digit = 0usize;
+        while digit < 16 {
+            let count = codec::span(rest, depth, digit as u8);
+            let (group, tail) = rest.split_at(count);
+            if count != 0 {
+                let next = self.change(&links[digit], group, depth + 1)?;
+                if install(&mut links[digit], next) {
+                    changed |= 1 << digit;
+                }
+            }
+            rest = tail;
+            digit += 1;
+        }
+        if !rest.is_empty() {
+            return Err(TrieError::Node);
+        }
+        Ok(changed)
+    }
+}

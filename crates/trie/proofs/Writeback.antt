@@ -1,0 +1,90 @@
+-- What follows from the mutable loop itself, even before relating
+-- the recursive answers to any logical subtree.
+from Prim.Native.Nat use ℕ, bit_or, ◌+◌, ◌^◌, ◌<◌, ◌≤◌
+from Rattle.trie.specs.Change use Sweep, start, skip, kept, changed
+from Rattle.trie.specs use Row, Reference, span
+from Rattle.trie.specs.State use Binding, group
+from Rattle.trie.crate.proofs.Runs use ranked, expand, rest, initial, run
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_other, at_set_same, same_elements
+from native.Bits use test_bit, test_bit-bit_or, test_bit-two-pow, zero-test_bit
+from native.List use get_elem?, set, drop, take, length, length-take
+from std.List use List, [], ◌∷◌
+from std.Bool use false, true
+from std.Logic use ◌↔◌
+from std.Option use some
+from std.Path use ◌≡◌, sym, refl, ap
+
+-- No write in the processed prefix can affect a later digit. This also
+-- gives the original input reference for each recursive call.
+pub future : {depth : ℕ} {edits : List Row} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  Sweep depth edits old i pending now mask → (j : ℕ) → i ≤ j →
+  (get_elem? now j ≡ get_elem? old j) × (test_bit mask j ≡ false)
+future start j _ = (refl, zero-test_bit j)
+future (skip i _ _ _ prior _) j later = future prior j (omega later)
+future (kept i _ _ _ prior _ _) j later = future prior j (omega later)
+future (changed i _ ls m r prior _ _ _ _) j later =
+  let prev = future prior j (omega later) in
+  let away = at_set_other ls i j r (λ eq. absurd (omega (eq, later))) in
+  (grind (prev.0, away), grind (test_bit-bit_or m (2 ^ i) j, test_bit-two-pow i j, prev.1, later))
+
+-- Each bit describes an actual logical difference, in both directions.
+pub exact-mask : {depth : ℕ} {edits : List Row} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  Sweep depth edits old i pending now mask → (j : ℕ) →
+  (test_bit mask j ≡ false) ↔ (get_elem? now j ≡ get_elem? old j)
+exact-mask start j = (λ _. refl, λ _. zero-test_bit j)
+exact-mask (skip _ _ _ _ prior _) j = exact-mask prior j
+exact-mask (kept _ _ _ _ prior _ _) j = exact-mask prior j
+exact-mask (changed i _ ls m r prior _ bound diff _) j =
+  let was = future prior i (omega) in
+  grind (test_bit-bit_or m (2 ^ i) j, test_bit-two-pow i j, exact-mask prior j,
+    was.0, at_set_other ls i j r, at_set_same ls i r bound, diff)
+
+pub reuse : {depth : ℕ} {edits : List Row} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} →
+  Sweep depth edits old i pending now 0 → now ≡ old
+reuse {old = old} {now = now} history =
+  same_elements now old (λ j. (exact-mask history j).0 (zero-test_bit j))
+
+pub cursor : {depth : ℕ} {edits : List Binding} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  ranked depth edits → Sweep depth (expand edits) old i pending now mask →
+  pending ≡ expand (rest depth i edits)
+cursor {depth} {edits} _ start = sym (ap expand (initial depth edits))
+cursor {depth} {edits} ok (skip i xs _ _ prior absent) =
+  let prev = cursor ok prior in
+  grind (prev, absent, (run depth i edits ok).1)
+cursor {depth} {edits} ok (kept i xs _ _ prior _ _) =
+  grind (cursor ok prior, (run depth i edits ok).1)
+cursor {depth} {edits} ok (changed i xs _ _ _ prior _ _ _ _) =
+  grind (cursor ok prior, (run depth i edits ok).1)
+
+pub argument : {depth : ℕ} {edits : List Binding} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  ranked depth edits → Sweep depth (expand edits) old i pending now mask →
+  take (span depth i pending) pending ≡ expand (group depth i edits)
+argument {depth} {edits} {i = i} ok history =
+  grind (cursor ok history, (run depth i edits ok).0)
+
+no-rows : (depth digit : ℕ) (rows : List Row) → take (span depth digit rows) rows ≡ [] →
+  span depth digit rows ≡ 0
+no-rows _ _ [] _ = refl
+no-rows depth digit (x ∷ xs) none-taken =
+  let n = span depth digit (x ∷ xs) in
+  let len = length-take n (x ∷ xs) in
+  omega (ap length none-taken, len)
+
+pub untouched : {depth : ℕ} {edits : List Binding} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  ranked depth edits → Sweep depth (expand edits) old i pending now mask →
+  (j : ℕ) → group depth j edits ≡ [] → get_elem? now j ≡ get_elem? old j
+untouched _ start _ _ = refl
+untouched ok (skip _ _ _ _ prior _) j empty = untouched ok prior j empty
+untouched ok (kept _ _ _ _ prior _ _) j empty = untouched ok prior j empty
+untouched {depth} ok (changed i xs ls m r prior hit _ _ _) j empty =
+  let taken = argument ok prior in
+  let different : ¬ (j ≡ i) = λ eq.
+    let zero = no-rows depth i xs (grind (taken, eq, empty)) in
+    absurd (omega (zero, hit)) in
+  grind (at_set_other ls i j r different, untouched ok prior j empty)

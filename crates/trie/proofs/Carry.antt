@@ -1,0 +1,103 @@
+-- If a call completes and returns an empty link, it cannot have
+-- swallowed a write. This holds even on a path that is splitting.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.trie.specs use Reference, Row, span, partition, common, occupied
+from Rattle.trie.specs.State use Bytes
+from Rattle.trie.specs.Change use Sweep, start, skip, kept, changed, empty, deleted, merge, live
+use Rattle.trie.crate.proofs.Links as links
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other
+from native.List use length, get_elem?, take, drop, take-append-drop, set, length-append
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Option use Option, some, none
+from std.Bool use true, false
+from std.Path use ◌≡◌, refl
+
+pub joined : (a b : List Row) → deleted (a ++ b) ≡ true → (deleted a ≡ true) × (deleted b ≡ true)
+joined [] b ok = (refl, ok)
+joined (_ ∷ xs) b ok =
+  let rest = joined xs b (grind ok) in
+  grind (ok, rest.0, rest.1)
+
+pub dropped : (xs : List Row) (n : ℕ) → deleted (take n xs) ≡ true →
+  deleted (drop n xs) ≡ true → deleted xs ≡ true
+dropped [] _ _ _ = refl
+dropped (_ ∷ xs) zero _ ok = ok
+dropped (x ∷ xs) (suc n) first rest = grind (first, dropped xs n (grind first) rest)
+
+pub merged : (prior : Option Row) (xs out : List Row) → merge prior xs out ≡ [] →
+  (out ≡ []) × (deleted xs ≡ true)
+merged none [] out ok = (ok, refl)
+merged (some b) [] out bad = absurd (grind (bad, length-append out [ b ]))
+merged none (x ∷ xs) out ok =
+  let ih = merged none xs (out ++ live x) ok in
+  grind (ih.0, ih.1, length-append out [ x ], append-nil out)
+merged (some b) (x ∷ xs) out ok =
+  let lhs = merged none xs ((out ++ [ b ]) ++ live x) in
+  let rhs = merged (some b) xs (out ++ live x) in
+  let same = merged none xs (out ++ live x) in
+  grind (ok, lhs, rhs, same, length-append out [ x ], length-append out [ b ],
+    length-append (out ++ [ b ]) (live x), append-nil out)
+
+pub vacant : (xs : List Row) → deleted xs ≡ true → merge none xs [] ≡ []
+vacant [] _ = refl
+vacant (_ ∷ xs) ok = grind (ok, vacant xs (grind ok))
+
+pub retained : (p : Bytes) (depth : ℕ) (xs out : List Row) (n : ℕ) (done : List Row) (k : ℕ) →
+  partition p depth xs out n ≡ some (done, k) → deleted done ≡ true →
+  (deleted out ≡ true) × (deleted xs ≡ true)
+retained _ _ [] out _ done _ ok all = grind (ok, all)
+retained p depth (x ∷ xs) out n done k ok all =
+  let count = common p (drop depth x.path) in
+  let skip = retained p depth xs out n done k in
+  let keep : (m : ℕ) → partition p depth xs (out ++ [ x ]) m ≡ some (done, k) →
+    (deleted out ≡ true) × (deleted (x ∷ xs) ≡ true) = λ m yes-path.
+    let next = retained p depth xs (out ++ [ x ]) m done k yes-path all in
+    let pair = joined out [ x ] next.0 in
+    grind (pair.0, pair.1, next.1) in
+  grind (ok, all, skip, keep count, keep n)
+
+pub no-children : (xs : List Reference) → links.live xs ≡ 0 → empty xs ≡ true
+no-children [] _ = refl
+no-children (none ∷ xs) clean = no-children xs clean
+no-children (some _ ∷ _) bad = absurd (omega bad)
+
+pub sole : (i last : ℕ) (xs : List Reference) →
+  (occupied i 0 last xs).0 ≡ 1 →
+  (d : ℕ) × ((occupied i 0 last xs).1 ≡ i + d) × ¬ (get_elem? xs d ≡ some none)
+sole _ _ [] bad = absurd (omega bad)
+sole i last (none ∷ xs) one =
+  let next = sole (i + 1) last xs one in
+  (suc next.0, omega next.1, next.2)
+sole i last (some r ∷ xs) one =
+  let clean : links.live xs ≡ 0 = omega (one, links.count (i + 1) 1 i xs) in
+  (0, grind (links.survivor (i + 1) 1 i xs clean), λ bad. absurd (grind bad))
+
+abbrev Clear : List Reference → ℕ → Type 0
+Clear xs n = (i : ℕ) → i < n → get_elem? xs i ≡ some none
+
+clean : (xs : List Reference) → empty xs ≡ true → Clear xs (length xs)
+clean [] _ _ bad = absurd (omega bad)
+clean (none ∷ xs) ok zero _ = refl
+clean (none ∷ xs) ok (suc i) small = clean xs ok i (omega small)
+clean (some _ ∷ _) bad _ _ = absurd (grind bad)
+
+pub sweep : {depth : ℕ} {edits : List Row} {original : List Reference}
+  {i : ℕ} {rows : List Row} {ls : List Reference} {mask : ℕ} →
+  Sweep depth edits original i rows ls mask → Clear ls i → deleted rows ≡ true → deleted edits ≡ true
+sweep start _ all = all
+sweep (skip d xs ls _ prior _) free all =
+  sweep prior (λ k lt. free k (omega lt)) all
+sweep {depth} (kept d xs ls _ prior _ stayed) free all =
+  sweep prior (λ k lt. free k (omega lt))
+    (dropped xs (span depth d xs) (stayed (free d (omega))) all)
+sweep {depth} (changed d xs ls _ r prior _ bound _ wrote) free all =
+  let rest : Clear ls d = λ k lt.
+    grind (free k (omega lt), at_set_other ls d k r (λ eq. absurd (omega (eq, lt)))) in
+  let absent : r ≡ none = grind (free d (omega), at_set_same ls d r bound) in
+  sweep prior rest (dropped xs (span depth d xs) (wrote absent) all)
+
+pub finished : (depth : ℕ) (edits : List Row) (old new : List Reference) (mask : ℕ) →
+  Sweep depth edits old 16 [] new mask → length new ≡ 16 → empty new ≡ true → deleted edits ≡ true
+finished _ _ _ new _ history width none-left =
+  let free : Clear new 16 = grind (width, clean new none-left) in
+  sweep history free refl

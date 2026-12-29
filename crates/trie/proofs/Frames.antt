@@ -1,0 +1,184 @@
+-- Close the induction across any number of consecutive mutable forks.
+-- Each step records local writes and storage observations. No frame
+-- provides the expected return value of a recursive call.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌
+from native.List use drop, take, get_elem?
+from Rattle.trie.specs use Row, Form, Reference, span, branch, leaf, nibbles, hashed, occupied
+from Rattle.trie.specs.State use Binding, Bytes, apply, ordered, digit, group, shared, node
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.specs.Change use Stored, Fork, Swept, Sweep, start, skip, kept, changed
+from Rattle.trie.crate.proofs.Batch use RootIs, SameWrites
+from Rattle.trie.crate.proofs.Branch use Reply, Replies, reply, bindings, parent
+from Rattle.trie.crate.proofs.Image use Digest, tab, next, address
+from Rattle.trie.crate.proofs.Paths use changes
+from Rattle.trie.crate.proofs.Runs use expand, ranked
+from Rattle.trie.crate.proofs.Walk use follows
+from Rattle.trie.crate.proofs.Wire use encoding
+use Rattle.trie.crate.proofs.Links as links
+use Rattle.trie.crate.proofs.Roots as roots
+use Rattle.trie.crate.proofs.Updates as updates
+use Rattle.trie.crate.proofs.Cache as access
+from RattleGenerated.Prelude use ⊤
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, none
+from std.Path use ◌≡◌, ap, sym, refl, ◌∙◌
+
+-- A stored hash names the observed frame. Inline bytes are determined
+-- by the store contract alone.
+abbrev pub Names : Digest → Form → Reference → Type 0
+Names digest form r = (h : Bytes) → r ≡ hashed h → h ≡ digest (encode form)
+
+stored : (digest : Digest) (form : Form) (r : Reference) → Stored form r →
+  Names digest form r → r ≡ links.store digest (encode form)
+stored digest form r contract names = grind (contract.1, names contract.0)
+
+abbrev Need : Type 1
+Need = ℕ → List Row → Reference → Type 0
+
+abbrev Calls : Need → {depth : ℕ} {source : List Row} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  Sweep depth source old i pending now mask → Type 0
+Calls _ start = ⊤
+Calls check (skip _ _ _ _ prior _) = Calls check prior
+Calls check {depth} (kept i xs ls _ prior _ _) =
+  Calls check prior × ((r : Reference) × (get_elem? ls i ≡ some r) × check i (take (span depth i xs) xs) r)
+Calls check {depth} (changed i xs _ _ r prior _ _ _ _) =
+  Calls check prior × check i (take (span depth i xs) xs) r
+
+collect : (check : Need) (answer : Reply) →
+  ((d : ℕ) (rows : List Row) (r : Reference) → check d rows r → r ≡ answer d rows) →
+  {depth : ℕ} {source : List Row} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  (history : Sweep depth source old i pending now mask) → Calls check history → Replies answer history
+collect _ _ _ start _ = tt
+collect check answer get (skip _ _ _ _ prior _) ready = collect check answer get prior ready
+collect check answer get {depth} (kept i xs _ _ prior _ _) ready =
+  (collect check answer get prior ready.0,
+    ready.1.1 ∙ ap some (get i (take (span depth i xs) xs) ready.1.0 ready.1.2))
+collect check answer get {depth} (changed i xs _ _ r prior _ _ _ _) ready =
+  (collect check answer get prior ready.0, get i (take (span depth i xs) xs) r ready.1)
+
+-- A nonempty terminal record must be a leaf at the remaining suffix.
+abbrev Stop : Digest → ℕ → List Binding → Reference → Type 0
+Stop digest depth rows r = ((rows ≡ []) × (r ≡ none)) ⊎
+  ((x : Binding) × (rows ≡ [ x ]) ×
+   (let form = leaf (drop depth (nibbles x.key)) x.value in Stored form r × Names digest form r))
+
+end : (digest : Digest) (fuel depth : ℕ) (xs : List Binding) (r : Reference) →
+  Stop digest depth xs r → r ≡ address digest 1 xs (node (encoding digest) fuel depth [] xs)
+end digest fuel depth xs r (inl empty) = rw empty.0 empty.1
+end digest fuel depth xs r (inr single) =
+  let x = single.0 in
+  let form = leaf (drop depth (nibbles x.key)) x.value in
+  rw single.1 (stored digest form r single.2.0 single.2.1)
+
+abbrev Below : Type 1
+Below = List Binding → List Binding → Reference → Type 0
+
+abbrev Step : Digest → ℕ → ℕ → Below → Below
+Step digest n depth below xs edits r =
+  (old : List Reference) × (new : List Reference) × (mask : ℕ) ×
+  (old ≡ tab 16 (next digest n depth xs)) ×
+  (done : Swept depth (expand edits) old new mask) ×
+  Calls (λ d rows. below (group depth d xs) (bindings rows)) done.2 ×
+  ranked depth edits × Fork new r × (1 < (occupied 0 0 0 new).0) × Names digest (branch new) r ×
+  ((x : Binding) × (y : Binding) × (tail : List Binding) ×
+    (apply xs edits ≡ x ∷ y ∷ tail) × (shared depth (digit x depth) (y ∷ tail) ≡ false))
+
+abbrev Context : ℕ → ℕ → List Binding → List Binding → Type 0
+Context fuel depth xs edits = (fuel + depth ≡ 64) × ordered [] xs × changes edits ×
+  ((path : Bytes) × follows depth path (apply xs edits))
+
+abbrev pub Frames : Digest → ℕ → ℕ → Below
+Frames digest zero depth xs edits r =
+  Context zero depth xs edits × Stop digest depth (apply xs edits) r
+Frames digest (suc n) depth xs edits r =
+  Context (suc n) depth xs edits × (Stop digest depth (apply xs edits) r ⊎
+    Step digest n depth (Frames digest n (suc depth)) xs edits r)
+
+-- The height parameter decreases at every child call. The logical
+-- return is a link even at depth zero, before Nodes::root_of.
+abbrev target : Digest → roots.Cache → ℕ → ℕ → Below
+target digest cache fuel depth xs edits r =
+  r ≡ address digest 1 (apply xs edits) (updates.rebuild digest cache fuel depth [] xs edits)
+
+below-root : (digest : Digest) (depth : ℕ) (xs : List Binding) (raw : Bytes) →
+  address digest 1 xs raw ≡ address digest (suc depth) xs raw
+below-root _ _ [] _ = refl
+below-root _ _ (_ ∷ _) _ = grind
+
+nonempty : (digest : Digest) (xs : List Binding) (x y : Binding) (tail : List Binding) (raw : Bytes) →
+  xs ≡ x ∷ y ∷ tail → links.store digest raw ≡ address digest 1 xs raw
+nonempty digest xs x y tail raw shape = rw shape refl
+
+step : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+  (n depth : ℕ) (below : Below) →
+  ((xs edits : List Binding) (r : Reference) → below xs edits r → target digest cache n (suc depth) xs edits r) →
+  (xs edits : List Binding) (r : Reference) → Context (suc n) depth xs edits →
+  Step digest n depth below xs edits r →
+  r ≡ address digest 1 (apply xs edits) (node (encoding digest) (suc n) depth [] (apply xs edits))
+step digest cache sound n depth below ih xs edits r ctx frame =
+  let check = λ (d : ℕ) (rows : List Row). below (group depth d xs) (bindings rows) in
+  let answer = reply digest cache n depth xs in
+  let replies = collect check answer (λ d rows child ready.
+    let prior = group depth d xs in
+    let batch = bindings rows in
+    ih prior batch child ready ∙ below-root digest depth (apply prior batch)
+      (updates.rebuild digest cache n (suc depth) [] prior batch)) frame.4.2 frame.5 in
+  let form = branch frame.1 in
+  let saved = stored digest form r (frame.7 frame.8) frame.9 in
+  let shape = frame.10 in
+  let bytes = parent digest cache sound n depth ctx.3.0 xs edits (omega ctx.0) ctx.1 ctx.2 frame.6 ctx.3.1
+    frame.0 frame.1 frame.2 frame.3 frame.4 replies shape.0 shape.1 shape.2 shape.3 shape.4 in
+  let matches = saved ∙ ap (links.store digest) bytes in
+  matches ∙ nonempty digest (apply xs edits) shape.0 shape.1 shape.2
+    (node (encoding digest) (suc n) depth [] (apply xs edits)) shape.3
+
+model : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+  (fuel depth : ℕ) (xs edits : List Binding) (r : Reference) → Context fuel depth xs edits →
+  r ≡ address digest 1 (apply xs edits) (node (encoding digest) fuel depth [] (apply xs edits)) →
+  target digest cache fuel depth xs edits r
+model digest cache sound fuel depth xs edits r ctx actual =
+  let equal = updates.equivalent digest cache fuel depth [] xs edits
+    ∙ roots.correct (encoding digest) cache sound fuel depth [] ctx.3.0 xs edits ctx.1 ctx.2 ctx.0 ctx.3.1 in
+  actual ∙ ap (address digest 1 (apply xs edits)) (sym equal)
+
+pub recursive : (digest : Digest) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+  (fuel depth : ℕ) (xs edits : List Binding) (r : Reference) → Frames digest fuel depth xs edits r →
+  target digest cache fuel depth xs edits r
+recursive digest cache sound zero depth xs edits r frame =
+  model digest cache sound zero depth xs edits r frame.0 (end digest zero depth (apply xs edits) r frame.1)
+recursive digest cache sound (suc n) depth xs edits r frame =
+  model digest cache sound (suc n) depth xs edits r frame.0
+    (elim frame.1 [
+      inl stop ↦ end digest (suc n) depth (apply xs edits) r stop
+    | inr fork ↦ step digest cache sound n depth (Frames digest n (suc depth))
+        (recursive digest cache sound n (suc depth)) xs edits r frame.0 fork
+    ])
+
+finish : (digest : Digest) (xs : List Binding) →
+  let raw = node (encoding digest) 64 0 [] xs in
+  links.finish digest (digest [ 128 ]) (address digest 1 xs raw) ≡ digest raw
+finish _ [] = refl
+finish digest (x ∷ xs) =
+  links.at-root digest (digest [ 128 ]) (node (encoding digest) 64 0 [] (x ∷ xs))
+
+-- Substitute the observed return link, including the empty-root case,
+-- before switching back from the normalized batch to the input writes.
+pub root : (digest : Digest) (trace : access.Trace) (cache : roots.Cache) →
+  access.Resolved (encoding digest) trace cache → (xs input edits : List Binding) →
+  changes input → SameWrites input edits → (r : Reference) → Frames digest 64 0 xs edits r →
+  RootIs (encoding digest) (apply xs input) (links.finish digest (digest [ 128 ]) r)
+root digest trace cache ready xs input edits valid same r frame =
+  let enc = encoding digest in
+  let ctx = frame.0 in
+  let sound = access.sound enc trace cache ready in
+  let result = recursive digest cache sound 64 0 xs edits r frame in
+  let equal = updates.equivalent digest cache 64 0 [] xs edits
+    ∙ roots.correct enc cache sound 64 0 [] ctx.3.0 xs edits ctx.1 ctx.2 ctx.0 ctx.3.1 in
+  let link = result ∙ ap (address digest 1 (apply xs edits)) equal in
+  let correct = updates.updated digest trace cache ready xs input edits ctx.1 valid ctx.2 same in
+  (correct.0, ap (links.finish digest (digest [ 128 ])) link ∙ finish digest (apply xs edits)
+    ∙ ap digest (sym equal) ∙ correct.1)

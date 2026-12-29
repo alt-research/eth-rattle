@@ -14,6 +14,10 @@ from native.List use length
 from std.List use [], ◌++◌
 from std.Path use ◌≡◌
 
+from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden
+from Rattle.trie.crate.given use nodes-change-leaves-given, nodes-change-impl-Nodes-change_children-given
+from Rattle.trie.specs.Change use merge, Sweep
+
 abbrev pub codec-nibbles {𝓁} : codec-nibbles-given {𝓁, _}
 codec-nibbles = record {
   loop-byte = λ now. now.out ++ nibbles now.byte-iterator ≡ nibbles now.bytes.now;
@@ -77,4 +81,18 @@ abbrev pub wire-children {𝓁} : wire-children-given {𝓁, _}
 wire-children = record {
   loop-left-measure = λ now. now.left;
   loop-left = λ now. children now.left now.rest.now now.links ≡ children now.args.count now.args.input.now [];
+}
+
+abbrev pub nodes-change-leaves {𝓁} : nodes-change-leaves-given {𝓁, _}
+nodes-change-leaves = record {
+  loop-edit = λ now. merge now.pending now.edit-iterator now.out ≡ merge now.args.old now.args.edits.now [];
+}
+
+abbrev pub nodes-change-impl-Nodes-change_children {𝓁} :
+  ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ →
+  (g : _) → nodes-change-impl-Nodes-change_children-given {𝓁, _} g
+nodes-change-impl-Nodes-change_children g = record {
+  loop-digit = λ now. (now.digit ≤ 16) × (length now.args.links.old ≡ 16)
+    × (length now.links.old ≡ 16)
+    × Sweep now.depth now.args.edits.now now.args.links.old now.digit now.rest.now now.links.old now.changed;
 }

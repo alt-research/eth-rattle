@@ -240,13 +240,40 @@ new canonical frames are valid and readable at their references
 digest with the bytes read under that digest for the observations used.
 It does not assume the result of a post-update query.
 
-Rattle checks total contracts on the framing, node codec and routing
-functions used in the client. The recursive proof composes their models.
-It does not establish that every run of the mutable `Nodes::change`
-recursion, the lookup loop, the file system or the parallel scheduler
-satisfies the model and its storage premises. [Whole-trie comparisons](crates/trie/src/consistency.rs)
-exercise this integration. No claim here covers a complete Ethereum
-block transition or the correctness of Keccak itself.
+### Mutable trie updates
+
+The [recursive client code](crates/trie/src/nodes/change.rt) now has
+contracts on its actual return paths. An empty batch returns the original
+link without changing `Nodes`. A successful return of an empty link implies
+that every edit was a deletion. At a vacant subtree or leaf, the
+[linear merge](crates/trie/proofs/Leaves.antt) gives the entries of the
+updated ordered map for sorted, distinct edits.
+
+For a branch, [the loop invariant](crates/trie/proofs/Mutable.antt) records
+the consumed runs and the writes to the private child vector. On error
+the vector has completed a prefix of that sweep. The caller discards it.
+Earlier child calls may already have allocated nodes. On success each
+[mask bit](crates/trie/proofs/Writeback.antt) is set exactly when the
+corresponding logical link changed. A different disk position alone
+leaves the bit clear. An unchanged branch can reuse its prior link.
+
+[Branch.table](crates/trie/proofs/Branch.antt) relates the resulting
+16 links to the updated map. It requires the old table to represent the
+old subtrees, edits grouped in digit order, and the touched children to
+return the model result for their actual slices. [Frames.root](crates/trie/proofs/Frames.antt)
+discharges that last premise recursively for consecutive surviving
+branches ending in leaves or empty subtrees. It covers inline children,
+hashed children and the final conversion from link to root hash.
+
+The recursive theorem is conditional on the observed frames. It requires
+a resolved cache, last-write normalization, well-formed 32-byte keys,
+matching terminal forms and hashes that name their canonical encodings.
+The contracts do not establish all those observations for every execution.
+In particular, the proof of the local compressed-path operations above
+does not yet supply a complete trace through arbitrary extension splits,
+collapses or the fresh subtree builder. [Whole-trie comparisons](crates/trie/src/consistency.rs)
+exercise these paths. The disk, scheduler, lookup loop, Keccak and the
+complete Ethereum block transition remain outside this equivalence result.
 
 For stable Rust, the disk, flat, RLP and trie build scripts strip the
 Rattle annotations from the same sources. Only Rattle builds carry the

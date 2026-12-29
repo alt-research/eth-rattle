@@ -1,0 +1,64 @@
+-- At an empty child or a leaf, change builds a subtree from a stream
+-- of edits. Relate that stream to the ordered-map update directly.
+from Rattle.trie.specs use Row, before, nibbles
+from Rattle.trie.specs.State use Binding, Bytes, apply, write, emit
+from Rattle.trie.specs.Change use merge, live
+from Rattle.trie.crate.proofs.Paths use transitive, irreflexive
+from Rattle.trie.crate.proofs.Scan use key-order
+from Rattle.trie.crate.proofs.Runs use expand
+from RattleGenerated.Prelude use ⊤
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Bool use true, false
+from std.Path use ◌≡◌, refl
+from std.Option use some, none
+
+-- The caller has sorted the batch and kept the last write to each key.
+-- Unlike State.ordered, these predicates allow empty values.
+abbrev pub later : Bytes → List Binding → Type 0
+later _ [] = ⊤
+later key (x ∷ xs) = (before key x.key ≡ true) × later key xs
+
+abbrev pub unique : List Binding → Type 0
+unique [] = ⊤
+unique (x ∷ xs) = later x.key xs × unique xs
+
+abbrev pub row : Binding → Row
+row b = record { path = nibbles b.key; value = b.value; }
+
+-- All remaining writes sort after a leaf that was already emitted.
+past : (b : Binding) (xs edits : List Binding) → later b.key edits →
+  apply (b ∷ xs) edits ≡ b ∷ apply xs edits
+past _ _ [] _ = refl
+past b xs (x ∷ edits) valid =
+  let reverse : before x.key b.key ≡ false =
+    grind (transitive b.key x.key b.key, valid.0, irreflexive b.key) in
+  grind (past b (write x xs) edits valid.1, reverse, valid.0)
+
+emitted : (x : Binding) (xs edits : List Binding) → later x.key edits →
+  expand (apply (emit x xs) edits) ≡ live (row x) ++ expand (apply xs edits)
+emitted x xs edits valid = grind (past x xs edits valid)
+
+pub vacant : (edits : List Binding) (prefix : List Row) → unique edits →
+  merge none (expand edits) prefix ≡ prefix ++ expand (apply [] edits)
+vacant [] prefix _ = grind (append-nil prefix)
+vacant (x ∷ xs) prefix ok =
+  grind (emitted x [] xs ok.0, vacant xs (prefix ++ live (row x)) ok.1, append_assoc)
+
+trans : (a b : Bytes) (xs : List Binding) → before a b ≡ true → later b xs → later a xs
+trans _ _ [] _ _ = tt
+trans a b (x ∷ xs) lt rest = (transitive a b x.key lt rest.0, trans a b xs lt rest.1)
+
+pub singleton : (old : Binding) (edits : List Binding) (prefix : List Row) → unique edits →
+  merge (some (row old)) (expand edits) prefix ≡ prefix ++ expand (apply [ old ] edits)
+singleton old [] prefix _ = refl
+singleton old (x ∷ xs) prefix ok =
+  let stable = vacant xs ((prefix ++ [ row old ]) ++ live (row x)) ok.1 in
+  let earlier = singleton old xs (prefix ++ live (row x)) ok.1 in
+  let replace = vacant xs (prefix ++ live (row x)) ok.1 in
+  let exclusive : before old.key x.key ≡ true → before x.key old.key ≡ false =
+    λ lt. grind (transitive old.key x.key old.key, lt, irreflexive old.key) in
+  let ahead : before old.key x.key ≡ true →
+        apply (old ∷ emit x []) xs ≡ old ∷ apply (emit x []) xs =
+    λ lt. past old (emit x []) xs (trans old.key x.key xs lt ok.0) in
+  grind (ahead, key-order old.key x.key, key-order x.key old.key, stable, earlier, replace,
+    exclusive, emitted x [] xs ok.0, emitted x [ old ] xs ok.0, append_assoc)

@@ -1,0 +1,76 @@
+-- References deliberately forget the advisory disk word. This is the
+-- comparison used to decide whether a recursive return changes its parent.
+from Prim.Native.Nat use ℕ, bit_or, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from native.Bool use eqb
+from native.List use take, drop, length, get_elem?, set
+from Rattle.trie.specs use Row, Reference, equal, before, span, Form, inline, occupied, hashed, small, branch
+from Rattle.trie.specs.Wire use encode
+from std.Bool use Bool, true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub same : Reference → Reference → Bool
+same none none = true
+same none (some _) = false
+same (some _) none = false
+same (some (a, x)) (some (b, y)) = cond a (cond b (equal x y) false) (cond b false (equal x y))
+
+abbrev pub live : Row → List Row
+live x = cond (eqb (length x.value) 0) [] [ x ]
+
+-- With a pending leaf, a strictly earlier edit leaves it pending, a
+-- strictly later edit flushes it first, and an equal edit supersedes it.
+abbrev pub merge : Option Row → List Row → List Row → List Row
+merge none [] out = out
+merge (some old) [] out = out ++ [ old ]
+merge none (x ∷ xs) out = merge none xs (out ++ live x)
+merge (some old) (x ∷ xs) out =
+  cond (before old.path x.path)
+    (merge none xs ((out ++ [ old ]) ++ live x))
+    (cond (before x.path old.path) (merge (some old) xs (out ++ live x))
+      (merge none xs (out ++ live x)))
+
+abbrev pub deleted : List Row → Bool
+deleted [] = true
+deleted (x ∷ xs) = cond (eqb (length x.value) 0) (deleted xs) false
+
+abbrev pub empty : List Reference → Bool
+empty [] = true
+empty (none ∷ xs) = empty xs
+empty (some _ ∷ _) = false
+
+-- Each successful child call rewrites at most its own slot. The prefix
+-- of the edit slice it consumes is exactly the run for that digit.
+pub data Sweep (depth : ℕ) (source : List Row) (initial : List Reference) :
+    ℕ → List Row → List Reference → ℕ → Type 0 where
+  start : Sweep depth source initial 0 source initial 0
+  skip : (i : ℕ) (rows : List Row) (links : List Reference) (mask : ℕ) →
+    Sweep depth source initial i rows links mask → span depth i rows ≡ 0 →
+    Sweep depth source initial (i + 1) rows links mask
+  kept : (i : ℕ) (rows : List Row) (links : List Reference) (mask : ℕ) →
+    Sweep depth source initial i rows links mask → 0 < span depth i rows →
+    (get_elem? links i ≡ some none → deleted (take (span depth i rows) rows) ≡ true) →
+    Sweep depth source initial (i + 1) (drop (span depth i rows) rows) links mask
+  changed : (i : ℕ) (rows : List Row) (links : List Reference) (mask : ℕ) (r : Reference) →
+    Sweep depth source initial i rows links mask → 0 < span depth i rows →
+    i < length links → ¬ (get_elem? links i ≡ some r) →
+    (r ≡ none → deleted (take (span depth i rows) rows) ≡ true) →
+    Sweep depth source initial (i + 1) (drop (span depth i rows) rows)
+      (set links i r) (bit_or mask (2 ^ i))
+
+abbrev pub Swept : ℕ → List Row → List Reference → List Reference → ℕ → Type 0
+Swept depth edits old new mask =
+  (length old ≡ 16) × (length new ≡ 16) × Sweep depth edits old 16 [] new mask
+
+abbrev pub Prefix : ℕ → List Row → List Reference → List Reference → Type 0
+Prefix depth source initial now =
+  (i : ℕ) × (pending : List Row) × (mask : ℕ) × (i ≤ 16) × Sweep depth source initial i pending now mask
+
+-- The hash function is opaque. Pin down the entire embedded reference
+-- and the threshold at which a digest is required.
+abbrev pub Stored : Form → Reference → Type 0
+Stored form r = (h : List ℕ) × (r ≡ cond (inline (length (encode form))) (small (encode form)) (hashed h))
+
+abbrev pub Fork : List Reference → Reference → Type 0
+Fork links r = 1 < (occupied 0 0 0 links).0 → Stored (branch links) r
