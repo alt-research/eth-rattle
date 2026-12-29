@@ -350,10 +350,7 @@ pub fn other_name(hash: &Hash) -> Hash {
 /// Code from the disk. If a node with its hash is there, that has the same bytes.
 pub(crate) fn read_code(nodes: &Nodes, hash: &Hash) -> Result<Vec<u8>, TrieError> {
     match nodes.read(hash) {
-        Err(TrieError::Missing(_)) => match nodes.read_code_at(&other_name(hash), hash) {
-            Err(TrieError::Missing(_)) => Err(TrieError::Missing(*hash)),
-            found => found,
-        },
+        Err(TrieError::Missing(_)) => nodes.read_code_at(&other_name(hash), hash),
         found => found,
     }
 }
@@ -3265,9 +3262,20 @@ mod tests {
         let nodes = Nodes::on(disk);
         assert_eq!(read_code(&nodes, &hash), Ok(raw.clone()));
         assert_eq!(read_code(&nodes, &bad), Err(TrieError::Disk));
+        // A missing record names the requested code, even on the alternate lookup.
+        let missing = [12; 32];
+        let name = other_name(&missing);
+        let expected = Err(TrieError::Missing(missing));
+        assert_eq!(read_code(&nodes, &missing), expected);
+        assert_eq!(nodes.read_code_at(&name, &missing), expected);
+        let view = Nodes::seen(nodes.disk_view().unwrap());
+        assert_eq!(view.read_code_at(&name, &missing), expected);
+        assert_eq!(Nodes::new().read_code_at(&name, &missing), expected);
+        drop(view);
         let state = State::at_root(EMPTY_ROOT, nodes, Vec::new());
         assert_eq!(state.find_code(&hash), Some(raw));
         assert_eq!(state.find_code(&bad), None);
+        assert_eq!(state.find_code(&missing), None);
         drop(state);
         std::fs::remove_dir_all(dir).unwrap();
     }

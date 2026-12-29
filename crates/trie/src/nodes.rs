@@ -1013,7 +1013,9 @@ impl Nodes {
 
     /// Either code under its full hash, or a trie node under its canonical hash.
     pub fn read(&self, hash: &Hash) -> Result<Vec<u8>, TrieError> {
-        let mut raw = self.piece(hash, Near::default())?;
+        let mut raw = self
+            .piece(hash, Near::default())?
+            .ok_or(TrieError::Missing(*hash))?;
         let full = keccak256(&raw);
         if full == *hash {
             return Ok(raw);
@@ -1027,29 +1029,30 @@ impl Nodes {
         access::checked(raw, hash, &actual).ok_or(TrieError::Disk)
     }
 
-    /// Code stored under another name must still match its original hash.
+    /// Look up code by its disk name. Verify it and report a miss by its code hash.
     pub fn read_code_at(&self, name: &Hash, hash: &Hash) -> Result<Vec<u8>, TrieError> {
-        let raw = self.piece(name, Near::default())?;
+        let raw = self
+            .piece(name, Near::default())?
+            .ok_or(TrieError::Missing(*hash))?;
         let actual = keccak256(&raw);
         access::checked(raw, hash, &actual).ok_or(TrieError::Disk)
     }
 
-    /// Fetch by storage key. No caller may cache this before authentication.
-    fn piece(&self, hash: &Hash, near: Near) -> Result<Vec<u8>, TrieError> {
+    /// Fetch by storage name. Callers authenticate the bytes and report
+    /// missing records under the requested content hash.
+    fn piece(&self, name: &Hash, near: Near) -> Result<Option<Vec<u8>>, TrieError> {
         let found = match (&self.disk, &self.view) {
-            (Some(disk), _) => disk.get_near(hash, near.0),
-            (None, Some(view)) => view.get_near(hash, near.0),
+            (Some(disk), _) => disk.get_near(name, near.0),
+            (None, Some(view)) => view.get_near(name, near.0),
             (None, None) => Ok(None),
         };
-        found
-            .map_err(|_| TrieError::Disk)?
-            .ok_or(TrieError::Missing(*hash))
+        found.map_err(|_| TrieError::Disk)
     }
 
     /// A node is addressed by its list alone. A match on the full piece
     /// would let code with a position-shaped suffix enter the node cache.
     fn candidate(&self, hash: &Hash, near: Near) -> Result<(Vec<u8>, Hash), TrieError> {
-        let raw = self.piece(hash, near)?;
+        let raw = self.piece(hash, near)?.ok_or(TrieError::Missing(*hash))?;
         let actual = keccak256(codec::canonical(&raw));
         Ok((raw, actual))
     }
