@@ -218,6 +218,8 @@ pub struct Node {
     quick: Arc<Quick>,
     pub first: Hash,
     pub head: Hash,
+    /// The block that was made the head last, also before a restart.
+    chosen: Option<Hash>,
     pub safe: Hash,
     pub finalized: Hash,
     /// Invalid blocks, each with the newest valid one before it.
@@ -477,6 +479,7 @@ impl Node {
             quick: Arc::new(quick),
             first: hash,
             head: hash,
+            chosen: store.head(),
             safe: NO_BLOCK,
             finalized: NO_BLOCK,
             invalid: BTreeMap::new(),
@@ -641,9 +644,11 @@ impl Node {
         Ok(Past::of(work.unwrap_or(header.difficulty), recent))
     }
 
-    /// Runs a block again that is on disk, and makes it the head. Returns whether it could.
+    /// Runs a block again that is on disk, and makes it the head, unless that is the one that
+    /// was chosen last before the start. Returns whether it could.
     pub fn restore(&mut self, hash: &Hash) -> Result<bool, String> {
-        let could = self.run_again(hash)? && self.set_head(*hash);
+        let could =
+            self.run_again(hash)? && (self.chosen == Some(self.head) || self.show_head(*hash));
         if could {
             self.clean()?;
         }
@@ -1932,6 +1937,21 @@ impl Node {
     /// Makes a block the head. Returns false if older ones that this needs are damaged on the
     /// disk, and then nothing has changed.
     pub(crate) fn set_head(&mut self, head: Hash) -> bool {
+        let is_new = self.head != head || self.chosen != Some(head);
+        if !self.show_head(head) {
+            return false;
+        }
+        if is_new {
+            // Without it, a restart may show another block until the next choice.
+            match self.store.note_head(&head) {
+                Ok(()) => self.chosen = Some(head),
+                Err(problem) => self.problems.push(problem),
+            }
+        }
+        true
+    }
+
+    fn show_head(&mut self, head: Hash) -> bool {
         let (mut added, removed) = match self.blocks.set_head(&head, &self.config) {
             Ok(changes) => changes,
             Err(problem) => {

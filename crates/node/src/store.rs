@@ -10,6 +10,9 @@
 //   is, how the hashes of its transactions start, and a sum of what is there for it.
 //   Older versions had a file `blocks` and a file `index`. They would cut both at the first
 //   packed block, but give up before that if `blocks` is a folder.
+// - `blocks/head` has the hash of the block that was chosen last as the head, and a sum of it.
+//   A restart would otherwise take the last one that came. If the file is damaged or its block
+//   isn't there, that is what happens.
 // - `tries` is a folder with the state after a finalized block, and what is left of
 //   the states before it. `crates/disk` says how. A restart has to run only the
 //   blocks since.
@@ -374,6 +377,7 @@ pub struct Store {
     end: u64,
     /// The same for its line in the index.
     line: u64,
+    head: File,
     shelf: Shelf,
     writer: Crew,
     under_way: Option<UnderWay>,
@@ -449,6 +453,10 @@ fn blocks_in(folder: &str) -> String {
 
 fn index_in(folder: &str) -> String {
     format!("{folder}/blocks/index")
+}
+
+fn head_in(folder: &str) -> String {
+    format!("{folder}/blocks/head")
 }
 
 /// Makes the folder for the blocks, with the files of an older version if there are any. It
@@ -744,6 +752,7 @@ impl Store {
         let _ = files.write_again();
         each(last)?;
         Ok(Store {
+            head: open(&head_in(folder))?,
             folder: String::from(folder),
             end: files.end,
             line: files.index_end,
@@ -836,6 +845,23 @@ impl Store {
             paths: [blocks_in(&self.folder), index_in(&self.folder)],
             mark: files.mark(),
         })
+    }
+
+    /// The block that was chosen last as the head.
+    pub fn head(&self) -> Option<Hash> {
+        let mut bytes = [0; 32 + SUM_SIZE];
+        self.head.read_exact_at(&mut bytes, 0).ok()?;
+        let hash = *bytes.first_chunk::<32>()?;
+        (keccak256(&hash)[..SUM_SIZE] == bytes[32..]).then_some(hash)
+    }
+
+    /// Notes a new one. This doesn't wait for the disk. Blocks can be lost too if the power fails,
+    /// and the consensus client chooses again after a start.
+    pub fn note_head(&self, hash: &Hash) -> Result<(), String> {
+        let mut bytes = hash.to_vec();
+        bytes.extend_from_slice(&keccak256(hash)[..SUM_SIZE]);
+        let write = self.head.write_all_at(&bytes, 0);
+        write.map_err(|error| format!("{}: {error}", head_in(&self.folder)))
     }
 
     /// Makes sure that all of it stays, even if the computer stops.
@@ -1836,6 +1862,8 @@ mod tests {
             }
             if moved < 1 {
                 std::fs::rename(format!("{new}/index"), format!("{folder}/index")).unwrap();
+                // An older version didn't have this one.
+                std::fs::remove_file(format!("{new}/head")).unwrap();
                 std::fs::remove_dir(&new).unwrap();
             }
             assert_eq!(open(folder).1.len(), 5, "{moved}");
