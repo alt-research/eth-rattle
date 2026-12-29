@@ -212,3 +212,30 @@ vacant bytes i s = eqb (length bytes) 4096 && ltb i 256 &&
 abbrev pub insert_bytes : List ℕ → ℕ → Slot → List ℕ
 insert_bytes bytes i s = take (i * 16) bytes ++
   (stored_slot s ++ drop 16 (drop (i * 16) bytes))
+
+abbrev pub IndexHead : Type 0
+IndexHead = ℕ × ℕ × ℕ × ℕ × ℕ × ℕ × ℕ
+
+pub data Switch : Type 0 where
+  stale : Switch
+  restore : Switch
+  publish : Switch
+
+abbrev pub decide : Bool → Bool → Bool → Switch
+decide owner saving built = cond owner (cond saving restore (cond built publish restore)) stale
+
+abbrev pub start_merge : Bool → Bool → Bool → ℕ → ℕ → Bool
+start_merge saving apart active n minimum =
+  cond (saving || apart || active) false (leb minimum n)
+
+abbrev pub give_back : Bool → Bool → Bool
+give_back active saved = cond active false saved
+
+abbrev pub retire : Bool → ℕ → ℕ → Bool
+retire same_folder current candidate = same_folder && ltb candidate current
+
+abbrev pub next_index : IndexHead → (ℕ × ℕ) → (ℕ × ℕ) → ℕ → ℕ → ℕ → Option IndexHead
+next_index h old new count bound captured =
+  cond (eqb h.1 old.0 && eqb h.2 old.1 && eqb new.0 (h.1 + 1) &&
+    eqb bound captured && leb h.4 bound && leb bound h.5 && leb h.3 count)
+    (Some (h.0, new.0, new.1, count, bound, h.5, h.6)) None

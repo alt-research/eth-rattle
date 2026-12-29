@@ -724,6 +724,12 @@ impl Drop for Leftover {
     }
 }
 
+enum Switch {
+    Stale,
+    Restore,
+    Publish,
+}
+
 /// Makes a table that has more places than the last one.
 pub struct Merge {
     folder: String,
@@ -1410,7 +1416,9 @@ impl Disk {
         self.recent = other.recent;
         self.is_copy = other.is_copy;
         // A merge that wanted to end meanwhile has given its places back.
-        if let (None, Some((entries, _))) = (&self.merging, other.merging) {
+        if layout::give_back(self.merging.is_some(), other.merging.is_some())
+            && let Some((entries, _)) = other.merging
+        {
             self.recent.add(entries.to_vec());
         }
     }
@@ -1446,7 +1454,13 @@ impl Disk {
     /// Starts to make a new table if many places are in memory and nobody does that yet.
     /// The result has to go to `end_merge`.
     pub fn start_merge(&mut self) -> Option<Merge> {
-        if self.is_saving || self.merging.is_some() || self.recent.count < self.most_recent() {
+        if !layout::may_merge(
+            self.is_saving,
+            self.is_apart,
+            self.merging.is_some(),
+            self.recent.count,
+            self.most_recent(),
+        ) {
             return None;
         }
         Some(self.merge())
@@ -1473,23 +1487,32 @@ impl Disk {
         merge: Merge,
         result: Result<(), String>,
     ) -> Result<Leftover, String> {
-        let is_mine = match &self.merging {
-            Some((entries, _)) => Arc::ptr_eq(entries, &merge.entries),
-            None => false,
+        let (owner, captured) = match &self.merging {
+            Some((entries, end)) => (Arc::ptr_eq(entries, &merge.entries), *end),
+            None => (false, 0),
         };
-        if !is_mine {
-            // There are other files now.
-            return Ok(Leftover {
-                paths: vec![table_path(&merge.folder, merge.new.0)],
-                table: None,
-                _runs: Vec::new(),
-                _merge: merge,
-            });
-        }
-        let result = match result {
-            Ok(()) if self.is_saving => Err(format!("{}: somebody saves something", self.folder)),
-            Ok(()) => self.use_table(&merge).map_err(|error| self.fail(error)),
-            Err(problem) => Err(problem),
+        let result = match layout::decide(owner, self.is_saving, result.is_ok()) {
+            Switch::Stale => {
+                // A replacement can leave a worker behind. After reopening,
+                // even the name of its output may already be in use again.
+                let mut paths = Vec::new();
+                if layout::retire(self.folder == merge.folder, self.summary.table, merge.new.0) {
+                    paths.push(table_path(&merge.folder, merge.new.0));
+                }
+                return Ok(Leftover {
+                    paths,
+                    table: None,
+                    _runs: Vec::new(),
+                    _merge: merge,
+                });
+            }
+            Switch::Restore => Err(match result {
+                Err(problem) => problem,
+                Ok(()) => format!("{}: somebody saves something", self.folder),
+            }),
+            Switch::Publish => self
+                .use_table(&merge, captured)
+                .map_err(|error| self.fail(error)),
         };
         self.merging = None;
         match result {
@@ -1512,14 +1535,17 @@ impl Disk {
     }
 
     /// Returns the last table.
-    fn use_table(&mut self, merge: &Merge) -> Result<Table, Error> {
-        let (number, buckets) = merge.new;
-        let table = Table::open(&table_path(&self.folder, number), buckets)?;
-        let mut next = self.summary.clone();
-        next.table = number;
-        next.buckets = buckets;
-        next.count = merge.count;
-        next.merged = merge.end;
+    fn use_table(&mut self, merge: &Merge, captured: u64) -> Result<Table, Error> {
+        let next = layout::next_index(
+            &self.summary,
+            merge.old,
+            merge.new,
+            merge.count,
+            merge.end,
+            captured,
+        )
+        .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        let table = Table::open(&table_path(&self.folder, next.table), next.buckets)?;
         if !self.is_copy {
             write_head(&self.folder, &next, &self.label)?;
         }
@@ -1630,6 +1656,7 @@ mod tests {
     mod migration;
     mod placement;
     mod positions;
+    mod switching;
     mod tail;
 
     use super::*;
@@ -2188,18 +2215,23 @@ mod tests {
         disk.commit(b"").unwrap();
         let merge = disk.start_merge().unwrap();
         let result = merge.run();
-        disk.merging = None;
+        let unused = table_path(&folder, merge.new.0);
+        let mut copy = disk.start_copy().unwrap();
+        add(&mut copy, 0, 2000);
+        copy.finish(b"copy").unwrap();
+        let retired = disk.replace(copy).unwrap();
         let leftover = disk.end_merge(merge, result).unwrap();
-        let unused = table_path(&folder, disk.summary.table + 1);
         assert!(is_there(&unused) && !leftover.is_in_use());
         drop(leftover);
         assert!(!is_there(&unused) && is_there(&new));
+        retired.remove();
+        let current = table_path(&folder, disk.summary.table);
 
         // If the client ends before the old one has gone, the next start removes it.
         std::fs::write(&old, b"old").unwrap();
         drop(disk);
         let (disk, _) = Disk::open(&folder).unwrap();
-        assert!(!is_there(&old) && is_there(&new));
+        assert!(!is_there(&old) && !is_there(&new) && is_there(&current));
         check(&disk, 0, 2000);
         std::fs::remove_dir_all(&folder).unwrap();
     }

@@ -515,3 +515,65 @@ pub(super) fn install(bytes: &mut [u8], i: usize, slot: &super::Slot) -> bool
     put_slot(tail.split_at_mut(super::SLOT_SIZE).0, slot);
     true
 }
+
+/// The save worker has a snapshot of the table. Only the owner may
+/// initiate a change to it.
+#[total]
+pub(super) fn may_merge(saving: bool, apart: bool, active: bool, n: usize, minimum: usize) -> bool
+    ensures { result ≡ specs.start_merge saving apart active n minimum }
+{
+    !saving && !apart && !active && n >= minimum
+}
+
+#[total]
+pub(super) fn decide(owner: bool, saving: bool, built: bool) -> super::Switch
+    ensures { result ≡ specs.decide owner saving built }
+{
+    if !owner {
+        super::Switch::Stale
+    } else if saving || !built {
+        super::Switch::Restore
+    } else {
+        super::Switch::Publish
+    }
+}
+
+/// A delayed unlink must never target the current generation or one
+/// which a future merge could reuse.
+#[total]
+pub(super) fn retire(same_folder: bool, current: u64, candidate: u64) -> bool
+    ensures { result ≡ specs.retire same_folder current candidate }
+{
+    same_folder && candidate < current
+}
+
+#[total]
+pub(super) fn give_back(active: bool, saved: bool) -> bool
+    ensures { result ≡ specs.give_back active saved }
+{
+    !active && saved
+}
+
+/// Use the latest committed extent and base. Only the index prefix
+/// advances to the boundary captured by the worker.
+#[total]
+pub(super) fn next_index(
+    h: &super::Summary, old: (u64, u64), new: (u64, u64), count: u64, bound: u64, captured: u64,
+) -> Option<super::Summary>
+    ensures { result ≡ specs.next_index h.now old new count bound captured }
+{
+    if h.table != old.0 || h.buckets != old.1 || h.table.checked_add(1) != Some(new.0)
+        || bound != captured || bound < h.merged || bound > h.end || count < h.count
+    {
+        return None;
+    }
+    Some(super::Summary {
+        pieces: h.pieces,
+        table: new.0,
+        buckets: new.1,
+        count,
+        merged: bound,
+        end: h.end,
+        base: h.base,
+    })
+}
