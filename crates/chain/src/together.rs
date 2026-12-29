@@ -35,6 +35,10 @@ const GAS_PER_THREAD: u64 = 1 << 20;
 /// How many threads run transactions ahead. Those that wait for the disk leave room for others.
 const MOST_WARMERS: usize = 16;
 const MOST_ON_DISK: usize = 32;
+/// One in so many processors is left to the other threads. If there are more threads than
+/// processors, the system stops some for a few milliseconds each, also if the block waits for
+/// just what they have.
+const LEFT_TO_OTHERS: usize = 8;
 /// How often a transaction may run ahead.
 const TIMES_AHEAD: usize = 8;
 /// How many seconds a transaction may run ahead. That is a whole slot.
@@ -714,6 +718,8 @@ pub(crate) fn warmers(
 enum Role {
     /// Runs transactions ahead.
     Runner(State),
+    /// The same, once others wait for the disk.
+    Spare(State),
     /// Finds out what they are going to need.
     Scout,
     /// Reads that.
@@ -776,8 +782,14 @@ impl Helpers {
             roles.extend((0..READERS).map(|_| Role::Reader));
         }
         // The runners begin first.
-        let mut all: Vec<Role> = states.into_iter().map(Role::Runner).collect();
+        let count = match base {
+            Some(_) => processors() - processors() / LEFT_TO_OTHERS,
+            None => states.len(),
+        };
+        let mut states = states.into_iter();
+        let mut all: Vec<Role> = states.by_ref().take(count).map(Role::Runner).collect();
         all.append(&mut roles);
+        all.extend(states.map(Role::Spare));
         Helpers {
             roles: all.into_iter().map(|role| Mutex::new(Some(role))).collect(),
             reader: Mutex::new(reader),
@@ -895,6 +907,11 @@ impl Work for Helpers {
         };
         match (role, &self.ways) {
             (Role::Runner(own), _) => self.run(own),
+            (Role::Spare(own), _) => {
+                if self.turns.calls.wait_for_disk() {
+                    self.run(own);
+                }
+            }
             (Role::Scout, _) => self.look_ahead(),
             (Role::Reader, _) => self.read_for_scouts(),
             (Role::Checker(known), _) => known.work(),

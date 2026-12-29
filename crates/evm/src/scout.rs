@@ -38,6 +38,9 @@ pub const GUESSES: usize = 3;
 const FROM_DISK: u128 = 80;
 /// After how many slots from the disk a transaction gets a scout.
 const PATIENCE: usize = 4;
+/// After how many reads from the disk one more thread runs transactions.
+/// A read also seems slow if the system stops the thread meanwhile, so a few mean nothing.
+const READS_PER_SPARE: usize = 64;
 
 /// A slot: its account, the root of the storage that it is in, and its number.
 pub type SlotName = (Address, Hash, U256);
@@ -440,11 +443,14 @@ impl Scout {
     }
 }
 
-/// The transactions that need scouts.
+/// The transactions that need scouts, and how often others wait for the disk.
 #[derive(Debug, Default)]
 pub struct Calls {
     all: Mutex<Waiting>,
     has_more: Condvar,
+    /// How many reads for transactions have come from the disk.
+    slow: AtomicUsize,
+    has_spare: Condvar,
 }
 
 #[derive(Debug, Default)]
@@ -453,6 +459,8 @@ struct Waiting {
     left: BTreeMap<(usize, usize), Arc<Quest>>,
     /// The last quest for each transaction.
     quests: BTreeMap<usize, Arc<Quest>>,
+    /// How many threads `wait_for_disk` has let go on.
+    spares: usize,
     is_over: bool,
 }
 
@@ -503,6 +511,34 @@ impl Calls {
         }
     }
 
+    /// Waits until transactions have read so much from the disk that the processors have time for
+    /// one more thread. Says whether they do before the end.
+    pub fn wait_for_disk(&self) -> bool {
+        let Ok(mut all) = self.all.lock() else {
+            return false;
+        };
+        while !all.is_over {
+            if self.slow.load(Ordering::Relaxed) / READS_PER_SPARE > all.spares {
+                all.spares += 1;
+                return true;
+            }
+            all = match self.has_spare.wait(all) {
+                Ok(all) => all,
+                Err(_) => return false,
+            };
+        }
+        false
+    }
+
+    fn note_slow_read(&self) {
+        let count = self.slow.fetch_add(1, Ordering::Relaxed) + 1;
+        if count % READS_PER_SPARE == 0 {
+            // With the lock, no thread is between looking at this and waiting.
+            drop(self.all.lock());
+            self.has_spare.notify_one();
+        }
+    }
+
     pub fn end(&self) {
         if let Ok(mut all) = self.all.lock() {
             all.is_over = true;
@@ -511,6 +547,7 @@ impl Calls {
             }
         }
         self.has_more.notify_all();
+        self.has_spare.notify_all();
     }
 }
 
@@ -533,6 +570,7 @@ impl Caller {
 
     pub(crate) fn has_waited(&mut self, time: Duration) {
         if time.as_micros() >= FROM_DISK {
+            self.calls.note_slow_read();
             self.waits += 1;
             if self.waits == PATIENCE {
                 self.calls.call(self.index);
@@ -544,6 +582,53 @@ impl Caller {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// One more thread goes on for each few reads that take long, and none waits after the end.
+    #[test]
+    fn spare_threads_wait_for_the_disk() {
+        let calls = Arc::new(Calls::new());
+        let mut caller = Caller::new(&calls, 0);
+        let mut read = |count: usize| {
+            for _ in 0..count {
+                caller.has_waited(Duration::from_micros(100));
+                caller.has_waited(Duration::from_micros(20));
+            }
+        };
+        let gone = AtomicUsize::new(0);
+        let wait_for = |count: usize| {
+            for _ in 0..2000 {
+                if gone.load(Ordering::Relaxed) >= count {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            std::thread::sleep(Duration::from_millis(20));
+            assert_eq!(gone.load(Ordering::Relaxed), count);
+        };
+        read(READS_PER_SPARE);
+        std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..5)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let goes_on = calls.wait_for_disk();
+                        gone.fetch_add(goes_on as usize, Ordering::Relaxed);
+                        goes_on
+                    })
+                })
+                .collect();
+            wait_for(1);
+            read(READS_PER_SPARE - 1);
+            wait_for(1);
+            read(1);
+            wait_for(2);
+            read(2 * READS_PER_SPARE);
+            wait_for(4);
+            calls.end();
+            let gone = threads.into_iter().filter_map(|one| one.join().ok());
+            assert_eq!(gone.filter(|goes_on| *goes_on).count(), 4);
+        });
+        assert!(!calls.wait_for_disk());
+    }
 
     #[test]
     fn calls_once_for_each_transaction() {
