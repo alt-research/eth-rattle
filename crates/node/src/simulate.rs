@@ -7,7 +7,7 @@ use evm::{Fork, Hash};
 use json::Json;
 
 use crate::answer::{Answer, Failure, broken, fail, parameter, wrong};
-use crate::calls::{MOST_CALL_GAS, change_failure, read_call, revert_text};
+use crate::calls::{change_failure, most_call_gas, read_call, revert_text};
 use crate::overrides::{read_accounts, read_block};
 use crate::show;
 use crate::show::{LogPlace, View, data, object, quantity, text};
@@ -247,12 +247,21 @@ pub fn read_simulation(
     let header = chain.header(&at).ok_or(no_state())?;
     let start = (header.number, header.timestamp);
     let is_set = |name: &str| matches!(wanted.get(name), Some(Json::Bool(true)));
+    let blocks = read_blocks(chain.config(), items, start)?;
+    // The last block has the newest rules.
+    let time = blocks
+        .last()
+        .map_or(header.timestamp, |block| block.timestamp);
+    let fork = match chain.config().rules_at(time) {
+        Some(rules) => rules.fork,
+        None => Fork::Frontier,
+    };
     let simulating = Simulating {
         blocks: Simulation {
-            blocks: read_blocks(chain.config(), items, start)?,
+            blocks,
             is_strict: is_set("validation"),
             shows_ether: is_set("traceTransfers"),
-            most_gas: MOST_CALL_GAS,
+            most_gas: most_call_gas(fork),
         },
         with_transactions: is_set("returnFullTransactions"),
     };

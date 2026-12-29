@@ -32,6 +32,8 @@ const AUTHORIZATION_REFUND: u64 = 12_500;
 /// EIP-7825's limit for one transaction. Since Amsterdam it isn't about state
 /// gas.
 pub const GAS_CAP: u64 = 1 << 24;
+/// The most gas that a call can use for anything but new state if it isn't a transaction.
+pub const CALL_GAS_CAP: u64 = 50_000_000;
 /// EIP-7594's limit for one transaction.
 pub const BLOB_CAP: usize = 6;
 
@@ -636,10 +638,15 @@ fn pay_and_run(
     state.pay(&sender, &payment);
     state.set_nonce(&sender, transaction.nonce + 1);
 
-    // What is over EIP-7825's limit can only be state gas.
+    // What is over EIP-7825's limit can only be state gas. A call that doesn't have to
+    // keep to that limit has a higher one, so that nobody can make it run for longer.
     let mut left = transaction.gas - intrinsic;
-    if rules.fork >= Fork::Amsterdam && has_cap && left > GAS_CAP - intrinsic {
-        left = GAS_CAP - intrinsic;
+    if rules.fork >= Fork::Amsterdam {
+        let cap = if has_cap { GAS_CAP } else { CALL_GAS_CAP };
+        let most = cap.saturating_sub(intrinsic);
+        if left > most {
+            left = most;
+        }
     }
     let reservoir = transaction.gas - intrinsic - left;
     let start = state.snapshot();
