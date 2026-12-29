@@ -21,6 +21,16 @@
 //   the reason.
 
 mod check;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod mark;
+#[cfg(cargo_build)]
+mod mark {
+    include!(concat!(env!("OUT_DIR"), "/mark.rs"));
+}
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
 pub use check::{CheckReport, check_db, inspect_db};
 
 use std::fs::{File, OpenOptions};
@@ -214,7 +224,7 @@ fn sizes_of(head: &[u8; HEAD_SIZE]) -> [usize; PARTS] {
 }
 
 /// How far both files are at some time.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Mark {
     end: u64,
     index_end: u64,
@@ -240,15 +250,17 @@ impl Waiting {
         };
         let synced = sync(&self.paths[0]).and_then(|()| sync(&self.paths[1]));
         let mut files = lock(&self.files)?;
-        if synced.is_err() {
-            // Another wait may have ended well since then.
-            files.safe = files.safe_before;
-            files.is_unsure = true;
-        } else if files.is_unsure {
+        let Some((safe, is_unsure)) = mark::settled(
+            synced.is_ok(),
+            files.is_unsure,
+            &files.safe,
+            &files.safe_before,
+            &self.mark,
+        ) else {
             return Err(format!("{}: not all is on the disk", files.folder));
-        } else if self.mark.written >= files.safe.written {
-            files.safe = self.mark;
-        }
+        };
+        files.safe = safe;
+        files.is_unsure = is_unsure;
         synced
     }
 }
@@ -1179,12 +1191,20 @@ impl Files {
 
     fn sync(&mut self) -> Result<(), String> {
         self.write_again()?;
-        if let Err(error) = self.blocks.sync_all().and_then(|()| self.index.sync_all()) {
-            self.is_unsure = true;
-            return Err(format!("{}: {error}", self.folder));
+        let synced = self.blocks.sync_all().and_then(|()| self.index.sync_all());
+        let mark = self.mark();
+        // Nothing is unsure after `write_again`, so this always settles.
+        if let Some((safe, is_unsure)) = mark::settled(
+            synced.is_ok(),
+            self.is_unsure,
+            &self.safe,
+            &self.safe,
+            &mark,
+        ) {
+            self.safe = safe;
+            self.is_unsure = is_unsure;
         }
-        self.safe = self.mark();
-        Ok(())
+        synced.map_err(|error| format!("{}: {error}", self.folder))
     }
 
     /// If the system may have given up on something, writes all again that isn't surely on the
@@ -1294,7 +1314,7 @@ impl Files {
         }
         // A save can take long or fail while many blocks come, and after a power cut a start checks
         // only the last ones.
-        if self.written - self.safe.written >= CHECKED as u64 / 2 {
+        if mark::must_sync(self.written, self.safe.written, CHECKED as u64) {
             self.sync().map_err(std::io::Error::other)?;
         }
         self.is_torn = true;
@@ -1812,6 +1832,43 @@ mod tests {
         assert!(!restart::may_cut(None, 4, false, false));
         assert!(restart::may_cut(None, 4, true, false));
         assert!(restart::may_cut(None, 4, false, true));
+    }
+
+    /// What a wait for the disk leaves of the safe mark, named exactly, and when a block
+    /// has to wait for the disk.
+    #[test]
+    fn decides_what_a_wait_leaves() {
+        let mark = |written: u64| Mark {
+            end: 10 * written,
+            index_end: 3 * written,
+            written,
+        };
+        let (safe, before, now) = (mark(4), mark(2), mark(9));
+        // A sync that worked takes the mark to the newer one, and nothing is unsure.
+        assert_eq!(
+            mark::settled(true, false, &safe, &before, &now),
+            Some((now, false))
+        );
+        assert_eq!(
+            mark::settled(true, false, &now, &before, &safe),
+            Some((now, false))
+        );
+        // A sync that failed takes it back to what it was when the last wait began.
+        assert_eq!(
+            mark::settled(false, false, &safe, &before, &now),
+            Some((before, true))
+        );
+        assert_eq!(
+            mark::settled(false, true, &safe, &before, &now),
+            Some((before, true))
+        );
+        // Nothing counts on the files while the system may have lost something.
+        assert_eq!(mark::settled(true, true, &safe, &before, &now), None);
+        // Half the lines a start checks are the most that come without a sync.
+        assert!(!mark::must_sync(511, 0, 1024));
+        assert!(mark::must_sync(512, 0, 1024));
+        assert!(mark::must_sync(3 * CHECKED as u64, 1, CHECKED as u64));
+        assert!(!mark::must_sync(3, 3, CHECKED as u64));
     }
 
     /// A start keeps the block of the state on disk however the files look, and cuts them at

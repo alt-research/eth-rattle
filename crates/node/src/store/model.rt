@@ -1,0 +1,6 @@
+use std::marker::Model;
+
+impl Model for super::Mark {
+    ghost Value = { specs.Mark };
+    ghost Mark = { λ end index_end written. (end, index_end, written) };
+}

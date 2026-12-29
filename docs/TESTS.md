@@ -1627,6 +1627,11 @@ bazel test //crates/disk:disk_test
   same damage before it, refused with the files as they are; and a state
   whose block lies before the last thousand lines, which a start looks for in
   the whole index.
+- [The safe mark](../crates/node/src/store.rs) of the block store: what a
+  wait for the disk leaves of it when the sync works or fails, alone or
+  with the files unsure, and when so many blocks have come that the next
+  one waits for the disk. Two waits that end in either order, a failed
+  one after a good one and the other way round, are in the same tests.
 
 On Linux with a recent `strace`, also run the optional syscall tests.
 
