@@ -44,6 +44,169 @@ fn check(nodes: &mut Nodes, root: &Root, state: &Map, from: &[u8]) {
     assert_eq!(replay.get(root, from), Ok(wanted));
 }
 
+/// The worker owns the new path until publication. A point lookup,
+/// a proof and a walk must see the same private root in the meantime.
+#[test]
+fn worker_can_walk_its_unpublished_root() {
+    let mut parent = Nodes::new();
+    let mut old = Map::new();
+    let key = vec![0x30; 32];
+    let sibling = vec![0x90; 32];
+    let base = edit(
+        &mut parent,
+        EMPTY_ROOT,
+        &mut old,
+        vec![(key.clone(), vec![1; 40]), (sibling.clone(), vec![2; 40])],
+    );
+    let mut worker = parent.share().unwrap();
+    let mut current = old.clone();
+    let root = edit(
+        &mut worker,
+        base,
+        &mut current,
+        vec![(key.clone(), vec![3; 40])],
+    );
+    assert_eq!(worker.get(&root, &key), Ok(Some(vec![3; 40])));
+    assert!(!worker.proof(&root, &key).unwrap().is_empty());
+    assert_eq!(
+        parent.get(&root, &key),
+        Err(crate::TrieError::Missing(root))
+    );
+    check(&mut worker, &root, &current, &[0; 32]);
+    check(&mut worker, &root, &current, &sibling);
+    check(&mut parent, &base, &old, &key);
+    parent.add_own(worker.into_own());
+    check(&mut parent, &root, &current, &[0; 32]);
+    check(&mut parent, &base, &old, &key);
+}
+
+/// A save from a shared view must include its private path and retain
+/// older children that are already on the destination disk.
+#[test]
+fn worker_can_save_its_unpublished_root() {
+    let dir = std::env::temp_dir().join(format!("trie-worker-save-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let mut parent = Nodes::new();
+    let mut old = Map::new();
+    let key = vec![0x31; 32];
+    let sibling = vec![0x3f; 32];
+    let base = edit(
+        &mut parent,
+        EMPTY_ROOT,
+        &mut old,
+        vec![(key.clone(), vec![7; 40]), (sibling.clone(), vec![9; 40])],
+    );
+    let (mut disk, _) = Disk::open(path).unwrap();
+    parent.write(&mut disk, &base, None).unwrap();
+    disk.commit(&base).unwrap();
+    drop(parent);
+    let mut parent = Nodes::on(disk);
+    let mut worker = parent.share().unwrap();
+    let mut current = old.clone();
+    let root = edit(
+        &mut worker,
+        base,
+        &mut current,
+        vec![(key.clone(), vec![8; 40])],
+    );
+    assert_eq!(worker.get(&root, &key), Ok(Some(vec![8; 40])));
+    let mut disk = parent.take_disk().unwrap();
+    let written = worker.write(&mut disk, &root, None).unwrap();
+    disk.commit(&root).unwrap();
+    drop((disk, worker, parent));
+    let (disk, label) = Disk::open(path).unwrap();
+    assert_eq!(label, Some(root.to_vec()));
+    let mut reopened = Nodes::on(disk);
+    assert_eq!(reopened.get(&root, &key), Ok(Some(vec![8; 40])));
+    assert!(written.contains(&root));
+    check(&mut reopened, &root, &current, &[0; 32]);
+    check(&mut reopened, &base, &old, &[0; 32]);
+    drop(reopened);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Snapshot isolation, duplicate publication, settlement and a cold reopen
+/// must all preserve the canonical bytes, including the unchanged sibling.
+#[test]
+fn worker_proof_and_witness_survive_publication_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("trie-worker-views-{}", std::process::id()));
+    let path = dir.to_str().unwrap();
+    let (mut disk, _) = Disk::open(path).unwrap();
+    let mut old = Map::new();
+    let a = vec![0x41; 32];
+    let mut b = a.clone();
+    b[31] += 1;
+    let c = vec![0xab; 32];
+    let mut parent = Nodes::new();
+    let base = edit(
+        &mut parent,
+        EMPTY_ROOT,
+        &mut old,
+        vec![(a.clone(), vec![1; 40]), (c.clone(), vec![3; 40])],
+    );
+    parent.write(&mut disk, &base, None).unwrap();
+    disk.commit(&base).unwrap();
+    let mut parent = Nodes::on(disk);
+    let mut observer = parent.share().unwrap();
+    let mut worker = parent.share().unwrap();
+    let mut duplicate = worker.share_on();
+    let mut current = old.clone();
+    let root = edit(
+        &mut worker,
+        base,
+        &mut current,
+        vec![(a.clone(), vec![4]), (b.clone(), vec![2; 40])],
+    );
+    let mut second = old.clone();
+    assert_eq!(
+        edit(
+            &mut duplicate,
+            base,
+            &mut second,
+            vec![(b.clone(), vec![2; 40]), (a.clone(), vec![4])]
+        ),
+        root
+    );
+    let inspect = |nodes: &mut Nodes| {
+        check(nodes, &base, &old, &a);
+        check(nodes, &root, &current, &[0; 32]);
+        check(nodes, &root, &current, &b);
+        nodes.start_uses();
+        for key in [&a, &b, &c] {
+            assert_eq!(nodes.get(&root, key), Ok(current.get(key).cloned()));
+        }
+        let witness = nodes.take_uses().unwrap();
+        assert!(!witness.is_empty());
+        (nodes.proof(&root, &b).unwrap(), witness)
+    };
+    let expected = inspect(&mut worker);
+    assert_eq!(inspect(&mut duplicate), expected);
+    parent.add_own(worker.into_own());
+    parent.add_own(duplicate.into_own());
+    parent.settle();
+    assert_eq!(inspect(&mut parent), expected);
+    assert_eq!(
+        observer.get(&root, &a),
+        Err(crate::TrieError::Missing(root))
+    );
+    check(&mut observer, &base, &old, &a);
+    drop(observer);
+    parent.settle();
+    assert_eq!(inspect(&mut parent), expected);
+    let mut disk = parent.take_disk().unwrap();
+    let written = parent.write(&mut disk, &root, None).unwrap();
+    disk.commit(&root).unwrap();
+    parent.forget(&written);
+    parent.set_disk(disk);
+    assert_eq!(inspect(&mut parent), expected);
+    drop(parent);
+    let (disk, label) = Disk::open(path).unwrap();
+    assert_eq!(label, Some(root.to_vec()));
+    assert_eq!(inspect(&mut Nodes::seen(disk.view())), expected);
+    assert_eq!(inspect(&mut Nodes::on(disk)), expected);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn split_and_collapse_at_every_state_depth() {
     for depth in 0..64 {

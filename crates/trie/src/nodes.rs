@@ -398,6 +398,18 @@ enum FirstUse {
     Added,
 }
 
+/// Point reads, walks and saves see the same snapshot, including the
+/// path that only this worker has built. Keep the cache borrow separate.
+fn resident<'a>(
+    own: &'a Option<NodeMap>,
+    encoded: &'a AllNodes,
+    late: &'a Layers,
+    hash: &Hash,
+) -> Option<&'a Vec<u8>> {
+    let local = own.as_ref().and_then(|map| map.get(hash));
+    access::resident(local, encoded, late, hash)
+}
+
 /// Nodes of any number of tries.
 #[derive(Debug, Default)]
 pub struct Nodes {
@@ -956,10 +968,7 @@ impl Nodes {
 
     /// A node in memory, but for those that this thread has added to another one's.
     fn held(&self, hash: &Hash) -> Option<&Vec<u8>> {
-        match self.encoded.get(hash) {
-            Some(raw) => Some(raw),
-            None => self.late.get(hash),
-        }
+        access::resident(None, &self.encoded, &self.late, hash)
     }
 
     /// After this, `end_trial` can forget all nodes that come.
@@ -1067,13 +1076,7 @@ impl Nodes {
 
     /// A node in its encoded form, maybe with places after it.
     pub(crate) fn raw(&mut self, hash: &Hash, near: Near) -> Result<&Vec<u8>, TrieError> {
-        if let Some(raw) = self.own.as_ref().and_then(|own| own.get(hash)) {
-            return Ok(raw);
-        }
-        if let Some(raw) = self.encoded.get(hash) {
-            return Ok(raw);
-        }
-        if let Some(raw) = self.late.get(hash) {
+        if let Some(raw) = resident(&self.own, &self.encoded, &self.late, hash) {
             return Ok(raw);
         }
         if self.disk.is_none() && self.view.is_none() {
@@ -1098,7 +1101,7 @@ impl Nodes {
     /// The same for somebody who reads many of them once. They don't take the place of those
     /// that are read often.
     pub(crate) fn raw_once(&self, hash: &Hash, near: Near) -> Result<Vec<u8>, TrieError> {
-        match self.held(hash) {
+        match resident(&self.own, &self.encoded, &self.late, hash) {
             Some(raw) => Ok(raw.clone()),
             None => {
                 let (raw, actual) = self.candidate(hash, near)?;
@@ -1201,7 +1204,7 @@ impl Nodes {
         written: &mut Vec<Hash>,
     ) -> Result<u64, String> {
         let damaged = |error: TrieError| format!("the state is damaged: {error:?}");
-        let raw = match self.held(root) {
+        let raw = match resident(&self.own, &self.encoded, &self.late, root) {
             Some(_) if disk.is_fresh(root) => return Ok(disk.recall(root)),
             Some(raw) => raw,
             None if near == 0 => return Ok(disk.recall(root)),
