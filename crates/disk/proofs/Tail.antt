@@ -1,0 +1,136 @@
+-- A file observation supplies the 36-byte prefix at the requested
+-- cursor. Payload and alignment bytes need not all fit a read window.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌/◌, ◌%◌, ◌≤◌, ◌<◌
+from RattleGenerated.Prelude use Option, Some, None, cond, eqb, ⊤
+from Rattle.core.specs.Numbers.Bits use little_endian, of_big_endian
+from Rattle.disk.specs use Slot, scan_one
+from native.List use length, take
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Path use ◌≡◌, refl, ◌∙◌
+
+abbrev Bytes : Type 0
+Bytes = List ℕ
+
+-- The writer emits a length and the entire name, then payload and
+-- padding. Compute the expected slot and next boundary independently
+-- of the checked cursor and position functions.
+pub record Piece : Type 0 where
+  pub name : Bytes
+  pub size : ℕ
+
+abbrev prefix : Piece → Bytes
+prefix p = little_endian 4 p.size ++ p.name
+
+abbrev following : ℕ → Piece → ℕ
+following at p = at + ((36 + p.size + 15) / 16) * 16
+
+abbrev entry : ℕ → Piece → Slot
+entry at p = (of_big_endian (take 8 p.name), (at / 16) * 16777216 + p.size)
+
+abbrev fits : ℕ → Piece → Type 0
+fits at p = (length p.name ≡ 32) × (p.size < 16777216) ×
+  (16 ≤ at) × (at % 16 ≡ 0) × (at < 17592186044416)
+
+abbrev pub valid : ℕ → List Piece → Type 0
+valid _ [] = ⊤
+valid at (p ∷ ps) = fits at p × valid (following at p) ps
+
+abbrev pub finish : ℕ → List Piece → ℕ
+finish at [] = at
+finish at (p ∷ ps) = finish (following at p) ps
+
+abbrev pub headers : List Piece → List Bytes
+headers [] = []
+headers (p ∷ ps) = prefix p ∷ headers ps
+
+abbrev pub entries : ℕ → List Piece → List Slot
+entries _ [] = []
+entries at (p ∷ ps) = entry at p ∷ entries (following at p) ps
+
+-- Replay the step used by the scanner, returning no usable index on
+-- failure. At the committed end no further observation is consumed.
+abbrev pub scan : ℕ → ℕ → Bool → List Slot → List Bytes → Option (List Slot)
+scan at end _ slots [] = cond (eqb at end) (Some slots) None
+scan at end collect slots (h ∷ hs) =
+  let done = scan_one at end h collect slots in
+  cond (eqb at end) (Some slots)
+    (cond done.0 (scan done.1 end collect done.2 hs) None)
+
+bound : (at : ℕ) (ps : List Piece) → at ≤ finish at ps
+bound _ [] = omega
+bound at (p ∷ ps) = omega (bound (following at p) ps)
+
+pub one : (at end : ℕ) (p : Piece) (collect : Bool) (slots : List Slot) →
+  fits at p → following at p ≤ end →
+  scan_one at end (prefix p) collect slots ≡
+    (true, following at p, cond collect (slots ++ [ entry at p ]) slots)
+one at end p collect slots ok room = grind (ok, room)
+
+-- A valid sequence consumes precisely its extent, in physical order,
+-- and appends one slot per occurrence when collecting an index.
+pub consume : (at end : ℕ) (ps : List Piece) (collect : Bool) (slots : List Slot)
+  (more : List Bytes) → valid at ps → finish at ps ≤ end →
+  scan at end collect slots (headers ps ++ more) ≡
+    scan (finish at ps) end collect (cond collect (slots ++ entries at ps) slots) more
+consume at end [] collect slots more _ _ = grind (append-nil slots)
+consume at end (p ∷ ps) collect slots more ok room =
+  let next = following at p in
+  let enough : next ≤ end = omega (bound next ps, room) in
+  let step = one at end p collect slots ok.0 enough in
+  let out = cond collect (slots ++ [ entry at p ]) slots in
+  let rest = consume next end ps collect out more ok.1 room in
+  grind (step, rest, enough, append_assoc slots [ entry at p ] (entries next ps))
+
+stop : (end : ℕ) (collect : Bool) (slots : List Slot) (extra : List Bytes) →
+  scan end end collect slots extra ≡ Some slots
+stop _ _ _ [] = grind
+stop _ _ _ (_ ∷ _) = grind
+
+pub rebuild : (at : ℕ) (ps : List Piece) (extra : List Bytes) → valid at ps →
+  scan at (finish at ps) true [] (headers ps ++ extra) ≡ Some (entries at ps)
+rebuild at ps extra ok =
+  consume at (finish at ps) ps true [] extra ok (omega) ∙
+  stop (finish at ps) true (entries at ps) extra
+
+pub reject : (at end : ℕ) (ps : List Piece) (bad : Bytes) (rest : List Bytes) →
+  valid at ps → finish at ps < end →
+  (scan_one (finish at ps) end bad true (entries at ps)).0 ≡ false →
+  scan at end true [] (headers ps ++ (bad ∷ rest)) ≡ None
+reject at end ps bad rest ok extra fail =
+  let before = consume at end ps true [] (bad ∷ rest) ok (omega extra) in
+  grind (before, extra, fail)
+
+-- A committed end inside the next piece cannot produce a shorter index.
+pub torn : (at end : ℕ) (ps : List Piece) (p : Piece) (rest : List Bytes) →
+  valid at ps → fits (finish at ps) p →
+  finish at ps < end → end < following (finish at ps) p →
+  scan at end true [] (headers ps ++ (prefix p ∷ rest)) ≡ None
+torn at end ps p rest ok fits-p more short =
+  reject at end ps (prefix p) rest ok more (grind (fits-p, short))
+
+-- A restart sorts the slots. Model that library boundary by an arbitrary
+-- permutation. Count full (key, position) pairs, including duplicates.
+pub data Reorder : List Slot → List Slot → Type 0 where
+  unchanged : {xs : List Slot} → Reorder xs xs
+  exchange : (x y : Slot) (xs : List Slot) → Reorder (x ∷ y ∷ xs) (y ∷ x ∷ xs)
+  under : (x : Slot) (xs ys : List Slot) → Reorder xs ys → Reorder (x ∷ xs) (x ∷ ys)
+  chain : (xs ys zs : List Slot) → Reorder xs ys → Reorder ys zs → Reorder xs zs
+
+abbrev pub copies : Slot → List Slot → ℕ
+copies _ [] = 0
+copies wanted (x ∷ xs) =
+  cond (eqb x.0 wanted.0) (cond (eqb x.1 wanted.1) 1 0) 0 + copies wanted xs
+
+preserved : (q : Slot) (xs ys : List Slot) → Reorder xs ys → copies q xs ≡ copies q ys
+preserved _ _ _ unchanged = refl
+preserved _ _ _ (exchange _ _ _) = omega
+preserved q _ _ (under x xs ys rest) = grind (preserved q xs ys rest)
+preserved q _ _ (chain xs ys zs first last) = preserved q xs ys first ∙ preserved q ys zs last
+
+pub indexed : (at : ℕ) (ps : List Piece) (extra : List Bytes)
+  (before after : List Slot) (q : Slot) → valid at ps →
+  scan at (finish at ps) true [] (headers ps ++ extra) ≡ Some before →
+  Reorder before after → copies q after ≡ copies q (entries at ps)
+indexed at ps extra before after q ok result sorted =
+  grind (rebuild at ps extra ok, result, preserved q before after sorted)

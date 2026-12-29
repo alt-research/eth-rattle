@@ -42,7 +42,7 @@ fn restart_scan_rejects_wrapping_positions_before_indexing() {
     for start in [LIMIT - 48, LIMIT - 16] {
         let mut at = start;
         let mut slots = Vec::new();
-        let result = scan_pieces(&mut at, start + 96, Some(&mut slots), None, read);
+        let result = scan_pieces(&mut at, start + 96, Some(&mut slots), None, READ_SIZE, read);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
         assert_eq!(at, start + 48);
         assert_eq!(slots.len(), 1);
@@ -52,14 +52,14 @@ fn restart_scan_rejects_wrapping_positions_before_indexing() {
         // end is beyond the largest encodable start.
         at = start;
         assert_eq!(
-            scan_pieces(&mut at, start + 48, None, None, read).unwrap(),
+            scan_pieces(&mut at, start + 48, None, None, READ_SIZE, read).unwrap(),
             1
         );
         assert_eq!(at, start + 48);
     }
     for start in [LIMIT, LIMIT + STEP] {
         let mut at = start;
-        let result = scan_pieces(&mut at, start + 48, None, None, read);
+        let result = scan_pieces(&mut at, start + 48, None, None, READ_SIZE, read);
         assert_eq!(result.unwrap_err().kind(), ErrorKind::InvalidData);
         assert_eq!(at, start);
     }

@@ -1,0 +1,6 @@
+use std::marker::Model;
+
+impl Model for super::Slot {
+    ghost Value = { specs.Slot };
+    ghost Slot = { λ key place. (key, place) };
+}

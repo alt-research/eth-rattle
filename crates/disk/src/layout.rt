@@ -272,3 +272,61 @@ pub fn extract(mut bytes: Vec<u8>, at: usize, place: u64, hash: &[u8; 32]) -> Op
     }
     Some(bytes.split_off(at + 36))
 }
+
+/// The table uses the first eight bytes. A read checks the full name.
+#[total]
+pub(super) fn key_of(hash: &[u8; 32]) -> u64
+    ensures { result ≡ specs.key_of hash.now }
+{
+    let mut key = [0; 8];
+    key.copy_from_slice(hash.split_at(8).0);
+    u64::from_be_bytes(key)
+}
+
+/// Use a buffered prefix only when all 36 bytes are in this window.
+/// A missing or partial prefix needs a new read at the cursor.
+#[total]
+pub(super) fn prefix_at(bytes: &[u8], first: u64, at: u64) -> &[u8]
+    ensures { result.now ≡ specs.prefix_at bytes.now first at }
+{
+    if at < first || at - first > bytes.len() as u64 {
+        return bytes.split_at(0).0;
+    }
+    let rest = bytes.split_at((at - first) as usize).1;
+    if rest.len() < 36 {
+        return bytes.split_at(0).0;
+    }
+    rest.split_at(36).0
+}
+
+/// Validate a complete prefix before advancing or publishing its slot.
+/// The same step serves recovery and inspection without an index.
+#[total]
+pub(super) fn scan_one(
+    at: &mut u64, end: u64, prefix: &[u8], collect: bool, slots: &mut Vec<super::Slot>,
+) -> bool
+    ensures { (result, at.new, slots.new) ≡ specs.scan_one at.old end prefix.now collect slots.old }
+    ensures advances { result ≡ true → (at.old < at.new) × (at.new ≤ end) }
+    ensures unchanged { result ≡ false → (at.new ≡ at.old) × (slots.new ≡ slots.old) }
+{
+    if prefix.len() != 36 {
+        return false;
+    }
+    let (bytes, name) = prefix.split_at(4);
+    let mut word = [0; 4];
+    word.copy_from_slice(bytes);
+    let n = u32::from_le_bytes(word);
+    let Some(next) = piece_end(*at, n, end) else {
+        return false;
+    };
+    let Some(place) = position(*at, n as u64) else {
+        return false;
+    };
+    if collect {
+        let mut hash = [0; 32];
+        hash.copy_from_slice(name);
+        slots.push(super::Slot { key: key_of(&hash), place });
+    }
+    *at = next;
+    true
+}

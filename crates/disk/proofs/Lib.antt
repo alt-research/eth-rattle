@@ -12,6 +12,7 @@ from Rattle.disk.specs use encode, decode, word, matches, extract, position, sta
 from RattleGenerated.Prelude use Some, ◌≤◌
 from std.List use List, ◌++◌
 from std.Path use ◌≡◌
+pub mod Tail
 
 -- All eight bytes of a stored word survive, irrespective of the suffix.
 pub stored_word : (n : ℕ) (xs : List ℕ) → n < 2 ^ 64 → word (little_endian 8 n ++ xs) 0 ≡ n
