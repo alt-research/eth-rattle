@@ -4,7 +4,7 @@ use super::{
     Entry, Link, Near, Node, Nodes, TrieError, codec, decode_held, decode_node, decode_with_size,
     encode_node, keccak256, put_known, rewrite,
 };
-ghost { from Rattle.trie.specs.Change use same, merge, Swept, Prefix, deleted, empty, Stored, Fork };
+ghost { from Rattle.trie.specs.Change use same, merge, Swept, Prefix, deleted, empty, Stored, Fork, Placed, Attached, Collapsed, Seed, blanks, Split };
 
 #[total]
 fn identical(a: &Link, b: &Link) -> bool
@@ -60,10 +60,32 @@ pub(super) fn leaves(old: Option<Entry>, edits: &[Entry]) -> Vec<Entry>
     out
 }
 
+/// Initialize the sixteen slots without relying on a derived clone contract.
+#[total]
+fn vacant() -> Vec<Link>
+    ensures { result ≡ blanks }
+{
+    let mut links = Vec::with_capacity(16);
+    let mut i = 0usize;
+    while i < 16 {
+        links.push(Link::Empty);
+        i += 1;
+    }
+    links
+}
+
+#[total]
+fn suffix(tail: &[u8], next: Link) -> Node
+    ensures { result ≡ specs.extension tail.now next }
+{
+    Node::Extension(tail.to_vec(), next)
+}
+
 impl Nodes {
     /// Decode without recording a witness use, e.g. for a newly built child.
     pub(super) fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError>
         ensures vacant { result ≡ Ok None → link.now ≡ None }
+        ensures present { (n : _) → result ≡ Ok (Some n) → link.now ≢ None }
     {
         match link {
             Link::Empty => Ok(None),
@@ -129,6 +151,7 @@ impl Nodes {
     ) -> Result<Link, TrieError>
         ensures absent { result ≡ Ok None → (empty links ≡ true) ⊎ ((r : _) × (link ≡ Some r) × (r.now ≡ None)) }
         ensures fork { (r : _) → result ≡ Ok r → ((changed ≡ 0) × ((x : _) × (link ≡ Some x) × (r ≡ x.now))) ⊎ Fork links r }
+        ensures collapse { (r : _) → result ≡ Ok r → ((changed ≡ 0) × ((x : _) × (link ≡ Some x) × (r ≡ x.now))) ⊎ Collapsed links r }
     {
         if let (Some(link), 0) = (link, changed) {
             return Ok(codec::copy_link(link));
@@ -142,10 +165,15 @@ impl Nodes {
                 return Err(TrieError::Node);
             }
             let is_new = link.is_none() || (changed >> last) & 1 == 1;
-            if !is_new {
-                self.checked(&links[last], depth + 1, length)?;
-            }
-            return self.prefixed(&[last as u8], &links[last]);
+            let child = &links[last];
+            // Use the exact record just checked. Reading it again can
+            // repeat a disk lookup and would separate the two observations.
+            let decoded = if is_new {
+                self.node(child)?
+            } else {
+                self.checked(child, depth + 1, length)?
+            };
+            return Ok(self.attach(&[last as u8], decoded, child));
         }
         Ok(self.store(&Node::Branch(links)))
     }
@@ -153,13 +181,22 @@ impl Nodes {
     /// The node that a link leads to, moved further down by a path.
     fn prefixed(&mut self, path: &[u8], link: &Link) -> Result<Link, TrieError>
         ensures absent { result ≡ Ok None → link.now ≡ None }
+        ensures attached { (r : _) → result ≡ Ok r → Attached path.now link.now r }
     {
         if path.is_empty() {
             return Ok(codec::copy_link(link));
         }
-        match rewrite::prepend(path, self.node(link)?, link) {
-            None => Ok(Link::Empty),
-            Some(node) => Ok(self.store(&node)),
+        let child = self.node(link)?;
+        Ok(self.attach(path, child, link))
+    }
+
+    fn attach(&mut self, path: &[u8], child: Option<Node>, link: &Link) -> Link
+        ensures placed { Placed (specs.prepend path.now child link.now) result }
+        ensures empty { (result ≡ None) ↔ (child ≡ None) }
+    {
+        match rewrite::prepend(path, child, link) {
+            None => Link::Empty,
+            Some(node) => self.store(&node),
         }
     }
 
@@ -214,28 +251,63 @@ impl Nodes {
                     return Err(TrieError::Node);
                 }
                 if agreed == path.len() {
-                    self.check_branch(&next, depth + agreed, length)?;
-                    let new = self.change(&next, &kept, depth + agreed)?;
+                    // An extension must end at a branch. Pass the checked
+                    // children straight to the sweep without reopening it.
+                    let at = depth + agreed;
+                    let Some(Node::Branch(links)) = self.checked(&next, at, length)? else {
+                        return Err(TrieError::Node);
+                    };
+                    let new = self.change_branch(Some(&next), links, &kept, at, length)?;
                     if identical(&new, &next) {
                         return Ok(codec::copy_link(link));
                     }
                     return self.prefixed(&path, &new);
                 }
-                let (prefix, digit, tail) = rewrite::split(&path, agreed).ok_or(TrieError::Node)?;
-                let mut links = vec![Link::Empty; 16];
-                let Some(slot) = links.get_mut(digit as usize) else {
-                    return Err(TrieError::Node);
-                };
-                *slot = if tail.is_empty() {
-                    next
-                } else {
-                    self.store(&Node::Extension(tail.to_vec(), next))
-                };
-                let branch = self.change_branch(None, links, &kept, depth + agreed, length)?;
-                self.prefixed(prefix, &branch)
+                self.split_change(&path, agreed, next, &kept, depth + agreed, length)
             }
             Some(Node::Branch(links)) => self.change_branch(Some(link), links, changes, depth, length),
         }
+    }
+
+    /// A key leaves the extension at `at`. The branch is one edge
+    /// above the old suffix and is updated at the divergence depth.
+    fn split_change(
+        &mut self,
+        path: &[u8],
+        at: usize,
+        next: Link,
+        edits: &[Entry],
+        depth: usize,
+        length: usize,
+    ) -> Result<Link, TrieError>
+        ensures absent { result ≡ Ok None → deleted edits.now ≡ true }
+        ensures split { (r : _) → result ≡ Ok r → Split path.now at next edits.now depth r }
+    {
+        let (prefix, digit, tail) = rewrite::split(path, at).ok_or(TrieError::Node)?;
+        let links = self.seed(digit, tail, next)?;
+        let branch = self.change_branch(None, links, edits, depth, length)?;
+        self.prefixed(prefix, &branch)
+    }
+
+    /// Only the original extension's edge is populated before the sweep.
+    pub(super) fn seed(
+        &mut self,
+        digit: u8,
+        tail: &[u8],
+        next: Link,
+    ) -> Result<Vec<Link>, TrieError>
+        ensures seeded { (ls : _) → result ≡ Ok ls → Seed digit tail.now next ls }
+    {
+        if digit >= 16 {
+            return Err(TrieError::Node);
+        }
+        let mut links = vacant();
+        links[digit as usize] = if tail.is_empty() {
+            next
+        } else {
+            self.store(&suffix(tail, next))
+        };
+        Ok(links)
     }
 
     fn change_branch(
@@ -248,6 +320,7 @@ impl Nodes {
     ) -> Result<Link, TrieError>
         ensures absent { result ≡ Ok None → (deleted edits.now ≡ true) ⊎ ((r : _) × (original ≡ Some r) × (r.now ≡ None)) }
         ensures sweep { (r : _) → result ≡ Ok r → (new : _) × (m : _) × Swept depth edits.now links new m × (((x : _) → original ≡ Some x → Fork links x.now) → Fork new r) }
+        ensures fresh { original ≡ None → (r : _) → result ≡ Ok r → (new : _) × (m : _) × Swept depth edits.now links new m × Fork new r × Collapsed new r }
     {
         let changed = self.change_children(&mut links, edits, depth)?;
         self.finish_branch(original, links, changed, depth, length)

@@ -1,0 +1,253 @@
+-- Compose real prefix attachment with the mutable fork induction.
+-- The read-back obligation is local to the child that is reattached.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌
+from native.List use length, take, length-take_of_le
+from Rattle.trie.specs use Form, Reference, Row, prepend, partition, occupied, branch as fork-form
+from Rattle.trie.specs.State use Bytes, Binding, apply, ordered, group, shared, digit
+from Rattle.trie.specs.Change use Placed, Attached, Collapsed, Split
+from Rattle.trie.crate.proofs.Batch use RootIs, SameWrites
+from Rattle.trie.crate.proofs.Image use Digest, address, next, tab
+from Rattle.trie.crate.proofs.Wire use encoding
+from Rattle.trie.crate.proofs.Replay use covers
+from Rattle.trie.crate.proofs.Runs use expand, ranked
+from Rattle.trie.crate.proofs.Leaves use unique
+from Rattle.trie.crate.proofs.Paths use changes
+from Rattle.trie.crate.proofs.Spine use Surface, link, actual, represents, reattach, peel
+from Rattle.trie.crate.proofs.Frames use Names, stored, Context, Below, target
+use Rattle.trie.crate.proofs.Branch as branch
+use Rattle.trie.crate.proofs.Buckets as buckets
+use Rattle.trie.crate.proofs.Filter as filter
+use Rattle.trie.crate.proofs.Frames as frames
+use Rattle.trie.crate.proofs.Roots as roots
+use Rattle.trie.crate.proofs.Cache as cache
+use Rattle.trie.crate.proofs.Updates as updates
+use Rattle.trie.crate.proofs.Links as links
+from RattleGenerated.Prelude use ⊤
+from std.List use List, [], ◌∷◌
+from std.Bool use true, false
+from std.Option use Option, none, some
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ◌≡◌, ap, refl, sym, ◌∙◌
+
+abbrev Named : Digest → Option Form → Reference → Type 0
+Named _ none _ = ⊤
+Named digest (some f) r = Names digest f r
+
+placed : (digest : Digest) (f : Option Form) (r : Reference) →
+  Placed f r → Named digest f r → r ≡ link digest f
+placed _ none _ empty _ = empty
+placed digest (some f) r ok names = stored digest f r ok names
+
+abbrev pub Read : Type 0
+Read = Reference → Option Form
+
+-- A zero-length prefix is the no-read case. Otherwise, use the very
+-- form which the executable contract supplies to rewrite::prepend.
+abbrev pub Seen : Digest → Read → {p : Bytes} {child r : Reference} → Attached p child r → Type 0
+Seen _ _ (inl _) = ⊤
+Seen digest read {p} {child} {r} (inr attached) =
+  (read child ≡ attached.1.0) × Named digest (prepend p attached.1.0 child) r
+
+abbrev pub Join : Digest → ℕ → ℕ → Bytes → List Binding → Reference → Reference → Type 0
+Join digest n depth p rows child r =
+  (done : Attached p child r) × (read : Read) × (f : Option Form) ×
+  Surface digest n (depth + length p) rows f ×
+  (read (link digest f) ≡ f) × Seen digest read done
+
+pub attach : (digest : Digest) (n depth : ℕ) (p : Bytes) (rows : List Binding) (child r : Reference) →
+  covers depth p rows → Join digest n depth p rows child r →
+  child ≡ actual digest n (depth + length p) rows →
+  r ≡ actual digest (n + length p) depth rows
+attach digest n depth p rows child r path (inl idle, read, f, surface, named, seen) correct =
+  grind (idle.0, idle.1, correct)
+attach digest n depth p rows child r path (inr got, read, f, surface, named, seen) correct =
+  let located = correct ∙ sym (represents digest n (depth + length p) rows f surface) in
+  let same = sym seen.0 ∙ ap read located ∙ named in
+  let built = prepend p got.1.0 child in
+  let emitted = placed digest built r got.1.3 seen.1 in
+  let exactly : built ≡ prepend p f (link digest f) =
+    ap (λ t. prepend p t child) same ∙ ap (prepend p f) located in
+  emitted ∙ ap (link digest) exactly
+    ∙ represents digest (n + length p) depth rows (prepend p f (link digest f))
+        (reattach digest n depth p rows f got.0 path surface)
+
+-- A prefix has one of two origins. An extension may filter deletion
+-- misses before descending or splitting. A newly unary fork takes the
+-- group for the surviving digit, which can have an empty edit slice.
+abbrev pub Route : ℕ → List Binding → List Binding → Bytes → List Binding → List Binding → Type 0
+Route depth xs edits p prior batch =
+  ((old : Bytes) × (rows : List Row) × (at : ℕ) ×
+    (partition old depth (expand edits) [] (length old) ≡ some (rows, at)) ×
+    (p ≡ take at old) × covers depth old xs × unique edits ×
+    (prior ≡ xs) × (batch ≡ branch.bindings rows))
+  ⊎ ((d : ℕ) × (p ≡ [ d ]) × (prior ≡ group depth d xs) × (batch ≡ group depth d edits))
+
+pub routed : (depth : ℕ) (xs edits : List Binding) (p : Bytes) (prior batch : List Binding) →
+  depth ≤ 64 → ordered [] xs → changes edits → covers depth p (apply xs edits) →
+  Route depth xs edits p prior batch → apply prior batch ≡ apply xs edits
+routed depth xs edits p prior batch bound ok valid covered (inl part) =
+  let kept = filter.keep part.0 depth edits in
+  let checked = filter.partitioned part.0 depth xs edits part.1 part.2 bound ok valid part.6 part.5 part.3 in
+  let actual = part.8 ∙ ap branch.bindings checked.0
+    ∙ branch.recover kept (filter.valid part.0 depth edits valid) in
+  rw (part.7, actual) checked.1
+routed depth xs edits p prior batch bound ok valid covered (inr only-one) =
+  let d = only-one.0 in
+  let path = peel depth d [] (apply xs edits) (rw (sym only-one.1) covered) in
+  let equal = sym (buckets.distribute depth d xs edits ok valid) ∙ roots.all-here depth d (apply xs edits) path.0 in
+  rw (only-one.2, only-one.3) equal
+
+-- Bound the number of physical frames separately from the number of
+-- remaining nibbles. A split in the first digit consumes no prefix.
+abbrev Family : Type 1
+Family = ℕ → ℕ → Below
+
+abbrev Move : Digest → Family → Family
+Move digest smaller fuel depth xs edits r =
+  (p : Bytes) × (n : ℕ) × (prior : List Binding) × (batch : List Binding) × (child : Reference) ×
+  (fuel ≡ n + length p) × Route depth xs edits p prior batch × covers depth p (apply xs edits) ×
+  smaller n (depth + length p) prior batch child ×
+  Join digest n depth p (apply xs edits) child r
+
+abbrev Local : Digest → Family → Family
+Local digest smaller fuel depth xs edits r = (n : ℕ) × (fuel ≡ suc n) ×
+  frames.Step digest n depth (smaller n (suc depth)) xs edits r
+
+abbrev pub Run : Digest → ℕ → Family
+Run digest zero fuel depth xs edits r = frames.Frames digest fuel depth xs edits r
+Run digest (suc count) fuel depth xs edits r =
+  Context fuel depth xs edits ×
+    (frames.Frames digest fuel depth xs edits r ⊎
+      (Local digest (Run digest count) fuel depth xs edits r ⊎
+       Move digest (Run digest count) fuel depth xs edits r))
+
+context : (digest : Digest) (count fuel depth : ℕ) (xs edits : List Binding) (r : Reference) →
+  Run digest count fuel depth xs edits r → Context fuel depth xs edits
+context _ zero zero _ _ _ _ base = base.0
+context _ zero (suc _) _ _ _ _ base = base.0
+context _ (suc _) _ _ _ _ _ more = more.0
+
+abbrev Correct : Digest → Family → Type 0
+Correct digest family =
+  (fuel depth : ℕ) (xs edits : List Binding) (r : Reference) → family fuel depth xs edits r →
+    r ≡ actual digest fuel depth (apply xs edits)
+
+base : (digest : Digest) (old : roots.Cache) → roots.Sound (encoding digest) old →
+  Correct digest (frames.Frames digest)
+base digest old sound fuel depth xs edits r run =
+  let ctx = context digest 0 fuel depth xs edits r run in
+  let eq = updates.equivalent digest old fuel depth [] xs edits
+    ∙ roots.correct (encoding digest) old sound fuel depth [] ctx.3.0 xs edits ctx.1 ctx.2 ctx.0 ctx.3.1 in
+  frames.recursive digest old sound fuel depth xs edits r run
+    ∙ ap (address digest 1 (apply xs edits)) eq
+
+move : (digest : Digest) (smaller : Family) → Correct digest smaller →
+  (fuel depth : ℕ) (xs edits : List Binding) (r : Reference) → Context fuel depth xs edits →
+  Move digest smaller fuel depth xs edits r → r ≡ actual digest fuel depth (apply xs edits)
+move digest smaller ih fuel depth xs edits r ctx frame =
+  let p = frame.0 in
+  let n = frame.1 in
+  let same = routed depth xs edits p frame.2 frame.3 (omega ctx.0) ctx.1 ctx.2 frame.7 frame.6 in
+  let next = ih n (depth + length p) frame.2 frame.3 frame.4 frame.8 in
+  let child = next ∙ ap (actual digest n (depth + length p)) same in
+  rw frame.5 (attach digest n depth p (apply xs edits) frame.4 r frame.7 frame.9 child)
+
+fork : (digest : Digest) (old : roots.Cache) → roots.Sound (encoding digest) old →
+  (count : ℕ) → Correct digest (Run digest count) →
+  (fuel depth : ℕ) (xs edits : List Binding) (r : Reference) → Context fuel depth xs edits →
+  Local digest (Run digest count) fuel depth xs edits r →
+  r ≡ actual digest fuel depth (apply xs edits)
+fork digest old sound count ih fuel depth xs edits r ctx frame =
+  let n = frame.0 in
+  let below = Run digest count n (suc depth) in
+  let children : (a b : List Binding) (child : Reference) → below a b child →
+        target digest old n (suc depth) a b child = λ a b child done.
+    frames.model digest old sound n (suc depth) a b child
+      (context digest count n (suc depth) a b child done) (ih n (suc depth) a b child done) in
+  let fits : Context (suc n) depth xs edits = rw (sym frame.1) ctx in
+  rw frame.1 (frames.step digest old sound n depth below children xs edits r fits frame.2)
+
+-- Each child is proved by induction. A run supplies only the observed
+-- writes and local read-back facts, never a recursive answer.
+pub recursive : (digest : Digest) (old : roots.Cache) → roots.Sound (encoding digest) old →
+  (count : ℕ) → Correct digest (Run digest count)
+recursive digest old sound zero = base digest old sound
+recursive digest old sound (suc count) =
+  λ fuel depth xs edits r run.
+    let ih = recursive digest old sound count in
+    elim run.1 [
+      inl plain ↦ base digest old sound fuel depth xs edits r plain
+    | inr here ↦ elim here [
+        inl branch ↦ fork digest old sound count ih fuel depth xs edits r run.0 branch
+      | inr prefix ↦ move digest (Run digest count) ih fuel depth xs edits r run.0 prefix
+      ]
+    ]
+
+pub root : (digest : Digest) (trace : cache.Trace) (old : roots.Cache) →
+  cache.Resolved (encoding digest) trace old → (xs input edits : List Binding) →
+  changes input → SameWrites input edits → (r : Reference) (count : ℕ) →
+  Run digest count 64 0 xs edits r →
+  RootIs (encoding digest) (apply xs input) (links.finish digest (digest [ 128 ]) r)
+root digest trace old ready xs input edits valid same r count run =
+  let enc = encoding digest in
+  let sound = cache.sound enc trace old ready in
+  let ctx = context digest count 64 0 xs edits r run in
+  let output = recursive digest old sound count 64 0 xs edits r run in
+  let post = apply xs edits in
+  let correct = updates.updated digest trace old ready xs input edits ctx.1 valid ctx.2 same in
+  let equal = updates.equivalent digest old 64 0 [] xs edits
+    ∙ roots.correct enc old sound 64 0 [] ctx.3.0 xs edits ctx.1 ctx.2 ctx.0 ctx.3.1 in
+  (correct.0, ap (links.finish digest (digest [ 128 ])) output ∙ frames.finish digest post
+    ∙ ap digest (sym equal) ∙ correct.1)
+
+-- Consume the exact sweep and attachment returned by split_change.
+-- Seed.table proves the old-table premise from the original edge.
+pub split-fork : (digest : Digest) (count n depth at : ℕ) (path : Bytes) (old : Reference)
+  (xs batch : List Binding) (r : Reference) →
+  (cut : Split path at old (expand batch) depth r) →
+  Context (suc n) depth xs batch →
+  cut.4 ≡ tab 16 (next digest n depth xs) →
+  frames.Calls (λ d rows. Run digest count n (suc depth) (group depth d xs) (branch.bindings rows)) cut.9.2 →
+  ranked depth batch → 1 < (occupied 0 0 0 cut.7).0 → Names digest (fork-form cut.7) cut.6 →
+  (x y : Binding) (tail : List Binding) → apply xs batch ≡ x ∷ y ∷ tail →
+  shared depth (digit x depth) (y ∷ tail) ≡ false →
+  Run digest (suc count) (suc n) depth xs batch cut.6
+split-fork digest count n depth at path old xs batch r cut ctx before children sorted live hash x y tail rows apart =
+  (ctx, inr (inl (n, refl, (cut.4, cut.7, cut.8, before, cut.9, children, sorted, cut.10,
+    live, hash, (x, y, tail, rows, apart)))))
+
+pub split-parent : (digest : Digest) (count fuel depth at : ℕ) (path : Bytes) (old : Reference)
+  (xs edits : List Binding) (rows : List Row) (r : Reference) →
+  (cut : Split path at old rows (depth + at) r) →
+  Context (fuel + at) depth xs edits → covers depth path xs → unique edits →
+  partition path depth (expand edits) [] (length path) ≡ some (rows, at) →
+  covers depth cut.0 (apply xs edits) →
+  Run digest count fuel (depth + at) xs (branch.bindings rows) cut.6 →
+  (read : Read) (f : Option Form) → Surface digest fuel (depth + at) (apply xs edits) f →
+  read (link digest f) ≡ f → Seen digest read cut.12 →
+  Run digest (suc count) (fuel + at) depth xs edits r
+split-parent digest count fuel depth at path old xs edits rows r cut ctx all distinct filtered covered child read f surface named seen =
+  let size : length cut.0 ≡ at = grind (cut.3, length-take_of_le at path) in
+  let part : cut.0 ≡ take at path = grind cut.3 in
+  (ctx, inr (inr (cut.0, fuel, xs, branch.bindings rows, cut.6, omega size,
+    inl (path, rows, at, filtered, part, all, distinct, refl, refl), covered, rw size child,
+    (cut.12, read, f, rw size surface, named, seen))))
+
+-- The digit is chosen by the actual occupancy scan. An untouched
+-- survivor may use a base frame even when all writes hit other slots.
+pub collapse : (digest : Digest) (count n depth : ℕ) (xs edits : List Binding)
+  (ls : List Reference) (r : Reference) → Context (suc n) depth xs edits →
+  (collapsed : Collapsed ls r) → (one : (occupied 0 0 0 ls).0 ≡ 1) →
+  let d = (occupied 0 0 0 ls).1 in let child = (collapsed one).1.0 in
+  covers depth [ d ] (apply xs edits) →
+  Run digest count n (suc depth) (group depth d xs) (group depth d edits) child →
+  (read : Read) (f : Option Form) → Surface digest n (suc depth) (apply xs edits) f →
+  read (link digest f) ≡ f → Seen digest read (collapsed one).1.2 →
+  Run digest (suc count) (suc n) depth xs edits r
+collapse digest count n depth xs edits ls r ctx collapsed one covered smaller read f surface named seen =
+  let d = (occupied 0 0 0 ls).1 in
+  let found = (collapsed one).1 in
+  let step : depth + length [ d ] ≡ suc depth = omega in
+  (ctx, inr (inr ([ d ], n, group depth d xs, group depth d edits, found.0, omega,
+    inr (d, refl, refl, refl), covered, rw step smaller,
+    (found.2, read, f, rw step surface, named, seen))))

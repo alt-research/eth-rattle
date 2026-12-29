@@ -1,0 +1,85 @@
+-- Turn the actual one-slot table into the old table needed by the
+-- mutable fork theorem. No other sibling needs a read or a digest.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.List use length, get_elem?, get_elem?-eq-none, get_elem?-eq-get_or, set,
+  length-set, get_or-replicate, length-replicate
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, same_elements
+from Rattle.trie.specs use Reference, Form, extension, branch
+from Rattle.trie.specs.State use Bytes, Binding, group, shared, digit, node
+from Rattle.trie.specs.Change use Seed, blanks
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.crate.proofs.Spine use link, canonical, front
+from Rattle.trie.crate.proofs.Frames use Names, stored, below-root
+from Rattle.trie.crate.proofs.Image use Digest, slot, next, tab, width
+from Rattle.trie.crate.proofs.Replay use covers
+from Rattle.trie.crate.proofs.Roots use all-here
+from Rattle.trie.crate.proofs.Wire use encoding
+use Rattle.trie.crate.proofs.Links as links
+from std.List use List, [], ◌∷◌
+from std.Bool use true, false
+from std.Option use some, none
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+blank-width : length blanks ≡ 16
+blank-width = length-replicate 16 none
+
+blank : (j : ℕ) → j < 16 → get_elem? blanks j ≡ some none
+blank j small = get_elem?-eq-get_or blanks none (omega (blank-width, small))
+  ∙ ap some (get_or-replicate none none 16 small)
+
+elsewhere : (depth d j : ℕ) (xs : List Binding) →
+  shared depth d xs ≡ true → ¬ (j ≡ d) → group depth j xs ≡ []
+elsewhere _ _ _ [] _ _ = refl
+elsewhere depth d j (x ∷ xs) path away =
+  grind (path, away, elsewhere depth d j xs (grind path) away)
+
+one : (digest : Digest) (n depth d : ℕ) (xs : List Binding) (r : Reference) →
+  d < 16 → shared depth d xs ≡ true → r ≡ next digest n depth xs d →
+  set blanks d r ≡ tab 16 (next digest n depth xs)
+one digest n depth d xs r bound whole same =
+  let f = next digest n depth xs in
+  let fresh = set blanks d r in
+  same_elements fresh (tab 16 f) (λ j.
+    let inside : j < 16 → get_elem? fresh j ≡ get_elem? (tab 16 f) j = λ small.
+      let center = at_set_same blanks d r (omega (blank-width, bound)) ∙ ap some same in
+      let outside : ¬ (j ≡ d) → get_elem? fresh j ≡ some (f j) = λ away.
+        let missing : f j ≡ none = rw (elsewhere depth d j xs whole away) refl in
+        at_set_other blanks d j r away ∙ blank j small ∙ ap some (sym missing) in
+      let hit : get_elem? fresh j ≡ some (f j) = grind only (center, outside) in
+      hit ∙ sym (slot 16 j f small) in
+    let beyond : 16 ≤ j → get_elem? fresh j ≡ get_elem? (tab 16 f) j = λ large.
+      get_elem?-eq-none fresh {n = j} (omega (large, length-set blanks d r, blank-width))
+        ∙ sym (get_elem?-eq-none (tab 16 f) {n = j} (omega (large, width 16 f))) in
+    grind only (inside, beyond))
+
+-- The suffix is empty exactly when the old fork is the immediate child.
+edge : (digest : Digest) (q : Bytes) (old : Form) (d : ℕ) (ls : List Reference) →
+  let original = links.store digest (encode old) in
+  (made : Seed d q original ls) →
+  Names digest (extension q original) made.1.0 →
+  made.1.0 ≡ link digest (some (front digest q old))
+edge _ [] _ _ _ made _ = made.1.2 refl
+edge digest (a ∷ q) old d ls made named =
+  stored digest (extension (a ∷ q) (links.store digest (encode old))) made.1.0
+    (made.1.3 (omega)) named
+
+pub table : (digest : Digest) (n depth d : ℕ) (q : Bytes) (x y : Binding) (xs : List Binding)
+  (ls : List Reference) →
+  let rows = x ∷ y ∷ xs in let at = suc depth + length q in
+  let old = branch (tab 16 (next digest n at rows)) in
+  let original = links.store digest (encode old) in
+  shared depth d rows ≡ true → covers (suc depth) q rows →
+  shared at (digit x at) (y ∷ xs) ≡ false →
+  (made : Seed d q original ls) → Names digest (extension q original) made.1.0 →
+  ls ≡ tab 16 (next digest (suc n + length q) depth rows)
+table digest n depth d q x y xs ls whole path apart made named =
+  let rows = x ∷ y ∷ xs in
+  let fuel = suc n + length q in
+  let old = branch (tab 16 (next digest n (suc depth + length q) rows)) in
+  let saved = edge digest q old d ls made named in
+  let canonical-bytes = canonical digest n (suc depth) q x y xs path apart in
+  let equal = saved ∙ ap (links.store digest) (sym canonical-bytes)
+    ∙ below-root digest depth rows (node (encoding digest) fuel (suc depth) [] rows) in
+  let matches : made.1.0 ≡ next digest fuel depth rows d =
+    rw (all-here depth d rows whole) equal in
+  made.1.1 ∙ one digest fuel depth d rows made.1.0 made.0 whole matches
