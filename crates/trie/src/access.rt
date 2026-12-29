@@ -86,3 +86,24 @@ pub(super) fn resident<'a>(
         None => late.get(hash),
     }
 }
+
+/// Count worker records before looking for duplicates. Tracking requires
+/// the per-record effects of Nodes::insert.
+#[total]
+pub(super) fn bulk(count: usize, trial: bool, witness: bool, collecting: bool) -> bool
+    ensures { result ≡ specs.bulk count trial witness collecting }
+{
+    !trial && !witness && !collecting && count >= super::map::FEWEST_TOGETHER
+}
+
+/// The high digit chooses a worker and the low digit its local map.
+#[total]
+pub(super) fn bucket(first: u8) -> (usize, usize)
+    ensures { result ≡ specs.bucket first }
+    ensures bounds { (result.0 < 16) × (result.1 < 16) }
+    ensures joined { result.0 * 16 + result.1 ≡ first }
+{
+    let index = first as usize;
+    let width = super::map::WIDTH;
+    (index / width, index % width)
+}

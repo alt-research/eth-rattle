@@ -28,7 +28,7 @@ use threads::{Crew, Work, processors, share_out};
 
 use crate::codec::put_places;
 pub(crate) use crate::codec::{joined, shared};
-use crate::map::{AllNodes, Digits, FEWEST_TOGETHER, Layers, NodeMap};
+use crate::map::{AllNodes, Digits, Layers, NodeMap};
 use crate::wire::encode as encode_node;
 use crate::{Entry, codec, nibbles, wire};
 use crate::{access, rewrite};
@@ -425,6 +425,9 @@ pub struct Nodes {
     flat: Option<Asker>,
     /// Threads that wait for work, if there are any. A copy doesn't have them.
     crew: Option<Arc<Crew>>,
+    /// Number of worker records before deduplication and whether the crew published them.
+    #[cfg(test)]
+    pub(crate) last_batch: Option<(usize, bool)>,
 }
 
 /// A node authenticated on the way in from disk.
@@ -724,6 +727,8 @@ impl Nodes {
             roots: Roots::default(),
             flat: None,
             crew: None,
+            #[cfg(test)]
+            last_batch: None,
         }
     }
 
@@ -833,17 +838,28 @@ impl Nodes {
     fn add_all(&mut self, made: Vec<Digits>) {
         self.make_way();
         let count: usize = made.iter().map(Digits::len).sum();
-        let is_plain = self.added.is_none() && self.used.is_none() && self.touched.is_none();
         if let Some(crew) = &self.crew
-            && is_plain
-            && count >= FEWEST_TOGETHER
+            && access::bulk(
+                count,
+                self.added.is_some(),
+                self.used.is_some(),
+                self.touched.is_some(),
+            )
             && processors() > 1
         {
             self.late.add_together(made, &self.encoded, crew);
+            #[cfg(test)]
+            {
+                self.last_batch = Some((count, true));
+            }
             return;
         }
         for (hash, raw) in made.into_iter().flat_map(Digits::into_all) {
             self.insert(hash, raw);
+        }
+        #[cfg(test)]
+        {
+            self.last_batch = Some((count, false));
         }
     }
 
@@ -1653,6 +1669,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use super::*;
+    use crate::map::FEWEST_TOGETHER;
     use crate::whole::Trie;
     use crate::{codec::put_link, compact, listed};
 

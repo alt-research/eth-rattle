@@ -14,6 +14,8 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use threads::{Crew, Work, processors};
 
+use crate::access;
+
 type Hash = [u8; 32];
 
 /// Nodes in their encoded form, in no order. They can have places after them.
@@ -214,13 +216,15 @@ type List = Vec<(Hash, Vec<u8>)>;
 
 /// How many digits there are.
 const DIGITS: usize = 16;
+/// Number of maps within one high digit.
+pub(super) const WIDTH: usize = PARTS / DIGITS;
 
 impl Digits {
     pub fn new(nodes: NodeMap) -> Digits {
         let mut digits = Vec::new();
         digits.resize_with(DIGITS, || Vec::with_capacity(nodes.len() / DIGITS + 4));
         for (hash, raw) in nodes {
-            digits[(hash[0] >> 4) as usize].push((hash, raw));
+            digits[access::bucket(hash[0]).0].push((hash, raw));
         }
         Digits(digits)
     }
@@ -254,12 +258,10 @@ impl Work for Adding {
             .unwrap_or_else(PoisonError::into_inner);
         let new = std::mem::take(&mut *new);
         let mut parts = Vec::new();
-        parts.resize_with(PARTS / DIGITS, NodeMap::default);
+        parts.resize_with(WIDTH, NodeMap::default);
         for (hash, raw) in new.into_iter().flatten() {
             if !self.encoded.contains_key(&hash) && self.late.get(&hash).is_none() {
-                parts[hash[0] as usize % (PARTS / DIGITS)]
-                    .entry(hash)
-                    .or_insert(raw);
+                parts[access::bucket(hash[0]).1].entry(hash).or_insert(raw);
             }
         }
         parts

@@ -1,0 +1,247 @@
+-- A worker list contains (hash, physical record) pairs. Workers are
+-- concatenated in plan order, including any duplicates between workers.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from native.List use length
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from Rattle.trie.specs use bulk, bucket, byte, equal
+from Rattle.trie.specs.State use Binding, Bytes
+from Rattle.trie.specs use Form, Reference
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.specs.State use bytes, lookup
+from Rattle.trie.crate.proofs.Readback use Copies, memory, shared, publish, settle, Holds, Available
+from Rattle.trie.crate.proofs.Image use Digest, Layout, transfer
+from Rattle.trie.crate.proofs.Retained use View, backed, Ready, lookup-at, reader, restart, restarted, Answers
+from Rattle.trie.crate.proofs.Wire use encoding, Valid
+from Rattle.trie.crate.proofs.Positions use Complete
+from Rattle.trie.crate.proofs.Replay use run
+from Rattle.trie.crate.proofs.Batch use RootIs
+from Rattle.trie.crate.proofs.Updates use top
+from std.Logic use Empty, inl, inr, ◌⊎◌
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, false, true, cond
+from std.Option use Option, none, some
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌, refl, ◌∙◌
+
+-- The threshold applies to the number supplied by the workers, before
+-- lookup in either shared map. A crew and more than one CPU are required.
+pub boundary : (bulk 999 false false false ≡ false) ×
+  (bulk 1000 false false false ≡ true) × (bulk 1001 false false false ≡ true)
+boundary = (refl, refl, refl)
+
+pub tracked : (n : ℕ) → (bulk n true false false ≡ false) ×
+  (bulk n false true false ≡ false) × (bulk n false false true ≡ false)
+tracked _ = (refl, refl, refl)
+
+abbrev Piece : Type 0
+Piece = Option Bytes
+
+abbrev choose : Piece → Piece → Piece
+choose none y = y
+choose (some x) _ = some x
+
+-- Serial insertion keeps a previous record and otherwise the first
+-- match. The key comparison always uses the whole hash.
+abbrev pub serial : Bytes → Piece → List Binding → Piece
+serial _ found [] = found
+serial key found (x ∷ xs) =
+  serial key (cond (equal x.key key) (choose found (some x.value)) found) xs
+
+pub occupied : (key raw : Bytes) (xs : List Binding) →
+  serial key (some raw) xs ≡ some raw
+occupied _ _ [] = refl
+occupied key raw (x ∷ xs) = grind (occupied key raw xs)
+
+-- A partition preserves relative order within a digit. The second
+-- partition selects the local map of the worker for the high digit.
+abbrev select : (Bytes → ℕ) → ℕ → List Binding → List Binding
+select _ _ [] = []
+select route i (x ∷ xs) =
+  let rest = select route i xs in
+  cond (eqb (route x.key) i) (x ∷ rest) rest
+
+abbrev high : Bytes → ℕ
+high key = (bucket (byte key 0)).0
+
+abbrev low : Bytes → ℕ
+low key = (bucket (byte key 0)).1
+
+abbrev pub shard : Bytes → List Binding → List Binding
+shard key xs = select low (low key) (select high (high key) xs)
+
+same : (route : Bytes → ℕ) (key : Bytes) (xs : List Binding) (found : Piece) →
+  serial key found (select route (route key) xs) ≡ serial key found xs
+same _ _ [] _ = refl
+same route key (x ∷ xs) found =
+  let next = cond (equal x.key key) (choose found (some x.value)) found in
+  grind (same_bytes x.key key, same route key xs found, same route key xs next)
+
+abbrev pub incoming : Bytes → List Binding → Piece
+incoming key xs = serial key none (shard key xs)
+
+pub routed : (key : Bytes) (xs : List Binding) → incoming key xs ≡ serial key none xs
+routed key xs = same low key (select high (high key) xs) none ∙ same high key xs none
+
+abbrev pending : Copies → Piece → Copies
+pending c next = record { own = next; base = c.base; late = c.late; disk = c.disk }
+
+-- Both publishing directly into the base and adding a new layer keep
+-- existing records. A subsequent settle cannot change the visible bytes.
+abbrev pub put : Bool → Copies → Bytes → List Binding → Copies
+put split c key xs = publish split (pending c (incoming key xs))
+
+pub equivalent : (split : Bool) (c : Copies) (key : Bytes) (xs : List Binding) →
+  memory (put split c key xs) ≡ serial key (shared c) xs
+equivalent split c key xs =
+  let old = λ (raw : Bytes). occupied key raw xs in
+  grind (routed key xs, old)
+
+pub settled : (split : Bool) (c : Copies) (key : Bytes) (xs : List Binding) →
+  memory (settle (put split c key xs)) ≡ serial key (shared c) xs
+settled split c key xs = grind (equivalent split c key xs)
+
+-- Evidence supplied by the workers, independent of the implementation
+-- of either insertion path. Equal keys may carry different placements.
+abbrev pub Agrees : Bytes → Bytes → List Binding → Type 0
+Agrees _ _ [] = ⊤
+Agrees key body (x ∷ xs) =
+  (x.key ≡ key → Holds body (some x.value)) × Agrees key body xs
+
+abbrev pub Occurs : Bytes → List Binding → Type 0
+Occurs _ [] = Empty
+Occurs key (x ∷ xs) = (x.key ≡ key) ⊎ Occurs key xs
+
+decide : (flag : Bool) → (flag ≡ true) ⊎ (flag ≡ false)
+decide true = inl refl
+decide false = inr refl
+
+compare : (a b : Bytes) → (a ≡ b) ⊎ (¬ (a ≡ b))
+compare a b =
+  elim (decide (equal a b)) [
+    inl eq ↦ inl (grind (eq, same_bytes a b))
+  | inr diff ↦ inr (grind (diff, same_bytes a b))
+  ]
+
+first-hit : (key body : Bytes) (x : Binding) (xs : List Binding) →
+  x.key ≡ key → Holds body (some x.value) → Holds body (serial key none (x ∷ xs))
+first-hit key body x xs match-key given =
+  (given.0, grind (match-key, same_bytes x.key key, occupied key x.value xs, given.1))
+
+matches : (key body : Bytes) (xs : List Binding) → Agrees key body xs →
+  ((serial key none xs ≡ none) × (¬ (Occurs key xs))) ⊎ Holds body (serial key none xs)
+matches _ _ [] _ = inl (refl, λ bad. elim bad [ ])
+matches key body (x ∷ xs) agree =
+  elim (compare x.key key) [
+    inl eq ↦ inr (first-hit key body x xs eq (agree.0 eq))
+  | inr diff ↦
+    let skip : serial key none (x ∷ xs) ≡ serial key none xs =
+      grind (diff, same_bytes x.key key) in
+    elim (matches key body xs agree.1) [
+      inl absent ↦ inl (skip ∙ absent.0, λ found.
+        elim found [ inl eq ↦ absurd (diff eq) | inr rest ↦ absent.1 rest ])
+    | inr held ↦ inr (held.0, skip ∙ held.1)
+    ]
+  ]
+
+emitted : (key body : Bytes) (xs : List Binding) → Agrees key body xs →
+  Occurs key xs → Holds body (serial key none xs)
+emitted key body xs agree found =
+  elim (matches key body xs agree) [
+    inl absent ↦ absurd (absent.1 found)
+  | inr held ↦ held
+  ]
+
+-- The parent has no private worker overlay. It may already have a
+-- record with different position words. A disk-only record can be
+-- shadowed provided that the incoming record has the same body.
+abbrev pub Prior : Bytes → Copies → Bytes → List Binding → Type 0
+Prior body c key xs =
+  (c.own ≡ none) × Available body c ×
+  (memory c ≡ none → Agrees key body xs)
+
+-- A newly emitted record is usable unless a different body was already
+-- present at the same key. No agreement at unrelated keys is required.
+abbrev pub Added : Bytes → Copies → Bytes → List Binding → Type 0
+Added body c key xs = (Agrees key body xs × Occurs key xs) ×
+  ((shared c ≡ none) ⊎ Holds body (shared c))
+
+-- Retaining the same key in the parent takes priority even when
+-- the incoming batch has many copies of it.
+kept : (key body : Bytes) (c : Copies) (xs : List Binding) →
+  Holds body (shared c) → Holds body (serial key (shared c) xs)
+kept key body c xs (hints, was) = (hints, rw was (occupied key _ xs))
+
+pub preserved : (key body : Bytes) (c : Copies) (xs : List Binding) (result : Copies) →
+  memory result ≡ serial key (shared c) xs → result.disk ≡ c.disk →
+  Prior body c key xs → Available body result
+preserved key body c xs result same-key file (parent, inl saved, _) =
+  let had : Holds body (shared c) = (saved.0, grind (parent, saved.1)) in
+  let live = kept key body c xs had in
+  inl (live.0, same-key ∙ live.1)
+preserved key body c xs result same-key file (parent, inr old, agreement) =
+  let selected : memory result ≡ serial key none xs = grind (parent, old.0, same-key) in
+  elim (matches key body xs (agreement old.0)) [
+    inl absent ↦ inr (selected ∙ absent.0, (old.1.0, file ∙ old.1.1))
+  | inr held ↦ inl (held.0, selected ∙ held.1)
+  ]
+
+pub installed : (key body : Bytes) (c : Copies) (xs : List Binding) (result : Copies) →
+  memory result ≡ serial key (shared c) xs → Added body c key xs → Available body result
+installed key body c xs result same-key (worker, inl absent) =
+  let fresh = emitted key body xs worker.0 worker.1 in
+  inl (fresh.0, grind (absent, same-key, fresh.1))
+installed key body c xs result same-key (_, inr old) =
+  let live = kept key body c xs old in
+  inl (live.0, same-key ∙ live.1)
+
+-- Only local pre-publication observations are needed. The batch
+-- consists of physical records, the rows of a trie are logical values.
+abbrev pub Provided : Digest → View → List Binding → Reference → Form → Type 0
+Provided _ _ _ none _ = Empty
+Provided _ _ _ (some (false, raw)) f = (raw ≡ encode f) × Valid f
+Provided digest view batch (some (true, key)) f =
+  let body = encode f in let c = view.table key in
+  (key ≡ digest body) × Valid f × Complete body ×
+    (Prior body c key batch ⊎ Added body c key batch)
+
+abbrev pub after : Bool → View → List Binding → View
+after split view batch = record {
+  table = λ key. settle (put split (view.table key) key batch);
+  epoch = view.epoch;
+  slot = view.slot;
+}
+
+covered : (digest : Digest) (view : View) (split : Bool) (batch : List Binding)
+  (ref : Reference) (f : Form) → Provided digest view batch ref f →
+  backed digest (after split view batch) false ref f
+covered _ _ _ _ none _ bad = elim bad [ ]
+covered _ _ _ _ (some (false, _)) _ inline = inline
+covered digest view split batch (some (true, key)) f given =
+  let c = view.table key in let result = (after split view batch).table key in
+  let visible = settled split c key batch in
+  let file : result.disk ≡ c.disk = grind in
+  let live : Available (encode f) result =
+    elim given.3 [
+      inl old ↦ preserved key (encode f) c batch result visible file old
+    | inr new ↦ installed key (encode f) c batch result visible new
+    ] in
+  (given.0, given.1, given.2, live, λ bad. absurd (grind bad))
+
+-- Apply to either root of the same batch, including one made entirely
+-- of old nodes. Both reads after reopening start from an empty cache.
+pub read-after : (digest : Digest) (view : View) (split : Bool) (batch : List Binding)
+  (places : Bytes → Bytes) (rows : List Binding) (hash key : Bytes) →
+  length key ≡ 32 → bytes key → RootIs (encoding digest) rows hash →
+  Layout digest (Provided digest view batch) 64 0 0 [] rows →
+  let next = after split view batch in
+  (run 129 (reader digest next false) key 0 false (top rows hash) ≡ some (lookup key rows)) ×
+  Answers digest (restart next places) rows hash key
+read-after digest view split batch places rows hash key size good root given =
+  let next = after split view batch in
+  let ready : Ready digest next false rows =
+    transfer digest (Provided digest view batch) (backed digest next false)
+      (covered digest view split batch) 64 0 0 [] rows given in
+  let cold = λ (flag : Bool). lookup-at digest (restart next places) flag rows hash key
+      size good root (restarted digest next places flag rows ready) in
+  (lookup-at digest next false rows hash key size good root ready, (cold true, cold false))
