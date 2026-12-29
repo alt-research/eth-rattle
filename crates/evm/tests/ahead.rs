@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
-use evm::{Address, Block, Brake, Evm, Fork, Guesses, Meter, State, Transaction};
+use evm::{Address, Block, Brake, Changes, Evm, Fork, Guesses, Meter, State, Transaction};
 use u256::U256;
 
 const SENDER: Address = [1; 20];
@@ -267,22 +267,30 @@ fn guesses() {
         own.finish_transaction(Fork::Osaka);
         (found, own.end_ahead().unwrap())
     };
+    // What a thread knows that asks for all changes each time.
+    let is_old = |left: &mut evm::Left| {
+        let mut known = Changes::default();
+        guesses.show_changes(&mut known);
+        left.has_become_old(&known)
+    };
     let (_, first) = run(1, 1, Some(9));
     let (found, mut second) = run(2, 1, None);
     assert_eq!(found, number(5));
-    assert!(!second.has_become_old());
+    assert!(!is_old(&mut second));
     first.show(None);
+    // A thread that hasn't asked since doesn't know it.
+    assert!(!second.has_become_old(&Changes::default()));
     // It stays old until the others leave again what it has found.
-    assert!(second.has_become_old());
-    assert!(second.has_become_old());
+    assert!(is_old(&mut second));
+    assert!(is_old(&mut second));
     let (_, same) = run(1, 1, Some(5));
     same.show(Some(&first));
-    assert!(!second.has_become_old());
+    assert!(!is_old(&mut second));
     first.show(Some(&same));
-    assert!(second.has_become_old());
+    assert!(is_old(&mut second));
     let (found, mut second) = run(2, 1, None);
     assert_eq!(found, number(9));
-    assert!(!second.has_become_old());
+    assert!(!is_old(&mut second));
     // This one comes before.
     assert_eq!(run(0, 1, None).0, number(5));
 
@@ -295,7 +303,7 @@ fn guesses() {
     state.notes_writes = true;
     state.finish_transaction(Fork::Osaka);
     assert!(state.correct(Some(&first), &guesses, 1));
-    assert!(second.has_become_old());
+    assert!(is_old(&mut second));
     let (found, second) = run(2, 1, None);
     assert_eq!(found, number(8));
     assert!(state.could_take(&second));

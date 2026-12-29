@@ -9,8 +9,9 @@ use std::sync::Arc;
 
 use disk::Disk;
 use evm::{
-    Accesses, Address, Block, Drafting, Evm, Fork, Guesses, Hash, Known, Left, Making, Meter, Plan,
-    State, Trace, TraceOptions, Transaction, create_address, delegation_to, warm_precompiles,
+    Accesses, Address, Block, Changes, Drafting, Evm, Fork, Guesses, Hash, Known, Left, Making,
+    Meter, Plan, State, Trace, TraceOptions, Transaction, create_address, delegation_to,
+    warm_precompiles,
 };
 use hashes::keccak256;
 use threads::Crew;
@@ -605,9 +606,11 @@ fn run_ahead(
     index: usize,
     turn: &mut Ahead,
 ) {
+    let mut known = Changes::default();
+    guesses.show_changes(&mut known);
     if turn
         .as_mut()
-        .is_some_and(|(_, left)| !left.has_become_old())
+        .is_some_and(|(_, left)| !left.has_become_old(&known))
     {
         return;
     }

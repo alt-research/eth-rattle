@@ -11,7 +11,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use evm::{
-    Accesses, Block, Brake, Draft, Drafting, Fork, Guesses, Hash, Known, Lead, Left, Plan, State,
+    Accesses, Block, Brake, Changes, Draft, Drafting, Fork, Guesses, Hash, Known, Lead, Left, Plan,
+    State,
 };
 use evm::{
     Caller, Calls, Errand, Errands, GUESSES, Guess, Quest, Slots, Unknown, Walker, Ways, named_in,
@@ -379,6 +380,10 @@ pub(crate) struct Finished {
 pub(crate) struct Turns {
     turns: Vec<Mutex<Turn>>,
     is_under_way: Vec<AtomicBool>,
+    /// One more than the number of changes after which somebody has found each one still right.
+    /// Without this, all threads would look at all of them after each change. If it runs again
+    /// later, then it starts from no fewer changes.
+    checked: Vec<AtomicUsize>,
     /// The first one that the block hasn't come to.
     next: AtomicUsize,
     guesses: Arc<Guesses>,
@@ -404,13 +409,16 @@ impl Turns {
     pub fn new(transactions: usize) -> Turns {
         let mut turns = Vec::with_capacity(transactions);
         let mut is_under_way = Vec::with_capacity(transactions);
+        let mut checked = Vec::with_capacity(transactions);
         for _ in 0..transactions {
             turns.push(Mutex::new(Turn::Waiting(0)));
             is_under_way.push(AtomicBool::new(false));
+            checked.push(AtomicUsize::new(0));
         }
         Turns {
             turns,
             is_under_way,
+            checked,
             next: AtomicUsize::new(0),
             guesses: Arc::new(Guesses::new()),
             calls: Arc::new(Calls::new()),
@@ -539,9 +547,20 @@ impl Turns {
     }
 
     /// Runs a transaction ahead, unless the block has come to it. It runs again only if it
-    /// would find something else now, and at once if it ends because of that. Says whether it has
-    /// run.
-    fn run(&self, index: usize, mut work: impl FnMut() -> Result<Finished, Miss>) -> bool {
+    /// would find something else now, as far as its thread knows, and at once if it ends because
+    /// of that. Says whether it has run.
+    fn run(
+        &self,
+        index: usize,
+        known: &Changes,
+        mut work: impl FnMut() -> Result<Finished, Miss>,
+    ) -> bool {
+        // The block itself may wait for this lock, so nobody takes it for nothing.
+        if self.is_under_way[index].load(Ordering::Relaxed)
+            || self.checked[index].load(Ordering::Relaxed) > known.count()
+        {
+            return false;
+        }
         let Ok(mut turn) = self.turns[index].try_lock() else {
             return false;
         };
@@ -549,8 +568,9 @@ impl Turns {
         let (old, mut times) = match std::mem::replace(&mut *turn, Turn::Taken) {
             Turn::Waiting(times) if times == 0 || may_run(times) => (None, times),
             Turn::Done(mut old, times) => {
-                if !may_run(times) || !old.left.has_become_old() {
+                if !may_run(times) || !old.left.has_become_old(known) {
                     *turn = Turn::Done(old, times);
+                    self.checked[index].store(known.count() + 1, Ordering::Relaxed);
                     return false;
                 }
                 (Some(old), times)
@@ -602,9 +622,10 @@ impl Turns {
         draft: impl FnOnce(),
     ) {
         let mut draft = Some(draft);
+        let mut known = Changes::default();
         for &index in first {
             if index >= self.next.load(Ordering::Relaxed) && !self.has_ended() {
-                self.run(index, || work(index));
+                self.run(index, &known, || work(index));
             }
         }
         loop {
@@ -612,12 +633,13 @@ impl Turns {
                 Ok(changes) => *changes,
                 Err(_) => return,
             };
+            self.guesses.show_changes(&mut known);
             let mut has_run = false;
             for index in self.next.load(Ordering::Relaxed)..self.turns.len() {
                 if self.has_ended() {
                     return;
                 }
-                has_run |= self.run(index, || work(index));
+                has_run |= self.run(index, &known, || work(index));
             }
             if has_run {
                 continue;
@@ -996,6 +1018,8 @@ pub(crate) fn threads_with_signatures(threads: usize, transactions: usize) -> us
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use evm::Address;
     use u256::U256;
 
@@ -1344,6 +1368,52 @@ mod tests {
         assert!(alone.is_err());
         assert!(run_ahead(&mut state, &block, &rules, &transaction, None).is_some());
     }
+    /// A thread that has come through all of them runs those again that began with a wrong guess,
+    /// and does something else only once all are right.
+    #[test]
+    fn runs_again_until_all_are_right() {
+        let contract = [200; 20];
+        let mut state = State::new();
+        for number in 1..=5 {
+            state.set_balance(&[number; 20], U256::from_u64(1 << 60));
+        }
+        // Adds 1 to slot 0.
+        state.set_code(&contract, vec![0x60, 1, 0x5f, 0x54, 0x01, 0x5f, 0x55]);
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap();
+        let mut own = state.share().unwrap();
+        let mut rules = Rules::FRONTIER;
+        rules.fork = Fork::Osaka;
+        let block = some_block();
+        let turns = Turns::new(5);
+        let runs = Cell::new(0);
+        let work = |index: usize| {
+            runs.set(runs.get() + 1);
+            let mut dice = Dice(1);
+            let mut transaction = some_transaction(&mut dice);
+            transaction.sender = [index as u8 + 1; 20];
+            transaction.to = Some(contract);
+            transaction.value = u256::ZERO;
+            transaction.data = Vec::new();
+            let guesses = Some((Arc::clone(&turns.guesses), index));
+            run_ahead(&mut own, &block, &rules, &transaction, guesses).ok_or(Miss::Other)
+        };
+        // Otherwise so few wouldn't be worth it.
+        turns.has_drafter.store(false, Ordering::Relaxed);
+        // Each of them begins before the one that it needs.
+        turns.run_all(&[4, 3, 2, 1, 0], work, || turns.end());
+        assert_eq!(runs.get(), 9);
+        let mut known = Changes::default();
+        turns.guesses.show_changes(&mut known);
+        for (index, turn) in turns.turns.iter().enumerate() {
+            let turn = std::mem::replace(&mut *turn.lock().unwrap(), Turn::Taken);
+            let Turn::Done(mut old, _) = turn else {
+                panic!("{index} hasn't run");
+            };
+            assert!(!old.left.has_become_old(&known), "{index}");
+        }
+    }
+
     fn some_block() -> Block {
         Block {
             chain_id: 1,
@@ -1471,7 +1541,7 @@ mod tests {
             Fork::Cancun,
             Fork::Osaka,
         ];
-        let (mut taken, mut refused, mut again) = (0, 0, 0);
+        let (mut taken, mut refused, mut again, mut settled) = (0, 0, 0, 0);
         for seed in 1..1500u64 {
             let mut dice = Dice(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
             let mut rules = Rules::FRONTIER;
@@ -1543,16 +1613,53 @@ mod tests {
                     }
                 }
             }
-            let ahead = |own: &mut State, index: usize| {
+            let ahead = |own: &mut State, known: &Changes, index: usize| {
                 let guesses = Some((Arc::clone(&turns.guesses), index));
-                turns.run(index, || {
+                turns.run(index, known, || {
                     let guesses = guesses.clone();
                     let run = run_ahead(own, &block, &rules, &transactions[index], guesses);
                     run.ok_or(Miss::Other)
-                });
+                })
             };
+            // Two threads, which don't always know the newest changes.
+            let mut known = [Changes::default(), Changes::default()];
             for _ in 0..dice.below(3 * transactions.len() as u64 + 1) {
-                ahead(&mut own, dice.below(transactions.len() as u64) as usize);
+                let known = &mut known[dice.below(2) as usize];
+                if dice.below(3) == 0 {
+                    turns.guesses.show_changes(known);
+                }
+                ahead(
+                    &mut own,
+                    known,
+                    dice.below(transactions.len() as u64) as usize,
+                );
+            }
+            // Once a thread finds nothing more to run, all have started from what others leave.
+            if dice.below(2) == 0 {
+                let known = &mut known[dice.below(2) as usize];
+                loop {
+                    turns.guesses.show_changes(known);
+                    let mut has_run = false;
+                    for index in 0..transactions.len() {
+                        has_run |= ahead(&mut own, known, index);
+                    }
+                    if !has_run {
+                        break;
+                    }
+                }
+                for (index, turn) in turns.turns.iter().enumerate() {
+                    let turn = turn.lock().unwrap();
+                    let old = match &*turn {
+                        Turn::Done(old, times) if *times < TIMES_AHEAD => old,
+                        _ => continue,
+                    };
+                    let guesses = Some((Arc::clone(&turns.guesses), index));
+                    let transaction = &transactions[index];
+                    let new = run_ahead(&mut own, &block, &rules, transaction, guesses).unwrap();
+                    assert_eq!(format!("{:?}", new.receipt), format!("{:?}", old.receipt));
+                    assert!(!new.left.show(Some(&old.left)), "seed {seed}");
+                    settled += 1;
+                }
             }
             let mut drafting = Drafting::new(own.share_on());
             for (index, transaction) in transactions.iter().enumerate() {
@@ -1580,7 +1687,11 @@ mod tests {
                 assert_eq!(found, expected[index], "seed {seed}, transaction {index}");
                 if index + 1 < transactions.len() && dice.below(2) == 0 {
                     let rest = (transactions.len() - index - 1) as u64;
-                    ahead(&mut own, index + 1 + dice.below(rest) as usize);
+                    let known = &mut known[dice.below(2) as usize];
+                    if dice.below(3) > 0 {
+                        turns.guesses.show_changes(known);
+                    }
+                    ahead(&mut own, known, index + 1 + dice.below(rest) as usize);
                     again += 1;
                 }
             }
@@ -1588,6 +1699,6 @@ mod tests {
             let draft = Some((drafting.draft().unwrap(), root));
             assert_eq!(state.commit_from(draft), Ok(root), "seed {seed}");
         }
-        assert!(taken > 2000 && refused > 2000 && again > 2000);
+        assert!(taken > 2000 && refused > 2000 && again > 2000 && settled > 2000);
     }
 }

@@ -30,7 +30,7 @@ use crate::flats::{
     Step, encode_account, find_account, find_slot, flat_of, lose_storage, use_flat,
 };
 use crate::frame::Stack;
-use crate::guesses::{Changed, Guesses, Writes};
+use crate::guesses::{Changed, Changes, Guesses, Writes};
 use crate::jumps::destinations;
 use crate::known::Known;
 use crate::listing::{Accounts, Listed, Storages, list};
@@ -711,9 +711,9 @@ impl Left {
     }
 
     /// Whether others have since shown that a slot will hold something else than this has
-    /// found there.
-    pub fn has_become_old(&mut self) -> bool {
-        self.starts.has_become_old()
+    /// found there, as far as the thread knows that asks.
+    pub fn has_become_old(&mut self, known: &Changes) -> bool {
+        self.starts.has_become_old(known)
     }
 }
 
@@ -1124,7 +1124,7 @@ impl State {
             return false;
         };
         if brake.looks_at_others() {
-            brake.was_old = self.starts.as_mut().is_some_and(Starts::has_become_old);
+            brake.was_old = self.starts.as_mut().is_some_and(Starts::is_old_now);
         }
         brake.is_on()
     }

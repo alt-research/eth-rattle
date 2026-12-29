@@ -40,15 +40,33 @@ pub(crate) struct Last {
     pub accounts: BTreeMap<Address, Encoded>,
 }
 
+/// A slot for which a transaction has changed the guess, by its place in the block.
+pub(crate) type Change = (usize, Address, U256);
+
+/// The changes that one thread knows of. It asks for more only now and then, since all threads
+/// would stand in line if each of them asked for each transaction.
+#[derive(Debug, Default)]
+pub struct Changes(Vec<Change>);
+
+impl Changes {
+    /// How many there are.
+    pub fn count(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn after(&self, seen: usize) -> &[Change] {
+        self.0.get(seen..).unwrap_or(&[])
+    }
+}
+
 #[derive(Debug)]
 pub struct Guesses {
     parts: Vec<Mutex<Part>>,
     /// The same for the accounts that change. No transaction starts from these, since the block
     /// itself changes most of them once more.
     accounts: Mutex<BTreeMap<Address, BTreeMap<usize, Changed>>>,
-    /// Each change of a guess for a slot, with the transaction that has made it, and how many
-    /// there are.
-    changes: RwLock<Vec<(usize, Address, U256)>>,
+    /// Each change of a guess for a slot, and how many there are.
+    changes: RwLock<Vec<Change>>,
     count: AtomicUsize,
 }
 
@@ -91,24 +109,24 @@ impl Guesses {
         self.count.load(Ordering::Acquire)
     }
 
-    /// The slots of these accounts that an earlier transaction than this one has changed after the
-    /// first `seen` changes, which then become all of them.
-    pub(crate) fn changes_before(
-        &self,
-        index: usize,
-        seen: &mut usize,
-        is_one: impl Fn(&Address) -> bool,
-    ) -> Vec<(Address, U256)> {
-        let mut out = Vec::new();
-        if let Ok(changes) = self.changes.read() {
-            for (by, address, key) in changes.get(*seen..).unwrap_or(&[]) {
-                if *by < index && is_one(address) {
-                    out.push((*address, *key));
-                }
-            }
-            *seen = changes.len();
+    /// Adds the changes that a thread doesn't know yet to those that it does.
+    pub fn show_changes(&self, known: &mut Changes) {
+        if self.count_changes() == known.count() {
+            return;
         }
-        out
+        if let Ok(changes) = self.changes.read() {
+            let new = changes.get(known.count()..).unwrap_or(&[]);
+            known.0.extend_from_slice(new);
+        }
+    }
+
+    /// The changes after the first `seen`, or none if somebody adds some right now. For whoever
+    /// would rather ask again later than wait.
+    pub(crate) fn changes_now(&self, seen: usize) -> Vec<Change> {
+        match self.changes.try_read() {
+            Ok(changes) => changes.get(seen..).unwrap_or(&[]).to_vec(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// Notes how a transaction changes accounts, instead of what `old` says.
