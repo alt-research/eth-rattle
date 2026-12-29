@@ -147,14 +147,62 @@ fn request(method: &str, parameters: &str) -> String {
     format!("{{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"{method}\",\"params\":{parameters}}}")
 }
 
-/// A new folder for a client, which no other test has, even if it takes the same name.
-fn folder(name: &str) -> PathBuf {
+/// A new path even when another process runs the same test.
+fn temporary(name: &str) -> PathBuf {
     static NEXT: AtomicU16 = AtomicU16::new(0);
     let number = NEXT.fetch_add(1, Ordering::Relaxed);
     let name = format!("eth-rattle-{name}-{}-{number}", std::process::id());
-    let folder = std::env::temp_dir().join(name);
+    std::env::temp_dir().join(name)
+}
+
+fn folder(name: &str) -> PathBuf {
+    let folder = temporary(name);
     let _ = std::fs::remove_dir_all(&folder);
     folder
+}
+
+/// Several clients may read this file, even after a restart.
+struct GenesisFile(String);
+
+impl GenesisFile {
+    fn new(name: &str, text: &str) -> Self {
+        loop {
+            let mut path = temporary(name);
+            path.add_extension("json");
+            let mut file = match std::fs::File::create_new(&path) {
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                result => result.unwrap(),
+            };
+            let genesis = Self(path.into_os_string().into_string().unwrap());
+            file.write_all(text.as_bytes()).unwrap();
+            return genesis;
+        }
+    }
+}
+
+impl std::ops::Deref for GenesisFile {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+impl Drop for GenesisFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+#[test]
+fn generated_genesis_files_are_independent() {
+    let first = GenesisFile::new("same", "first");
+    let second = GenesisFile::new("same", "second");
+    let path = PathBuf::from(&*first);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
+    drop(first);
+    assert!(!path.exists());
+    assert_eq!(std::fs::read_to_string(&*second).unwrap(), "second");
 }
 
 /// Waits until a client says that it has its ports, and returns whether it did. To connect

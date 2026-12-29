@@ -584,14 +584,12 @@ fn junk_holds_up_nobody() {
 }
 
 /// The first block of a chain with the rules of today's mainnet.
-fn before_amsterdam(name: &str) -> String {
+fn before_amsterdam(name: &str) -> GenesisFile {
     let text = std::fs::read_to_string(GENESIS).unwrap();
     let text = text
         .replace("\"amsterdamTime\": 0,", "")
         .replace("\"bogotaTime\": 1800000030", "\"unusedTime\": 0");
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-genesis.json"));
-    std::fs::write(&path, text).unwrap();
-    String::from(path.to_str().unwrap())
+    GenesisFile::new(name, &text)
 }
 
 /// Nothing is read from the disk to say that blocks have no access lists.

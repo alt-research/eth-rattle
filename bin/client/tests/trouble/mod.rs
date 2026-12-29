@@ -130,16 +130,14 @@ fn finds_code_that_is_also_a_node() {
     let start = "\"alloc\": {";
     let more = format!("{start}\"{account}\": {{\"balance\": \"0x0\", \"code\": \"0xc22001\"}},");
     assert_eq!(text.matches(start).count(), 1);
-    let genesis = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join("code-node-genesis.json");
-    std::fs::write(&genesis, text.replace(start, &more)).unwrap();
-    let genesis = genesis.to_str().unwrap();
+    let genesis = GenesisFile::new("code-node", &text.replace(start, &more));
 
     let mut made = Vec::new();
     for name in ["code-node", "code-node-other"] {
-        let mut first = Client::start_in(folder(name), genesis);
+        let mut first = Client::start_in(folder(name), &genesis);
         first.stop();
         // Now nothing of the first block is in memory.
-        let client = Client::start_in(first.folder.clone(), genesis);
+        let client = Client::start_in(first.folder.clone(), &genesis);
         first.folder = PathBuf::new();
         let code = client.user("eth_getCode", &format!("[\"{RECEIVER}\",\"latest\"]"));
         assert_eq!(write(at(&code, &["result"])), "\"0xc22001\"");

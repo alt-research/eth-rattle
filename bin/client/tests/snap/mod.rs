@@ -28,15 +28,13 @@ const CALLED_CODE: &str = "0x60645b804360081b17439055600190038060025770436001554
      60005260206000f36000526011600f6000f05000";
 
 /// A file with a first block in which that contract is.
-fn genesis(name: &str) -> String {
+fn genesis(name: &str) -> GenesisFile {
     let text = std::fs::read_to_string(GENESIS).unwrap();
     let start = text.find(CALLED).unwrap();
     let code = start + text[start..].find("\"code\": \"").unwrap() + 9;
     let end = code + text[code..].find('"').unwrap();
-    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-genesis.json"));
     let text = format!("{}{CALLED_CODE}{}", &text[..code], &text[end..]);
-    std::fs::write(&path, text).unwrap();
-    String::from(path.to_str().unwrap())
+    GenesisFile::new(name, &text)
 }
 
 /// Attributes of a block in which new accounts get something.
