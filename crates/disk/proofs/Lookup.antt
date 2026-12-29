@@ -1,0 +1,186 @@
+-- Ordered lists (recent, merging and runs) and circular bucket probes
+-- all use the same short key. It only selects candidates.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, take, drop, get_elem?
+from native.Bool use eqb, ltb
+from RattleGenerated.Prelude use Some, None, Option, ⊤
+from Rattle.disk.specs use Slot, Cut, after, probe_reaches, key_of, matches, probe, hint_start, stop, skip, check, size, start
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from std.Bool use true, false, cond
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Path use ◌≡◌, refl, sym, ◌∙◌
+from Rattle.core.specs.Numbers.Bits use of_little_endian
+
+-- The lower bound exists for every list sorted by slot key. No
+-- uniqueness of keys or order among their positions is required.
+abbrev pub Sorted : List Slot → Type 0
+Sorted [] = ⊤
+Sorted (s ∷ xs) =
+  ((i : ℕ) (x : Slot) → get_elem? xs i ≡ Some x → s.0 ≤ x.0) × Sorted xs
+
+abbrev pub lower : List Slot → ℕ → ℕ
+lower [] _ = 0
+lower (s ∷ xs) k = cond (ltb s.0 k) (suc (lower xs k)) 0
+
+extend : (s : Slot) (xs : List Slot) (key : ℕ) → Sorted (s ∷ xs) → Cut xs key (lower xs key) →
+  (i : ℕ) (x : Slot) → get_elem? (s ∷ xs) i ≡ Some x →
+  (i < lower (s ∷ xs) key → x.0 < key) × (lower (s ∷ xs) key ≤ i → key ≤ x.0)
+extend s xs key ok rest zero x here = grind here
+extend s xs key ok rest (suc j) x here = grind (ok.0 j x here, rest.1 j x here)
+
+pub partition : (xs : List Slot) (key : ℕ) → Sorted xs → Cut xs key (lower xs key)
+partition [] key _ = (omega, λ i s here. absurd (grind here))
+partition (s ∷ xs) key ok =
+  let rest = partition xs key ok.1 in
+  (grind (rest.0), extend s xs key ok rest)
+
+-- A slot inserted after a run of full buckets can be reached from its
+-- home without reading any bucket twice, including across bucket zero.
+abbrev pub distance : ℕ → ℕ → ℕ → ℕ
+distance home target n =
+  cond (ltb target home) (n - home + target) (target - home)
+
+abbrev pub walk : ℕ → ℕ → ℕ → ℕ
+walk i n zero = i
+walk i n (suc steps) = walk (after i n) n steps
+
+pub within : (i j n : ℕ) → i < n → j < n → distance i j n < n
+within i j n valid goal = grind (valid, goal)
+
+pub reaches : (i j n steps : ℕ) → i < n → j < n → distance i j n ≡ steps →
+  walk i n steps ≡ j
+reaches i j n zero start target count = grind (start, target, count)
+reaches i j n (suc steps) start target count =
+  reaches (after i n) j n steps (grind (start, target)) target (grind (start, target, count))
+
+pub reachable : (i j n full : ℕ) → probe_reaches i j n full ≡ true →
+  (distance i j n ≤ full) × (distance i j n < n) × (walk i n (distance i j n) ≡ j)
+reachable i j n full admitted =
+  (grind admitted, within i j n (grind admitted) (grind admitted),
+   reaches i j n _ (grind admitted) (grind admitted) refl)
+
+-- File observations are indexed by byte offset. None means that an
+-- attempted read failed. An invalid position needs no read.
+abbrev pub File : Type 0
+File = ℕ → Option (List ℕ)
+
+pub data Answer : Type 0 where
+  miss : Answer
+  failed : Answer
+  found : ℕ → Answer
+
+abbrev pub candidate : File → ℕ → List ℕ → ℕ → Answer
+candidate file end name place =
+  elim (hint_start place end) [
+    None ↦ miss
+  | Some at ↦ elim (file at) [
+      None ↦ failed
+    | Some prefix ↦ cond (matches place prefix name) (found place) miss
+    ]
+  ]
+
+-- Only a miss falls through. A read failure is terminal.
+abbrev pub fallback : Answer → Answer → Answer
+fallback miss next = next
+fallback failed _ = failed
+fallback (found p) _ = found p
+
+-- The supplied chain is in probe order, starting at the home bucket.
+abbrev pub scan : File → ℕ → List ℕ → List Slot → Answer
+scan _ _ _ [] = miss
+scan file end name (s ∷ rest) =
+  let next = scan file end name rest in
+  elim (probe s (key_of name)) [
+    stop ↦ miss
+  | skip ↦ next
+  | check ↦ fallback (candidate file end name s.1) next
+  ]
+
+abbrev pub Exact : File → ℕ → List ℕ → ℕ → Type 0
+Exact file end name p = (at : ℕ) × (prefix : List ℕ) ×
+  (hint_start p end ≡ Some at) × (file at ≡ Some prefix) ×
+  (length prefix ≡ 36) × (drop 4 prefix ≡ name) ×
+  (of_little_endian (take 4 prefix) ≡ size p)
+
+abbrev prefix-of : Option (List ℕ) → List ℕ
+prefix-of None = []
+prefix-of (Some bytes) = bytes
+
+-- Full name and length, even among many identical table keys.
+pub exact : (file : File) (end : ℕ) (name : List ℕ) (place p : ℕ) →
+  candidate file end name place ≡ found p → Exact file end name p
+exact file end name place p hit =
+  let prefix = prefix-of (file (start p)) in
+  (start p, prefix, grind hit, grind hit, grind hit, grind (hit, same_bytes (drop 4 prefix) name), grind hit)
+
+pub sound : (file : File) (end : ℕ) (name : List ℕ) (xs : List Slot) (p : ℕ) →
+  scan file end name xs ≡ found p → Exact file end name p
+sound _ _ _ [] _ bad = absurd (grind bad)
+sound file end name (s ∷ xs) p hit =
+  let here = exact file end name s.1 p in
+  let rest = sound file end name xs p in
+  grind only (here, rest, hit)
+
+-- Each preceding slot is occupied. Equal short keys with different
+-- full names and stale positions can be skipped, but I/O errors cannot.
+abbrev pub Pass : File → ℕ → List ℕ → List Slot → Type 0
+Pass _ _ _ [] = ⊤
+Pass file end name (s ∷ xs) = (0 < s.1) ×
+  (s.0 ≡ key_of name → candidate file end name s.1 ≡ miss) × Pass file end name xs
+
+pub through : (file : File) (end : ℕ) (name : List ℕ) (xs ys : List Slot) →
+  Pass file end name xs → scan file end name (xs ++ ys) ≡ scan file end name ys
+through _ _ _ [] _ _ = refl
+through file end name (s ∷ xs) ys ok =
+  grind (ok.0, ok.1, through file end name xs ys ok.2)
+
+pub complete : (file : File) (end : ℕ) (name : List ℕ) (xs ys : List Slot) (p : ℕ) →
+  Pass file end name xs → Exact file end name p →
+  scan file end name (xs ++ ((key_of name, p) ∷ ys)) ≡ found p
+complete file end name xs ys p earlier (at, prefix, fits, read, width, full, len) =
+  let rest = (key_of name, p) ∷ ys in
+  through file end name xs rest earlier ∙
+    grind (fits, read, width, full, len, same_bytes (drop 4 prefix) name)
+
+pub read-error : (file : File) (end : ℕ) (name : List ℕ) (xs ys : List Slot) (p at : ℕ) →
+  Pass file end name xs → hint_start p end ≡ Some at → file at ≡ None →
+  scan file end name (xs ++ ((key_of name, p) ∷ ys)) ≡ failed
+read-error file end name xs ys p at earlier fits error =
+  through file end name xs ((key_of name, p) ∷ ys) earlier ∙ grind (fits, error)
+
+-- The first unoccupied slot ends the reachable chain. Later bytes are
+-- irrelevant to a miss. No successful or failed earlier read is lost.
+pub gap : (file : File) (end : ℕ) (name : List ℕ) (xs ys : List Slot) (k : ℕ) →
+  Pass file end name xs → scan file end name (xs ++ ((k, 0) ∷ ys)) ≡ miss
+gap file end name xs ys k earlier =
+  through file end name xs ((k, 0) ∷ ys) earlier ∙ refl
+
+pub full-miss : (file : File) (end : ℕ) (name : List ℕ) (xs : List Slot) →
+  Pass file end name xs → scan file end name xs ≡ miss
+full-miss file end name xs ok = grind (append-nil xs, through file end name xs [] ok)
+
+-- Model a hint followed by the ordinary index. Stale offsets, wrong
+-- lengths and colliding short keys all fall back. Read errors do not.
+pub stale : (file : File) (end : ℕ) (name : List ℕ) (p : ℕ) (next : Answer) →
+  hint_start p end ≡ None → fallback (candidate file end name p) next ≡ next
+stale file end name p next invalid = grind invalid
+
+pub mismatch : (file : File) (end : ℕ) (name prefix : List ℕ) (p at : ℕ) (next : Answer) →
+  hint_start p end ≡ Some at → file at ≡ Some prefix →
+  ¬ ((drop 4 prefix ≡ name) × (of_little_endian (take 4 prefix) ≡ size p)) →
+  fallback (candidate file end name p) next ≡ next
+mismatch file end name prefix p at next pos read wrong =
+  grind (pos, read, wrong, same_bytes (drop 4 prefix) name)
+
+pub hint-error : (file : File) (end : ℕ) (name : List ℕ) (p at : ℕ) (next : Answer) →
+  hint_start p end ≡ Some at → file at ≡ None →
+  fallback (candidate file end name p) next ≡ failed
+hint-error file end name p at next pos error = grind (pos, error)
+
+-- Distances distinguish the steps in one revolution.
+pub walked : (i n steps : ℕ) → i < n → steps < n →
+  (walk i n steps < n) × (distance i (walk i n steps) n ≡ steps)
+walked i n zero good count = grind good
+walked i n (suc steps) good count =
+  let rest = walked (after i n) n steps (grind good) (omega count) in
+  grind (good, count, rest)

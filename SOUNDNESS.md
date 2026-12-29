@@ -103,8 +103,30 @@ the full name.
 
 These results assume faithful reads at the specified offsets and a
 sort that permutes its input. They do not prove file selection, the
-I/O loop, the sort implementation, subsequent lookups, RLP extraction,
+I/O loop, the sort implementation, RLP extraction,
 absence of writes or crash durability. The label is opaque here.
+
+### Finding a piece
+
+The in-memory [lower bound](crates/disk/src/layout.rt) keeps the cut
+inside the search interval. The interval shrinks on each iteration.
+[Lookup.partition](crates/disk/proofs/Lookup.antt) supplies the cut for a
+list ordered by short key, including repeated keys. A run on disk still
+uses its own binary search over file reads.
+
+Live and offline lookups share the table probe. The contracts cover
+the home bucket, wraparound, slot decoding and the choice to stop,
+skip or check a candidate. A zero key is valid. A zero position ends
+the chain. The ring lemmas connect the full-bucket distance check to a
+walk that reaches the destination within one revolution.
+
+Given the observed slots in probe order and the file prefixes at their
+positions, a successful candidate matches the full name and length.
+A reachable match after occupied, nonmatching slots is found. A stale
+hint falls through, while an attempted read that fails ends the search.
+These proofs assume the supplied observations. They do not establish
+file integrity, the layout of a table built by insertion, the I/O loops
+or the contents of the pending in-memory hash map.
 
 ### Trie nodes and flat reads
 
