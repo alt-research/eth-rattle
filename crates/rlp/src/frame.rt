@@ -1,0 +1,118 @@
+// One canonical RLP frame. The size word fits in eight bytes even when
+// the input is untrusted. Check bounds by subtraction before any split.
+use super::Head;
+
+#[total]
+fn leading(bytes: &[u8]) -> usize
+    ensures { result ≡ specs.leading bytes.now }
+    ensures bound { result ≤ length bytes.now }
+{
+    let mut n = 0;
+    for &b in bytes {
+        if b != 0 {
+            break;
+        }
+        n += 1;
+    }
+    n
+}
+
+#[total]
+pub(super) fn put_header(out: &mut Vec<u8>, list: bool, size: usize)
+    ensures { out.new ≡ out.old ++ specs.header list size }
+{
+    let base: u8 = if list { 192 } else { 128 };
+    if size < 56 {
+        out.push(base + size as u8);
+    } else {
+        let word = (size as u64).to_be_bytes();
+        let skip = leading(&word);
+        out.push(base + 55 + (8 - skip) as u8);
+        out.extend_from_slice(word.split_at(skip).1);
+    }
+}
+
+#[total]
+pub fn put_bytes(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ specs.string bytes.now }
+{
+    if bytes.len() != 1 || bytes[0] >= 128 {
+        put_header(out, false, bytes.len());
+    }
+    out.extend_from_slice(bytes);
+}
+
+#[total]
+pub fn put_list(out: &mut Vec<u8>, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ specs.sequence bytes.now }
+{
+    put_header(out, true, bytes.len());
+    out.extend_from_slice(bytes);
+}
+
+#[total]
+fn number(digits: &[u8]) -> u64
+    ensures { result ≡ specs.number digits.now }
+{
+    if digits.len() > 8 {
+        return 0;
+    }
+    let mut word = [0u8; 8];
+    word.split_at_mut(8 - digits.len()).1.copy_from_slice(digits);
+    u64::from_be_bytes(word)
+}
+
+#[total]
+pub(super) fn head(input: &[u8]) -> Head
+    ensures { result ≡ specs.head input.now }
+    ensures fits { (kind : _) (start size : ℕ) → result ≡ specs.item kind start size → start + size ≤ length input.now }
+{
+    let Some((&tag, rest)) = input.split_first() else {
+        return Head::Short;
+    };
+    if tag < 128 {
+        return Head::Item(false, 0, 1);
+    }
+    let list = tag >= 192;
+    let code = (tag % 64) as usize;
+    if code < 56 {
+        if rest.len() < code {
+            return Head::Short;
+        }
+        if !list && code == 1 && rest[0] < 128 {
+            return Head::Invalid;
+        }
+        return Head::Item(list, 1, code);
+    }
+    let count = code - 55;
+    if rest.len() < count {
+        return Head::Short;
+    }
+    if rest[0] == 0 {
+        return Head::Invalid;
+    }
+    let size = number(rest.split_at(count).0);
+    if size < 56 {
+        return Head::Invalid;
+    }
+    if size > (rest.len() - count) as u64 {
+        return Head::Short;
+    }
+    Head::Item(list, 1 + count, size as usize)
+}
+
+pub type Parts<'a> = (bool, &'a [u8], &'a [u8], &'a [u8]);
+
+/// List flag, payload, whole item and untouched suffix. Nested items are
+/// read by the caller, so an inline link keeps its own list header.
+#[total]
+pub fn first(input: &[u8]) -> Option<Parts<'_>>
+    ensures hit { (v : _) → result ≡ Some v → specs.first input.now ≡ Some (v.0, v.1.now, v.2.now, v.3.now) }
+    ensures miss { result ≡ None → specs.first input.now ≡ None }
+{
+    let Head::Item(list, start, size) = head(input) else {
+        return None;
+    };
+    let (whole, rest) = input.split_at(start + size);
+    Some((list, input.split_at(start).1.split_at(size).0, whole, rest))
+}

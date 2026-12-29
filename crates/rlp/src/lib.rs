@@ -20,27 +20,23 @@ pub enum RlpError {
 
 // Encoding. Each function appends to `out`.
 
-fn put_header(out: &mut Vec<u8>, base: u8, length: usize) {
-    if length < 56 {
-        out.push(base + length as u8);
-        return;
-    }
-    let bytes = (length as u64).to_be_bytes();
-    let mut skip = 0;
-    while bytes[skip] == 0 {
-        skip += 1;
-    }
-    out.push(base + 55 + (8 - skip) as u8);
-    out.extend_from_slice(&bytes[skip..]);
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod frame;
+#[cfg(cargo_build)]
+mod frame {
+    include!(concat!(env!("OUT_DIR"), "/frame.rs"));
 }
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
 
-pub fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
-    if bytes.len() == 1 && bytes[0] < 0x80 {
-        out.push(bytes[0]);
-        return;
-    }
-    put_header(out, 0x80, bytes.len());
-    out.extend_from_slice(bytes);
+pub use frame::{Parts, first, put_bytes, put_list};
+
+enum Head {
+    Short,
+    Invalid,
+    Item(bool, usize, usize),
 }
 
 /// A number, as its big-endian bytes without leading zeros.
@@ -80,13 +76,7 @@ pub fn size_of_list(size: usize) -> usize {
 
 /// The start of a list, before the encodings of its elements, which have so many bytes.
 pub fn start_list(out: &mut Vec<u8>, size: usize) {
-    put_header(out, 0xc0, size);
-}
-
-/// A list, given the encodings of its elements one after another.
-pub fn put_list(out: &mut Vec<u8>, payload: &[u8]) {
-    put_header(out, 0xc0, payload.len());
-    out.extend_from_slice(payload);
+    frame::put_header(out, true, size);
 }
 
 // Decoding.
@@ -143,51 +133,12 @@ impl<'a> Reader<'a> {
 
     fn value(&mut self) -> Result<Value<'a>, RlpError> {
         let rest = self.rest;
-        if rest.is_empty() {
-            return Err(RlpError::TooShort);
-        }
-        let first = rest[0];
-        if first < 0x80 {
-            self.rest = &rest[1..];
-            return Ok(Value {
-                is_list: false,
-                payload: &rest[..1],
-                whole: &rest[..1],
-            });
-        }
-        let is_list = first >= 0xc0;
-        let short = (first & 0x3f) as usize;
-        let (start, length) = if short < 56 {
-            (1, short)
-        } else {
-            let size = short - 55;
-            if rest.len() < 1 + size {
-                return Err(RlpError::TooShort);
-            }
-            if rest[1] == 0 {
-                return Err(RlpError::NotCanonical);
-            }
-            let mut length = 0u64;
-            let mut i = 0;
-            while i < size {
-                length = length << 8 | rest[1 + i] as u64;
-                i += 1;
-            }
-            if length < 56 {
-                return Err(RlpError::NotCanonical);
-            }
-            if length > rest.len() as u64 {
-                return Err(RlpError::TooShort);
-            }
-            (1 + size, length as usize)
+        let (is_list, start, length) = match frame::head(rest) {
+            Head::Short => return Err(RlpError::TooShort),
+            Head::Invalid => return Err(RlpError::NotCanonical),
+            Head::Item(list, start, size) => (list, start, size),
         };
-        if rest.len() - start < length {
-            return Err(RlpError::TooShort);
-        }
         let payload = &rest[start..start + length];
-        if !is_list && length == 1 && payload[0] < 0x80 {
-            return Err(RlpError::NotCanonical);
-        }
         self.rest = &rest[start + length..];
         Ok(Value {
             is_list,
@@ -269,3 +220,6 @@ impl<'a> Reader<'a> {
         Ok(Some(out))
     }
 }
+
+#[cfg(test)]
+mod tests;

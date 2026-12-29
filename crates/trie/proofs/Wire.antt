@@ -1,0 +1,104 @@
+-- Decoding consumes exactly one node. Inline children are already
+-- encoded lists. Their contents are checked when traversal reaches them.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use length, length-append, length-eq-zero_iff, get_or
+from Rattle.rlp.specs use first, sequence, string, header
+from Rattle.rlp.specs.Frames use list-item, string-item
+from Rattle.trie.specs use Reference, field, fields, compact, Form, leaf, extension, branch
+from Rattle.trie.specs.State use Bytes, Encoding
+from Rattle.trie.specs.Wire use encode, link, pair, children, payload, parse, strict
+from Rattle.trie.crate.proofs.Paths use digits, roundtrip
+use Rattle.trie.crate.proofs.Rewrite as previous
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, true, false
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+abbrev pub encoding : (Bytes → Bytes) → Encoding
+encoding digest = record { digest = digest; string = string; list = sequence; }
+
+pub implements : (digest : Bytes → Bytes) (node : Form) →
+  encode node ≡ previous.encode (encoding digest) [] (some node)
+implements _ (leaf _ _) = refl
+implements _ (extension _ _) = refl
+implements _ (branch _) = refl
+
+abbrev pub Ref : Reference → Type 0
+Ref none = ⊤
+Ref (some (true, hash)) = length hash ≡ 32
+Ref (some (false, raw)) = (xs : Bytes) × (raw ≡ sequence xs) × (length raw < 32)
+
+abbrev pub Refs : List Reference → Type 0
+Refs [] = ⊤
+Refs (r ∷ rs) = Ref r × Refs rs
+
+abbrev pub Valid : Form → Type 0
+Valid (leaf path value) =
+  digits path × (length (compact path true) < 2 ^ 64) × (length value < 2 ^ 64)
+    × (length (string (compact path true) ++ string value) < 2 ^ 64)
+Valid (extension path r) =
+  digits path × (0 < length path) × ¬ (r ≡ none) × Ref r
+    × (length (compact path false) < 2 ^ 64)
+    × (length (string (compact path false) ++ field r) < 2 ^ 64)
+Valid (branch rs) = (length rs ≡ 16) × Refs rs × (length (fields rs ++ [ 128 ]) < 2 ^ 64)
+
+-- An RLP item together with the child reference decoded from it.
+one : (r : Reference) (tail : Bytes) → Ref r →
+  (kind : Bool) × (body : Bytes) ×
+  (first (field r ++ tail) ≡ some (kind, body, field r, tail)) × (link (field r) ≡ some r)
+one none tail _ = (false, [], string-item [] tail (omega), refl)
+one (some (true, hash)) tail size =
+  let code : string hash ≡ field (some (true, hash)) = grind size in
+  (false, hash, grind (code, string-item hash tail (omega size)), grind size)
+one (some (false, raw)) tail (xs, encoded, size) =
+  let fits : length xs < 32 = omega (size, ap length encoded, length-append (header true (length xs)) xs) in
+  let tag : raw ≡ (192 + length xs) ∷ xs = grind (encoded, fits) in
+  (true, xs, grind (encoded, list-item xs tail (omega fits)), grind (tag, size))
+
+many : (rs acc : List Reference) → Refs rs →
+  children (length rs) (fields rs ++ [ 128 ]) acc ≡ some (branch (acc ++ rs))
+many [] acc _ = grind (append-nil acc)
+many (r ∷ rs) acc ok =
+  let item = one r (fields rs ++ [ 128 ]) ok.0 in
+  let more = many rs (acc ++ [ r ]) ok.1 in
+  grind (append_assoc, item.2, item.3, more)
+
+full-branch : (rs : List Reference) → length rs ≡ 16 → Refs rs →
+  payload (fields rs ++ [ 128 ]) ≡ some (branch rs)
+full-branch [] size _ = absurd (omega size)
+full-branch (_ ∷ []) size _ = absurd (omega size)
+full-branch (a ∷ b ∷ rest) size ok =
+  let tail = fields rest ++ [ 128 ] in
+  let x = one a (field b ++ tail) ok.0 in
+  let y = one b tail ok.1.0 in
+  let rs = a ∷ b ∷ rest in
+  let done : children 16 (fields rs ++ [ 128 ]) [] ≡ some (branch rs) =
+    rw (sym size) (many rs [] ok) in
+  grind (append_assoc, x.2, y.2, length-append (fields rest) [ 128 ], done)
+
+pub read : (node : Form) (tail : Bytes) → Valid node →
+  parse (encode node ++ tail) ≡ some (node, length (encode node))
+read (leaf path value) tail ok =
+  let p = compact path true in
+  let body = string p ++ string value in
+  let x = string-item p (string value) ok.1 in
+  let y = string-item value [] ok.2 in
+  grind (list-item body tail ok.3, x, y, append-nil (string value), roundtrip path true ok.0)
+read (extension path r) tail ok =
+  let p = compact path false in
+  let body = string p ++ field r in
+  let x = string-item p (field r) ok.4 in
+  let y = one r [] ok.3 in
+  grind (list-item body tail ok.5, x, y.2, y.3, append-nil (field r), roundtrip path false ok.0,
+    ok.1, ok.2)
+read (branch rs) tail ok =
+  grind (list-item (fields rs ++ [ 128 ]) tail ok.2, full-branch rs ok.0 ok.1)
+
+pub decode-encode : (node : Form) → Valid node → strict (encode node) ≡ some node
+decode-encode node ok = grind (read node [] ok, append-nil (encode node))
+
+pub trailing : (node : Form) (tail : Bytes) → Valid node → 0 < length tail →
+  strict (encode node ++ tail) ≡ none
+trailing node tail ok more =
+  grind (read node tail ok, more, length-append (encode node) tail)

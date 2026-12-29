@@ -1,0 +1,67 @@
+pub mod Frames
+
+-- Ethereum RLP. A frame may be followed by more items in its parent.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌
+from native.Bool use eqb, ltb, leb
+from native.List use take, drop, length, get_or, replicate
+from Rattle.core.specs.Numbers.Bits use big_endian, of_big_endian
+from std.Bool use Bool, cond, true, false, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+
+abbrev pub Bytes : Type 0
+Bytes = List ℕ
+
+abbrev pub leading : Bytes → ℕ
+leading [] = 0
+leading (b ∷ bs) = cond (eqb b 0) (1 + leading bs) 0
+
+abbrev pub header : Bool → ℕ → Bytes
+header list size =
+  let base = cond list 192 128 in
+  let word = big_endian 8 size in
+  let skip = leading word in
+  cond (ltb size 56) [ base + size ] ((base + 55 + (8 - skip)) ∷ drop skip word)
+
+abbrev pub string : Bytes → Bytes
+string bs = cond (eqb (length bs) 1 && ltb (get_or bs 0 0) 128) bs (header false (length bs) ++ bs)
+
+abbrev pub sequence : Bytes → Bytes
+sequence bs = header true (length bs) ++ bs
+
+abbrev pub number : Bytes → ℕ
+number digits = cond (leb (length digits) 8)
+  (of_big_endian (replicate (8 - length digits) 0 ++ digits)) 0
+
+pub data Head : Type 0 where
+  short : Head
+  invalid : Head
+  item : Bool → ℕ → ℕ → Head
+
+abbrev pub head : Bytes → Head
+head [] = short
+head (tag ∷ rest) =
+  let code = tag % 64 in
+  let list = leb 192 tag in
+  let count = code - 55 in
+  let size = number (take count rest) in
+  cond (ltb tag 128) (item false 0 1)
+    (cond (ltb code 56)
+      (cond (ltb (length rest) code) short
+        (cond (ltb tag 192 && eqb code 1 && ltb (get_or rest 0 0) 128) invalid (item list 1 code)))
+      (cond (ltb (length rest) count) short
+        (cond (eqb (get_or rest 0 0) 0) invalid
+          (cond (ltb size 56) invalid
+            (cond (ltb (length rest - count) size) short (item list (1 + count) size))))))
+
+abbrev pub Item : Type 0
+Item = Bool × Bytes × Bytes × Bytes
+
+abbrev pub view : Bytes → Head → Option Item
+view _ short = none
+view _ invalid = none
+view bs (item list start size) =
+  some (list, take size (drop start bs), take (start + size) bs, drop (start + size) bs)
+
+abbrev pub first : Bytes → Option Item
+first bs = view bs (head bs)
