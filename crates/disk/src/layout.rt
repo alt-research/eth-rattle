@@ -598,3 +598,14 @@ pub(super) fn obsolete(managed: bool, pieces: bool, table: bool) -> bool
 {
     managed && !pieces && !table
 }
+
+/// Before a head names an extent, the file has to hold all of it and
+/// nothing that an aborted writer left beyond. Says whether to cut.
+#[total]
+pub(super) fn spare(merged: u64, end: u64, available: u64) -> Option<bool>
+    ensures { result ≡ specs.spare merged end available }
+    ensures bounds { (trim : Bool) → result ≡ Some trim → (merged ≤ end) × (end ≤ available) × (trim ≡ true → end < available) }
+{
+    let keep = recovery_end(merged, end, available)?;
+    Some(available > keep)
+}

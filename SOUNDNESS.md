@@ -56,7 +56,9 @@ bound of 2^52 bytes. A successful piece step advances within the supplied limit.
 Before publishing or recovering a pieces file, `recovery_end` accepts an
 aligned index boundary and committed end only when they fit the file. Its
 total contract proves the exact predicate and bounds the retained end
-between the indexed prefix and the available bytes.
+between the indexed prefix and the available bytes. `spare` builds on it
+before a commit publishes an extent, and says whether to cut the file
+back; see [Publishing a commit](#publishing-a-commit).
 Record extents must start at the expected offset and fit their limit. For a
 transaction count N up to 2^30, the extras length predicate accepts exactly 0,
 20N, 32N or 52N bytes. The contract covers this length calculation. Counting
@@ -214,6 +216,43 @@ read premises above. Length checks do not detect same-size corruption.
 [Crash images](crates/disk/src/tests/recovery.rs) and [syscall
 injection](tools/power_cuts/faults.py) exercise the I/O implementation.
 The proofs do not establish filesystem or device behaviour.
+
+### Publishing a commit
+
+A commit appends pieces to the file, syncs it, writes a new head as
+`head.new`, syncs that, renames it over `head` and syncs the folder.
+Before the data is synced, [`spare`](crates/disk/src/layout.rt) checks
+that the file holds the whole new extent, and says whether to cut off
+what an aborted writer left beyond it. Its contract proves the exact
+predicate. The fields of a head and its label are written and decoded
+together, as the [header lemma](crates/disk/proofs/Lib.antt) shows.
+
+The [publication lemmas](crates/disk/proofs/Publication.antt) model
+where a commit was when the process stopped: writing, after the data
+sync, after the new head is staged, after the rename and after the
+folder sync. A restart reads `head` only, so until the folder is synced
+it may find either name. For every stop and either outcome, the head a
+restart finds names an extent that the file it names kept, and the
+restart plan is that head's own: its table, its extent, and a cut only
+when that file is longer. A copy names other files than the old head
+does, each with its own kept length. What it reads into the index are
+the pieces of that interval
+alone. For a commit that keeps the table, one look at the file gives
+the old pieces for the old interval, and the old pieces followed by the
+new for the new one. A publication that stops before the rename leaves
+the old head, however much of the new tail is in the file, and the
+restart cuts back to the old extent. After the cut the same plan comes
+back with nothing to cut. What `spare` accepted leaves a restart with
+nothing to repair.
+
+The model assumes that pieces before an extent are durable once their
+sync is reported, that a rename replaces the name as a whole, that a
+folder sync makes the name last, that nothing else writes to the
+folder, and the same faithful reads as the tail lemmas. It says nothing
+about the order of the file operations, which [tests](crates/disk/src/tests/publication.rs)
+and [syscall injection](tools/power_cuts/faults.py) check for a commit
+with and without a new table, or about what a device does when it loses
+power.
 
 ### Trie nodes and flat reads
 

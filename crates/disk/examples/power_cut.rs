@@ -4,6 +4,8 @@ use disk::{Disk, Hash};
 use std::env;
 
 const MANY: u64 = 1 << 20;
+// Enough new pieces that a commit has to make a new table as well.
+const FLOOD: u64 = 1 << 21;
 const DIR: &str = "fixture";
 
 fn key(i: u64) -> Hash {
@@ -35,20 +37,34 @@ fn verify(mut disk: Disk, label: Vec<u8>, op: &str) {
     assert_eq!(label, [expected; 32]);
     check(&disk, 0, !new || op != "copy");
     check(&disk, 3, true);
-    check(&disk, 4, op == "merge" || (op == "save" && new));
+    check(&disk, 4, op == "merge" || (op != "copy" && new));
     if op == "merge" {
         assert_eq!(disk.len(), MANY);
         check(&disk, MANY - 1, true);
     }
+    // A commit with a new table has every piece of both commits or
+    // only those of the first, and keeps its pieces file.
+    if op == "switch" {
+        assert_eq!(disk.len(), if new { 4 + FLOOD } else { 4 });
+        check(&disk, 3 + FLOOD, new);
+    }
+    // The save that failed has left nothing, whichever commit won.
+    if op == "retry" {
+        assert_eq!(disk.len(), if new { 5 } else { 4 });
+        for i in 5..40 {
+            check(&disk, i, false);
+        }
+    }
     if op == "copy" {
         assert_eq!(disk.path().ends_with("pieces-1"), new);
     }
-    put(&mut disk, MANY + 1).unwrap();
+    let later = if op == "switch" { 4 + FLOOD } else { MANY + 1 };
+    put(&mut disk, later).unwrap();
     disk.commit(&[3; 32]).unwrap();
     drop(disk);
     let (disk, label) = Disk::open(DIR).unwrap();
     assert_eq!(label.unwrap(), [3; 32]);
-    check(&disk, MANY + 1, true);
+    check(&disk, later, true);
     disk::inspect(DIR).unwrap();
     println!("{}", if new { "new" } else { "old" });
 }
@@ -57,7 +73,7 @@ fn run() -> Result<(), String> {
     let args: Vec<_> = env::args().collect();
     let op = match args.get(1).map(String::as_str) {
         Some(op @ ("seed" | "verify")) if args.len() == 3 => op,
-        Some(op @ ("save" | "merge" | "copy")) if args.len() == 2 => op,
+        Some(op @ ("save" | "merge" | "copy" | "switch" | "retry")) if args.len() == 2 => op,
         _ => return Err(String::from("run this with tools/power_cuts/faults.py")),
     };
     if op == "seed" {
@@ -94,6 +110,29 @@ fn run() -> Result<(), String> {
             copy.prepare()?;
             copy.finish(&[2; 32])?;
             disk.replace(copy)?.remove();
+        }
+        "switch" => {
+            // The lists in memory are full, so this commit makes a new
+            // table. The table, the extent and the label travel in one head.
+            for i in 4..4 + FLOOD {
+                put(&mut disk, i)?;
+            }
+            disk.commit(&[2; 32])?;
+        }
+        "retry" => {
+            // A save that fails has left more in the file than the next
+            // one wants. That one cuts it off before it syncs the data.
+            let mut writer = disk.start_apart()?;
+            for i in 4..40 {
+                put(&mut writer, i)?;
+            }
+            writer.flush()?;
+            drop(writer);
+            disk.end_apart(None);
+            let mut writer = disk.start_apart()?;
+            put(&mut writer, 4)?;
+            writer.commit(&[2; 32])?;
+            disk.end_apart(Some(writer));
         }
         "verify" => verify(disk, label.unwrap(), &args[2]),
         _ => panic!("unknown test operation"),
