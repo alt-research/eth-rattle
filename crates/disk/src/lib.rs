@@ -112,11 +112,11 @@ struct Slot {
 
 impl Slot {
     fn start(&self) -> u64 {
-        (self.place >> 24) * STEP
+        layout::start(self.place)
     }
 
     fn size(&self) -> usize {
-        self.place as usize & MAX_SIZE
+        layout::size(self.place) as usize
     }
 }
 
@@ -863,8 +863,20 @@ fn read_pieces(
     pieces: &File,
     at: &mut u64,
     end: u64,
+    slots: Option<&mut Vec<Slot>>,
+    marks: Option<&mut inspect::Marks>,
+) -> Result<u64, Error> {
+    scan_pieces(at, end, slots, marks, |from, size| {
+        threads::read_part(pieces, from, size)
+    })
+}
+
+fn scan_pieces(
+    at: &mut u64,
+    end: u64,
     mut slots: Option<&mut Vec<Slot>>,
     mut marks: Option<&mut inspect::Marks>,
+    read: impl Fn(u64, usize) -> Result<Vec<u8>, Error>,
 ) -> Result<u64, Error> {
     let mut bytes = Vec::new();
     let mut first = *at;
@@ -875,13 +887,19 @@ fn read_pieces(
         }
         let mut i = (*at - first) as usize;
         if i + PREFIX > bytes.len() {
-            bytes = threads::read_part(pieces, *at, std::cmp::min(end - *at, READ_SIZE) as usize)?;
+            let n = std::cmp::min(end - *at, READ_SIZE) as usize;
+            bytes = read(*at, n)?;
+            if bytes.len() != n {
+                return Err(Error::from(ErrorKind::UnexpectedEof));
+            }
             first = *at;
             i = 0;
         }
         let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
         let next =
             layout::piece_end(*at, size, end).ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        let place = layout::position(*at, size as u64)
+            .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
         if let Some(starts) = &mut marks {
             starts.insert(*at);
         }
@@ -890,7 +908,7 @@ fn read_pieces(
             hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
             items.push(Slot {
                 key: key_of(&hash),
-                place: (*at / STEP) << 24 | size as u64,
+                place,
             });
         }
         count += 1;
@@ -1251,7 +1269,12 @@ impl Disk {
         if self.is_saving {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
-        let place = (self.end / STEP) << 24 | piece.len() as u64;
+        let place = layout::position(self.end, piece.len() as u64).ok_or_else(|| {
+            format!(
+                "{}: invalid piece position at byte {}",
+                self.folder, self.end
+            )
+        })?;
         self.buffer
             .extend_from_slice(&(piece.len() as u32).to_le_bytes());
         self.buffer.extend_from_slice(hash);
@@ -1626,6 +1649,7 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     mod cuts;
+    mod positions;
 
     use super::*;
 
