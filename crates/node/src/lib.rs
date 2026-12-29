@@ -18,6 +18,13 @@ mod parity;
 mod places;
 mod pool;
 mod quick;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod restart;
+#[cfg(cargo_build)]
+mod restart {
+    include!(concat!(env!("OUT_DIR"), "/restart.rs"));
+}
 mod show;
 mod simulate;
 mod states;

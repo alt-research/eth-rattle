@@ -1,0 +1,59 @@
+// What a start does with the files of the block store after the node
+// was stopped while it wrote to them. `blocks/index` has a line for
+// each block, which says where its block is in `blocks/all`. A start
+// keeps a line only if its block is whole, and never one before the
+// block whose state is on the disk.
+
+/// The first of the last lines that may not be on the disk yet: the
+/// one after the block whose state is on the disk, if that is one of
+/// the last `lines`, or the first of them all.
+#[total]
+pub(super) fn safe_at(synced: Option<usize>, lines: usize) -> usize
+    ensures { result ≡ specs.safe_at synced lines }
+    ensures within { result ≤ lines }
+{
+    match synced {
+        Some(at) => {
+            if at < lines {
+                at + 1
+            } else {
+                0
+            }
+        }
+        None => 0,
+    }
+}
+
+/// How many lines a start keeps from the safe one on: those before the
+/// first whose block isn't whole.
+#[total]
+pub(super) fn whole_prefix(whole: &[bool]) -> usize
+    ensures { result ≡ specs.whole_prefix whole.now }
+    ensures bound { result ≤ length whole.now }
+{
+    let mut kept = 0usize;
+    for &is_whole in whole {
+        if !is_whole {
+            break;
+        }
+        kept += 1;
+    }
+    kept
+}
+
+/// Whether the files may be cut off before a line. The block whose state
+/// is on the disk has to stay: it is among the last lines before the
+/// cut, or it is before them. Or all there is to a start is the first
+/// block: the state is after it, or there is none, and the caller makes
+/// sure of it again.
+#[total]
+pub(super) fn may_cut(state: Option<usize>, cut: usize, first: bool, before: bool) -> bool
+    ensures { result ≡ specs.may_cut state cut first before }
+    ensures state { (s : ℕ) → state ≡ Some s → (result ≡ true → s < cut) }
+    ensures elsewhere { state ≡ None → (result ≡ true → ((first ≡ true) ⊎ (before ≡ true))) }
+{
+    match state {
+        Some(at) => at < cut,
+        None => first || before,
+    }
+}

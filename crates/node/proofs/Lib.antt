@@ -1,0 +1,35 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.node.specs use may_cut, safe_at, whole_prefix
+from Rattle.node.crate.needs use
+    restart-may_cut-returns-clause-state-goal, restart-may_cut-returns-clause-elsewhere-goal,
+    restart-safe_at-returns-goal, restart-safe_at-returns-clause-within-goal,
+    restart-whole_prefix-returns-goal, restart-whole_prefix-returns-clause-bound-goal
+
+pub mod Restart
+
+pub ruleset default_tactic = (auto)
+
+-- The block of the state on disk is among the last lines: a cut that
+-- the guard lets through is after it.
+pub restart-may_cut-returns-clause-state {𝓁} : restart-may_cut-returns-clause-state-goal {𝓁}
+restart-may_cut-returns-clause-state known s is is_true = grind (is, is_true)
+
+-- Otherwise the guard lets a cut through only for the first block or
+-- a block before the damaged place.
+pub restart-may_cut-returns-clause-elsewhere {𝓁} : restart-may_cut-returns-clause-elsewhere-goal {𝓁}
+restart-may_cut-returns-clause-elsewhere known none is_true = grind (none, is_true)
+
+pub restart-safe_at-returns {𝓁} : restart-safe_at-returns-goal {𝓁}
+restart-safe_at-returns known = grind
+
+pub restart-safe_at-returns-clause-within {𝓁} : restart-safe_at-returns-clause-within-goal {𝓁}
+restart-safe_at-returns-clause-within known = grind
+
+pub restart-whole_prefix-returns {𝓁} : restart-whole_prefix-returns-goal {𝓁}
+restart-whole_prefix-returns known = grind (known.loop-is_whole.invariant)
+
+pub restart-whole_prefix-returns-clause-bound {𝓁} : restart-whole_prefix-returns-clause-bound-goal {𝓁}
+restart-whole_prefix-returns-clause-bound known = grind (known.loop-is_whole.invariant)

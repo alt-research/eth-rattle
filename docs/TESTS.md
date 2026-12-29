@@ -1616,7 +1616,17 @@ bazel test //crates/disk:disk_test
   and, for the two table switches, enough pieces to trigger the production
   merge threshold. The parent compares the recovered state with an in-memory
   chain, continues through block 192, re-executes that block from its witness
-  alone, saves and restarts again.
+  alone, saves and restarts again. After the barrier at the start of a save,
+  the same test cuts the block files of a copy as a power cut would: inside a
+  block or a line after the block of the state on disk, which the node keeps
+  while it goes on from the last whole block, and before it, which the node
+  refuses to start from.
+- [Images of the block store](../crates/node/src/store.rs) around the block
+  whose state is on disk: a block file that ends inside a block after it, a
+  torn line there, or a block that isn't whole, each cut at that line; the
+  same damage before it, refused with the files as they are; and a state
+  whose block lies before the last thousand lines, which a start looks for in
+  the whole index.
 
 On Linux with a recent `strace`, also run the optional syscall tests.
 
