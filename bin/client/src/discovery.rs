@@ -235,9 +235,20 @@ impl Common {
         }
         self.recorded = content;
         self.record_number += 1;
+        // Some discovery v5 bootnodes require a UDP endpoint in the first handshake.
+        // Until we learn our address, use loopback in the record only, as in geth.
+        // Don't invite TCP connections there.
+        let mut place = self.own;
+        if place.ip.is_unspecified() {
+            place.ip = match place.ip {
+                IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+            };
+            place.tcp = 0;
+        }
         self.record = make_record(
             &self.network.key,
-            &self.own,
+            &place,
             &fork,
             self.record_number,
             &mut self.random,

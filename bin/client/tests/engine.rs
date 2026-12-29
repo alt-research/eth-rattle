@@ -770,6 +770,21 @@ fn name(client: &Client, form: &str) -> String {
     String::from(at(&info, &["result", form]).text().unwrap())
 }
 
+/// A bootnode can read a UDP endpoint even before it tells us our address.
+#[test]
+fn discovery_before_learning_our_address() {
+    for (listen, fallback) in [("0.0.0.0:0", "127.0.0.1"), ("[::]:0", "::1")] {
+        let client = Client::start_with(folder("wildcard"), GENESIS, &["--listen", listen]);
+        let own: SocketAddr = enode(&client).split_once('@').unwrap().1.parse().unwrap();
+        assert!(own.ip().is_unspecified());
+        let record = Record::read_name(&name(&client, "enr")).unwrap();
+        let place = record.place().unwrap();
+        assert_eq!(place.ip.to_string(), fallback);
+        assert_eq!(place.udp, own.port());
+        assert_eq!(place.tcp, 0);
+    }
+}
+
 /// Each of three clients is only told of the one before it.
 #[test]
 fn finds_other_nodes() {
@@ -807,6 +822,10 @@ fn finds_other_nodes() {
         let options = ["--listen", &listen, "--public", public];
         let hidden = Client::start_with(folder("hidden"), GENESIS, &options);
         assert!(enode(&hidden).ends_with(&format!("@{wanted}")));
+        let record = Record::read_name(&name(&hidden, "enr")).unwrap();
+        let place = record.place().unwrap();
+        assert_eq!(SocketAddr::new(place.ip, place.udp).to_string(), wanted);
+        assert_eq!(place.tcp, place.udp);
         let info = hidden.user("admin_nodeInfo", "[]");
         let info = at(&info, &["result"]);
         assert_eq!(at(info, &["listenAddr"]).text(), Some(wanted.as_str()));

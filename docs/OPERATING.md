@@ -101,9 +101,10 @@ Two methods change what the node does for everybody: `admin_addPeer` names anoth
 `admin_prune` has old states removed. They are at 8551, for whoever has the secret. `--admin on` also
 lets users call them, at 8545. Version 0.3.0 and older ones always do, so keep 8545 closed there.
 
-With `--listen 0.0.0.0:30303`, the client learns its address from other nodes. Behind a router, or
-in a container, tell it the one that others can reach: `--public 203.0.113.5`, or with another port
-`--public 203.0.113.5:30304`.
+With `--listen 0.0.0.0:30303`, the client learns its address from other nodes. Until then, its
+signed node record uses a loopback address and the UDP port so discovery can start. The TCP
+port in that record stays zero. Behind a router or in a container, use `--public 203.0.113.5`
+or `--public 203.0.113.5:30304` to give the address and port that others can reach.
 
 ## What to watch
 
