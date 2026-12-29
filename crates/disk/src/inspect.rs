@@ -335,26 +335,11 @@ impl ReadIndex {
             }
             i += 1;
         }
-        let mut bytes = vec![0; BUCKET_SIZE];
-        let mut bucket = self.table.bucket_of(key);
-        for _ in 0..self.table.buckets {
-            self.table
-                .read(bucket, &mut bytes)
-                .map_err(|e| e.to_string())?;
-            for i in 0..SLOTS {
-                let slot = slot_at(&bytes, i);
-                if slot.place == 0 {
-                    return Ok(None);
-                }
-                if slot.key == key {
-                    if let Some(at) = self.hinted(hash, slot.place)? {
-                        return Ok(Some(at));
-                    }
-                }
-            }
-            bucket = self.table.after(bucket);
-        }
-        Ok(None)
+        self.table.look(
+            key,
+            |slot| self.hinted(hash, slot.place),
+            |error| error.to_string(),
+        )
     }
 
     pub fn piece(&self, at: u64) -> Result<Piece, String> {

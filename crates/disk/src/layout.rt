@@ -330,3 +330,67 @@ pub(super) fn scan_one(
     *at = next;
     true
 }
+
+/// The first possible candidate in an ordered index, including all
+/// records with the same eight-byte key.
+#[total]
+pub(super) fn first_at(list: &[super::Slot], key: u64) -> usize
+    ensures bound { result ≤ length list.now }
+    ensures lower { (cut : ℕ) → specs.Cut list.now key cut → result ≡ cut }
+{
+    let mut low = 0usize;
+    let mut high = list.len();
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if list[middle].key < key {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// Count a full revolution from any home bucket, including tables
+/// whose bucket count is not a power of two.
+#[total]
+pub(super) fn after(bucket: u64, buckets: u64) -> u64
+    ensures { result ≡ specs.after bucket buckets }
+    ensures bound { 0 < buckets → result < buckets }
+{
+    if bucket >= buckets || bucket + 1 == buckets {
+        0
+    } else {
+        bucket + 1
+    }
+}
+
+/// Scale the full 64-bit key by the table width, retaining the high half.
+#[total]
+pub(super) fn home(key: u64, buckets: u64) -> u64
+    ensures { result ≡ specs.home key buckets }
+    ensures bound { 0 < buckets → result < buckets }
+{
+    (key as u128 * buckets as u128 / (1u128 << 64)) as u64
+}
+
+#[total]
+pub(super) fn slot(bytes: &[u8]) -> super::Slot
+    ensures { result ≡ specs.slot bytes.now }
+{
+    super::Slot { key: word(bytes, 0), place: word(bytes, 8) }
+}
+
+/// Zero is a possible key. Only a zero position terminates a probe.
+#[total]
+pub(super) fn probe(slot: &super::Slot, key: u64) -> super::Probe
+    ensures { result ≡ specs.probe slot.now key }
+{
+    if slot.place == 0 {
+        super::Probe::Stop
+    } else if slot.key == key {
+        super::Probe::Check
+    } else {
+        super::Probe::Skip
+    }
+}

@@ -1,0 +1,14 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌, ◌-◌, ℕ
+from native.List use length
+from Rattle.disk.crate.given use layout-first_at-given
+from Rattle.disk.specs use Cut
+
+abbrev pub layout-first_at {𝓁} : layout-first_at-given {𝓁, _}
+layout-first_at = record {
+  loop-low = λ it. (it.low ≤ it.high) × (it.high ≤ length it.list.now) ×
+    ((cut : ℕ) → Cut it.list.now it.key cut → (it.low ≤ cut) × (cut ≤ it.high));
+  loop-low-measure = λ it. it.high - it.low;
+}

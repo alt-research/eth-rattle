@@ -1,9 +1,10 @@
 from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
 from Rattle.core.specs.Numbers.Bits use of_big_endian, of_little_endian, little_endian
-from native.List use length, take, drop
+from native.List use length, take, drop, get_elem?
 from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌
 from std.Bool use Bool, true, false, ◌||◌
-from Prim.Native.Nat use ◌%◌, ◌-◌
+from Prim.Native.Nat use ◌%◌, ◌-◌, ◌<◌, ◌≤◌
 from RattleGenerated.Prelude use None, Option, Some, cond, eqb, leb, ℕ, ◌&&◌, ◌+◌, ◌*◌, ◌/◌
 
 -- v1 and v2 carry bucket bits. v3 and v4 have a separate eighth word.
@@ -143,3 +144,26 @@ scan_one at end prefix collect slots =
           (true, next, cond collect (slots ++ [ slot ]) slots)
       ]
     ]) bad
+
+-- A partition point is after every smaller key and before all others.
+abbrev pub Cut : List Slot → ℕ → ℕ → Type 0
+Cut xs key cut = (cut ≤ length xs) ×
+  ((i : ℕ) (s : Slot) → get_elem? xs i ≡ Some s →
+    (i < cut → s.0 < key) × (cut ≤ i → key ≤ s.0))
+
+abbrev pub after : ℕ → ℕ → ℕ
+after i n = cond (leb (i + 2) n) (i + 1) 0
+
+abbrev pub home : ℕ → ℕ → ℕ
+home key buckets = key * buckets / 18446744073709551616
+
+abbrev pub slot : List ℕ → Slot
+slot bytes = (word bytes 0, word bytes 8)
+
+pub data Probe : Type 0 where
+  stop : Probe
+  skip : Probe
+  check : Probe
+
+abbrev pub probe : Slot → ℕ → Probe
+probe s k = cond (eqb s.1 0) stop (cond (eqb s.0 k) check skip)

@@ -4,3 +4,10 @@ impl Model for super::Slot {
     ghost Value = { specs.Slot };
     ghost Slot = { λ key place. (key, place) };
 }
+
+impl Model for super::Probe {
+    ghost Value = { specs.Probe };
+    ghost Stop = { specs.stop };
+    ghost Skip = { specs.skip };
+    ghost Check = { specs.check };
+}

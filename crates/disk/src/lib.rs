@@ -34,7 +34,7 @@ mod inspect;
 #[cfg(not(cargo_build))]
 mod model;
 
-use layout::key_of;
+use layout::{first_at, key_of};
 
 pub use inspect::{Hint, Inspection, Piece, ReadIndex, inspect, inspect_with_index};
 pub use layout::{extras_fit, record_end};
@@ -113,6 +113,13 @@ const HEAD_SIZE_1: usize = 48;
 struct Slot {
     key: u64,
     place: u64,
+}
+
+/// An equal short key requires a read of the complete name.
+enum Probe {
+    Stop,
+    Skip,
+    Check,
 }
 
 impl Slot {
@@ -267,11 +274,11 @@ impl Table {
     /// Larger keys never come before smaller ones. With 2 to the power of n buckets, this is
     /// the first n bits of the key.
     fn bucket_of(&self, key: u64) -> u64 {
-        ((key as u128 * self.buckets as u128) >> 64) as u64
+        layout::home(key, self.buckets)
     }
 
     fn after(&self, bucket: u64) -> u64 {
-        (bucket + 1) % self.buckets
+        layout::after(bucket, self.buckets)
     }
 
     /// Reads one or more buckets.
@@ -281,6 +288,35 @@ impl Table {
 
     fn write(&self, bucket: u64, bytes: &[u8]) -> Result<(), Error> {
         write_at(&self.file, bucket * BUCKET_SIZE as u64, bytes)
+    }
+
+    /// Live and read-only lookups follow the same bounded probe. Only an
+    /// empty place ends the chain. A candidate can have the wrong name.
+    fn look<T, E>(
+        &self,
+        key: u64,
+        take: impl Fn(&Slot) -> Result<Option<T>, E>,
+        fail: impl Fn(Error) -> E,
+    ) -> Result<Option<T>, E> {
+        let mut bucket = self.bucket_of(key);
+        let mut bytes = vec![0; BUCKET_SIZE];
+        for _ in 0..self.buckets {
+            self.read(bucket, &mut bytes).map_err(&fail)?;
+            for i in 0..SLOTS {
+                let slot = slot_at(&bytes, i);
+                match layout::probe(&slot, key) {
+                    Probe::Stop => return Ok(None),
+                    Probe::Skip => (),
+                    Probe::Check => {
+                        if let Some(found) = take(&slot)? {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
+            }
+            bucket = self.after(bucket);
+        }
+        Ok(None)
     }
 
     /// Adds entries, which have to be sorted.
@@ -351,10 +387,8 @@ fn used_slots(bytes: &[u8]) -> usize {
 }
 
 fn slot_at(bytes: &[u8], i: usize) -> Slot {
-    Slot {
-        key: u64_at(bytes, i * SLOT_SIZE),
-        place: u64_at(bytes, i * SLOT_SIZE + 8),
-    }
+    let at = i * SLOT_SIZE;
+    layout::slot(&bytes[at..at + SLOT_SIZE])
 }
 
 fn put_slot(bytes: &mut [u8], i: usize, slot: &Slot) {
@@ -506,20 +540,6 @@ impl Reader<'_> {
             self.at += 1;
         }
     }
-}
-
-/// The index of the first entry with this key or a larger one.
-fn first_at(list: &[Slot], key: u64) -> usize {
-    let (mut low, mut high) = (0, list.len());
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if list[middle].key < key {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    low
 }
 
 /// What `head` says.
@@ -1155,28 +1175,7 @@ impl Disk {
                 i += 1;
             }
         }
-        let mut bucket = self.table.bucket_of(key);
-        let mut bytes = vec![0; BUCKET_SIZE];
-        let mut tried = 0;
-        while tried < self.table.buckets {
-            self.table.read(bucket, &mut bytes)?;
-            let mut i = 0;
-            while i < SLOTS {
-                let slot = slot_at(&bytes, i);
-                if slot.place == 0 {
-                    return Ok(None);
-                }
-                if slot.key == key {
-                    if let Some(found) = take(&slot)? {
-                        return Ok(Some(found));
-                    }
-                }
-                i += 1;
-            }
-            bucket = self.table.after(bucket);
-            tried += 1;
-        }
-        Ok(None)
+        self.table.look(key, take, |error| error)
     }
 
     /// A slot can be stale after a crash, and a hint can be wrong.
@@ -1641,6 +1640,7 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     mod cuts;
+    mod lookup;
     mod positions;
     mod tail;
 
