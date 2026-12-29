@@ -1627,14 +1627,18 @@ fn gives_numbers_to_programs_that_watch_it() {
     assert!(ask(&client.engine, &client.engine).starts_with("HTTP/1.1 401 "));
 }
 
-/// Whether the client's flat state is in use, 1 while it is being made, or 0 without one.
-fn flat_state(client: &Client) -> u64 {
+fn gauge(client: &Client, name: &str) -> u64 {
     let host = &client.rpc;
     let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     let answer = talk(host, &request);
-    let name = "\neth_rattle_flat_state ";
-    let (_, rest) = answer.split_once(name).unwrap();
+    let name = format!("\neth_rattle_{name} ");
+    let (_, rest) = answer.split_once(&name).unwrap();
     rest.lines().next().unwrap().parse().unwrap()
+}
+
+/// Whether the client's flat state is in use, 1 while it is being made, or 0 without one.
+fn flat_state(client: &Client) -> u64 {
+    gauge(client, "flat_state")
 }
 
 /// With a flat state, all blocks give the same, also after crashes.
