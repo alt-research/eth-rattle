@@ -1082,7 +1082,13 @@ fn connect(options: &Options, shared: &Arc<Shared>) -> Result<(), String> {
         let local = bound
             .local_addr()
             .map_err(|error| format!("{address}: {error}"))?;
-        own = Some(public_address(&options.public, &local)?);
+        let mut address = public_address(&options.public, &local)?;
+        // A mapped wildcard still needs to learn its address from other nodes.
+        let ip = address.ip().to_canonical();
+        if ip.is_unspecified() {
+            address.set_ip(ip);
+        }
+        own = Some(address);
         listener = Some((bound, local));
     }
     let port = own.map_or(0, |own| own.port() as u64);

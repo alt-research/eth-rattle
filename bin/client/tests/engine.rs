@@ -836,6 +836,8 @@ fn discovery_before_learning_our_address() {
     for (listen, seed_ip, tcp, known) in [
         ("0.0.0.0:0", "127.0.0.1", 0, 0),
         ("0.0.0.0:0", "::ffff:127.0.0.1", 0, 0),
+        #[cfg(target_os = "linux")]
+        ("[::ffff:0.0.0.0]:0", "127.0.0.1", 0, 0),
         ("[::]:0", "::1", 0, 0),
         ("0.0.0.0:0", "127.0.0.1", 0, 1),
         ("0.0.0.0:0", "127.0.0.1", 30303, 0),
@@ -859,6 +861,10 @@ fn discovery_before_learning_our_address() {
             &["--listen", listen, "--peers", &seed],
         );
         let own: SocketAddr = enode(&client).split_once('@').unwrap().1.parse().unwrap();
+        assert_eq!(
+            own.ip(),
+            listen.parse::<SocketAddr>().unwrap().ip().to_canonical()
+        );
         let current = Record::read_name(&name(&client, "enr")).unwrap();
         if own.ip().is_unspecified() {
             assert_eq!((current.ip, current.udp, current.tcp), (None, 0, 0));
@@ -894,6 +900,23 @@ fn discovery_before_learning_our_address() {
             assert_eq!(sent, current);
         }
     }
+}
+
+#[test]
+fn a_mapped_public_wildcard_still_needs_an_address() {
+    let client = Client::start_with(
+        folder("mapped-wildcard"),
+        GENESIS,
+        &[
+            "--listen",
+            "127.0.0.1:0",
+            "--public",
+            "[::ffff:0.0.0.0]:30303",
+        ],
+    );
+    assert!(enode(&client).ends_with("@0.0.0.0:30303"));
+    let record = Record::read_name(&name(&client, "enr")).unwrap();
+    assert_eq!((record.ip, record.udp, record.tcp), (None, 0, 0));
 }
 
 /// Keep the port from the successful attempt so the test can check what is advertised.

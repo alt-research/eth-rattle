@@ -103,13 +103,14 @@ impl Votes {
     /// Takes the vote of a node at `from`. Returns the address if there are enough for it.
     fn add(&mut self, from: &IpAddr, seen: &IpAddr) -> Option<IpAddr> {
         let net = net_of(from);
+        let seen = seen.to_canonical();
         self.list.retain(|(other, _)| *other != net);
         if self.list.len() >= MOST_VOTES {
             self.list.remove(0);
         }
-        self.list.push((net, *seen));
-        let same = self.list.iter().filter(|(_, ip)| ip == seen).count();
-        (same >= LEAST_VOTES && 2 * same > self.list.len()).then_some(*seen)
+        self.list.push((net, seen));
+        let same = self.list.iter().filter(|(_, ip)| *ip == seen).count();
+        (same >= LEAST_VOTES && 2 * same > self.list.len()).then_some(seen)
     }
 }
 
@@ -728,6 +729,19 @@ mod tests {
             counts,
             [MOST_TRIED_CALLERS, MOST_TRIED - MOST_TRIED_CALLERS]
         );
+    }
+
+    #[test]
+    fn mapped_votes_count_for_the_same_address() {
+        let ip = |text: &str| -> IpAddr { text.parse().unwrap() };
+        let own = ip("8.8.8.8");
+        let mapped = ip("::ffff:8.8.8.8");
+        let mut votes = Votes::default();
+        assert_eq!(votes.add(&ip("20.0.1.1"), &own), None);
+        assert_eq!(votes.add(&ip("::ffff:20.0.1.2"), &mapped), None);
+        assert_eq!(votes.add(&ip("20.0.2.1"), &own), None);
+        assert_eq!(votes.add(&ip("20.0.3.1"), &mapped), Some(own));
+        assert_eq!(votes.add(&ip("20.0.2.1"), &mapped), Some(own));
     }
 
     /// One node, or many in the same network, can't say alone where this one is.
