@@ -4,6 +4,7 @@ use super::{
     Entry, Link, Near, Node, Nodes, TrieError, codec, decode_held, decode_node, decode_with_size,
     encode_node, keccak256, put_known, rewrite,
 };
+ghost { from Rattle.trie.specs.Build use Trace, returned, formed, Rejected };
 ghost { from Rattle.trie.specs.Change use same, merge, Swept, Prefix, deleted, empty, Stored, Fork, Placed, Attached, Collapsed, Seed, blanks, Split };
 
 #[total]
@@ -72,6 +73,13 @@ fn vacant() -> Vec<Link>
         i += 1;
     }
     links
+}
+
+#[total]
+fn tip(path: &[u8], value: &[u8]) -> Node
+    ensures { result ≡ specs.leaf path.now value.now }
+{
+    Node::Leaf(path.to_vec(), value.to_vec(), Near(0))
 }
 
 #[total]
@@ -202,14 +210,57 @@ impl Nodes {
 
     /// Makes a trie's part from entries, which are sorted, differ, and agree on
     /// their first `depth` nibbles.
-    pub(crate) fn build(&mut self, entries: &[Entry], depth: usize) -> Link
-        ensures { (result ≡ None) ↔ (entries.now ≡ []) }
+    pub(crate) fn build(&mut self, entries: &[Entry], depth: usize) -> Result<Link, TrieError>
+        ensures { (result ≡ Ok None) ↔ (entries.now ≡ []) }
+        ensures built { (r : _) → result ≡ Ok r → Trace depth entries.now (returned r) }
+        ensures rejected { (e : _) → result ≡ Err e → Rejected depth entries.now }
     {
         if entries.is_empty() {
-            return Link::Empty;
+            return Ok(Link::Empty);
         }
-        let node = self.build_node(entries, depth);
-        self.store(&node)
+        let node = self.build_node(entries, depth)?;
+        Ok(self.store(&node))
+    }
+
+    /// Nonempty part of build. The outer call stores this exact form.
+    fn build_node(&mut self, entries: &[Entry], depth: usize) -> Result<Node, TrieError>
+        ensures shape { (f : _) → result ≡ Ok f → Trace depth entries.now (formed f) }
+        ensures rejected { entries.now ≢ [] → (e : _) → result ≡ Err e → Rejected depth entries.now }
+    {
+        let Some(first) = entries.first() else {
+            return Err(TrieError::Node);
+        };
+        if depth > first.path.len() {
+            return Err(TrieError::Node);
+        }
+        let rest = first.path.split_at(depth).1;
+        if entries.len() == 1 {
+            return Ok(tip(rest, &first.value));
+        }
+        // All intervening keys share the common digits of the endpoints.
+        let last = &entries[entries.len() - 1];
+        if depth >= first.path.len() || depth >= last.path.len() {
+            return Err(TrieError::Node);
+        }
+        let agreed = codec::shared(rest, last.path.split_at(depth).1);
+        if agreed > 0 {
+            let below = self.build(entries, depth + agreed)?;
+            return Ok(suffix(rest.split_at(agreed).0, below));
+        }
+        let mut links = Vec::with_capacity(16);
+        let mut rest = entries;
+        let mut digit = 0u8;
+        while digit < 16 {
+            let count = codec::span(rest, depth, digit);
+            let (group, tail) = rest.split_at(count);
+            links.push(self.build(group, depth + 1)?);
+            rest = tail;
+            digit += 1;
+        }
+        if !rest.is_empty() {
+            return Err(TrieError::Node);
+        }
+        Ok(Node::Branch(links))
     }
 
     /// Empty batches return before the first read, cache touch or store.
@@ -221,6 +272,7 @@ impl Nodes {
     ) -> Result<Link, TrieError>
         ensures absent { result ≡ Ok None → deleted changes.now ≡ true }
         ensures vacant { link.now ≡ None → deleted changes.now ≡ true → (r : _) → result ≡ Ok r → r ≡ None }
+        ensures fresh { link.now ≡ None → (r : _) → result ≡ Ok r → Trace depth (merge None changes.now []) (returned r) }
         ensures idle { changes.now ≡ [] → (self.new ≡ self.old) × (result ≡ Ok link.now) }
     {
         let Some(first) = changes.first() else {
@@ -231,7 +283,7 @@ impl Nodes {
             return Err(TrieError::Node);
         }
         match self.checked(link, depth, length)? {
-            None => Ok(self.build(&leaves(None, changes), depth)),
+            None => self.build(&leaves(None, changes), depth),
             Some(Node::Leaf(rest, value, _)) => {
                 let path = codec::joined(first.path.split_at(depth).0, &rest);
                 if changes.len() == 1 && first.path == path && first.value == value {
@@ -239,7 +291,7 @@ impl Nodes {
                 }
                 let old = if value.is_empty() { None } else { Some(Entry { path, value }) };
                 let entries = leaves(old, changes);
-                Ok(self.build(&entries, depth))
+                self.build(&entries, depth)
             }
             Some(Node::Extension(path, next)) => {
                 let (kept, agreed) =

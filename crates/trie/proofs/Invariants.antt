@@ -18,6 +18,8 @@ from std.Path use ◌≡◌
 from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden
 from Rattle.trie.crate.given use nodes-change-vacant-given, nodes-change-leaves-given, nodes-change-impl-Nodes-change_children-given
 from Rattle.trie.specs.Change use merge, Sweep
+from Rattle.trie.crate.given use nodes-change-impl-Nodes-build_node-given
+from Rattle.trie.specs.Build use Trace, slots
 
 abbrev pub codec-nibbles {𝓁} : codec-nibbles-given {𝓁, _}
 codec-nibbles = record {
@@ -42,7 +44,8 @@ codec-put_words = record {
 
 abbrev pub codec-shared {𝓁} : codec-shared-given {𝓁, _}
 codec-shared = record {
-  loop-digit = λ now. (now.count + length now.remaining.now ≡ length now.args.b.now)
+  loop-digit = λ now. (now.count + length now.digit-iterator ≡ length now.args.a.now)
+    × (now.count + length now.remaining.now ≡ length now.args.b.now)
     × (now.count + common now.digit-iterator now.remaining.now
        ≡ common now.args.a.now now.args.b.now);
 }
@@ -102,4 +105,12 @@ abbrev pub nodes-change-vacant {𝓁} : nodes-change-vacant-given {𝓁, _}
 nodes-change-vacant = record {
   loop-i-measure = λ now. 16 - now.i;
   loop-i = λ now. (now.i ≤ 16) × (now.links ≡ replicate now.i none) × (length now.links ≡ now.i);
+}
+
+abbrev pub nodes-change-impl-Nodes-build_node {𝓁} :
+  ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ →
+  (g : _) → nodes-change-impl-Nodes-build_node-given {𝓁, _} g
+nodes-change-impl-Nodes-build_node g = record {
+  loop-digit = λ now. (now.digit ≤ 16) ×
+    Trace now.depth now.args.entries.now (slots now.digit now.rest.now now.links);
 }

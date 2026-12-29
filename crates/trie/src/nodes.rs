@@ -1606,36 +1606,6 @@ impl Nodes {
         }
         Ok(self.root_of(whole))
     }
-
-    /// The nonempty part requested by build.
-    fn build_node(&mut self, entries: &[Entry], depth: usize) -> Node {
-        let first = &entries[0].path;
-        if entries.len() == 1 {
-            return Node::Leaf(
-                first[depth..].to_vec(),
-                entries[0].value.clone(),
-                Near::default(),
-            );
-        }
-        // They are sorted, so all of them share what the first and last do.
-        let last = &entries[entries.len() - 1].path;
-        let agreed = shared(&first[depth..], &last[depth..]);
-        if agreed > 0 {
-            let below = self.build(entries, depth + agreed);
-            let path = first[depth..depth + agreed].to_vec();
-            return Node::Extension(path, below);
-        }
-        let mut links = Vec::with_capacity(16);
-        let mut at = 0;
-        let mut nibble = 0;
-        while nibble < 16 {
-            let start = at;
-            at += codec::span(&entries[start..], depth, nibble);
-            links.push(self.build(&entries[start..at], depth + 1));
-            nibble += 1;
-        }
-        Node::Branch(links)
-    }
 }
 
 #[cfg(test)]

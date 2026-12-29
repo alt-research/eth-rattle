@@ -1,0 +1,130 @@
+-- The evidence is built from the executed calls, including the
+-- previously uncontracted nonempty constructor.
+from RattleGenerated.Prelude use ThisTarget
+mod Construction ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden
+from Rattle.trie.specs.Build use Trace, Ends, returned, slots, empty, save, single, compress, fork, start, push, short, exhausted, beneath, child, leftover
+from Rattle.trie.specs use Row, span
+use Rattle.trie.crate.needs as needs
+from native.List use get_elem?, length, take
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+singleton : (xs : List Row) (x : Row) → length xs ≡ 1 → get_elem? xs 0 ≡ some x → xs ≡ [ x ]
+singleton [] _ bad _ = absurd (omega bad)
+singleton (_ ∷ []) _ _ hit = grind hit
+singleton (_ ∷ _ ∷ _) _ bad _ = absurd (omega bad)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+  ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ where
+
+  pub nodes-change-impl-Nodes-build-returns-then-is_empty-clause-built :
+    needs.nodes-change-impl-Nodes-build-returns-then-is_empty-clause-built-goal {𝓁}
+  nodes-change-impl-Nodes-build-returns-then-is_empty-clause-built generics known = λ r ok.
+    grind (empty known.args.depth, known, ok)
+
+  pub nodes-change-impl-Nodes-build-returns-clause-built :
+    needs.nodes-change-impl-Nodes-build-returns-clause-built-goal {𝓁}
+  nodes-change-impl-Nodes-build-returns-clause-built generics known = λ r ok.
+    let form = known.in_ok-node.field-0 in
+    let built = known.build_node-node.ensures.shape form known.in_ok-node.is in
+    save known.args.depth known.args.entries.now form r built (grind (known.store.ensures.stored, ok))
+
+  pub nodes-change-impl-Nodes-build_node-loop-digit-init :
+    needs.nodes-change-impl-Nodes-build_node-loop-digit-init-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-loop-digit-init generics known =
+    (omega, grind (start known.args.depth known.args.entries.now, known.with_capacity-links.ensures.value))
+
+  pub nodes-change-impl-Nodes-build_node-loop-digit-preserved :
+    needs.nodes-change-impl-Nodes-build_node-loop-digit-preserved-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-loop-digit-preserved generics known =
+    let d = known.args.depth in
+    let i = known.loop-digit.digit in
+    let rows = known.loop-digit.rest.now in
+    let r = known.in_ok-build.field-0 in
+    let n = known.span-count.ensures.value in
+    let parts = known.split_at-group.ensures in
+    let result = known.build.ensures.built r known.in_ok-build.is in
+    let child : Trace (d + 1) (take (span d i rows) rows) (returned r) = grind (result, parts.front, n) in
+    let step = push d known.args.entries.now i rows known.loop-digit.links r known.loop-digit.invariant.1 child in
+    (omega (known.digit.is, known.loop-digit-test.is), grind (step, parts.rest, n, known.push.ensures.value, known.digit.is))
+
+  pub nodes-change-impl-Nodes-build_node-returns-then-len-eq1-clause-shape :
+    needs.nodes-change-impl-Nodes-build_node-returns-then-len-eq1-clause-shape-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-then-len-eq1-clause-shape generics known = λ f ok.
+    let x = known.in-Some.field-0.now in
+    let only = singleton known.args.entries.now x (grind known) (grind known) in
+    grind (known, only, single known.args.depth x, ok)
+
+  pub nodes-change-impl-Nodes-build_node-returns-then-agreed-gt0-clause-shape :
+    needs.nodes-change-impl-Nodes-build_node-returns-then-agreed-gt0-clause-shape-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-then-agreed-gt0-clause-shape generics known = λ f ok.
+    let d = known.args.depth in
+    let xs = known.args.entries.now in
+    let a = known.in-Some.field-0.now in
+    let b = known.element-entries.value in
+    let n = known.shared-agreed.result in
+    let ends : Ends d xs n = (grind known, (a, b, grind known, grind known, grind known)) in
+    let r = known.in_ok-below.field-0 in
+    let step = compress d xs a n r ends (grind known) known.if-agreed-gt0.is
+      (known.build-below.ensures.built r known.in_ok-below.is) in
+    grind (step, known, ok)
+
+  pub nodes-change-impl-Nodes-build_node-returns-clause-shape :
+    needs.nodes-change-impl-Nodes-build_node-returns-clause-shape-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-clause-shape generics known = λ f ok.
+    let d = known.args.depth in
+    let xs = known.args.entries.now in
+    let a = known.in-Some.field-0.now in
+    let b = known.element-entries.value in
+    let ends : Ends d xs 0 = (grind known, (a, b, grind known, grind known, grind known)) in
+    let links = known.loop-digit.links in
+    let done : Trace d xs (slots 16 [] links) = grind (known.loop-digit.invariant,
+      known.loop-digit-test.is, known.is_empty.ensures.value, known.if-not-is_empty.is) in
+    grind (ok, fork d xs links ends done)
+
+  pub nodes-change-impl-Nodes-change-returns-else-first-clause-fresh :
+    needs.nodes-change-impl-Nodes-change-returns-else-first-clause-fresh-goal {𝓁}
+  nodes-change-impl-Nodes-change-returns-else-first-clause-fresh generics known = λ vacant r ok.
+    grind (known, vacant, ok, empty known.args.depth)
+
+  pub nodes-change-impl-Nodes-build_node-returns-then-depth-len-clause-rejected :
+    needs.nodes-change-impl-Nodes-build_node-returns-then-depth-len-clause-rejected-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-then-depth-len-clause-rejected generics known = λ _ _ _.
+    short known.args.depth known.args.entries.now known.in-Some.field-0.now (grind known) (grind known)
+
+  pub nodes-change-impl-Nodes-build_node-returns-then-depth-len-2-clause-rejected :
+    needs.nodes-change-impl-Nodes-build_node-returns-then-depth-len-2-clause-rejected-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-then-depth-len-2-clause-rejected generics known = λ _ _ _.
+    exhausted known.args.depth known.args.entries.now known.in-Some.field-0.now known.element-entries.value
+      (grind known) (grind known) (grind known) (grind known)
+
+  pub nodes-change-impl-Nodes-build_node-returns-in_err-below-clause-rejected :
+    needs.nodes-change-impl-Nodes-build_node-returns-in_err-below-clause-rejected-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-in_err-below-clause-rejected generics known = λ _ _ _.
+    let ends : Ends known.args.depth known.args.entries.now known.shared-agreed.result =
+      (grind known, (known.in-Some.field-0.now, known.element-entries.value, grind known, grind known, grind known)) in
+    beneath known.args.depth known.args.entries.now known.shared-agreed.result ends
+      (known.build-below.ensures.rejected known.in_err-below.field-0 known.in_err-below.is)
+
+  pub nodes-change-impl-Nodes-build_node-returns-in_err-build-clause-rejected :
+    needs.nodes-change-impl-Nodes-build_node-returns-in_err-build-clause-rejected-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-in_err-build-clause-rejected generics known = λ _ _ _.
+    let ends : Ends known.args.depth known.args.entries.now 0 =
+      (grind known, (known.in-Some.field-0.now, known.element-entries.value, grind known, grind known, grind known)) in
+    let stopped = known.build.ensures.rejected known.in_err-build.field-0 known.in_err-build.is in
+    child known.args.depth known.args.entries.now known.loop-digit.digit known.loop-digit.rest.now
+      known.loop-digit.links ends known.loop-digit-test.is known.loop-digit.invariant.1
+      (grind (stopped, known.span-count.ensures.value, known.split_at-group.ensures.front))
+
+  pub nodes-change-impl-Nodes-build_node-returns-then-not-is_empty-clause-rejected :
+    needs.nodes-change-impl-Nodes-build_node-returns-then-not-is_empty-clause-rejected-goal {𝓁}
+  nodes-change-impl-Nodes-build_node-returns-then-not-is_empty-clause-rejected generics known = λ _ _ _.
+    let ends : Ends known.args.depth known.args.entries.now 0 =
+      (grind known, (known.in-Some.field-0.now, known.element-entries.value, grind known, grind known, grind known)) in
+    leftover known.args.depth known.args.entries.now known.loop-digit.rest.now known.loop-digit.links ends
+      (grind (known.loop-digit.invariant, known.loop-digit-test.is))
+      (grind (known.is_empty.ensures.value, known.if-not-is_empty.is))

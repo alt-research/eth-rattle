@@ -178,6 +178,7 @@ pub fn put_places(out: &mut Vec<u8>, places: &[u64])
 #[total]
 pub fn shared(a: &[u8], b: &[u8]) -> usize
     ensures { result ≡ specs.common a.now b.now }
+    ensures bound { result ≤ length a.now }
 {
     let mut count = 0;
     let mut remaining = b;

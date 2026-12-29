@@ -1,0 +1,138 @@
+-- At a fixed prefix, the next digit is monotone. Comparing the two
+-- endpoints therefore locates the first fork of the whole interval.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, drop, take, get_elem?, get_or, get_or-drop, length-drop,
+  length-take_of_le, drop-take, drop-drop
+from Rattle.trie.specs use Row, common, nibbles
+from Rattle.trie.specs.Build use Ends
+from Rattle.trie.specs.State use Binding, Bytes, ordered, digit, shared
+from Rattle.trie.crate.proofs.Walk use follows, descend
+from Rattle.trie.crate.proofs.Runs use ranked, ranks, expand
+from Rattle.trie.crate.proofs.Paths use state-depth, full-prefix, irreflexive
+from Rattle.trie.crate.proofs.Roots use all-here
+from Rattle.trie.crate.proofs.Leaves use row
+from Rattle.trie.crate.proofs.Replay use covers
+from RattleGenerated.Prelude use ⊤
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use true, false
+from std.Option use some
+from std.Logic use ◌↔◌
+from std.Path use ◌≡◌, refl, sym, subst
+
+abbrev last : Binding → List Binding → Binding
+last x [] = x
+last _ (y ∷ ys) = last y ys
+
+pub at-end : (x : Binding) (xs : List Binding) →
+  let rows = expand (x ∷ xs) in
+  get_elem? rows (length rows - 1) ≡ some (row (last x xs))
+at-end x [] = refl
+at-end x (y ∷ ys) =
+  let step : length (expand (x ∷ y ∷ ys)) - 1 ≡ suc (length (expand (y ∷ ys)) - 1) = omega in
+  rw step (at-end y ys)
+
+abbrev extent : ℕ → Binding → List Binding → ℕ
+extent depth x xs =
+  common (drop depth (nibbles x.key)) (drop depth (nibbles (last x xs).key))
+
+endpoints : (depth n : ℕ) (x : Binding) (xs : List Binding) →
+  Ends depth (expand (x ∷ xs)) n → n ≡ extent depth x xs
+endpoints depth n x xs ends = grind (ends.1.2, ends.1.3, ends.1.4, at-end x xs)
+
+between : (depth : ℕ) (x : Binding) (xs : List Binding) → ranked depth (x ∷ xs) →
+  (digit x depth ≤ digit (last x xs) depth) ×
+  ((shared depth (digit x depth) xs ≡ true) ↔ (digit x depth ≡ digit (last x xs) depth))
+between depth x [] _ = (omega, (λ _. refl, λ _. refl))
+between depth x (y ∷ ys) ok =
+  let rest = between depth y ys ok.3 in
+  (omega (ok.2.0, rest.0), grind (ok.2.0, rest.0, rest.1))
+
+pub room : (depth : ℕ) (prefix : Bytes) (x y : Binding) (xs : List Binding) →
+  depth ≤ 64 → ordered [] (x ∷ y ∷ xs) → follows depth prefix (x ∷ y ∷ xs) → depth < 64
+room depth prefix x y xs bound ok path =
+  let equal : depth ≡ 64 → x.key ≡ y.key = λ end.
+    full-prefix x.key y.key ok.1 ok.5.1 ok.0 ok.5.0 (grind (end, path.0, path.1.0)) in
+  grind (bound, equal, irreflexive x.key, ok.5.4)
+
+-- The last binding is also a full state key. Detecting divergence at
+-- the current digit requires both endpoints to have a remaining digit.
+pub last-width : (x : Binding) (xs : List Binding) (prev : Bytes) →
+  ordered prev (x ∷ xs) → length (nibbles (last x xs).key) ≡ 64
+last-width x [] _ ok = state-depth x.key ok.0
+last-width x (y ∷ ys) _ ok = last-width y ys x.key ok.5
+
+different : (a b : Bytes) → 0 < length a → 0 < length b → common a b ≡ 0 →
+  ¬ (get_or a 0 0 ≡ get_or b 0 0)
+different [] _ bad _ _ = absurd (omega bad)
+different (_ ∷ _) [] _ bad _ = absurd (omega bad)
+different (_ ∷ _) (_ ∷ _) _ _ miss = λ eq. absurd (grind (miss, eq))
+
+more : (a b : Bytes) (n : ℕ) → common a b ≡ suc n →
+  (get_or a 0 0 ≡ get_or b 0 0) × (common (drop 1 a) (drop 1 b) ≡ n)
+more [] _ _ bad = absurd (omega bad)
+more (_ ∷ _) [] _ bad = absurd (omega bad)
+more (_ ∷ _) (_ ∷ _) _ size = grind size
+
+-- Each skipped digit extends the shared prefix by one and consumes
+-- exactly one unit of the common suffix length.
+through : (n depth : ℕ) (prefix : Bytes) (x y : Binding) (xs : List Binding) →
+  let rows = x ∷ y ∷ xs in
+  depth ≤ 64 → ordered [] rows → follows depth prefix rows →
+  extent depth x (y ∷ xs) ≡ n →
+  let at = depth + n in
+  (at < 64) × ((p : Bytes) × follows at p rows) × (shared at (digit x at) (y ∷ xs) ≡ false)
+through zero depth prefix x y xs bound ok path size =
+  let a = nibbles x.key in
+  let b = nibbles (last y xs).key in
+  let lt = room depth prefix x y xs bound ok path in
+  let diff = different (drop depth a) (drop depth b)
+    (omega (lt, state-depth x.key ok.0, length-drop depth a))
+    (omega (lt, last-width y xs x.key ok.5, length-drop depth b)) size in
+  let ranked = ranks depth [] prefix (x ∷ y ∷ xs) lt ok path in
+  let iff = between depth x (y ∷ xs) ranked in
+  (omega lt, (prefix, grind path), grind (iff.1, diff, get_or-drop depth a 0 0, get_or-drop depth b 0 0))
+through (suc n) depth prefix x y xs bound ok path size =
+  let rows = x ∷ y ∷ xs in
+  let a = nibbles x.key in
+  let b = nibbles (last y xs).key in
+  let lt = room depth prefix x y xs bound ok path in
+  let next = more (drop depth a) (drop depth b) n size in
+  let iff = between depth x (y ∷ xs) (ranks depth [] prefix rows lt ok path) in
+  let d = digit x depth in
+  let here : shared depth d rows ≡ true =
+    grind (next.0, iff.1, get_or-drop depth a 0 0, get_or-drop depth b 0 0) in
+  let way = descend depth d [] prefix rows lt ok path in
+  let smaller : extent (suc depth) x (y ∷ xs) ≡ n =
+    grind (next.1, drop-drop 1 depth a, drop-drop 1 depth b) in
+  let rec = through n (suc depth) (prefix ++ [ d ]) x y xs (omega lt) ok
+    (subst (follows (suc depth) (prefix ++ [ d ])) (all-here depth d rows here) way) smaller in
+  let step : depth + suc n ≡ suc depth + n = omega in
+  rw step rec
+
+common-part : (n depth : ℕ) (x : Binding) (p : Bytes) (xs : List Binding) →
+  depth + n < 64 → length (nibbles x.key) ≡ 64 →
+  take (depth + n) (nibbles x.key) ≡ p → follows (depth + n) p xs →
+  covers depth (take n (drop depth (nibbles x.key))) xs
+common-part _ _ _ _ [] _ _ _ _ = tt
+common-part n depth x p (b ∷ bs) room size one all =
+  let a = nibbles x.key in
+  let key = nibbles b.key in
+  let full = length-take_of_le n (drop depth a) (omega (room, size, length-drop depth a)) in
+  let cut : depth + n - depth ≡ n = omega in
+  (grind (full, cut, one, all.0, drop-take depth (depth + n) key, drop-take depth (depth + n) a),
+   common-part n depth x p bs room size one all.1)
+
+pub interval : (n depth : ℕ) (prefix : Bytes) (x y : Binding) (xs : List Binding) →
+  let rows = x ∷ y ∷ xs in
+  depth ≤ 64 → ordered [] rows → follows depth prefix rows →
+  Ends depth (expand rows) n →
+  let at = depth + n in let path = take n (drop depth (nibbles x.key)) in
+  (at < 64) × (length path ≡ n) × covers depth path rows ×
+    ((p : Bytes) × follows at p rows) × (shared at (digit x at) (y ∷ xs) ≡ false)
+interval n depth prefix x y xs bound ok path ends =
+  let rows = x ∷ y ∷ xs in
+  let rec = through n depth prefix x y xs bound ok path (sym (endpoints depth n x (y ∷ xs) ends)) in
+  let size = state-depth x.key ok.0 in
+  let full = length-take_of_le n (drop depth (nibbles x.key))
+    (omega (size, rec.0, length-drop depth (nibbles x.key))) in
+  (rec.0, full, common-part n depth x rec.1.0 rows rec.0 size rec.1.1.0 rec.1.1, rec.1, rec.2)

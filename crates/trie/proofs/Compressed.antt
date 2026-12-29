@@ -11,7 +11,8 @@ from Rattle.trie.crate.proofs.Wire use encoding
 from Rattle.trie.crate.proofs.Replay use covers
 from Rattle.trie.crate.proofs.Runs use expand, ranked
 from Rattle.trie.crate.proofs.Leaves use unique
-from Rattle.trie.crate.proofs.Paths use changes
+from Rattle.trie.crate.proofs.Paths use changes, normalized
+use Rattle.trie.crate.proofs.Fresh as fresh
 from Rattle.trie.crate.proofs.Spine use Surface, link, actual, represents, reattach, peel
 from Rattle.trie.crate.proofs.Frames use Names, stored, Context, Below, target
 use Rattle.trie.crate.proofs.Branch as branch
@@ -117,7 +118,7 @@ abbrev pub Run : Digest → ℕ → Family
 Run digest zero fuel depth xs edits r = frames.Frames digest fuel depth xs edits r
 Run digest (suc count) fuel depth xs edits r =
   Context fuel depth xs edits ×
-    (frames.Frames digest fuel depth xs edits r ⊎
+    ((frames.Frames digest fuel depth xs edits r ⊎ fresh.Built digest depth (apply xs edits) r) ⊎
       (Local digest (Run digest count) fuel depth xs edits r ⊎
        Move digest (Run digest count) fuel depth xs edits r))
 
@@ -176,7 +177,11 @@ recursive digest old sound (suc count) =
   λ fuel depth xs edits r run.
     let ih = recursive digest old sound count in
     elim run.1 [
-      inl plain ↦ base digest old sound fuel depth xs edits r plain
+      inl end ↦ elim end [
+        inl plain ↦ base digest old sound fuel depth xs edits r plain
+      | inr made ↦ fresh.subtree digest fuel depth run.0.3.0 (apply xs edits) r run.0.0
+          (normalized xs edits run.0.1 run.0.2) run.0.3.1 made
+      ]
     | inr here ↦ elim here [
         inl branch ↦ fork digest old sound count ih fuel depth xs edits r run.0 branch
       | inr prefix ↦ move digest (Run digest count) ih fuel depth xs edits r run.0 prefix
@@ -251,3 +256,10 @@ collapse digest count n depth xs edits ls r ctx collapsed one covered smaller re
   (ctx, inr (inr ([ d ], n, group depth d xs, group depth d edits, found.0, omega,
     inr (d, refl, refl, refl), covered, rw step smaller,
     (found.2, read, f, rw step surface, named, seen))))
+
+-- End a recursive update at a newly built subtree, even if the result
+-- has many levels. Its hash observations suffice for this case.
+pub rebuilt : (digest : Digest) (count fuel depth : ℕ) (xs edits : List Binding) (r : Reference) →
+  Context fuel depth xs edits → fresh.Built digest depth (apply xs edits) r →
+  Run digest (suc count) fuel depth xs edits r
+rebuilt _ _ _ _ _ _ _ ctx made = (ctx, inl (inr made))

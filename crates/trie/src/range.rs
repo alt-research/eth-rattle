@@ -300,7 +300,7 @@ pub fn check_range(
     check.built.start_trial();
     let top = link_to(root);
     if proof.is_empty() {
-        let built = match check.built.build(&sorted, 0) {
+        let built = match check.built.build(&sorted, 0)? {
             Link::Inline(raw) => link_to(&check.built.add(raw)),
             built => built,
         };
@@ -370,7 +370,7 @@ impl<'a> Check<'a> {
         };
         // The top one always has a hash, also if it is short.
         if is_after_start && is_before_end && depth > 0 {
-            if self.built.build(entries, depth) != *link {
+            if self.built.build(entries, depth)? != *link {
                 return Err(WrongRange);
             }
             return Ok(true);
