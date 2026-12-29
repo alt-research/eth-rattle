@@ -4,8 +4,8 @@
 // guesses: the block still compares all that a transaction has read when its turn comes.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use u256::U256;
 
@@ -48,7 +48,7 @@ pub struct Guesses {
     accounts: Mutex<BTreeMap<Address, BTreeMap<usize, Changed>>>,
     /// Each change of a guess for a slot, with the transaction that has made it, and how many
     /// there are.
-    changes: Mutex<Vec<(usize, Address, U256)>>,
+    changes: RwLock<Vec<(usize, Address, U256)>>,
     count: AtomicUsize,
 }
 
@@ -81,7 +81,7 @@ impl Guesses {
         Guesses {
             parts,
             accounts: Mutex::new(BTreeMap::new()),
-            changes: Mutex::new(Vec::new()),
+            changes: RwLock::new(Vec::new()),
             count: AtomicUsize::new(0),
         }
     }
@@ -91,13 +91,18 @@ impl Guesses {
         self.count.load(Ordering::Acquire)
     }
 
-    /// The slots that an earlier transaction than this one has changed after the first `seen`
-    /// changes, which then become all of them.
-    pub(crate) fn changes_before(&self, index: usize, seen: &mut usize) -> Vec<(Address, U256)> {
+    /// The slots of these accounts that an earlier transaction than this one has changed after the
+    /// first `seen` changes, which then become all of them.
+    pub(crate) fn changes_before(
+        &self,
+        index: usize,
+        seen: &mut usize,
+        is_one: impl Fn(&Address) -> bool,
+    ) -> Vec<(Address, U256)> {
         let mut out = Vec::new();
-        if let Ok(changes) = self.changes.lock() {
+        if let Ok(changes) = self.changes.read() {
             for (by, address, key) in changes.get(*seen..).unwrap_or(&[]) {
-                if *by < index {
+                if *by < index && is_one(address) {
                     out.push((*address, *key));
                 }
             }
@@ -186,7 +191,7 @@ impl Guesses {
             }
         }
         let has_changed = !changed.is_empty();
-        if let (true, Ok(mut changes)) = (has_changed, self.changes.lock()) {
+        if let (true, Ok(mut changes)) = (has_changed, self.changes.write()) {
             changes.append(&mut changed);
             self.count.store(changes.len(), Ordering::Release);
         }

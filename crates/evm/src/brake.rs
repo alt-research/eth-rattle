@@ -40,7 +40,7 @@ pub struct Brake {
     trusts: bool,
     assumed: Vec<Arc<Check>>,
     /// Whether a transaction ends as soon as others have changed something that it has read.
-    pub(crate) ends_when_old: bool,
+    ends_when_old: bool,
     /// Whether they have.
     pub was_old: bool,
     /// Whether one of them is wrong. Then all calls fail, and what they did doesn't count.
@@ -135,6 +135,12 @@ impl Brake {
         }
         let left = self.most.saturating_sub(self.start.elapsed());
         (left.as_micros() as u64).saturating_mul(SLOWEST)
+    }
+
+    /// Whether a transaction that ends once it is old should find out now whether it is. All
+    /// threads ask for the same changes, so each does so only now and then.
+    pub(crate) fn looks_at_others(&self) -> bool {
+        self.ends_when_old && !self.was_old && self.checks.is_multiple_of(16)
     }
 
     /// Whether to stop now. Every loop of a contract asks this each time, so it looks at

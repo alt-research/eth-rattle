@@ -160,21 +160,6 @@ impl Starts {
         }
     }
 
-    /// Whether others have since shown that a slot will hold something else than this has found
-    /// there.
-    pub fn is_old(&self) -> bool {
-        for (address, start) in &self.accounts {
-            if start
-                .slots
-                .iter()
-                .any(|slot| self.is_outdated(address, slot))
-            {
-                return true;
-            }
-        }
-        false
-    }
-
     fn is_outdated(&self, address: &Address, slot: &Found) -> bool {
         match self.guess(address, &slot.key) {
             Some(now) => now != slot.value,
@@ -183,20 +168,22 @@ impl Starts {
         }
     }
 
-    /// The same, but this only looks at what has changed since it was last asked.
+    /// Whether others have since shown that a slot will hold something else than this has found
+    /// there. This only looks at what has changed since it last said no, as all slots together
+    /// can take longer than the transaction.
     pub fn has_become_old(&mut self) -> bool {
         let Some((guesses, index)) = &self.guesses else {
             return false;
         };
-        if guesses.count_changes() == self.seen {
+        let mut seen = self.seen;
+        if guesses.count_changes() == seen {
             return false;
         }
         // Both the changes and the slots can be thousands.
         let mut changed: BTreeMap<Address, BTreeSet<U256>> = BTreeMap::new();
-        for (address, key) in guesses.changes_before(*index, &mut self.seen) {
-            if self.accounts.contains_key(&address) {
-                changed.entry(address).or_default().insert(key);
-            }
+        let is_one = |address: &Address| self.accounts.contains_key(address);
+        for (address, key) in guesses.changes_before(*index, &mut seen, is_one) {
+            changed.entry(address).or_default().insert(key);
         }
         for (address, keys) in &changed {
             let slots = self.accounts.get(address).map(|start| &start.slots[..]);
@@ -205,6 +192,7 @@ impl Starts {
                 return true;
             }
         }
+        self.seen = seen;
         false
     }
 

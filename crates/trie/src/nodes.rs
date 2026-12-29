@@ -923,7 +923,11 @@ impl Nodes {
     fn join(&mut self) -> &mut AllNodes {
         let encoded = Arc::make_mut(&mut self.encoded);
         if !self.late.is_empty() {
-            encoded.extend(std::mem::take(&mut self.late).into_all());
+            let late = std::mem::take(&mut self.late);
+            match &self.crew {
+                Some(crew) => encoded.extend_together(late, crew),
+                None => encoded.extend(late.into_all()),
+            }
         }
         encoded
     }

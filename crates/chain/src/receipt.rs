@@ -62,14 +62,20 @@ pub fn logs_bloom(bloom: &mut [u8], logs: &[Log]) {
     }
 }
 
+/// How many bytes a log takes in a receipt at most, but for its list's own header.
+fn size_of(log: &Log) -> usize {
+    // The address, the header of the topics and that of the data.
+    21 + 3 + 33 * log.topics.len() + 9 + log.data.len()
+}
+
 fn put_logs(out: &mut Vec<u8>, logs: &[Log]) {
-    let mut all = Vec::new();
+    let mut all = Vec::with_capacity(logs.iter().map(|log| size_of(log) + 9).sum());
     for log in logs {
-        let mut topics = Vec::new();
+        let mut topics = Vec::with_capacity(33 * log.topics.len());
         for topic in &log.topics {
             put_bytes(&mut topics, topic);
         }
-        let mut fields = Vec::new();
+        let mut fields = Vec::with_capacity(size_of(log));
         put_bytes(&mut fields, &log.address);
         put_list(&mut fields, &topics);
         put_bytes(&mut fields, &log.data);
@@ -189,7 +195,8 @@ impl Receipt {
     pub(crate) fn prepare(&self) -> Prepared {
         let mut bloom = vec![0u8; 256];
         logs_bloom(&mut bloom, &self.logs);
-        let mut rest = Vec::new();
+        let logs = self.logs.iter().map(|log| size_of(log) + 9);
+        let mut rest = Vec::with_capacity(259 + 9 + logs.sum::<usize>());
         if let Some((payer, frames)) = &self.frames {
             put_frames(&mut rest, payer, frames);
         } else {

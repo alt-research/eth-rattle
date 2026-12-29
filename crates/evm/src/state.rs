@@ -129,12 +129,13 @@ fn begin(
 
 /// An account as the trie of all has it.
 pub(crate) fn encode_for_tries(account: &Encoded) -> Vec<u8> {
-    let mut fields = Vec::new();
+    // At most 9, 33 and two times 33 bytes.
+    let mut fields = Vec::with_capacity(108);
     put_u64(&mut fields, account.nonce);
     put_u256(&mut fields, &account.balance);
     put_bytes(&mut fields, &account.storage_root);
     put_bytes(&mut fields, &account.code_hash);
-    let mut encoded = Vec::new();
+    let mut encoded = Vec::with_capacity(fields.len() + 2);
     put_list(&mut encoded, &fields);
     encoded
 }
@@ -757,8 +758,8 @@ impl Left {
 
     /// Whether others have since shown that a slot will hold something else than this has
     /// found there.
-    pub fn is_old(&self) -> bool {
-        self.starts.is_old()
+    pub fn has_become_old(&mut self) -> bool {
+        self.starts.has_become_old()
     }
 }
 
@@ -1168,7 +1169,7 @@ impl State {
         let Some(brake) = &mut self.brake else {
             return false;
         };
-        if brake.ends_when_old && !brake.was_old {
+        if brake.looks_at_others() {
             brake.was_old = self.starts.as_mut().is_some_and(Starts::has_become_old);
         }
         brake.is_on()

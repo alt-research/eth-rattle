@@ -243,6 +243,21 @@ impl<W: Work> Drop for Inside<'_, W> {
     }
 }
 
+/// Something that only has to be freed.
+struct Rest<T>(Mutex<Option<T>>);
+
+impl<T: Send + 'static> Work for Rest<T> {
+    type Own = ();
+    type Done = ();
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), _: usize) {
+        let rest = self.0.lock().ok().and_then(|mut rest| rest.take());
+        drop(rest);
+    }
+}
+
 /// A job, whatever its kind.
 trait Task: Send + Sync {
     /// Does pieces until there are none left.
@@ -545,13 +560,25 @@ impl<W: Work> Begun<W> {
     /// Waits until the crew's threads have nothing of the work anymore. They take no other piece
     /// of it.
     pub fn end(self) {
+        drop(self.stop());
+    }
+
+    /// The same, but one of the crew frees the memory that the work has. That can take longer than
+    /// the wait.
+    pub fn end_and_leave(self, crew: &Crew) {
+        let rest = self.stop();
+        crew.begin(Arc::new(Rest(Mutex::new(Some(rest)))), 1, 1);
+    }
+
+    /// Ends it, and returns all that still has the work.
+    fn stop(self) -> (Arc<Job<W>>, Option<Posted>) {
         self.job.end();
         let mut mine = None;
         if let (Some(count), Ok(mut line)) = (self.count, self.shared.line.lock()) {
             let at = line.jobs.iter().position(|job| job.count == count);
             mine = at.map(|at| line.jobs.remove(at));
         }
-        drop(mine);
+        (self.job, mine)
     }
 
     /// Does what is left of the work, and returns the results in order.
@@ -716,6 +743,27 @@ mod tests {
                 assert_eq!(work.calls.load(Ordering::Relaxed), pieces);
                 assert!(left.calls.load(Ordering::Relaxed) <= pieces);
             }
+        }
+    }
+
+    /// Work that ends leaves nothing behind, whoever frees what it has.
+    #[test]
+    fn frees_what_it_leaves() {
+        let crew = Crew::new();
+        for threads in [0, 1, 4] {
+            let work = Arc::new(Times {
+                calls: AtomicUsize::new(0),
+                starts: AtomicUsize::new(0),
+                kept: Arc::new(AtomicUsize::new(0)),
+            });
+            let (left, kept) = (Arc::downgrade(&work), Arc::clone(&work.kept));
+            crew.begin(work, 100, threads).end_and_leave(&crew);
+            assert_eq!(kept.load(Ordering::Relaxed), 0, "kept after the end");
+            let is_free = (0..1000).any(|_| {
+                thread::sleep(std::time::Duration::from_millis(1));
+                left.upgrade().is_none()
+            });
+            assert!(is_free, "the work is still there");
         }
     }
 
