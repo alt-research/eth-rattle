@@ -1,0 +1,70 @@
+-- What a cached or freshly made node contributes to a branch and a root.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌
+from native.List use length
+from Rattle.trie.specs use Reference, hashed, small, field, fields, child, inline, occupied
+from Rattle.trie.specs.State use Bytes, slots, Encoding
+from std.List use List, [], ◌∷◌, ◌++◌, append_assoc, append-nil
+from std.Bool use cond, true, false
+from std.Option use none, some
+from std.Path use ◌≡◌, ap, ap₂, sym, refl, ◌∙◌
+
+abbrev pub store : (Bytes → Bytes) → Bytes → Reference
+store digest raw = cond (inline (length raw)) (small raw) (hashed (digest raw))
+
+pub in-parent : (digest : Bytes → Bytes) (raw : Bytes) → field (store digest raw) ≡ child digest raw
+in-parent digest raw = grind
+
+-- An empty child has the very same bytes as the RLP empty string.
+pub empty-field : (digest : Bytes → Bytes) → field none ≡ child digest [ 128 ]
+empty-field _ = refl
+
+abbrev pub finish : (Bytes → Bytes) → Bytes → Reference → Bytes
+finish _ empty none = empty
+finish _ _ (some (true, hash)) = hash
+finish digest _ (some (false, raw)) = digest raw
+
+pub at-root : (digest : Bytes → Bytes) (empty raw : Bytes) →
+  finish digest empty (store digest raw) ≡ digest raw
+at-root digest empty raw = grind
+
+-- Recover the specification's ordered fields from the list used by put_branch.
+abbrev pub links : ℕ → (Bytes → Bytes) → (ℕ → Bytes) → List Reference
+links zero _ _ = []
+links (suc i) digest f = links i digest f ++ [ store digest (f i) ]
+
+pub snoc : (rs : List Reference) (last : Reference) →
+  fields (rs ++ [ last ]) ≡ fields rs ++ field last
+snoc [] last = append-nil (field last)
+snoc (x ∷ xs) last = grind (snoc xs last, append_assoc)
+
+pub branch : (n : ℕ) (digest : Bytes → Bytes) (f : ℕ → Bytes) →
+  fields (links n digest f) ≡ slots n (λ i. child digest (f i))
+branch zero _ _ = refl
+branch (suc n) digest f =
+  snoc (links n digest f) (store digest (f n))
+  ∙ ap₂ (λ a b. a ++ b) (branch n digest f) (in-parent digest (f n))
+
+abbrev pub live : List Reference → ℕ
+live [] = 0
+live (none ∷ xs) = live xs
+live (some _ ∷ xs) = 1 + live xs
+
+-- The zero/one/many decision in finish_branch counts live children,
+-- independent of places, inline lengths or the particular digests.
+pub count : (i n last : ℕ) (rs : List Reference) →
+  (occupied i n last rs).0 ≡ n + live rs
+count _ _ _ [] = omega
+count i n last (none ∷ xs) = count (i + 1) n last xs
+count i n last (some _ ∷ xs) = omega (count (i + 1) (n + 1) i xs)
+
+pub survivor : (i n last : ℕ) (rs : List Reference) →
+  live rs ≡ 0 → occupied i n last rs ≡ (n, last)
+survivor _ _ _ [] _ = refl
+survivor i n last (none ∷ xs) clear = survivor (i + 1) n last xs clear
+survivor _ _ _ (some _ ∷ _) bad = absurd (omega bad)
+
+-- The exact payload emitted by put_branch, before the outer RLP list.
+pub payload : (enc : Encoding) (raw : ℕ → Bytes) → enc.string [] ≡ [ 128 ] →
+  fields (links 16 enc.digest raw) ++ [ 128 ] ≡
+    slots 16 (λ i. child enc.digest (raw i)) ++ enc.string []
+payload enc raw empty = ap₂ (λ a b. a ++ b) (branch 16 enc.digest raw) (sym empty)

@@ -2,11 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use with_elements
-from native.List use elements, lengths
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from std.Bool use true
+from native.List use length, drop, take, length-drop, elements, lengths
 from std.List use append-nil, append_assoc
-from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌
-from Rattle.core.specs.Numbers.Bits use little_endian
-from Rattle.disk.specs use encode, decode, word
+from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌%◌, ◌+◌
+from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
+from Rattle.disk.specs use encode, decode, word, matches, extract
 from RattleGenerated.Prelude use Some, ◌≤◌
 from std.List use List, ◌++◌
 from std.Path use ◌≡◌
@@ -52,3 +54,20 @@ pub legacy : (tag pieces table count end base : ℕ) (label : List ℕ)
       little_endian 8 count ++ little_endian 8 end ++ little_endian 8 base ++ label)
     ≡ Some (tag, pieces, table, count, end, base, end, 0, label)
 legacy tag pieces table count end base label lo hi p t c e b m = grind (stored_word)
+
+-- A successful probe checks the whole digest, not just the table key.
+pub identifies : (place : ℕ) (prefix hash : List ℕ) → matches place prefix hash ≡ true →
+  (length prefix ≡ 36) × (of_little_endian (take 4 prefix) ≡ place % 16777216)
+    × (drop 4 prefix ≡ hash)
+identifies place prefix hash hit = grind (hit, same_bytes (drop 4 prefix) hash)
+
+pub exact-piece : (bytes : List ℕ) (at place : ℕ) (hash raw : List ℕ) →
+  extract bytes at place hash ≡ Some raw →
+  let prefix = take 36 (drop at bytes) in
+  (raw ≡ drop (at + 36) bytes) × (length raw ≡ place % 16777216)
+    × (of_little_endian (take 4 prefix) ≡ length raw) × (drop 4 prefix ≡ hash)
+exact-piece bytes at place hash raw ok =
+  let prefix = take 36 (drop at bytes) in
+  let hit : matches place prefix hash ≡ true = grind ok in
+  let identity = identifies place prefix hash hit in
+  grind (ok, length-drop (at + 36) bytes, identity.1, identity.2)

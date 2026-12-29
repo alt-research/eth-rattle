@@ -1,3 +1,4 @@
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
 from Rattle.core.specs.Numbers.Bits use of_little_endian, little_endian
 from native.List use length, take, drop
 from std.List use List, ◌++◌
@@ -92,3 +93,16 @@ hint_start place end =
 
 abbrev pub hint_length : ℕ → ℕ → Bool
 hint_length place stored = eqb (place % 16777216) stored
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same = list_eq (λ x y. is_eq (nat_cmp x y))
+
+abbrev pub matches : ℕ → List ℕ → List ℕ → Bool
+matches place prefix hash = eqb (length prefix) 36 &&
+  hint_length place (of_little_endian (take 4 prefix)) && same (drop 4 prefix) hash
+
+abbrev pub extract : List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
+extract bytes at place hash =
+  cond (eqb (length bytes) (at + 36 + place % 16777216)
+        && matches place (take 36 (drop at bytes)) hash)
+    (Some (drop (at + 36) bytes)) None

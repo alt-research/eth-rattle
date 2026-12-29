@@ -8,5 +8,21 @@ from std.List use append-nil, append_assoc
 pub mod Paths
 pub mod Positions
 pub mod Reads
+pub mod Buckets
+pub mod Links
+pub mod Roots
+pub mod Walk
+pub mod Scan
+pub mod Runs
+pub mod Steps
+pub mod Batch
+pub mod Access
+pub mod Cache
+pub mod Rewrite
+pub mod Wire
+pub mod Decoder
+pub mod Replay
+pub mod Updates
+pub mod Image
 
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)

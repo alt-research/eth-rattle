@@ -1,8 +1,10 @@
 pub mod State
+pub mod Wire
 
 -- MPT encodings. A root is always a hash, regardless of the size of its node.
 from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌/◌, ◌%◌
 from native.Bool use ltb, leb, eqb
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
 from native.List use length, drop, get_or, take
 from std.Option use none, some, Option
 from std.Bool use Bool, cond, true, false, ◌&&◌
@@ -79,3 +81,122 @@ words (p ∷ ps) = little_endian 8 p ++ words ps
 
 abbrev pub placed : List ℕ → List ℕ → List ℕ
 placed raw ps = raw ++ cond (any_place ps) (words ps) []
+
+abbrev pub common : List ℕ → List ℕ → ℕ
+common [] _ = 0
+common (_ ∷ _) [] = 0
+common (a ∷ xs) (b ∷ ys) = cond (eqb a b) (1 + common xs ys) 0
+
+-- Runtime entries have already expanded the key to a nibble path.
+pub record Row : Type 0 where
+  pub path : List ℕ
+  pub value : List ℕ
+
+abbrev pub span : ℕ → ℕ → List Row → ℕ
+span _ _ [] = 0
+span depth d (x ∷ xs) =
+  cond (ltb depth (length x.path) && eqb (get_or x.path depth 0) d) (1 + span depth d xs) 0
+
+abbrev pub before : List ℕ → List ℕ → Bool
+before [] [] = false
+before [] (_ ∷ _) = true
+before (_ ∷ _) [] = false
+before (x ∷ xs) (y ∷ ys) = cond (eqb x y) (before xs ys) (ltb x y)
+
+-- A position is deliberately absent from the logical child reference.
+abbrev pub Reference : Type 0
+Reference = Option (Bool × List ℕ)
+
+abbrev pub empty : Reference
+empty = none
+
+abbrev pub hashed : List ℕ → Reference
+hashed hash = some (true, hash)
+
+abbrev pub small : List ℕ → Reference
+small raw = some (false, raw)
+
+abbrev pub field : Reference → List ℕ
+field none = [ 128 ]
+field (some (is-hash, raw)) = cond is-hash (reference raw) raw
+
+abbrev pub fields : List Reference → List ℕ
+fields [] = []
+fields (r ∷ rs) = field r ++ fields rs
+
+abbrev pub occupied : ℕ → ℕ → ℕ → List Reference → ℕ × ℕ
+occupied _ count last [] = (count, last)
+occupied i count last (none ∷ rs) = occupied (i + 1) count last rs
+occupied i count _ (some _ ∷ rs) = occupied (i + 1) (count + 1) i rs
+
+abbrev pub fits : List ℕ → ℕ → Option ℕ → Bool
+fits key size none = eqb (length key) size
+fits key size (some d) =
+  eqb (length key) size && ltb 0 (length key) && eqb (get_or key 0 0 / 16) d
+
+abbrev pub equal : List ℕ → List ℕ → Bool
+equal = list_eq (λ x y. is_eq (nat_cmp x y))
+
+abbrev pub admit : List ℕ → List ℕ → List ℕ → Option (List ℕ)
+admit raw expected actual = cond (equal expected actual) (some raw) none
+
+pub record Cached : Type 0 where
+  pub hash : List ℕ
+  pub moves : ℕ
+  pub raw : List ℕ
+
+abbrev pub entry : List ℕ → ℕ → List ℕ → Cached
+entry key epoch raw = record { hash = key; moves = epoch; raw = raw; }
+
+abbrev pub hit : List ℕ → Option Cached → Bool
+hit _ none = false
+hit key (some x) = equal x.hash key
+
+abbrev pub probe : List ℕ → ℕ → Option Cached → Option Cached
+probe _ _ none = none
+probe key epoch (some x) =
+  cond (equal x.hash key) (cond (eqb x.moves epoch) (some x)
+    (some (entry x.hash epoch (canonical x.raw)))) (some x)
+
+pub data Form : Type 0 where
+  leaf : List ℕ → List ℕ → Form
+  extension : List ℕ → Reference → Form
+  branch : List Reference → Form
+
+abbrev pub prepend : List ℕ → Option Form → Reference → Option Form
+prepend _ none _ = none
+prepend p (some (leaf rest value)) _ = some (leaf (p ++ rest) value)
+prepend p (some (extension rest next)) _ = some (extension (p ++ rest) next)
+prepend p (some (branch _)) link = some (extension p link)
+
+abbrev pub agreement : List ℕ → List ℕ → Bool → Option ℕ
+agreement path key remove =
+  let n = common path key in cond (remove && ltb n (length path)) none (some n)
+
+abbrev pub split : List ℕ → ℕ → Option (List ℕ × ℕ × List ℕ)
+split path at =
+  let d = get_or path at 0 in
+  cond (ltb at (length path) && ltb d 16)
+    (some (take at path, d, drop (at + 1) path)) none
+
+abbrev pub fill : Option Cached → List ℕ → ℕ → List ℕ → List ℕ → Option Cached
+fill old key epoch raw actual = cond (equal key actual) (some (entry key epoch raw)) old
+
+abbrev pub index : List ℕ → ℕ → Option ℕ
+index key slots =
+  let low = byte key 0 + byte key 1 * 256 + byte key 2 * 65536 in
+  cond (eqb slots 0) none (some (low % slots))
+
+abbrev pub partition : List ℕ → ℕ → List Row → List Row → ℕ → Option (List Row × ℕ)
+partition _ _ [] kept n = some (kept, n)
+partition path depth (x ∷ xs) kept n =
+  let count = common path (drop depth x.path) in
+  let skip = eqb (length x.value) 0 && ltb count (length path) in
+  cond (ltb (length x.path) depth) none
+    (cond skip (partition path depth xs kept n)
+      (partition path depth xs (kept ++ [ x ]) (cond (ltb count n) count n)))
+
+abbrev pub at_depth : Form → ℕ → ℕ → Bool
+at_depth (leaf p _) depth width = eqb (depth + length p) width
+at_depth (extension p _) depth width = ltb 0 (length p) && ltb (depth + length p) width
+at_depth (branch _) depth width = ltb depth width

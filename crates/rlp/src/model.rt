@@ -1,0 +1,9 @@
+use super::Head;
+use std::marker::Model;
+
+impl Model for Head {
+    ghost Value = { specs.Head };
+    ghost Short = { specs.short };
+    ghost Invalid = { specs.invalid };
+    ghost Item = { λ list at size. specs.item list at size };
+}

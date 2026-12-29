@@ -6,16 +6,42 @@
 
 #[rustfmt::skip]
 #[cfg(not(cargo_build))]
+mod access;
+#[cfg(cargo_build)]
+mod access {
+    include!(concat!(env!("OUT_DIR"), "/access.rs"));
+}
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
 mod codec;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
 #[cfg(cargo_build)]
 mod codec {
     include!(concat!(env!("OUT_DIR"), "/codec.rs"));
 }
+#[cfg(test)]
+mod consistency;
 mod map;
 mod nodes;
 mod range;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod rewrite;
+#[cfg(cargo_build)]
+mod rewrite {
+    include!(concat!(env!("OUT_DIR"), "/rewrite.rs"));
+}
 #[cfg(test)]
 mod whole;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod wire;
+#[cfg(cargo_build)]
+mod wire {
+    include!(concat!(env!("OUT_DIR"), "/wire.rs"));
+}
 
 use codec::{compact, nibbles};
 use hashes::{keccak256, keccak256_many};
