@@ -19,14 +19,25 @@ use crate::show::{object, quantity};
 use crate::users::no_state;
 use crate::visit::{Chain, Visit};
 
-/// How much gas a call can use that isn't a transaction.
-pub const MOST_CALL_GAS: u64 = 50_000_000;
+/// How much gas a call can have since Amsterdam. New state takes most of it there: the
+/// largest contract needs 100.3 million for its code alone. Geth and Nethermind have the
+/// same number.
+const MOST_GAS_WITH_STATE: u64 = 200_000_000;
 /// What a plain transfer may cost.
 const TRANSFER_GAS: u64 = 21_000;
 /// What a call with ether leaves the other contract at least.
 const STIPEND: u64 = 2300;
 /// How often to run a call again to find out what else it uses.
 const MOST_ROUNDS: usize = 64;
+
+/// How much gas a call can use that isn't a transaction.
+pub fn most_call_gas(fork: Fork) -> u64 {
+    if fork >= Fork::Amsterdam {
+        MOST_GAS_WITH_STATE
+    } else {
+        chain::CALL_GAS_CAP
+    }
+}
 
 // Reading calls.
 
@@ -165,8 +176,8 @@ pub fn read_call(config: &Config, value: &Json, fork: Fork) -> Result<Call, Fail
             max_priority_fee,
             max_fee,
             gas: match gas {
-                Some(gas) if gas < MOST_CALL_GAS => gas,
-                _ => MOST_CALL_GAS,
+                Some(gas) if gas < most_call_gas(fork) => gas,
+                _ => most_call_gas(fork),
             },
             to: address("to")?,
             value: amount("value")?,
@@ -344,11 +355,7 @@ fn most_gas(visit: &mut Visit, changes: &Changes, call: &Call, fork: Fork) -> Re
             most = affordable;
         }
     }
-    Ok(if most < MOST_CALL_GAS {
-        most
-    } else {
-        MOST_CALL_GAS
-    })
+    Ok(std::cmp::min(most, most_call_gas(fork)))
 }
 
 /// Finds a gas limit that is enough for a call, and at most 1.5% more than that.
