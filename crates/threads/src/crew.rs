@@ -521,6 +521,11 @@ impl Crew {
         }
         Begun { job, shared, count }
     }
+
+    /// Lets one of the crew free something, which this thread then doesn't have to wait for.
+    pub fn leave<T: Send + 'static>(&self, rest: T) {
+        self.begin(Arc::new(Rest(Mutex::new(Some(rest)))), 1, 1);
+    }
 }
 
 impl<W: Work> Begun<W> {
@@ -566,8 +571,7 @@ impl<W: Work> Begun<W> {
     /// The same, but one of the crew frees the memory that the work has. That can take longer than
     /// the wait.
     pub fn end_and_leave(self, crew: &Crew) {
-        let rest = self.stop();
-        crew.begin(Arc::new(Rest(Mutex::new(Some(rest)))), 1, 1);
+        crew.leave(self.stop());
     }
 
     /// Ends it, and returns all that still has the work.

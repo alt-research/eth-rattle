@@ -38,9 +38,20 @@ pub struct Draft {
 }
 
 impl Ahead {
+    /// Where to begin with some changes of a trie, and what of them is left to do then.
+    pub(crate) fn begin(
+        &self,
+        root: Hash,
+        changes: Changes,
+        nodes: &mut Nodes,
+    ) -> Result<(Hash, Changes), TrieError> {
+        let rest = self.rest(&root, &changes, nodes)?;
+        Ok(rest.unwrap_or((root, changes)))
+    }
+
     /// What still has to change so that this trie is the one that `changes` make of the trie with
     /// the root `before`. Returns the root to begin with too.
-    pub(crate) fn rest(
+    fn rest(
         &self,
         before: &Hash,
         changes: &Changes,
@@ -229,6 +240,7 @@ impl Drafting {
 mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use threads::Crew;
     use u256::U256;
 
     use super::*;
@@ -264,9 +276,9 @@ mod tests {
             slots.push((owner, number(next(seed) % 300), number(value)));
         }
         let mut balances = Vec::new();
-        for _ in 0..next(seed) % 12 {
+        for _ in 0..next(seed) % 80 {
             let balance = number(1 + next(seed) % 1000);
-            balances.push((address(next(seed) % 40), balance));
+            balances.push((address(next(seed) % 140), balance));
         }
         (slots, balances)
     }
@@ -336,6 +348,7 @@ mod tests {
         let mut seed = 99;
         let mut alone = State::new();
         let mut helped = State::new();
+        helped.set_crew(&Arc::new(Crew::new()));
         let mut used = 0;
         for round in 0..120 {
             let block = some_block(&mut seed);

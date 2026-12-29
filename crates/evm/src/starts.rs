@@ -12,7 +12,7 @@ use std::sync::Arc;
 use u256::U256;
 
 use crate::Address;
-use crate::guesses::Guesses;
+use crate::guesses::{Change, Changes, Guesses};
 use crate::state::{EMPTY_CODE_HASH, Encoded};
 
 /// A slot as the transaction has found it.
@@ -169,21 +169,35 @@ impl Starts {
     }
 
     /// Whether others have since shown that a slot will hold something else than this has found
-    /// there. This only looks at what has changed since it last said no, as all slots together
-    /// can take longer than the transaction.
-    pub fn has_become_old(&mut self) -> bool {
-        let Some((guesses, index)) = &self.guesses else {
+    /// there, as far as the thread knows that asks.
+    pub fn has_become_old(&mut self, known: &Changes) -> bool {
+        self.is_old_after(known.after(self.seen))
+    }
+
+    /// The same for a transaction that is under way, which never waits for this. If somebody
+    /// shows something at this moment, the next time says it.
+    pub fn is_old_now(&mut self) -> bool {
+        match &self.guesses {
+            Some((guesses, _)) if guesses.count_changes() != self.seen => {
+                let new = guesses.changes_now(self.seen);
+                self.is_old_after(&new)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether one of these changes makes it old. They come after those that it has seen. It
+    /// looks only at them, as all slots together can take longer than the transaction.
+    fn is_old_after(&mut self, new: &[Change]) -> bool {
+        let Some((_, index)) = &self.guesses else {
             return false;
         };
-        let mut seen = self.seen;
-        if guesses.count_changes() == seen {
-            return false;
-        }
         // Both the changes and the slots can be thousands.
         let mut changed: BTreeMap<Address, BTreeSet<U256>> = BTreeMap::new();
-        let is_one = |address: &Address| self.accounts.contains_key(address);
-        for (address, key) in guesses.changes_before(*index, &mut seen, is_one) {
-            changed.entry(address).or_default().insert(key);
+        for (by, address, key) in new {
+            if by < index && self.accounts.contains_key(address) {
+                changed.entry(*address).or_default().insert(*key);
+            }
         }
         for (address, keys) in &changed {
             let slots = self.accounts.get(address).map(|start| &start.slots[..]);
@@ -192,7 +206,7 @@ impl Starts {
                 return true;
             }
         }
-        self.seen = seen;
+        self.seen += new.len();
         false
     }
 

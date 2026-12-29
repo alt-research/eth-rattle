@@ -56,6 +56,45 @@ fn keeps_others_from_its_folder() {
     assert_eq!(chosen(&again, &hash_of(&blocks[2])), "VALID");
 }
 
+/// Whoever stops the client for a moment and lets it go on, as `Ctrl-Z` and `fg` do, shouldn't
+/// break off the call that it is reading.
+#[test]
+fn keeps_its_connections_when_it_was_stopped() {
+    let client = Client::start("stopped");
+    let signal = |name: &str| {
+        let process = client.process.id().to_string();
+        let sent = Command::new("kill").args([name, &process]).status();
+        assert!(sent.unwrap().success());
+        std::thread::sleep(Duration::from_millis(200));
+    };
+    let mut stream = TcpStream::connect(&client.rpc).unwrap();
+    let limit = Some(Duration::from_secs(20));
+    stream.set_read_timeout(limit).unwrap();
+    let body = request("eth_blockNumber", "[]");
+    let head = format!(
+        "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+         Content-Length: {}\r\n\r\n",
+        body.len()
+    );
+    // It waits for the first call, for the rest of one, and for the next one.
+    let (first, rest) = body.split_at(body.len() / 2);
+    for text in [&[&head[..20]][..], &[&head[20..], first], &[rest]] {
+        std::thread::sleep(Duration::from_millis(100));
+        signal("-STOP");
+        signal("-CONT");
+        stream.write_all(text.concat().as_bytes()).unwrap();
+    }
+    let mut answer = Vec::new();
+    let mut some = [0; 1000];
+    while !answer.ends_with(b"}") {
+        let count = stream.read(&mut some).unwrap();
+        assert!(count > 0, "it has hung up");
+        answer.extend_from_slice(&some[..count]);
+    }
+    let answer = String::from_utf8(answer).unwrap();
+    assert!(answer.contains("\"result\":\"0x0\""), "{answer}");
+}
+
 /// Anybody can make a contract whose code is also a node of a trie. Such code has another
 /// name on the disk, and has to be found there.
 #[test]

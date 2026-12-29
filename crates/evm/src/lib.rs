@@ -16,6 +16,7 @@ mod guesses;
 mod interpreter;
 mod jumps;
 mod known;
+mod listing;
 mod modexp;
 mod plan;
 mod precompiles;
@@ -44,7 +45,7 @@ pub use gas::{
     ACCOUNT_WRITE, COLD_ACCOUNT_SINCE_AMSTERDAM, CREATE_ACCESS, Meter, NEW_ACCOUNT_STATE,
     NEW_DELEGATION_STATE, NEW_SLOT_STATE, init_code_cost,
 };
-pub use guesses::Guesses;
+pub use guesses::{Changes, Guesses};
 pub use known::Known;
 pub use plan::Plan;
 pub use precompiles::{is_precompile, run_precompile, warm_precompiles};

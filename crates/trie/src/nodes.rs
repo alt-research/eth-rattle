@@ -28,7 +28,7 @@ use threads::{Crew, Work, processors, share_out};
 
 use crate::codec::put_places;
 pub(crate) use crate::codec::{joined, shared};
-use crate::map::{AllNodes, Layers, NodeMap};
+use crate::map::{AllNodes, Digits, FEWEST_TOGETHER, Layers, NodeMap};
 use crate::wire::encode as encode_node;
 use crate::{Entry, codec, nibbles, wire};
 use crate::{access, rewrite};
@@ -636,17 +636,8 @@ impl Drafter {
             return vec![None; count];
         };
         let results = Nodes::change_parts(nodes, &plan, threads, is_over);
-        let mut results = plan.parts.iter().zip(results).peekable();
-        let mut roots = Vec::with_capacity(count);
-        for index in 0..count {
-            let mut found = Vec::new();
-            while let Some((part, result)) = results.next_if(|(part, _)| part.trie == index) {
-                found.push(result.map(|result| (part, result)));
-            }
-            let found: Option<Vec<_>> = found.into_iter().collect();
-            roots.push(found.and_then(|found| nodes.close_parts(&plan.tries[index], found).ok()));
-        }
-        roots
+        let roots = nodes.close_all(&plan, results);
+        roots.into_iter().map(|root| root.ok().flatten()).collect()
     }
 }
 
@@ -686,7 +677,7 @@ impl ChangePlan {
             Some(links) => own.change(&links[part.nibble], entries, 1),
             None => own.change(&trie.link, entries, 0),
         };
-        link.map(|link| (link, own.take_own()))
+        link.map(|link| (link, Digits::new(own.take_own())))
     }
 }
 
@@ -709,7 +700,7 @@ impl Work for ChangeWork {
     }
 }
 
-type Changed = Result<(Link, NodeMap), TrieError>;
+type Changed = Result<(Link, Digits), TrieError>;
 
 impl Nodes {
     pub fn new() -> Nodes {
@@ -826,14 +817,37 @@ impl Nodes {
 
     /// Adds what another thread has made of these nodes.
     pub fn add_own(&mut self, own: NodeMap) {
+        self.make_way();
+        for (hash, raw) in own {
+            self.insert(hash, raw);
+        }
+    }
+
+    /// Adds what several threads have made of these nodes, with their help if there is much.
+    fn add_all(&mut self, made: Vec<Digits>) {
+        self.make_way();
+        let count: usize = made.iter().map(Digits::len).sum();
+        let is_plain = self.added.is_none() && self.used.is_none() && self.touched.is_none();
+        if let Some(crew) = &self.crew
+            && is_plain
+            && count >= FEWEST_TOGETHER
+            && processors() > 1
+        {
+            self.late.add_together(made, &self.encoded, crew);
+            return;
+        }
+        for (hash, raw) in made.into_iter().flat_map(Digits::into_all) {
+            self.insert(hash, raw);
+        }
+    }
+
+    /// Puts the nodes in memory together before others come, if it is time for that.
+    fn make_way(&mut self) {
         // More than a few wait for `settle`, until there are too many.
         let count = self.late.len();
         let is_time = (1..FEW_LATE).contains(&count) || count >= MOST_LATE;
         if is_time && Arc::get_mut(&mut self.encoded).is_some() {
             self.join();
-        }
-        for (hash, raw) in own {
-            self.insert(hash, raw);
         }
     }
 
@@ -1567,14 +1581,9 @@ impl Nodes {
                 share_out(plan.parts.len(), threads, || work.shared.share_on(), change)
             }
         };
-        let mut results = plan.parts.iter().zip(results).peekable();
         let mut roots = Vec::with_capacity(plan.tries.len());
-        for (index, trie) in plan.tries.iter().enumerate() {
-            let mut found = Vec::new();
-            while let Some((part, result)) = results.next_if(|(part, _)| part.trie == index) {
-                found.push((part, result));
-            }
-            roots.push(self.close_parts(trie, found)?);
+        for root in self.close_all(plan, results.into_iter().map(Some)) {
+            roots.push(root?.ok_or(TrieError::Node)?);
         }
         Ok(roots)
     }
@@ -1632,18 +1641,53 @@ impl Nodes {
         share_out(plan.parts.len(), threads, || shared.share_on(), change)
     }
 
+    /// Puts the parts of all tries together, and returns their roots. A trie of which a part has
+    /// no result has none.
+    fn close_all(
+        &mut self,
+        plan: &ChangePlan,
+        results: impl IntoIterator<Item = Option<Changed>>,
+    ) -> Vec<Result<Option<Hash>, TrieError>> {
+        let mut results = plan.parts.iter().zip(results).peekable();
+        let mut tries = Vec::with_capacity(plan.tries.len());
+        let mut made = Vec::with_capacity(plan.parts.len());
+        for index in 0..plan.tries.len() {
+            let mut parts = Ok(Some(Vec::new()));
+            while let Some((part, result)) = results.next_if(|(part, _)| part.trie == index) {
+                match (result, &mut parts) {
+                    (Some(Ok((link, nodes))), Ok(Some(parts))) => {
+                        parts.push((part, link));
+                        made.push(nodes);
+                    }
+                    (Some(Err(problem)), Ok(_)) => parts = Err(problem),
+                    (None, Ok(_)) => parts = Ok(None),
+                    _ => {}
+                }
+            }
+            tries.push(parts);
+        }
+        self.add_all(made);
+        let mut roots = Vec::with_capacity(tries.len());
+        for (trie, parts) in plan.tries.iter().zip(tries) {
+            roots.push(match parts {
+                Ok(Some(parts)) => self.close_parts(trie, parts).map(Some),
+                Ok(None) => Ok(None),
+                Err(problem) => Err(problem),
+            });
+        }
+        roots
+    }
+
     /// Puts the parts of a trie together, and returns its root.
     fn close_parts(
         &mut self,
         trie: &Changing,
-        parts: Vec<(&ToChange, Changed)>,
+        parts: Vec<(&ToChange, Link)>,
     ) -> Result<Hash, TrieError> {
         let mut whole = trie.link.clone();
         let mut links = trie.links.clone();
         let mut changed = 0;
-        for (part, result) in parts {
-            let (new, added) = result?;
-            self.add_own(added);
+        for (part, new) in parts {
             match &mut links {
                 Some(links) => {
                     if links[part.nibble] != new {
@@ -1827,6 +1871,8 @@ impl Nodes {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     use super::*;
     use crate::whole::Trie;
     use crate::{codec::put_link, compact, listed};
@@ -2729,6 +2775,7 @@ mod tests {
         let mut seed = 7;
         let mut one = Nodes::new();
         let mut many = Nodes::new();
+        many.set_crew(&Arc::new(Crew::new()));
         let mut drafts = Nodes::new();
         let mut roots = vec![EMPTY_ROOT; 5];
         for round in 0..60 {
@@ -2792,6 +2839,90 @@ mod tests {
             many.move_to(&mut kept, root).unwrap();
             drafts.move_to(&mut kept_drafts, root).unwrap();
         }
+    }
+
+    /// Nothing is different if so many nodes come at once that several threads put them away: a
+    /// trial leaves none of them behind, and old ones that come again stay.
+    #[test]
+    fn others_put_nodes_away() {
+        let key = |number: u64| keccak256(&number.to_be_bytes()).to_vec();
+        let changes = |value: u8| (0..3000).map(move |n| (key(n), vec![value; 40]));
+        let change = |nodes: &mut Nodes, root: Hash, value: u8| {
+            let tries = vec![(root, changes(value).collect())];
+            nodes.update_all(tries).map(|roots| roots[0])
+        };
+        let mut nodes = Nodes::new();
+        nodes.set_crew(&Arc::new(Crew::new()));
+        let old = change(&mut nodes, EMPTY_ROOT, 1).unwrap();
+        let new = change(&mut nodes, old, 2).unwrap();
+        let all = nodes.len();
+        assert!(all > 2 * FEWEST_TOGETHER);
+
+        nodes.start_trial();
+        let other = change(&mut nodes, new, 3).unwrap();
+        assert_eq!(nodes.get(&other, &key(7)), Ok(Some(vec![3; 40])));
+        assert!(nodes.len() > all + FEWEST_TOGETHER);
+        nodes.end_trial();
+        assert_eq!(nodes.len(), all);
+
+        let mut reach = nodes.start_forgetting();
+        reach.reach(&new).unwrap();
+        assert_eq!(change(&mut nodes, new, 1), Ok(old));
+        nodes.end_forgetting(Some(&mut reach.end()));
+        for number in 0..3000 {
+            assert_eq!(nodes.get(&old, &key(number)), Ok(Some(vec![1; 40])));
+            assert_eq!(nodes.get(&new, &key(number)), Ok(Some(vec![2; 40])));
+        }
+    }
+
+    /// If one of the threads can't do its part of a trie, or doesn't come to it, then there is no
+    /// root, and no trouble for the other tries.
+    #[test]
+    fn needs_all_parts_of_a_trie() {
+        let key = |number: u64| keccak256(&number.to_be_bytes()).to_vec();
+        let changes = |from: u64, count: u64, value: u8| {
+            let numbers = from..from + count;
+            numbers
+                .map(|n| (key(n), vec![value; 40]))
+                .collect::<Vec<_>>()
+        };
+        let mut nodes = Nodes::new();
+        nodes.set_crew(&Arc::new(Crew::new()));
+        let large = nodes.update(&EMPTY_ROOT, changes(0, 2000, 1)).unwrap();
+        let small = nodes.update(&EMPTY_ROOT, changes(5000, 9, 1)).unwrap();
+        let tries = vec![
+            (large, changes(0, 2000, 2)),
+            (small, changes(5000, 9, 2)),
+            (large, changes(1000, 2000, 2)),
+        ];
+        let mut one = nodes.clone();
+        let wanted = tries.iter().cloned();
+        let wanted: Vec<Hash> = wanted.map(|(r, c)| one.update(&r, c).unwrap()).collect();
+
+        let (mut some, mut none) = (0, 0);
+        for most in 0..40 {
+            let calls = AtomicUsize::new(0);
+            let is_over = || calls.fetch_add(1, Ordering::Relaxed) >= most;
+            let mut drafter = Drafter::new(&nodes.share().unwrap());
+            let made = drafter.change(tries.clone(), 4, &is_over);
+            for (made, wanted) in made.iter().zip(&wanted) {
+                assert!(made.is_none_or(|made| made == *wanted));
+                some += made.is_some() as usize;
+                none += made.is_none() as usize;
+            }
+        }
+        assert!(some > 9 && none > 9, "{some} {none}");
+
+        // The first node of the large trie has 16 hashes, and this one takes the last of them.
+        let first = nodes.held(&large).unwrap();
+        let lost = Hash::try_from(&first[first.len() - 33..first.len() - 1]).unwrap();
+        let late = nodes.late.remove(&lost).is_some();
+        assert!(Arc::make_mut(&mut nodes.encoded).remove(&lost).is_some() || late);
+        let mut drafter = Drafter::new(&nodes.share().unwrap());
+        let made = drafter.change(tries.clone(), 4, &|| false);
+        assert_eq!(made, vec![None, Some(wanted[1]), None]);
+        drop(drafter);
+        assert_eq!(nodes.update_all(tries), Err(TrieError::Missing(lost)));
     }
 
     /// A draft can need nodes that were there already, and that no trie needed any more. They

@@ -226,6 +226,16 @@ pub fn send(mut stream: &TcpStream, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Reads some bytes. A process that is stopped and goes on is no reason to hang up.
+fn read_some(mut stream: &TcpStream, out: &mut [u8]) -> Result<usize> {
+    loop {
+        match stream.read(out) {
+            Err(error) if error.kind() == ErrorKind::Interrupted => (),
+            other => return other,
+        }
+    }
+}
+
 impl Connection {
     pub fn new(stream: Arc<TcpStream>) -> Connection {
         Connection {
@@ -248,7 +258,7 @@ impl Connection {
         self.buffer.drain(..self.at);
         self.at = 0;
         self.chunk.resize(CHUNK, 0);
-        let count = (&*self.stream).read(&mut self.chunk)?;
+        let count = read_some(&self.stream, &mut self.chunk)?;
         self.buffer.extend_from_slice(&self.chunk[..count]);
         Ok(count > 0)
     }
@@ -318,7 +328,7 @@ impl Connection {
                 let more = std::cmp::max(2 * (filled - start), CHUNK);
                 out.resize(std::cmp::min(end, filled + more), 0);
             }
-            let count = (&*self.stream).read(&mut out[filled..])?;
+            let count = read_some(&self.stream, &mut out[filled..])?;
             if count == 0 {
                 return Err(bad("the body is cut short"));
             }
