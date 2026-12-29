@@ -9,7 +9,7 @@ use crate::block::{Head, Run, finish_header};
 use crate::changes::{AccountChange, BlockChange, change_accounts};
 use crate::config::{Config, Rules};
 use crate::error::{ChangeError, Error, TransactionError};
-use crate::execute::{CALL_GAS_CAP, GAS_CAP, Limits, Trial, Usage, try_transaction};
+use crate::execute::{GAS_CAP, Limits, Trial, Usage, try_transaction};
 use crate::header::{FIRST_BASE_FEE, Header, NO_OMMERS, next_base_fee};
 use crate::ommers::pay_miners;
 use crate::transaction::{Access, Authorization, Transaction};
@@ -282,9 +282,6 @@ fn simulate_call(
     }
     if gas > gas_left {
         gas = gas_left;
-    }
-    if fork < Fork::Amsterdam && gas > CALL_GAS_CAP {
-        gas = CALL_GAS_CAP;
     }
     transaction.gas = gas;
     let limits = Limits {
