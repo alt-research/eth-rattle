@@ -1,0 +1,92 @@
+-- The block store while blocks come in and a save waits for the disk.
+-- The safe mark never passes a sync that the system reported as done,
+-- and the wait before a save begins after the block whose state it
+-- saves has come. So that block is before the mark of a sync, and a
+-- crash leaves it whole. That is what the restart lemmas need.
+
+from RattleGenerated.Prelude use
+    ℕ, Bool, true, false, None, Some, cond, max, length, leb, ◌≤◌, ◌<◌, ◌≡◌, ◌+◌, ◌-◌
+from Prim.Native.Nat use suc, zero
+from std.List use List, [], ◌∷◌, foldl
+from native.List use get_elem?
+from native.Nat use max-eq_right, max-le
+from std.Path use refl, ◌∙◌
+from Rattle.node.specs use settled, whole_prefix, start
+from Rattle.node.crate.proofs.Restart use intact
+
+-- How far the block files are. `safe` is the safe mark's count of blocks, `before` the same
+-- when the last wait began, `written` how many blocks have come, `unsure` whether the system
+-- may have lost one since the last sync, `reached` the mark of the newest sync that worked,
+-- and `mark` the mark of the wait that is under way.
+abbrev pub Store : Type 0
+Store = ℕ × ℕ × ℕ × Bool × ℕ × ℕ
+
+-- A block comes, a wait for the disk begins, or one ends.
+pub data Step : Type 0 where
+  comes : Step
+  begins : Step
+  ends : Bool → Step
+
+-- One step. A wait begins once what may have been lost is written again, so nothing is
+-- unsure from then on, and its mark is how many blocks have come. A wait that ends moves
+-- the safe mark as `settled` says, and one that works makes its mark safe.
+abbrev pub after : Store → Step → Store
+after (safe, before, written, unsure, reached, mark) step =
+  elim step [
+    comes ↦ (safe, before, suc written, unsure, reached, mark)
+  | begins ↦ (safe, safe, written, false, reached, written)
+  | ends synced ↦
+      elim (settled synced unsure (safe, 0, safe) (before, 0, before) (mark, 0, mark)) [
+        None ↦ (safe, before, written, unsure, reached, mark)
+      | Some (next, lost) ↦ (next.2, before, written, lost, cond synced (max reached mark) reached, mark)
+      ]
+  ]
+
+-- The safe mark never passes a sync that worked, neither does what it was when the last
+-- wait began, nor does such a sync or the mark of a wait pass the blocks that have come.
+abbrev pub Sound : Store → Type 0
+Sound (safe, before, written, unsure, reached, mark) =
+  safe ≤ reached × before ≤ reached × reached ≤ written × mark ≤ written
+
+-- Every step keeps that.
+pub step_sound : (s : Store) (step : Step) → Sound s → Sound (after s step)
+step_sound (safe, before, written, unsure, reached, mark) comes (safe_le, before_le, within, at_most) =
+  (safe_le, before_le, omega within, omega at_most)
+step_sound (safe, before, written, unsure, reached, mark) begins (safe_le, _, within, _) =
+  (safe_le, safe_le, within, omega)
+step_sound (safe, before, written, false, reached, mark) (ends false) (safe_le, before_le, within, at_most) =
+  (before_le, before_le, within, at_most)
+step_sound (safe, before, written, true, reached, mark) (ends false) (_, before_le, within, at_most) =
+  (before_le, before_le, within, at_most)
+step_sound (safe, before, written, true, reached, mark) (ends true) sound = sound
+step_sound (safe, before, written, false, reached, mark) (ends true) (safe_le, before_le, within, at_most) =
+  (grind (safe_le, at_most), grind before_le, grind (max-le within at_most), at_most)
+
+-- So does any run of them.
+pub runs_sound : (steps : List Step) (s : Store) → Sound s → Sound (foldl after s steps)
+runs_sound [] s sound = sound
+runs_sound (step ∷ rest) s sound = runs_sound rest (after s step) (step_sound s step sound)
+
+-- A store that has just started is sound.
+pub starts_sound : (written : ℕ) → Sound (zero, zero, written, false, zero, zero)
+starts_sound written = (omega, omega, omega, omega)
+
+-- The wait before a save began after the block whose state it saves had come, and ended
+-- well. The safe mark is the newer of its own and the wait's mark afterwards, which is past
+-- the block, and so is the newest sync that worked.
+pub saved : (safe before mark block : ℕ) → block < mark →
+  settled true false (safe, 0, safe) (before, 0, before) (mark, 0, mark) ≡
+    Some ((cond (leb safe mark) mark safe, 0, cond (leb safe mark) mark safe), false) ×
+    block < cond (leb safe mark) mark safe
+saved safe before mark block older = grind older
+
+-- The sync before a save makes every block before its mark safe. After a crash that
+-- leaves whole what a sync made safe, a start keeps the block whose state was saved and
+-- all the blocks that were safe, and cuts at the first that isn't whole.
+pub keeps_saved : (reached block : ℕ) (whole : List Bool) (found : ℕ) (first : Bool) →
+  block < reached → reached ≤ suc block + length whole → reached ≤ found →
+  ((i : ℕ) → i < reached - suc block → get_elem? whole i ≡ Some true) →
+  start (Some block) (suc block + length whole) whole found first false ≡
+    Some (suc block, suc block + whole_prefix whole) × reached ≤ suc block + whole_prefix whole
+keeps_saved reached block whole found first older within at_most all =
+  intact block reached whole found first older within at_most all

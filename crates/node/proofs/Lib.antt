@@ -6,9 +6,13 @@ from Rattle.node.specs use may_cut, safe_at, whole_prefix
 from Rattle.node.crate.needs use
     restart-may_cut-returns-clause-state-goal, restart-may_cut-returns-clause-elsewhere-goal,
     restart-safe_at-returns-goal, restart-safe_at-returns-clause-within-goal,
-    restart-whole_prefix-returns-goal, restart-whole_prefix-returns-clause-bound-goal
+    restart-whole_prefix-returns-goal, restart-whole_prefix-returns-clause-bound-goal,
+    store-mark-settled-returns-goal, store-mark-settled-returns-clause-failed-goal,
+    store-mark-settled-returns-clause-moved-goal, store-mark-settled-returns-clause-refuses-goal,
+    store-mark-must_sync-returns-goal, store-mark-must_sync-returns-clause-window-goal
 
 pub mod Restart
+pub mod Save
 
 pub ruleset default_tactic = (auto)
 
@@ -33,3 +37,27 @@ restart-whole_prefix-returns known = grind (known.loop-is_whole.invariant)
 
 pub restart-whole_prefix-returns-clause-bound {𝓁} : restart-whole_prefix-returns-clause-bound-goal {𝓁}
 restart-whole_prefix-returns-clause-bound known = grind (known.loop-is_whole.invariant)
+
+-- A sync that failed takes the mark back to what it was when the last
+-- wait began, and leaves the files unsure.
+pub store-mark-settled-returns {𝓁} : store-mark-settled-returns-goal {𝓁}
+store-mark-settled-returns known = grind
+
+pub store-mark-settled-returns-clause-failed {𝓁} : store-mark-settled-returns-clause-failed-goal {𝓁}
+store-mark-settled-returns-clause-failed known next lost failed = grind failed
+
+-- A sync that worked takes the mark to the newer of the two, and
+-- nothing is unsure.
+pub store-mark-settled-returns-clause-moved {𝓁} : store-mark-settled-returns-clause-moved-goal {𝓁}
+store-mark-settled-returns-clause-moved known next lost worked = grind worked
+
+pub store-mark-settled-returns-clause-refuses {𝓁} : store-mark-settled-returns-clause-refuses-goal {𝓁}
+store-mark-settled-returns-clause-refuses known worked unsure = grind (worked, unsure)
+
+-- While fewer than half the lines a start checks have come since the
+-- safe mark, all that may not be on the disk are among them.
+pub store-mark-must_sync-returns {𝓁} : store-mark-must_sync-returns-goal {𝓁}
+store-mark-must_sync-returns known = grind
+
+pub store-mark-must_sync-returns-clause-window {𝓁} : store-mark-must_sync-returns-clause-window-goal {𝓁}
+store-mark-must_sync-returns-clause-window known two few = grind (two, few)

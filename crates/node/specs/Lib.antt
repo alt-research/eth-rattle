@@ -1,4 +1,4 @@
-from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, ℕ, ◌||◌, ◌+◌
+from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌
 from Prim.Native.Nat use suc, zero
 from std.List use List, [], ◌∷◌
 
@@ -39,3 +39,20 @@ start synced lines whole found first before =
 abbrev pub finds : List Bool → Bool
 finds [] = false
 finds (is_state ∷ rest) = is_state || finds rest
+
+-- How far both files are: the end of the blocks, the end of the index,
+-- and how many blocks have come.
+abbrev pub Mark : Type 0
+Mark = ℕ × ℕ × ℕ
+
+-- What a wait for the disk leaves of the safe mark.
+abbrev pub settled : Bool → Bool → Mark → Mark → Mark → Option (Mark × Bool)
+settled synced unsure safe before mark =
+  cond synced
+    (cond unsure None (Some ((cond (leb safe.2 mark.2) mark safe), false)))
+    (Some (before, true))
+
+-- Whether so many blocks have come since the safe mark that the next
+-- one has to wait for the disk.
+abbrev pub must_sync : ℕ → ℕ → ℕ → Bool
+must_sync written safe checked = leb (checked / 2) (written - safe)

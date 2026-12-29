@@ -286,6 +286,39 @@ which a start doesn't read. [Images](crates/node/src/store.rs) and the
 [node tests](crates/node/tests/chains/cuts.rs) cut the files as a power cut
 would.
 
+### The order of a save
+
+A state goes to the disk only after the block files were synced:
+`Save::run` waits first, and `start_from` synces the store before it
+commits. The safe mark says how far the files are surely on the disk,
+and [`settled`](crates/node/src/store/mark.rt) is what a wait leaves of
+it. A sync that failed takes it back to what it was when the last wait
+began, since another wait may have moved it since, and marks the files
+unsure. A sync that worked takes it to the newer of the two marks,
+unless the files are unsure: then the wait fails and no state is saved
+before a restart. [`must_sync`](crates/node/src/store/mark.rt) makes
+the store sync itself once half as many blocks as a start checks have
+come since the safe mark, so the last lines a start checks always
+cover what may not be on the disk. Both contracts prove exactly these
+predicates, and `Files::sync` and `Waiting::run` go through the first.
+
+The [save lemmas](crates/node/proofs/Save.antt) model the store while
+blocks come and waits begin and end. The safe mark never passes the
+newest sync that worked, nor does what it was when the last wait
+began; and unless the system may have lost something, it is that
+sync's mark. Every step keeps this, so any run does. The wait before a
+save begins after the block whose state it saves has come, and ends
+well: its mark is past that block and becomes the safe mark. So the
+block is before a sync that worked, which is what the restart lemmas
+need: after a crash that leaves whole what a sync made safe, a start
+keeps it.
+
+The model takes a sync that worked to make every block before its mark
+whole, however the power fails, and a failed one to say so. It says
+nothing about a device that loses data it called written, or about the
+order of the file operations, which [tests](crates/node/src/store.rs)
+check for two waits that end in either order.
+
 ### Trie nodes and flat reads
 
 The [trie codec](crates/trie/src/codec.rt) has total contracts for splitting
