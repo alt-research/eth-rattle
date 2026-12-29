@@ -291,16 +291,41 @@ as `Frames.root` for updates that alternate forks and compressed paths.
   When the whole extension matches, the update also uses the children
   of the checked branch directly.
 
-These are conditional results. A run supplies the actual sweeps and
-local shape and read-back evidence. The proof assumes a resolved cache,
-last-write normalization, well-formed 32-byte keys, correct prefix coverage
-and hashes that name their canonical encodings. It derives the recursive
-answers. The contracts do not yet construct a complete run from every
-execution of `Nodes::change`. This includes connecting the fresh subtree
-builder to the model and establishing the read-back conditions for the
-mutable store. [Whole-trie comparisons](crates/trie/src/consistency.rs)
-exercise these paths. The disk, scheduler, lookup loop, Keccak and the
-complete Ethereum block transition remain outside this equivalence result.
+### Building a fresh subtree
+
+Both a new subtree in an update and a range entirely covered by its
+entries use [the same builder](crates/trie/src/nodes/change.rt). Its
+[contracts](crates/trie/proofs/Construction.antt) record each form
+given to the store and the input and output of each recursive call.
+There is no trace allocation at run time.
+
+- [Endpoints.interval](crates/trie/proofs/Endpoints.antt) proves that the
+  common prefix of the first and last keys covers every intervening key.
+  For two or more entries it ends at the first differing digit, before
+  depth 64. The builder can skip that prefix in a single call.
+- [Fresh.correct](crates/trie/proofs/Fresh.antt) proves the remaining
+  suffix at a leaf and the exact table after each append at a branch.
+  Every recursive slice is the group for that digit. At the end all
+  16 slots have their canonical references and no entry remains.
+  [Fresh.root](crates/trie/proofs/Fresh.antt) converts the returned link
+  to the ordered map's root, including an empty tree or a short top node.
+  A newly built subtree can now end a [compressed update](crates/trie/proofs/Compressed.antt).
+- The internal builder returns an error on an exhausted path or unconsumed
+  rows. [Accepted.impossible](crates/trie/proofs/Accepted.antt) rules out
+  these errors, including in recursive calls, for ordered, distinct
+  32-byte state keys with nonempty values and a matching prefix at a
+  depth of at most 64. This argument needs no hash assumption.
+
+The fresh root proof assumes that the observed hashes name the encoded
+forms submitted to the store. It needs no old cache or assumed recursive
+answers. The surrounding update theorem still requires normalization
+of writes, a resolved cache, prefix coverage and local read-back evidence.
+The contracts do not construct a complete run from every execution of
+`Nodes::change`. Establishing read-back after changes to the mutable
+store remains open. The functional claims concern returned results.
+They do not prove termination, disk persistence, scheduling, the Keccak
+implementation or a complete block transition. [Whole-trie comparisons](crates/trie/src/consistency.rs)
+exercise the shared builder through updates and range checks.
 
 For stable Rust, the disk, flat, RLP and trie build scripts strip the
 Rattle annotations from the same sources. Only Rattle builds carry the

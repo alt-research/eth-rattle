@@ -1,0 +1,176 @@
+-- The recursive calls and all 16 appends are supplied by Trace.
+-- Only the digest observations are left to the hashing implementation.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, take, drop, get_elem?
+from Rattle.trie.specs use Row, Reference, Form, nibbles, span, leaf, extension, branch
+from Rattle.trie.specs.Build use Stage, returned, formed, slots, Ends, Trace, empty, save, single, compress, fork, start, push
+from Rattle.trie.specs.State use Bytes, Binding, ordered, digit, group, shared, node, apply
+from Rattle.trie.specs.Change use merge
+use Rattle.trie.crate.proofs.Leaves as edits
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.crate.proofs.Wire use encoding
+from Rattle.trie.crate.proofs.Image use Digest, next, tab, diverged
+from Rattle.trie.crate.proofs.Frames use Names, stored, below-root, finish
+from Rattle.trie.crate.proofs.Batch use RootIs
+from Rattle.trie.crate.proofs.Spine use actual, Surface, represents, front
+from Rattle.trie.crate.proofs.Endpoints use interval
+from Rattle.trie.crate.proofs.Runs use expand, ranks, rest, initial, run
+from Rattle.trie.crate.proofs.Buckets use sorted
+from Rattle.trie.crate.proofs.Walk use follows, descend
+use Rattle.trie.crate.proofs.Walk as walk
+use Rattle.trie.crate.proofs.Links as links
+from RattleGenerated.Prelude use ⊤
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use false
+from std.Option use some, none
+from std.Path use ◌≡◌, refl, sym, ap, subst, ◌∙◌
+
+abbrev pub Named : Digest → {depth : ℕ} {rows : List Row} {stage : Stage} →
+  Trace depth rows stage → Type 0
+Named _ (empty _) = ⊤
+Named digest (save _ _ f r made _) = Named digest made × Names digest f r
+Named _ (single _ _) = ⊤
+Named digest (compress _ _ _ _ _ _ _ _ sub) = Named digest sub
+Named digest (fork _ _ _ _ table) = Named digest table
+Named _ (start _ _) = ⊤
+Named digest (push _ _ _ _ _ _ prior sub) = Named digest prior × Named digest sub
+
+abbrev Meaning : Digest → ℕ → ℕ → List Binding → Stage → Type 0
+Meaning digest fuel depth xs (returned r) = r ≡ actual digest fuel depth xs
+Meaning digest fuel depth xs (formed f) = Surface digest fuel depth xs (some f)
+Meaning digest fuel depth xs (slots i pending ls) = depth < 64 →
+  (pending ≡ expand (rest depth i xs)) × (ls ≡ tab i (next digest (fuel - 1) depth xs))
+
+abbrev Correct : Digest → ℕ → List Row → Stage → Type 0
+Correct digest depth rows step =
+  (fuel : ℕ) (prefix : Bytes) (xs : List Binding) →
+  fuel + depth ≡ 64 → ordered [] xs → follows depth prefix xs → rows ≡ expand xs →
+  Meaning digest fuel depth xs step
+
+-- Specialize the form at a split point. Below an extension the
+-- endpoints differ immediately, so the child must encode a branch.
+divides : (digest : Digest) (n depth : ℕ) (x y : Binding) (xs : List Binding) →
+  let rows = x ∷ y ∷ xs in
+  shared depth (digit x depth) (y ∷ xs) ≡ false →
+  actual digest (suc n) depth rows ≡ links.store digest (encode (branch (tab 16 (next digest n depth rows))))
+divides digest n depth x y xs apart =
+  ap (links.store digest) (diverged digest n depth [] x y xs apart)
+
+extend : (digest : Digest) (p : Bytes) (f : Form) →
+  0 < length p → extension p (links.store digest (encode f)) ≡ front digest p f
+extend _ [] _ bad = absurd (omega bad)
+extend _ (_ ∷ _) _ _ = refl
+
+only : (digest : Digest) (depth : ℕ) (x : Row) →
+  Correct digest depth [ x ] (formed (leaf (drop depth x.path) x.value))
+only _ _ _ _ _ [] _ _ _ bad = absurd (grind bad)
+only _ _ _ _ _ (_ ∷ []) _ _ _ agree = grind agree
+only _ _ _ _ _ (_ ∷ _ ∷ _) _ _ _ bad = absurd (grind bad)
+
+-- Link the common prefix, the *same* slice at the advanced depth, and
+-- the reference actually placed inside the extension.
+extended : (digest : Digest) (depth : ℕ) (rows : List Row) (a : Row) (n : ℕ) (r : Reference) →
+  Ends depth rows n → get_elem? rows 0 ≡ some a → 0 < n →
+  Correct digest (depth + n) rows (returned r) →
+  Correct digest depth rows (formed (extension (take n (drop depth a.path)) r))
+extended _ _ _ _ _ _ ends _ _ _ _ _ [] _ _ _ same = absurd (grind (same, ends.0))
+extended _ _ _ _ _ _ ends _ _ _ _ _ (_ ∷ []) _ _ _ same = absurd (grind (same, ends.0))
+extended digest depth rows a n r ends first positive child fuel prefix (x ∷ y ∷ tail) budget ok path same =
+  let xs = x ∷ y ∷ tail in
+  let k = fuel - n - 1 in
+  let p = take n (drop depth (nibbles x.key)) in
+  let range = interval n depth prefix x y tail (omega budget) ok path (subst (λ rs. Ends depth rs n) same ends) in
+  let agree : a.path ≡ nibbles x.key = grind (first, same) in
+  let stored = child (suc k) range.3.0 xs (omega (budget, range.0)) ok range.3.1 same
+    ∙ divides digest k (depth + n) x y tail range.4 in
+  let form = branch (tab 16 (next digest k (depth + n) xs)) in
+  let built = ap (extension p) stored ∙ extend digest p form (omega (positive, range.1)) in
+  (p, k, omega (budget, range.0, range.1), range.2, rw range.1 range.4,
+    rw (agree, range.1) (ap some built))
+
+split : (digest : Digest) (depth : ℕ) (rows : List Row) (ls : List Reference) →
+  Ends depth rows 0 → Correct digest depth rows (slots 16 [] ls) →
+  Correct digest depth rows (formed (branch ls))
+split _ _ _ _ ends _ _ _ [] _ _ _ same = absurd (grind (same, ends.0))
+split _ _ _ _ ends _ _ _ (_ ∷ []) _ _ _ same = absurd (grind (same, ends.0))
+split digest depth rows ls ends table fuel prefix (x ∷ y ∷ tail) budget ok path same =
+  let range = interval 0 depth prefix x y tail (omega budget) ok path (subst (λ rs. Ends depth rs 0) same ends) in
+  let width : depth < 64 = omega range.0 in
+  let exact = table fuel prefix (x ∷ y ∷ tail) budget ok path same width in
+  ([], fuel - 1, omega (budget, width), range.2, range.4, grind exact.1)
+
+-- Every loop prefix has exactly the canonical references for the
+-- processed digits. The residual slice determines the next child.
+append : (digest : Digest) (depth : ℕ) (rows : List Row) (i : ℕ) (pending : List Row)
+  (ls : List Reference) (r : Reference) →
+  Correct digest depth rows (slots i pending ls) →
+  Correct digest (depth + 1) (take (span depth i pending) pending) (returned r) →
+  Correct digest depth rows (slots (i + 1) (drop (span depth i pending) pending) (ls ++ [ r ]))
+append digest depth rows i pending ls r before child fuel prefix xs budget ok path same room =
+  let k = fuel - 1 in
+  let consumed = before fuel prefix xs budget ok path same room in
+  let part = run depth i xs (ranks depth [] prefix xs room ok path) in
+  let group-rows = group depth i xs in
+  let slice : take (span depth i pending) pending ≡ expand group-rows = rw consumed.0 part.0 in
+  let more : depth + 1 ≡ suc depth = omega in
+  let below = descend depth i [] prefix xs room ok path in
+  let real = child k (prefix ++ [ i ]) group-rows (omega (budget, room))
+    (sorted depth i [] xs ok) (rw more below) slice in
+  let same-child : r ≡ next digest k depth xs i =
+    real ∙ ap (λ d. actual digest k d group-rows) more
+      ∙ below-root digest depth group-rows (node (encoding digest) k (suc depth) [] group-rows) in
+  let inc : i + 1 ≡ suc i = omega in
+  (rw (consumed.0, inc) part.1, rw inc (grind (consumed.1, same-child)))
+
+vacant : (digest : Digest) (depth : ℕ) → Correct digest depth [] (returned none)
+vacant _ _ _ _ [] _ _ _ _ = refl
+vacant _ _ _ _ (_ ∷ _) _ _ _ bad = absurd (grind bad)
+
+pub correct : (digest : Digest) → {depth : ℕ} {rows : List Row} {stage : Stage} →
+  (trace : Trace depth rows stage) → Named digest trace → Correct digest depth rows stage
+correct digest (empty d) _ = vacant digest d
+correct digest (save d rows f r made contract) names = λ fuel prefix xs budget ok path same.
+  let head = correct digest made names.0 fuel prefix xs budget ok path same in
+  stored digest f r contract names.1 ∙ represents digest fuel d xs (some f) head
+correct digest (single d x) _ = only digest d x
+correct digest (compress d rows a n r ends first nonempty sub) names =
+  extended digest d rows a n r ends first nonempty (correct digest sub names)
+correct digest (fork d rows ls ends table) names =
+  split digest d rows ls ends (correct digest table names)
+correct digest (start d rows) _ = λ _ _ xs _ _ _ same _. (same ∙ sym (ap expand (initial d xs)), refl)
+correct digest (push d rows i pending ls r old sub) names =
+  append digest d rows i pending ls r (correct digest old names.0) (correct digest sub names.1)
+
+-- No assumed recursive answers or old cache. The inputs here are the
+-- actual nonempty values after sorting, deduplication and deletions.
+abbrev pub Generated : Digest → ℕ → List Row → Reference → Type 0
+Generated digest depth rows r = (trace : Trace depth rows (returned r)) × Named digest trace
+
+abbrev pub Built : Digest → ℕ → List Binding → Reference → Type 0
+Built digest depth xs r = Generated digest depth (expand xs) r
+
+-- These are the slices supplied by the empty and old-leaf cases of
+-- change. The edits may include tombstones, the constructed tree cannot.
+pub from-empty : (digest : Digest) (depth : ℕ) (batch : List Binding) (r : Reference) →
+  edits.unique batch → Generated digest depth (merge none (expand batch) []) r →
+  Built digest depth (apply [] batch) r
+from-empty digest depth batch r distinct run =
+  subst (λ rows. Generated digest depth rows r) (edits.vacant batch [] distinct) run
+
+pub from-leaf : (digest : Digest) (depth : ℕ) (prior : Binding) (batch : List Binding) (r : Reference) →
+  edits.unique batch → Generated digest depth (merge (some (edits.row prior)) (expand batch) []) r →
+  Built digest depth (apply [ prior ] batch) r
+from-leaf digest depth prior batch r distinct run =
+  subst (λ rows. Generated digest depth rows r) (edits.singleton prior batch [] distinct) run
+
+pub subtree : (digest : Digest) (fuel depth : ℕ) (prefix : Bytes) (xs : List Binding) (r : Reference) →
+  fuel + depth ≡ 64 → ordered [] xs → follows depth prefix xs → Built digest depth xs r →
+  r ≡ actual digest fuel depth xs
+subtree digest fuel depth prefix xs r budget ok path made =
+  correct digest made.0 made.1 fuel prefix xs budget ok path refl
+
+pub root : (digest : Digest) (xs : List Binding) (r : Reference) → ordered [] xs →
+  Built digest 0 xs r → RootIs (encoding digest) xs (links.finish digest (digest [ 128 ]) r)
+root digest xs r ok made =
+  let child = subtree digest 64 0 [] xs r refl ok (walk.start xs) made in
+  (ok, ap (links.finish digest (digest [ 128 ])) child ∙ finish digest xs)

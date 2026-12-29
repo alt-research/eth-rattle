@@ -1,0 +1,58 @@
+-- Evidence from the fresh builder. A single trace spans the mutually
+-- recursive link, node and branch-loop steps. It records no disk offsets.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use take, drop, length, get_elem?
+from Rattle.trie.specs use Row, Form, Reference, common, span, leaf, extension, branch
+from Rattle.trie.specs.Change use Stored
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+pub data Stage : Type 0 where
+  returned : Reference → Stage
+  formed : Form → Stage
+  slots : ℕ → List Row → List Reference → Stage
+
+-- The implementation compares the first and last suffix only.
+abbrev pub Ends : ℕ → List Row → ℕ → Type 0
+Ends depth rows n =
+  (1 < length rows) × ((a : Row) × (b : Row) ×
+    (get_elem? rows 0 ≡ some a) × (get_elem? rows (length rows - 1) ≡ some b) ×
+    (n ≡ common (drop depth a.path) (drop depth b.path)))
+
+pub data Trace : ℕ → List Row → Stage → Type 0 where
+  empty : (depth : ℕ) → Trace depth [] (returned none)
+  save : (depth : ℕ) (xs : List Row) (f : Form) (r : Reference) →
+    Trace depth xs (formed f) → Stored f r → Trace depth xs (returned r)
+  single : (depth : ℕ) (x : Row) →
+    Trace depth [ x ] (formed (leaf (drop depth x.path) x.value))
+  compress : (depth : ℕ) (xs : List Row) (a : Row) (n : ℕ) (r : Reference) →
+    Ends depth xs n → get_elem? xs 0 ≡ some a → 0 < n →
+    Trace (depth + n) xs (returned r) →
+    Trace depth xs (formed (extension (take n (drop depth a.path)) r))
+  fork : (depth : ℕ) (xs : List Row) (links : List Reference) →
+    Ends depth xs 0 → Trace depth xs (slots 16 [] links) →
+    Trace depth xs (formed (branch links))
+  start : (depth : ℕ) (xs : List Row) → Trace depth xs (slots 0 xs [])
+  push : (depth : ℕ) (xs : List Row) (i : ℕ) (rest : List Row) (links : List Reference) (r : Reference) →
+    Trace depth xs (slots i rest links) →
+    Trace (depth + 1) (take (span depth i rest) rest) (returned r) →
+    Trace depth xs (slots (i + 1) (drop (span depth i rest) rest) (links ++ [ r ]))
+
+-- Rejection is evidence of a specific failed boundary check. A child
+-- failure is tied to the actual extension length or consumed run.
+pub data Rejected : ℕ → List Row → Type 0 where
+  short : (d : ℕ) (xs : List Row) (a : Row) →
+    get_elem? xs 0 ≡ some a → length a.path < d → Rejected d xs
+  exhausted : (d : ℕ) (xs : List Row) (a b : Row) →
+    1 < length xs → get_elem? xs 0 ≡ some a →
+    get_elem? xs (length xs - 1) ≡ some b →
+    ((length a.path ≤ d) ⊎ (length b.path ≤ d)) → Rejected d xs
+  beneath : (d : ℕ) (xs : List Row) (n : ℕ) → Ends d xs n →
+    Rejected (d + n) xs → Rejected d xs
+  child : (d : ℕ) (xs : List Row) (i : ℕ) (rest : List Row) (ls : List Reference) →
+    Ends d xs 0 → i < 16 → Trace d xs (slots i rest ls) →
+    Rejected (d + 1) (take (span d i rest) rest) → Rejected d xs
+  leftover : (d : ℕ) (xs rest : List Row) (ls : List Reference) →
+    Ends d xs 0 → Trace d xs (slots 16 rest ls) → 0 < length rest → Rejected d xs

@@ -1,0 +1,78 @@
+-- The builder checks its bounds and its final cursor. Rule out all
+-- error exits on ordered state keys without any assumption about hashes.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from native.List use length, take, get_elem?
+from Rattle.trie.specs use Reference, Row, span
+from Rattle.trie.specs.Build use Trace, slots, start, push, Ends,
+  Rejected, short, exhausted, beneath, child, leftover
+from Rattle.trie.specs.State use Binding, Bytes, group, ordered
+from Rattle.trie.crate.proofs.Runs use expand, ranked, ranks, rest, initial, run, done
+from Rattle.trie.crate.proofs.Buckets use sorted
+from Rattle.trie.crate.proofs.Walk use follows, descend
+from Rattle.trie.crate.proofs.Paths use state-depth
+from Rattle.trie.crate.proofs.Endpoints use interval, room, at-end, last-width
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Logic use Empty, ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌, sym, ap, subst, ◌∙◌
+
+cursor : {d : ℕ} {rows : List Row} {i : ℕ} {pending : List Row} {ls : List Reference} →
+  Trace d rows (slots i pending ls) → (xs : List Binding) → ranked d xs →
+  rows ≡ expand xs → pending ≡ expand (rest d i xs)
+cursor (start d rows) xs _ same = same ∙ sym (ap expand (initial d xs))
+cursor (push d rows i pending _ _ before _) xs rank same =
+  let earlier = cursor before xs rank same in
+  let step : i + 1 ≡ suc i = omega in
+  rw (earlier, step) (run d i xs rank).1
+
+-- A branch has at least two distinct keys with the common prefix, so
+-- at least one digit remains. A compressed call can skip many digits.
+advance : (d n : ℕ) (rows : List Row) (xs : List Binding) (p : Bytes) →
+  Ends d rows n → d ≤ 64 → ordered [] xs → follows d p xs → rows ≡ expand xs →
+  (d + n < 64) × ((q : Bytes) × follows (d + n) q xs)
+advance d n rows [] _ ends _ _ _ same = absurd (grind (same, ends.0))
+advance d n rows (_ ∷ []) _ ends _ _ _ same = absurd (grind (same, ends.0))
+advance d n rows (x ∷ y ∷ xs) p ends bound ok way same =
+  let range = interval n d p x y xs bound ok way (subst (λ rs. Ends d rs n) same ends) in
+  (range.0, range.3)
+
+abbrev Never : ℕ → List Row → Type 0
+Never d rows = (xs : List Binding) (p : Bytes) → d ≤ 64 → ordered [] xs →
+  follows d p xs → rows ≡ expand xs → Empty
+
+shorter : (d : ℕ) (rows : List Row) (a : Row) → get_elem? rows 0 ≡ some a →
+  length a.path < d → Never d rows
+shorter _ _ _ first _ [] _ _ _ _ same = absurd (grind (same, first))
+shorter d rows a first small (x ∷ xs) _ bound ok _ same =
+  absurd (grind (small, first, same, bound, state-depth x.key ok.0))
+
+out : (d : ℕ) (rows : List Row) (a b : Row) → 1 < length rows → get_elem? rows 0 ≡ some a →
+  get_elem? rows (length rows - 1) ≡ some b →
+  ((length a.path ≤ d) ⊎ (length b.path ≤ d)) → Never d rows
+out _ _ _ _ many _ _ _ [] _ _ _ _ same = absurd (grind (many, same))
+out _ _ _ _ many _ _ _ (_ ∷ []) _ _ _ _ same = absurd (grind (many, same))
+out d rows a b many first last bad (x ∷ y ∷ xs) p bound ok way same =
+  let lt = room d p x y xs bound ok way in
+  absurd (grind (lt, bad, first, last, same, at-end x (y ∷ xs), state-depth x.key ok.0,
+    last-width x (y ∷ xs) [] ok))
+
+pub impossible : {d : ℕ} {rows : List Row} → Rejected d rows → Never d rows
+impossible (short d rows a first small) = shorter d rows a first small
+impossible (exhausted d rows a b many first last bad) = out d rows a b many first last bad
+impossible (beneath d rows n ends bad) = λ xs p bound ok way same.
+  let at = advance d n rows xs p ends bound ok way same in
+  impossible bad xs at.1.0 (omega at.0) ok at.1.1 same
+impossible (child d rows i pending ls ends _ before bad) = λ xs p bound ok way same.
+  let at = advance d 0 rows xs p ends bound ok way same in
+  let lt : d < 64 = omega at.0 in
+  let rank = ranks d [] p xs lt ok way in
+  let group-is : take (span d i pending) pending ≡ expand (group d i xs) =
+    rw (cursor before xs rank same) (run d i xs rank).0 in
+  let step : d + 1 ≡ suc d = omega in
+  impossible bad (group d i xs) (p ++ [ i ]) (omega lt) (sorted d i [] xs ok)
+    (rw step (descend d i [] p xs lt ok way)) group-is
+impossible (leftover d rows pending ls ends before remaining) = λ xs p bound ok way same.
+  let at = advance d 0 rows xs p ends bound ok way same in
+  let rank = ranks d [] p xs (omega at.0) ok way in
+  let stop = cursor before xs rank same ∙ ap expand (done d xs rank) in
+  absurd (grind (stop, remaining))

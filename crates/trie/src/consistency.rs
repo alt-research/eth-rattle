@@ -228,3 +228,80 @@ fn split_then_collapse_in_one_batch() {
         }
     }
 }
+
+/// The same builder runs on a vacant subtree and on a full range with
+/// no supplied proof. Exercise every possible first differing nibble.
+#[test]
+fn fresh_ranges_agree_at_every_split() {
+    for depth in 0..64 {
+        let mut nodes = Nodes::new();
+        let mut state = Map::new();
+        let mut changes = Vec::new();
+        for digit in (0..16u8).rev() {
+            let mut key = vec![0xab; 32];
+            let byte = &mut key[depth / 2];
+            if depth % 2 == 0 {
+                *byte = (digit << 4) | (*byte & 15);
+            } else {
+                *byte = (*byte & 240) | digit;
+            }
+            changes.push((key.clone(), vec![1]));
+            changes.push((key.clone(), Vec::new()));
+            changes.push((key, vec![digit + 1; 28 + usize::from(digit % 2)]));
+        }
+        let root = edit(&mut nodes, EMPTY_ROOT, &mut state, changes);
+        let mut entries: Changes = state.clone().into_iter().collect();
+        let range = crate::check_range(&root, &[0; 32], &entries, &[]).unwrap();
+        assert!(!range.has_more);
+        assert!(range.partial.is_empty());
+        let mut replay = Nodes::new();
+        for (hash, raw) in range.whole {
+            assert_eq!(replay.add(raw), hash);
+        }
+        check(&mut replay, &root, &state, &[0; 32]);
+        for (key, value) in &entries {
+            assert_eq!(replay.get(&root, key), Ok(Some(value.clone())));
+        }
+        entries.remove(7);
+        assert!(crate::check_range(&root, &[0; 32], &entries, &[]).is_err());
+    }
+}
+
+/// With 63 digits in common both leaf suffixes are empty. A value of
+/// 28 bytes gives a 31-byte leaf, while 29 bytes gives a 32-byte leaf.
+#[test]
+fn fresh_inline_boundary_survives_leaf_replacement() {
+    let mut nodes = Nodes::new();
+    let mut state = Map::new();
+    let a = vec![0; 32];
+    let mut b = a.clone();
+    b[31] = 15;
+    let entries = vec![(a.clone(), vec![7; 28]), (b.clone(), vec![8; 29])];
+    let root = edit(&mut nodes, EMPTY_ROOT, &mut state, entries);
+    let short = nodes.proof(&root, &a).unwrap();
+    let long = nodes.proof(&root, &b).unwrap();
+    assert_eq!(short.len(), 2);
+    assert_eq!(long.len(), 3);
+    assert_eq!(long[2].len(), 32);
+    let mut from_one = Map::new();
+    let one = edit(
+        &mut nodes,
+        EMPTY_ROOT,
+        &mut from_one,
+        vec![(b.clone(), vec![8; 29])],
+    );
+    let rebuilt = edit(
+        &mut nodes,
+        one,
+        &mut from_one,
+        vec![(a.clone(), vec![7; 28])],
+    );
+    assert_eq!(rebuilt, root);
+    assert_eq!(nodes.proof(&rebuilt, &a).unwrap(), short);
+    check(&mut nodes, &rebuilt, &from_one, &b);
+    assert_eq!(
+        edit(&mut nodes, root, &mut state, vec![(a, vec![]), (b, vec![])]),
+        EMPTY_ROOT
+    );
+    assert!(crate::check_range(&EMPTY_ROOT, &[0; 32], &[], &[]).is_ok());
+}
