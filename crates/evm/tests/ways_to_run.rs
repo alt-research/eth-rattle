@@ -605,7 +605,10 @@ fn run_ahead(
     index: usize,
     turn: &mut Ahead,
 ) {
-    if turn.as_ref().is_some_and(|(_, left)| !left.is_old()) {
+    if turn
+        .as_mut()
+        .is_some_and(|(_, left)| !left.has_become_old())
+    {
         return;
     }
     let sent = &expected.sent[index];

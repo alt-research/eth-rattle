@@ -268,14 +268,21 @@ fn guesses() {
         (found, own.end_ahead().unwrap())
     };
     let (_, first) = run(1, 1, Some(9));
-    let (found, second) = run(2, 1, None);
+    let (found, mut second) = run(2, 1, None);
     assert_eq!(found, number(5));
-    assert!(!second.is_old());
+    assert!(!second.has_become_old());
     first.show(None);
-    assert!(second.is_old());
-    let (found, second) = run(2, 1, None);
+    // It stays old until the others leave again what it has found.
+    assert!(second.has_become_old());
+    assert!(second.has_become_old());
+    let (_, same) = run(1, 1, Some(5));
+    same.show(Some(&first));
+    assert!(!second.has_become_old());
+    first.show(Some(&same));
+    assert!(second.has_become_old());
+    let (found, mut second) = run(2, 1, None);
     assert_eq!(found, number(9));
-    assert!(!second.is_old());
+    assert!(!second.has_become_old());
     // This one comes before.
     assert_eq!(run(0, 1, None).0, number(5));
 
@@ -288,7 +295,7 @@ fn guesses() {
     state.notes_writes = true;
     state.finish_transaction(Fork::Osaka);
     assert!(state.correct(Some(&first), &guesses, 1));
-    assert!(second.is_old());
+    assert!(second.has_become_old());
     let (found, second) = run(2, 1, None);
     assert_eq!(found, number(8));
     assert!(state.could_take(&second));

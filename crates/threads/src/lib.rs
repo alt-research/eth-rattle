@@ -6,8 +6,8 @@ mod sleepers;
 
 use std::fs::File;
 use std::os::unix::fs::FileExt;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 
 pub use bell::Bell;
@@ -18,12 +18,14 @@ pub use sleepers::Sleepers;
 const READ_SIZE: usize = 1 << 20;
 const READERS: usize = 32;
 
-/// How many threads can really run at the same time.
+/// How many threads can really run at the same time. This asks the system only once, since the
+/// answer takes it as long as a small transaction: it reads several files.
 pub fn processors() -> usize {
-    match thread::available_parallelism() {
+    static COUNT: OnceLock<usize> = OnceLock::new();
+    *COUNT.get_or_init(|| match thread::available_parallelism() {
         Ok(count) => count.get(),
         Err(_) => 1,
-    }
+    })
 }
 
 /// Gives memory back to the system that nobody uses. Rattle's allocator keeps large blocks and some of

@@ -533,7 +533,7 @@ impl Head {
     /// comes at once does that itself, so this is best when there is time.
     pub fn settle(&mut self) {
         if let Some(helpers) = self.next.helpers.take() {
-            helpers.end();
+            helpers.end_and_leave(&self.crew);
         }
         if let Some(ready) = &mut self.next.ready {
             ready.end();

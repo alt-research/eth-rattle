@@ -10,7 +10,9 @@
 use std::collections::HashMap;
 use std::collections::hash_map::{Entry, RandomState};
 use std::hash::{BuildHasher, Hasher};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+
+use threads::{Crew, Work, processors};
 
 type Hash = [u8; 32];
 
@@ -19,6 +21,11 @@ pub type NodeMap = HashMap<Hash, Vec<u8>, Mixing>;
 
 /// How many maps there are. The first byte of a hash says which one it is in.
 const PARTS: usize = 256;
+/// How many of them a thread takes at once when several put nodes together, how many nodes make that
+/// worth it, and how many threads do it at most.
+const PARTS_AT_ONCE: usize = 16;
+const FEWEST_TOGETHER: usize = 1000;
+const MOST_JOINERS: usize = 8;
 
 /// Makes `Mixer`s that all give the same for the same hash.
 #[derive(Clone, Copy, Debug)]
@@ -144,6 +151,40 @@ impl AllNodes {
         }
     }
 
+    /// The same with the help of others. A block leaves thousands of nodes.
+    pub fn extend_together(&mut self, others: Layers, crew: &Crew) {
+        let threads = processors().min(MOST_JOINERS);
+        if threads < 2 || others.len() < FEWEST_TOGETHER {
+            return self.extend(others.into_all());
+        }
+        if self.parts.is_empty() {
+            self.parts.resize_with(PARTS, NodeMap::default);
+        }
+        let mut pairs = Vec::with_capacity(PARTS);
+        for part in std::mem::take(&mut self.parts) {
+            pairs.push((part, Vec::with_capacity(others.0.len())));
+        }
+        for layer in others.0 {
+            let layer = Arc::try_unwrap(layer).unwrap_or_else(|layer| (*layer).clone());
+            for (pair, more) in pairs.iter_mut().zip(layer.parts) {
+                pair.1.push(more);
+            }
+        }
+        let mut pairs = pairs.into_iter();
+        let mut pieces = Vec::with_capacity(PARTS / PARTS_AT_ONCE);
+        for _ in 0..PARTS / PARTS_AT_ONCE {
+            pieces.push(Mutex::new(pairs.by_ref().take(PARTS_AT_ONCE).collect()));
+        }
+        let work = Arc::new(Joining(pieces));
+        crew.share_out(Arc::clone(&work), work.0.len(), threads);
+        for piece in &work.0 {
+            let mut piece = piece.lock().unwrap_or_else(PoisonError::into_inner);
+            let pairs = std::mem::take(&mut *piece);
+            self.parts.extend(pairs.into_iter().map(|(part, _)| part));
+        }
+        self.count = self.parts.iter().map(|part| part.len()).sum();
+    }
+
     pub fn iter(&self) -> impl Iterator<Item = (&Hash, &Vec<u8>)> {
         self.parts.iter().flatten()
     }
@@ -162,6 +203,27 @@ impl AllNodes {
 
     pub fn into_all(self) -> impl Iterator<Item = (Hash, Vec<u8>)> {
         self.parts.into_iter().flatten()
+    }
+}
+
+/// A part of a map, with those of others that are to go to it.
+type Joint = (NodeMap, Vec<NodeMap>);
+
+struct Joining(Vec<Mutex<Vec<Joint>>>);
+
+impl Work for Joining {
+    type Own = ();
+    type Done = ();
+
+    fn start(&self) {}
+
+    fn piece(&self, _: &mut (), index: usize) {
+        let mut pairs = self.0[index].lock().unwrap_or_else(PoisonError::into_inner);
+        for (part, others) in pairs.iter_mut() {
+            for (hash, raw) in others.drain(..).flatten() {
+                part.entry(hash).or_insert(raw);
+            }
+        }
     }
 }
 
@@ -305,6 +367,48 @@ mod tests {
         copy.extend(all.clone().into_all());
         assert_eq!((copy.len(), copy.values().count()), (3333, 3333));
         assert!(all.iter().all(|(hash, raw)| copy.get(hash) == Some(raw)));
+    }
+
+    /// Several threads put the same together as one, also if there are nodes already, some of
+    /// which come again, and if somebody else still has a layer.
+    #[test]
+    fn puts_nodes_together_with_others() {
+        let hash = |number: u32| keccak256(&number.to_be_bytes());
+        let crew = Crew::new();
+        for (first, count) in [(0, 0), (0, 10), (700, 5000), (5000, 3000), (0, 999)] {
+            let mut alone = AllNodes::new();
+            for number in 0..first {
+                alone.add(hash(number), b"before".to_vec());
+            }
+            let mut together = alone.clone();
+            let mut layers = Layers::default();
+            let mut kept = Vec::new();
+            for number in 0..count {
+                layers.add(hash(number), number.to_be_bytes().to_vec());
+                if number % 1100 == 1099 {
+                    kept.push(layers.clone());
+                }
+            }
+            kept.truncate(2);
+            alone.extend(layers.clone().into_all());
+            together.extend_together(layers, &crew);
+            assert_eq!(together.len(), first.max(count) as usize);
+            assert_eq!(together.len(), alone.len());
+            assert_eq!(together.iter().count(), alone.len());
+            for number in 0..first.max(count) {
+                let found = together.get(&hash(number));
+                assert_eq!(found, alone.get(&hash(number)));
+                assert_eq!(found.map(|raw| raw == b"before"), Some(number < first));
+            }
+            assert!(
+                kept.iter()
+                    .enumerate()
+                    .all(|(at, kept)| kept.len() == 1100 * (at + 1))
+            );
+            // It goes on like any other.
+            assert!(!together.add(hash(0), Vec::new()) || together.len() == 1);
+            assert!(together.add([7; 32], Vec::new()));
+        }
     }
 
     #[test]

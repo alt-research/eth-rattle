@@ -548,7 +548,13 @@ impl Turns {
         let may_run = |times: usize| times < TIMES_AHEAD && !self.is_once.load(Ordering::Relaxed);
         let (old, mut times) = match std::mem::replace(&mut *turn, Turn::Taken) {
             Turn::Waiting(times) if times == 0 || may_run(times) => (None, times),
-            Turn::Done(old, times) if may_run(times) && old.left.is_old() => (Some(old), times),
+            Turn::Done(mut old, times) => {
+                if !may_run(times) || !old.left.has_become_old() {
+                    *turn = Turn::Done(old, times);
+                    return false;
+                }
+                (Some(old), times)
+            }
             other => {
                 *turn = other;
                 return false;

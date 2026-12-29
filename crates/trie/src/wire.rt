@@ -9,7 +9,8 @@ ghost { from Rattle.trie.specs.Wire use encode, link, children, pair, payload, p
 pub(super) fn encode(node: &Node) -> Vec<u8>
     ensures { result ≡ encode node.now }
 {
-    let mut payload = Vec::new();
+    // A branch takes that much, if all of its links are hashes, and most leaves take less.
+    let mut payload = Vec::with_capacity(529);
     match node {
         Node::Leaf(path, value, _) => {
             put_bytes(&mut payload, &codec::compact(path, true));
