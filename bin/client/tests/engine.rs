@@ -770,18 +770,70 @@ fn name(client: &Client, form: &str) -> String {
     String::from(at(&info, &["result", form]).text().unwrap())
 }
 
-/// A bootnode can read a UDP endpoint even before it tells us our address.
+/// Only a discovery-only seed without our record needs the bootstrap endpoint.
 #[test]
 fn discovery_before_learning_our_address() {
-    for (listen, fallback) in [("0.0.0.0:0", "127.0.0.1"), ("[::]:0", "::1")] {
-        let client = Client::start_with(folder("wildcard"), GENESIS, &["--listen", listen]);
+    let mut random = Random::new([17; 32]);
+    let boot = Key::fresh(&mut random);
+    let id = keccak256(&boot.public);
+    for (listen, bind, tcp, known) in [
+        ("0.0.0.0:0", "127.0.0.1:0", 0, 0),
+        ("[::]:0", "[::1]:0", 0, 0),
+        ("0.0.0.0:0", "127.0.0.1:0", 0, 1),
+        ("0.0.0.0:0", "127.0.0.1:0", 30303, 0),
+        ("127.0.0.1:0", "127.0.0.1:0", 0, 0),
+    ] {
+        let socket = UdpSocket::bind(bind).unwrap();
+        socket
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let addr = socket.local_addr().unwrap();
+        let seed = format!(
+            "enode://{}@{}?discport={}",
+            &to_hex(&boot.public)[2..],
+            SocketAddr::new(addr.ip(), tcp),
+            addr.port()
+        );
+        let client = Client::start_with(
+            folder("wildcard"),
+            GENESIS,
+            &["--listen", listen, "--peers", &seed],
+        );
         let own: SocketAddr = enode(&client).split_once('@').unwrap().1.parse().unwrap();
-        assert!(own.ip().is_unspecified());
-        let record = Record::read_name(&name(&client, "enr")).unwrap();
-        let place = record.place().unwrap();
-        assert_eq!(place.ip.to_string(), fallback);
-        assert_eq!(place.udp, own.port());
-        assert_eq!(place.tcp, 0);
+        let current = Record::read_name(&name(&client, "enr")).unwrap();
+        if own.ip().is_unspecified() {
+            assert_eq!((current.ip, current.udp, current.tcp), (None, 0, 0));
+        }
+        let receive = || {
+            let mut bytes = [0; 1500];
+            loop {
+                let (n, from) = socket.recv_from(&mut bytes).unwrap();
+                if let Some(packet) = Packet::open(&bytes[..n], &id) {
+                    return (packet, from);
+                }
+            }
+        };
+        let (first, from) = receive();
+        let who =
+            p2p::discovery5::challenge(&keccak256(&current.key), &first.nonce, known, &mut random);
+        socket.send_to(&who.0, from).unwrap();
+        let (reply, sender) = receive();
+        assert_eq!(from, sender);
+        let Kind::Login(login) = reply.kind else {
+            panic!("expected a handshake")
+        };
+        let sent = login.record().unwrap();
+        if own.ip().is_unspecified() && tcp == 0 && known == 0 {
+            assert_eq!((sent.key, sent.fork), (current.key, current.fork));
+            assert_eq!(sent.number + 1, current.number);
+            assert_eq!(
+                (sent.ip, sent.udp, sent.tcp),
+                (Some(own.ip()), own.port(), 0)
+            );
+            assert!(sent.place().is_none());
+        } else {
+            assert_eq!(sent, current);
+        }
     }
 }
 

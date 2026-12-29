@@ -116,6 +116,8 @@ pub struct Common {
     /// This node's newest record, and its number.
     pub record: Vec<u8>,
     pub record_number: u64,
+    /// An earlier record for the first handshake with a discovery-only seed.
+    pub boot_record: Option<Vec<u8>>,
     /// What the record says.
     recorded: Option<(ForkId, Place)>,
     own: Place,
@@ -167,7 +169,9 @@ pub fn distance(a: &Hash, b: &Hash) -> Hash {
 /// Whether a node at `from` can know a node at `ip` that this one could reach too.
 /// So nobody can make it send packets into its own network from outside.
 pub fn is_plausible(ip: &IpAddr, from: &IpAddr) -> bool {
-    !is_special(ip) && (!is_near(ip) || is_near(from))
+    !is_special(ip)
+        && (!ip.to_canonical().is_loopback() || from.to_canonical().is_loopback())
+        && (!is_near(ip) || is_near(from))
 }
 
 /// Takes a node into the table of the node with this id, if there is room for it and fewer
@@ -235,20 +239,24 @@ impl Common {
         }
         self.recorded = content;
         self.record_number += 1;
-        // Some discovery v5 bootnodes require a UDP endpoint in the first handshake.
-        // Until we learn our address, use loopback in the record only, as in geth.
-        // Don't invite TCP connections there.
-        let mut place = self.own;
-        if place.ip.is_unspecified() {
-            place.ip = match place.ip {
-                IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
-                IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
-            };
-            place.tcp = 0;
-        }
+        // Bootnodoor needs a UDP endpoint in a first handshake. Give that record
+        // its own, lower sequence so the ordinary record always supersedes it.
+        self.boot_record = if self.own.ip.is_unspecified() {
+            let bytes = p2p::make_boot_record(
+                &self.network.key,
+                &self.own,
+                &fork,
+                self.record_number,
+                &mut self.random,
+            );
+            self.record_number += 1;
+            Some(bytes)
+        } else {
+            None
+        };
         self.record = make_record(
             &self.network.key,
-            &place,
+            &self.own,
             &fork,
             self.record_number,
             &mut self.random,
@@ -307,6 +315,7 @@ impl Discovery {
             network,
             random: Random::new(seed),
             record: Vec::new(),
+            boot_record: None,
             // After a restart it has to be higher than before.
             record_number: now().as_millis() as u64,
             recorded: None,
@@ -522,7 +531,8 @@ impl Discovery {
             }
             Packet::Find(target) => {
                 if is_proved {
-                    let nodes = self.nearest(&keccak256(&target), MOST_NODES);
+                    let mut nodes = self.nearest(&keccak256(&target), MOST_NODES);
+                    nodes.retain(|node| is_plausible(&node.place.ip, &place.ip));
                     for part in nodes.chunks(NODES_IN_PACKET) {
                         self.send(&Packet::Nodes(part.to_vec()), &place);
                     }
@@ -619,6 +629,22 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_loopback_can_relay_loopback() {
+        for (local, lan) in [
+            ("127.0.0.1", "10.1.2.3"),
+            ("::1", "fd00::24"),
+            ("::ffff:127.0.0.1", "192.168.1.5"),
+        ] {
+            let local = local.parse().unwrap();
+            let lan = lan.parse().unwrap();
+            assert!(!is_plausible(&local, &lan));
+            assert!(is_plausible(&local, &local));
+            assert!(is_plausible(&lan, &lan));
+            assert!(!is_plausible(&lan, &"8.8.4.4".parse().unwrap()));
+        }
+    }
 
     /// Whoever has one network can't fill the table.
     #[test]
