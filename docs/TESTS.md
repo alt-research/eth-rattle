@@ -1520,6 +1520,11 @@ get blocks and transactions from each other. To test the program with proofs:
 CLIENT=$PWD/bazel-bin/bin/client/client cargo test --release -p client
 ```
 
+The integration tests give an external `CLIENT` explicit loopback ports for Engine and user
+RPC. Older clients print the requested port even when the OS assigns one for port zero.
+Without `CLIENT`, the tests request port zero and use the addresses the client announces.
+Tests for features missing from an older client can still fail.
+
 `crates/sphincs/tests` has a leanSPHINCS signature from the test network. With a change to
 any one of its bytes, of the key's or of the message's, it has to be refused.
 

@@ -48,14 +48,37 @@ fn announces_the_assigned_rpc_ports() {
 }
 
 #[test]
-#[should_panic(expected = "client exited before readiness")]
 fn invalid_genesis_is_not_retried() {
     let invalid = GenesisFile::new("invalid", "{");
-    let mut tried = false;
-    Client::start_using(folder("invalid"), &invalid, |_| {
-        assert!(!tried, "retried an invalid genesis");
-        tried = true;
+    let mut attempts = 0;
+    let result = Client::try_start(folder("invalid"), &invalid, |_| {
+        attempts += 1;
+        assert_eq!(attempts, 1, "retried an invalid genesis");
     });
+    let failure = result.err().expect("accepted an invalid genesis");
+    assert_eq!(failure.status.code(), Some(1));
+    let expected = format!("{}: not valid JSON at byte 1", &*invalid);
+    assert!(
+        failure.error.lines().any(|line| line == expected),
+        "{}",
+        failure.error
+    );
+}
+
+#[test]
+fn recognizes_only_a_bind_conflict() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let error = TcpListener::bind(address).unwrap_err();
+    assert!(legacy_bind_conflict(&format!("{address}: {error}")));
+    assert!(!legacy_bind_conflict(&format!("genesis.json: {error}")));
+    assert!(!legacy_bind_conflict(&format!(
+        "{address}: not valid JSON at byte 1"
+    )));
+    assert!(!legacy_bind_conflict(&format!(
+        "{address}: {}",
+        std::io::Error::from_raw_os_error(2)
+    )));
 }
 
 /// The first RPC can be sent as soon as the client announces its ports.
@@ -65,26 +88,36 @@ fn no_ready_message_when_a_peer_port_is_taken() {
     let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
     for address in [tcp.local_addr().unwrap(), udp.local_addr().unwrap()] {
         let path = folder("busy-peer-port");
-        let output = Command::new(program())
+        let mut command = Command::new(program());
+        command
             .args(["--genesis", GENESIS, "--data", path.to_str().unwrap()])
             .args(["--engine", "127.0.0.1:0", "--rpc", "127.0.0.1:0"])
-            .args(["--listen", &address.to_string()])
-            .output()
-            .unwrap();
+            .args(["--listen", &address.to_string()]);
+        let result = startup(&mut command, Instant::now() + Duration::from_secs(5));
+        let failure = match result {
+            Err(failure) => failure,
+            Ok((mut process, _, _)) => {
+                abort_start(&mut process);
+                panic!("announced readiness with {address} in use");
+            }
+        };
         std::fs::remove_dir_all(path).unwrap();
-        assert_eq!(output.status.code(), Some(1));
-        let error = String::from_utf8(output.stderr).unwrap();
-        assert!(error.contains(&address.to_string()), "{error}");
-        let log = String::from_utf8(output.stdout).unwrap();
         assert!(
-            log.contains(&format!("address already in use: {address}")),
-            "{log}"
+            failure.address_in_use(std::env::var_os("CLIENT").is_some()),
+            "{}",
+            failure.error
         );
         assert!(
-            !log.contains("the consensus client can connect to"),
-            "{log}"
+            failure.error.contains(&address.to_string()),
+            "{}",
+            failure.error
         );
-        assert!(!log.contains("other nodes can connect to"), "{log}");
+        assert!(
+            !failure.log.contains("other nodes can connect to")
+                && !failure.log.contains("the consensus client can connect to"),
+            "{}",
+            failure.log
+        );
     }
 }
 
