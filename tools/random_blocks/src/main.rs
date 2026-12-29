@@ -19,10 +19,13 @@
 //!     random_blocks --tests SEED BLOCKS FILE [FORK [FIRST]]
 //!
 //! Writes such blocks as official tests, with what this client says of them.
+//! If FILE ends with `.payloads.json`, they are payloads of Amsterdam for the Engine API.
 //!
 //!     random_blocks --hostile SEED BLOCKS [FORK [FIRST]]
 //!
 //! Changes such blocks, their access lists, the states before them and messages for the guest.
+//!
+//! FORK is a name such as `osaka`, or `step` for a first block of Amsterdam after one of BPO2.
 
 mod accounts;
 mod chains;

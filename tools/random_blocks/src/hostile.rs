@@ -138,7 +138,7 @@ fn wrong_encoding(right: &[u8], dice: &mut Dice) -> Vec<u8> {
 }
 
 /// Something in the encoded bytes, or in what they stand for.
-fn changed(bytes: &[u8], dice: &mut Dice) -> Vec<u8> {
+pub fn changed(bytes: &[u8], dice: &mut Dice) -> Vec<u8> {
     if let (false, Some(mut item)) = (dice.one_in(5), parse(bytes)) {
         for _ in 0..1 + dice.below(2) {
             item.change(dice);
@@ -289,7 +289,7 @@ fn check_state(found: &mut Found, round: &Round, witness: &Witness, dice: &mut D
     for _ in 0..1 + dice.below(3) {
         change_node(&mut nodes, &mut parent.state_root, dice);
     }
-    let raw = parent.encode(rules.fork);
+    let raw = parent.encode(round.network.before.fork);
     let (parent, _) = Header::decode(&raw, config).expect("only another root");
     let mut case = round.case.clone();
     case.header.parent_hash = parent.hash;
@@ -326,7 +326,8 @@ fn items(all: &[Vec<u8>]) -> Vec<u8> {
     fields(&all)
 }
 
-fn message(case: &Case, rules: &Rules, parent: &Header, witness: &Witness) -> Vec<u8> {
+/// `parent` is the encoded header of the block before.
+fn message(case: &Case, rules: &Rules, parent: Vec<u8>, witness: &Witness) -> Vec<u8> {
     let header = &case.header;
     let fixed = |bytes: &[u8]| (true, bytes.to_vec());
     let number = |value: u64| (true, value.to_le_bytes().to_vec());
@@ -377,7 +378,7 @@ fn message(case: &Case, rules: &Rules, parent: &Header, witness: &Witness) -> Ve
         fixed(&header.parent_beacon_root),
         (false, fields(&requests)),
     ]);
-    let headers = [parent.encode(rules.fork)];
+    let headers = [parent];
     let witness = fields(&[
         (false, items(&witness.nodes)),
         (false, items(&witness.codes)),
@@ -400,7 +401,7 @@ fn check_guest(found: &mut Found, round: &Round, witness: &Witness, dice: &mut D
     let right = message(
         &round.case,
         &round.network.rules,
-        &round.head.header,
+        round.head.header.encode(round.network.before.fork),
         witness,
     );
     let (is_valid, root) = ask(config, &right);

@@ -3,7 +3,9 @@
 
 use std::fmt::Write as _;
 
-use chain::{Header, execute_block};
+use chain::{Header, Transaction, execute_block};
+
+use crate::conflicts::Case;
 use evm::Fork;
 use json::to_hex;
 use u256::U256;
@@ -12,7 +14,8 @@ use crate::conflicts::{Network, Round};
 use crate::dice::Dice;
 
 /// What the tests call the forks.
-const NAMES: [(&str, &str); 8] = [
+const NAMES: [(&str, &str); 9] = [
+    ("step", "BPO2ToAmsterdamAtTime15k"),
     ("paris", "Paris"),
     ("shanghai", "Shanghai"),
     ("cancun", "Cancun"),
@@ -92,11 +95,76 @@ fn accounts(network: &Network) -> String {
     all.join(",")
 }
 
-/// `SEED COUNT FILE [FORK [FIRST]]`
+/// What `engine_newPayloadV5` takes of a block, and the number of the method.
+fn payload(case: &Case, fork: Fork) -> String {
+    let header = &case.header;
+    let hash = hashes::keccak256(&header.encode(fork));
+    let number = |value: u64| format!("{value:#x}");
+    let texts = |all: &[Vec<u8>]| {
+        let all: Vec<String> = all
+            .iter()
+            .map(|one| format!("\"{}\"", to_hex(one)))
+            .collect();
+        format!("[{}]", all.join(","))
+    };
+    let mut withdrawals = Vec::new();
+    for raw in &case.withdrawals {
+        let mut one = rlp::Reader::of_list(raw).expect("its own withdrawal");
+        let (index, validator) = (one.u64().expect("a number"), one.u64().expect("a number"));
+        let to = to_hex(&one.address().expect("an address"));
+        let amount = one.u64().expect("a number");
+        withdrawals.push(format!(
+            "{{\"index\":\"{index:#x}\",\"validatorIndex\":\"{validator:#x}\",\"address\":\"{to}\",\"amount\":\"{amount:#x}\"}}"
+        ));
+    }
+    let mut blobs = Vec::new();
+    for raw in &case.transactions {
+        if let Ok(read) = Transaction::decode(raw, fork) {
+            blobs.extend(read.blob_hashes.iter().map(|hash| hash.to_vec()));
+        }
+    }
+    let mut out = String::from("{");
+    for (name, value) in [
+        ("parentHash", to_hex(&header.parent_hash)),
+        ("feeRecipient", to_hex(&header.coinbase)),
+        ("stateRoot", to_hex(&header.state_root)),
+        ("receiptsRoot", to_hex(&header.receipts_root)),
+        ("logsBloom", to_hex(&header.logs_bloom)),
+        ("prevRandao", to_hex(&header.prev_randao)),
+        ("blockNumber", number(header.number)),
+        ("gasLimit", number(header.gas_limit)),
+        ("gasUsed", number(header.gas_used)),
+        ("timestamp", number(header.timestamp)),
+        ("extraData", to_hex(&header.extra_data)),
+        ("baseFeePerGas", quantity(&header.base_fee)),
+        ("blockHash", to_hex(&hash)),
+        ("blobGasUsed", number(header.blob_gas_used)),
+        ("excessBlobGas", number(header.excess_blob_gas)),
+        ("blockAccessList", to_hex(&case.list)),
+        ("slotNumber", number(header.slot_number)),
+    ] {
+        write!(out, "\"{name}\":\"{value}\",").expect("a text takes all");
+    }
+    let (transactions, all) = (texts(&case.transactions), withdrawals.join(","));
+    write!(
+        out,
+        "\"transactions\":{transactions},\"withdrawals\":[{all}]}}"
+    )
+    .expect("a text takes all");
+    format!(
+        "{{\"params\":[{out},{},\"{}\",{}],\"newPayloadVersion\":\"5\",\"forkchoiceUpdatedVersion\":\"4\"",
+        texts(&blobs),
+        to_hex(&header.parent_beacon_root),
+        texts(&case.requests),
+    )
+}
+
+/// `SEED COUNT FILE [FORK [FIRST]]`. With a FILE that ends with `.payloads.json` they are for the Engine API.
 pub fn write(words: &[String]) {
     let number = |i: usize| words[i].parse::<u64>().expect("a number");
     let (seed, count) = (number(0), number(1));
     let start = if words.len() > 4 { number(4) } else { 0 };
+    let is_engine = words[2].ends_with(".payloads.json");
     let mut tests = Vec::new();
     let (mut valid, mut all) = (0, 0);
     for index in start..start + count {
@@ -109,13 +177,16 @@ pub fn write(words: &[String]) {
             continue;
         };
         let near = round.network.near();
+        let before = round.network.before.fork;
         let mut blocks = vec![(String::from("right"), round.case.encode(&rules))];
+        let mut cases = vec![round.case.clone()];
         for _ in 0..6 {
             let mut other = round.case.clone();
             let what = other.spoil(rules.fork, &near, &round.refused, &mut dice);
             blocks.push((what, other.encode(&rules)));
+            cases.push(other);
         }
-        for _ in 0..3 {
+        for _ in 0..if is_engine { 0 } else { 3 } {
             let mut raw = blocks[0].1.clone();
             let place = dice.below(raw.len() as u64) as usize;
             raw[place] ^= 1 << dice.below(8);
@@ -139,13 +210,34 @@ pub fn write(words: &[String]) {
                     first.hash
                 }
             };
+            if is_engine {
+                // The client hashes the header itself, so what no payload can say makes another hash.
+                let wrong = match found.is_ok() {
+                    true => String::new(),
+                    false => format!(
+                        ",\"validationError\":\"{}\"",
+                        format!("{:?}", found.as_ref().err()).replace('"', "'")
+                    ),
+                };
+                let entry = payload(&cases[part], rules.fork);
+                tests.push(format!(
+                    "\"{} {seed} {index} {part}: {what}\":{{\"network\":\"{name}\",\
+                     \"genesisBlockHeader\":{},\"pre\":{{{accounts}}},\"lastblockhash\":\"{}\",\
+                     \"config\":{{\"network\":\"{name}\",\"chainid\":\"0x01\"}},\
+                     \"engineNewPayloads\":[{entry}{wrong}}}]}}",
+                    round.name,
+                    header(first, before),
+                    to_hex(&last),
+                ));
+                continue;
+            }
             tests.push(format!(
                 "\"{} {seed} {index} {part}: {what}\":{{\"network\":\"{name}\",\
                  \"genesisBlockHeader\":{},\"pre\":{{{accounts}}},\"lastblockhash\":\"{}\",\
                  \"config\":{{\"network\":\"{name}\",\"chainid\":\"0x01\"}},\
                  \"blocks\":[{block}}}],\"sealEngine\":\"NoProof\"}}",
                 round.name,
-                header(first, rules.fork),
+                header(first, before),
                 to_hex(&last),
             ));
         }
