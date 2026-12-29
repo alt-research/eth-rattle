@@ -1,0 +1,146 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Mutable ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌^◌, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.std.contracts use string-String-read-Hidden, sync-arc-object-ArcDyn-read-Hidden
+from Rattle.trie.crate.needs use
+  nodes-change-impl-Nodes-change_children-loop-digit-init-goal,
+  nodes-change-impl-Nodes-change_children-loop-digit-preserved-goal
+from Rattle.trie.specs.Change use Sweep, start, skip, kept, changed, Swept, deleted
+from Rattle.trie.specs use span, Reference, partition
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from native.Nat use pow-le-pow_right
+from native.List use take, length, get_elem?, get_elem?-eq-get_or, set, set-get_or
+from std.List use List, []
+from std.Logic use inl, inr
+from std.Option use some, none
+from std.Bool use true
+use Rattle.trie.crate.proofs.Carry as carry
+from Rattle.trie.crate.proofs.Writeback use reuse
+use Rattle.trie.crate.proofs.Links as links
+use Rattle.trie.crate.needs as needs
+from std.Path use ◌≡◌
+
+-- Every digit fits in the 32-bit mask. The implementation shifts in
+-- a machine word, whereas the specification uses mathematical powers.
+bit : (i : ℕ) → i < 16 → (1 * (2 ^ i)) % (2 ^ 32) ≡ 2 ^ i
+bit i small =
+  let bound : 2 ^ i ≤ 2 ^ 16 = pow-le-pow_right {n = 2} (omega) {i = i} {j = 16} (omega small) in
+  omega bound
+
+unchanged : (xs : List Reference) (d : ℕ) (r : Reference) →
+  get_elem? xs d ≡ some r → set xs d r ≡ xs
+unchanged xs d r hit = grind (hit, get_elem?-eq-get_or xs r (at_bound xs d hit), set-get_or xs d r)
+
+pub nodes-change-impl-Nodes-change_children-loop-digit-init {𝓁} :
+  ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ →
+  ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ →
+  nodes-change-impl-Nodes-change_children-loop-digit-init-goal {𝓁}
+nodes-change-impl-Nodes-change_children-loop-digit-init generics known =
+  (omega, grind (known.len.ensures.value, known.if-len-ne16.is),
+    grind (known.len.ensures.value, known.if-len-ne16.is), start)
+
+pub nodes-change-impl-Nodes-change_children-loop-digit-preserved {𝓁} :
+  ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄ →
+  ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ →
+  nodes-change-impl-Nodes-change_children-loop-digit-preserved-goal {𝓁}
+nodes-change-impl-Nodes-change_children-loop-digit-preserved generics known =
+  let prior = known.loop-digit.invariant in
+  let d = known.loop-digit.digit in
+  let xs = known.loop-digit.rest.now in
+  let ls = known.loop-digit.links in
+  let mask = known.loop-digit.changed in
+  let width = known.if-count-ne0.links-keeps_length in
+  let pair = known.split_at-group.ensures in
+  let span-is = known.span-count.ensures.value in
+  let inc = known.digit.is in
+  (omega (inc, known.loop-digit-test.is), prior.1, omega (prior.2, width),
+   elim known.if-count-ne0.branch [
+    inr untouched ↦
+      let absent : span known.args.depth d xs ≡ 0 = grind (span-is, untouched.if-count-ne0.is) in
+      grind (skip d xs ls mask prior.3 absent, untouched.links-is, untouched.changed-is,
+        pair.rest, untouched.if-count-ne0.is, inc)
+    | inl touched ↦
+      let present : 0 < span known.args.depth d xs = grind (span-is, touched.if-count-ne0.is) in
+      let child = touched.element-links.is in
+      let r = touched.in_ok-next.field-0 in
+      let write = touched.install.ensures in
+      let alive : r ≡ none → deleted (take (span known.args.depth d xs) xs) ≡ true = λ empty.
+        grind (empty, touched.change-next.ensures.absent, touched.in_ok-next.is, pair.front, span-is) in
+      elim touched.if-install.branch [
+        inl different ↦
+          let diff : ¬ (get_elem? ls d ≡ some r) =
+            grind (child, write.changed, different.if-install.is) in
+          let change = changed d xs ls mask r prior.3 present (at_bound ls d child) diff alive in
+          grind (change, different.changed-is, different.changed.is, bit d known.loop-digit-test.is,
+            write.value, touched.links-is, touched.changed-is, pair.rest, span-is, inc)
+      | inr same ↦
+          let identical : get_elem? ls d ≡ some r = grind (child, write.changed, same.if-install.is) in
+          let absent : get_elem? ls d ≡ some none → deleted (take (span known.args.depth d xs) xs) ≡ true =
+            λ zero. alive (grind (identical, zero)) in
+          grind (kept d xs ls mask prior.3 present absent, unchanged ls d r identical, same.changed-is,
+            write.value, touched.links-is, touched.changed-is, pair.rest, span-is, inc)
+      ]
+   ])
+
+pub rewrite-partition-returns-clause-writes {𝓁} : needs.rewrite-partition-returns-clause-writes-goal {𝓁}
+rewrite-partition-returns-clause-writes known =
+  λ p hit gone.
+  let path = known.args.path.now in
+  let d = known.args.depth in
+  let xs = known.args.edits.now in
+  let finished : partition path d xs [] (length path) ≡ some (p.0, p.1) = grind (known, hit) in
+  (carry.retained path d xs [] (length path) p.0 p.1 finished gone).1
+
+pub nodes-change-leaves-returns-clause-absent {𝓁} : needs.nodes-change-leaves-returns-clause-absent-goal {𝓁}
+nodes-change-leaves-returns-clause-absent known = λ gone.
+  (carry.merged known.args.old known.args.edits.now [] (grind (known, gone))).1
+
+pub nodes-change-leaves-returns-clause-vacant {𝓁} : needs.nodes-change-leaves-returns-clause-vacant-goal {𝓁}
+nodes-change-leaves-returns-clause-vacant known = λ vacant all.
+  grind (known, vacant, carry.vacant known.args.edits.now all)
+
+mod _ {𝓁} ⦃the-string-String-read : string-String-read-Hidden {𝓁}⦄
+  ⦃the-sync-arc-object-ArcDyn-read : sync-arc-object-ArcDyn-read-Hidden {𝓁}⦄ where
+  pub nodes-change-impl-Nodes-finish_branch-returns-then-count-eq0-clause-absent :
+    needs.nodes-change-impl-Nodes-finish_branch-returns-then-count-eq0-clause-absent-goal {𝓁}
+  nodes-change-impl-Nodes-finish_branch-returns-then-count-eq0-clause-absent generics known = λ _.
+    inl (carry.no-children known.args.links (grind (known, links.count 0 0 0 known.args.links)))
+
+  pub nodes-change-impl-Nodes-finish_branch-returns-then-count-eq1-clause-absent :
+    needs.nodes-change-impl-Nodes-finish_branch-returns-then-count-eq1-clause-absent-goal {𝓁}
+  nodes-change-impl-Nodes-finish_branch-returns-then-count-eq1-clause-absent generics known = λ gone.
+    let last = carry.sole 0 0 known.args.links (grind known) in
+    absurd (last.2 (grind (known, gone, last.1)))
+
+  pub nodes-change-impl-Nodes-change_branch-returns-clause-absent :
+    needs.nodes-change-impl-Nodes-change_branch-returns-clause-absent-goal {𝓁}
+  nodes-change-impl-Nodes-change_branch-returns-clause-absent generics known = λ gone.
+    let mask = known.in_ok-changed.field-0 in
+    let done = known.change_children-changed.ensures.done mask known.in_ok-changed.is in
+    elim (known.finish_branch.ensures.absent gone) [
+      inr old ↦ inr old
+    | inl clear ↦ inl (carry.finished known.args.depth known.args.edits.now
+        known.deref_mut.result.old known.deref_mut.result.new mask done.2 done.1 (grind (known, clear)))
+    ]
+
+  pub nodes-change-impl-Nodes-change_children-returns-then-depth-eq18446744073709551615-clause-stopped :
+    needs.nodes-change-impl-Nodes-change_children-returns-then-depth-eq18446744073709551615-clause-stopped-goal {𝓁}
+  nodes-change-impl-Nodes-change_children-returns-then-depth-eq18446744073709551615-clause-stopped generics known =
+    λ _ _. (0, known.args.edits.now, 0, omega, rw known.end-links start)
+
+  pub nodes-change-impl-Nodes-change_branch-returns-clause-sweep :
+    needs.nodes-change-impl-Nodes-change_branch-returns-clause-sweep-goal {𝓁}
+  nodes-change-impl-Nodes-change_branch-returns-clause-sweep generics known = λ r success.
+    let mask = known.in_ok-changed.field-0 in
+    let new = known.borrow-deref_mut.new in
+    let done : Swept known.args.depth known.args.edits.now known.args.links new mask =
+      grind (known.deref_mut.ensures, known.change_children-changed.ensures.done mask known.in_ok-changed.is) in
+    (new, mask, done, λ old.
+      elim (known.finish_branch.ensures.fork r success) [
+        inl kept-old ↦
+          let idle : Swept known.args.depth known.args.edits.now known.args.links new 0 =
+            grind (kept-old.0, done) in
+          grind (reuse idle.2, kept-old.1.2, old kept-old.1.0 kept-old.1.1)
+      | inr fresh ↦ fresh
+      ])

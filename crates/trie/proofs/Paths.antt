@@ -121,7 +121,7 @@ last-write prev b (x ∷ xs) ok =
   let ih = last-write x.key b xs ok.5 in
   grind (written b (x ∷ xs), written b xs, tied b.key x.key, ih, after)
 
-transitive : (x y z : Bytes) → before x y ≡ true → before y z ≡ true → before x z ≡ true
+pub transitive : (x y z : Bytes) → before x y ≡ true → before y z ≡ true → before x z ≡ true
 transitive [] [] _ bad _ = absurd (grind bad)
 transitive [] (_ ∷ _) [] _ bad = absurd (grind bad)
 transitive [] (_ ∷ _) (_ ∷ _) _ _ = refl

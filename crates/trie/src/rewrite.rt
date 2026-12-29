@@ -2,6 +2,7 @@
 // records and stores the result. No disk effects occur inside these steps.
 use super::codec::{joined, shared};
 use super::Entry;
+ghost { from Rattle.trie.specs.Change use deleted };
 use super::nodes::{Link, Node};
 
 /// An extension must leave room for the branch that follows it.
@@ -73,6 +74,7 @@ pub(super) fn prepend(path: &[u8], child: Option<Node>, link: &Link) -> Option<N
 #[total]
 pub(super) fn partition(path: &[u8], depth: usize, edits: &[Entry]) -> Option<(Vec<Entry>, usize)>
     ensures { result ≡ specs.partition path.now depth edits.now [] (length path.now) }
+    ensures writes { (p : _) → result ≡ Some p → deleted p.0 ≡ true → deleted edits.now ≡ true }
 {
     let mut kept = Vec::new();
     let mut agreed = path.len();

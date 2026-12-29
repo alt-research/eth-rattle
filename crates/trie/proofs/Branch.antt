@@ -1,0 +1,163 @@
+-- Relate the mutable child calls to rebuilding the same subtrees.
+-- Replies is the local induction hypothesis at the call boundary. It
+-- says nothing about the returned table, untouched slots or final root.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌<◌, ◌≤◌
+from native.List use get_elem?, get_elem?-eq-none, take
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_set_same, at_set_other, same_elements
+from Rattle.trie.specs use Row, Reference, span, branch, pack
+from Rattle.trie.specs.State use Bytes, Binding, ordered, group, apply, digit, shared, node
+from Rattle.trie.specs.Change use Sweep, start, skip, kept, changed, Swept
+from Rattle.trie.specs.Wire use encode
+from Rattle.trie.crate.proofs.Writeback use argument, untouched
+from Rattle.trie.crate.proofs.Runs use expand, ranked
+from Rattle.trie.crate.proofs.Paths use changes, key-back, normalized
+from Rattle.trie.crate.proofs.Walk use follows, descend
+from Rattle.trie.crate.proofs.Wire use encoding
+from Rattle.trie.crate.proofs.Image use tab, width, slot, address, next, diverged
+from Rattle.trie.crate.proofs.Batch use SameWrites, RootIs
+use Rattle.trie.crate.proofs.Cache as access
+use Rattle.trie.crate.proofs.Walk as walk
+use Rattle.trie.crate.proofs.Buckets as buckets
+use Rattle.trie.crate.proofs.Roots as roots
+use Rattle.trie.crate.proofs.Updates as updates
+from RattleGenerated.Prelude use ⊤
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use false
+from std.Option use Option, none, some
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+
+abbrev pub Reply : Type 0
+Reply = ℕ → List Row → Reference
+
+abbrev pub Replies : (answer : Reply) → {depth : ℕ} {source : List Row} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  Sweep depth source old i pending now mask → Type 0
+Replies _ start = ⊤
+Replies answer (skip _ _ _ _ prior _) = Replies answer prior
+Replies answer {depth} (kept d xs ls _ prior _ _) =
+  Replies answer prior × (get_elem? ls d ≡ some (answer d (take (span depth d xs) xs)))
+Replies answer {depth} (changed d xs _ _ r prior _ _ _ _) =
+  Replies answer prior × (r ≡ answer d (take (span depth d xs) xs))
+
+no-edits : (xs : List Binding) → expand xs ≡ [] → xs ≡ []
+no-edits [] _ = refl
+no-edits (_ ∷ _) bad = absurd (grind bad)
+
+-- Check actual input slices at the calls, not a second partition.
+written : {depth : ℕ} {edits : List Binding} {old : List Reference}
+  {i : ℕ} {pending : List Row} {now : List Reference} {mask : ℕ} →
+  (answer : Reply) → ranked depth edits →
+  (trace : Sweep depth (expand edits) old i pending now mask) → Replies answer trace →
+  (j : ℕ) → j < i → ¬ (group depth j edits ≡ []) →
+  get_elem? now j ≡ some (answer j (expand (group depth j edits)))
+written answer ok start _ j bad _ = absurd (omega bad)
+written {depth} {edits} answer ok (skip d xs _ _ prior absent) good j lt hit =
+  let no-batch = no-edits (group depth d edits) (grind (absent, argument ok prior)) in
+  let before : j < d = grind (hit, lt, no-batch) in
+  written answer ok prior good j before hit
+written answer ok (kept d xs ls m prior some-rows same) good j lt hit =
+  let before : j < d → _ = λ lower. written answer ok prior good.0 j lower hit in
+  grind (lt, before, argument ok prior, good.1)
+written answer ok (changed d xs ls m r prior some-rows bound diff alive) good j lt hit =
+  let before : j < d → _ = λ lower. written answer ok prior good.0 j lower hit in
+  grind (lt, before, argument ok prior, good.1, at_set_other ls d j r, at_set_same ls d r bound)
+
+abbrev pub bindings : List Row → List Binding
+bindings [] = []
+bindings (r ∷ rs) = record { key = pack none r.path; value = r.value; } ∷ bindings rs
+
+recover : (xs : List Binding) → changes xs → bindings (expand xs) ≡ xs
+recover [] _ = refl
+recover (x ∷ xs) valid = rw (key-back x.key valid.0.1, recover xs valid.1) refl
+
+-- At each recursive call the old subtree is restricted to the selected
+-- digit. The recursive answer is computed from the actual argument.
+abbrev pub reply : (digest : Bytes → Bytes) (cache : roots.Cache) (n depth : ℕ)
+  (xs : List Binding) → Reply
+reply digest cache n depth xs d rows =
+  let prior = group depth d xs in
+  let batch = bindings rows in
+  address digest (suc depth) (apply prior batch)
+    (updates.rebuild digest cache n (suc depth) [] prior batch)
+
+answered : (digest : Bytes → Bytes) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+  (n depth : ℕ) (path : Bytes) (xs edits : List Binding) → n + suc depth ≡ 64 →
+  ordered [] xs → changes edits → follows depth path (apply xs edits) → (d : ℕ) →
+  reply digest cache n depth xs d (expand (group depth d edits)) ≡ next digest n depth (apply xs edits) d
+answered digest cache sound n depth path xs edits budget ok valid way d =
+  let prior = group depth d xs in
+  let batch = group depth d edits in
+  let enc = encoding digest in
+  let good = buckets.edits depth d edits valid in
+  let distributed = buckets.distribute depth d xs edits ok valid in
+  let deeper = descend depth d [] path (apply xs edits) (omega budget) (normalized xs edits ok valid) way in
+  let equal = updates.equivalent digest cache n (suc depth) [] prior batch
+    ∙ roots.correct enc cache sound n (suc depth) [] (path ++ [ d ]) prior batch
+      (buckets.sorted depth d [] xs ok) good budget (rw (sym distributed) deeper) in
+  grind (recover batch good, distributed, equal)
+
+select : (xs : List Binding) (left right : Option Reference) →
+  (xs ≡ [] → left ≡ right) → (¬ (xs ≡ []) → left ≡ right) → left ≡ right
+select [] _ _ clean _ = clean refl
+select (_ ∷ _) _ _ _ dirty = dirty (λ eq. absurd (grind eq))
+
+-- The entire vector is the canonical table of the updated map. Only
+-- edited children need a recursive answer. A clean child is reused.
+pub table : (digest : Bytes → Bytes) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+  (n depth : ℕ) (path : Bytes) (xs edits : List Binding) → n + suc depth ≡ 64 →
+  ordered [] xs → changes edits → ranked depth edits → follows depth path (apply xs edits) →
+  (old new : List Reference) (mask : ℕ) → old ≡ tab 16 (next digest n depth xs) →
+  (done : Swept depth (expand edits) old new mask) → Replies (reply digest cache n depth xs) done.2 →
+  new ≡ tab 16 (next digest n depth (apply xs edits))
+table digest cache sound n depth path xs edits budget ok valid ranks way old new mask prior done replies =
+  let answer = reply digest cache n depth xs in
+  let now = next digest n depth (apply xs edits) in
+  let inside : (j : ℕ) → j < 16 → get_elem? new j ≡ get_elem? (tab 16 now) j = λ j lt.
+    let clean : group depth j edits ≡ [] → get_elem? new j ≡ some (now j) = λ absent.
+      let same : group depth j (apply xs edits) ≡ group depth j xs =
+        grind (buckets.distribute depth j xs edits ok valid, absent) in
+      grind (untouched ranks done.2 j absent, same, slot 16 j (next digest n depth xs) lt, prior) in
+    let dirty : ¬ (group depth j edits ≡ []) → get_elem? new j ≡ some (now j) = λ present.
+      written answer ranks done.2 replies j lt present
+        ∙ ap some (answered digest cache sound n depth path xs edits budget ok valid way j) in
+    select (group depth j edits) (get_elem? new j) (some (now j)) clean dirty
+      ∙ sym (slot 16 j now lt) in
+  same_elements new (tab 16 now) (λ j.
+    let outside : 16 ≤ j → get_elem? new j ≡ get_elem? (tab 16 now) j = λ ge.
+      get_elem?-eq-none new {n = j} (omega (ge, done.1))
+        ∙ sym (get_elem?-eq-none (tab 16 now) {n = j} (omega (ge, width 16 now))) in
+    grind (inside j, outside))
+
+-- In the surviving branch case the encoder receives the updated table
+-- directly. No premise about an already correct parent hash is needed.
+pub parent : (digest : Bytes → Bytes) (cache : roots.Cache) → roots.Sound (encoding digest) cache →
+  (n depth : ℕ) (path : Bytes) (xs edits : List Binding) → n + suc depth ≡ 64 →
+  ordered [] xs → changes edits → ranked depth edits → follows depth path (apply xs edits) →
+  (old new : List Reference) (mask : ℕ) → old ≡ tab 16 (next digest n depth xs) →
+  (done : Swept depth (expand edits) old new mask) → Replies (reply digest cache n depth xs) done.2 →
+  (x y : Binding) (tail : List Binding) → apply xs edits ≡ x ∷ y ∷ tail →
+  shared depth (digit x depth) (y ∷ tail) ≡ false →
+  encode (branch new) ≡ node (encoding digest) (suc n) depth [] (apply xs edits)
+parent digest cache sound n depth path xs edits budget ok valid ranks way old new mask prior done replies x y tail shape apart =
+  let exact = table digest cache sound n depth path xs edits budget ok valid ranks way old new mask prior done replies in
+  ap (λ ls. encode (branch ls)) exact
+    ∙ rw shape (sym (diverged digest n depth [] x y tail apart))
+
+pub root : (digest : Bytes → Bytes) (trace : access.Trace) (cache : roots.Cache) →
+  access.Resolved (encoding digest) trace cache → (xs input edits : List Binding) →
+  ordered [] xs → changes input → changes edits → SameWrites input edits → ranked 0 edits →
+  (old new : List Reference) (mask : ℕ) → old ≡ tab 16 (next digest 63 0 xs) →
+  (done : Swept 0 (expand edits) old new mask) → Replies (reply digest cache 63 0 xs) done.2 →
+  (x y : Binding) (tail : List Binding) → apply xs edits ≡ x ∷ y ∷ tail →
+  shared 0 (digit x 0) (y ∷ tail) ≡ false →
+  RootIs (encoding digest) (apply xs input) (digest (encode (branch new)))
+root digest trace cache ready xs input edits ok all valid same ranks old new mask prior done replies x y tail shape apart =
+  let enc = encoding digest in
+  let sound = access.sound enc trace cache ready in
+  let way = walk.start (apply xs edits) in
+  let bytes = parent digest cache sound 63 0 [] xs edits refl ok valid ranks way
+    old new mask prior done replies x y tail shape apart in
+  let model = updates.equivalent digest cache 64 0 [] xs edits
+    ∙ roots.correct enc cache sound 64 0 [] [] xs edits ok valid refl way in
+  let correct = updates.updated digest trace cache ready xs input edits ok all valid same in
+  (correct.0, ap digest (bytes ∙ sym model) ∙ correct.1)

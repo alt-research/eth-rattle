@@ -24,5 +24,11 @@ pub mod Decoder
 pub mod Replay
 pub mod Updates
 pub mod Image
+pub mod Leaves
+pub mod Mutable
+pub mod Carry
+pub mod Writeback
+pub mod Branch
+pub mod Frames
 
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)
