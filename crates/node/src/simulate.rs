@@ -153,8 +153,9 @@ fn show_call(trial: &Trial, logs: Vec<Json>) -> Json {
     }
     out.push(("returnData", text("0x")));
     let error = if trial.halted {
+        let problem = trial.problem.as_deref().unwrap_or("execution failed");
         vec![
-            ("message", text("out of gas")),
+            ("message", text(problem)),
             ("code", Json::Number(String::from("-32015"))),
         ]
     } else {

@@ -510,6 +510,8 @@ pub struct Trial {
     pub success: bool,
     /// Whether it has failed without a revert, such as with too little gas.
     pub halted: bool,
+    /// Why, if somebody has watched it.
+    pub problem: Option<String>,
     pub gas_used: u64,
     /// The same before anything comes back for what it has cleared.
     pub most_gas_used: u64,
@@ -731,6 +733,7 @@ fn pay_and_run(
     let trial = Trial {
         success: outcome.success,
         halted: outcome.halted,
+        problem: None,
         gas_used,
         most_gas_used,
         output: outcome.output,
