@@ -66,3 +66,23 @@ pub(super) fn index(hash: &[u8; 32], slots: usize) -> Option<usize>
     let low = hash[0] as usize + hash[1] as usize * 256 + hash[2] as usize * 65536;
     Some(low % slots)
 }
+
+/// A worker's private root wins before either shared map is consulted.
+/// A hit borrows the existing record, including its position words.
+pub(super) fn resident<'a>(
+    local: Option<&'a Vec<u8>>,
+    encoded: &'a super::map::AllNodes,
+    late: &'a super::map::Layers,
+    hash: &[u8; 32],
+) -> Option<&'a Vec<u8>>
+    ensures worker { (r : _) → local ≡ Some r → result ≡ Some r }
+    ensures missing { result ≡ None → local ≡ None }
+{
+    if let Some(raw) = local {
+        return Some(raw);
+    }
+    match encoded.get(hash) {
+        Some(raw) => Some(raw),
+        None => late.get(hash),
+    }
+}
