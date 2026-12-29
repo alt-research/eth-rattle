@@ -30,6 +30,11 @@ mod layout {
 }
 
 mod inspect;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
+
+use layout::key_of;
 
 pub use inspect::{Hint, Inspection, Piece, ReadIndex, inspect, inspect_with_index};
 pub use layout::{extras_fit, record_end};
@@ -118,16 +123,6 @@ impl Slot {
     fn size(&self) -> usize {
         layout::size(self.place) as usize
     }
-}
-
-fn key_of(hash: &Hash) -> u64 {
-    let mut key = 0;
-    let mut i = 0;
-    while i < 8 {
-        key = key << 8 | hash[i] as u64;
-        i += 1;
-    }
-    key
 }
 
 /// Where a piece may be. Nobody has to be right about that.
@@ -866,7 +861,7 @@ fn read_pieces(
     slots: Option<&mut Vec<Slot>>,
     marks: Option<&mut inspect::Marks>,
 ) -> Result<u64, Error> {
-    scan_pieces(at, end, slots, marks, |from, size| {
+    scan_pieces(at, end, slots, marks, READ_SIZE, |from, size| {
         threads::read_part(pieces, from, size)
     })
 }
@@ -874,10 +869,17 @@ fn read_pieces(
 fn scan_pieces(
     at: &mut u64,
     end: u64,
-    mut slots: Option<&mut Vec<Slot>>,
+    slots: Option<&mut Vec<Slot>>,
     mut marks: Option<&mut inspect::Marks>,
+    window: u64,
     read: impl Fn(u64, usize) -> Result<Vec<u8>, Error>,
 ) -> Result<u64, Error> {
+    if *at > end || window < PREFIX as u64 {
+        return Err(Error::from(ErrorKind::InvalidData));
+    }
+    let collect = slots.is_some();
+    let mut unused = Vec::new();
+    let slots = slots.unwrap_or(&mut unused);
     let mut bytes = Vec::new();
     let mut first = *at;
     let mut count = 0;
@@ -885,34 +887,24 @@ fn scan_pieces(
         if end - *at < PREFIX as u64 {
             return Err(Error::from(ErrorKind::InvalidData));
         }
-        let mut i = (*at - first) as usize;
-        if i + PREFIX > bytes.len() {
-            let n = std::cmp::min(end - *at, READ_SIZE) as usize;
+        let mut prefix = layout::prefix_at(&bytes, first, *at);
+        if prefix.is_empty() {
+            let n = std::cmp::min(end - *at, window) as usize;
             bytes = read(*at, n)?;
             if bytes.len() != n {
                 return Err(Error::from(ErrorKind::UnexpectedEof));
             }
             first = *at;
-            i = 0;
+            prefix = layout::prefix_at(&bytes, first, *at);
         }
-        let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        let next =
-            layout::piece_end(*at, size, end).ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
-        let place = layout::position(*at, size as u64)
-            .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        let start = *at;
+        if !layout::scan_one(at, end, prefix, collect, slots) {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
         if let Some(starts) = &mut marks {
-            starts.insert(*at);
-        }
-        if let Some(items) = &mut slots {
-            let mut hash = [0; 32];
-            hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
-            items.push(Slot {
-                key: key_of(&hash),
-                place,
-            });
+            starts.insert(start);
         }
         count += 1;
-        *at = next;
     }
     Ok(count)
 }
@@ -1650,6 +1642,7 @@ impl Disk {
 mod tests {
     mod cuts;
     mod positions;
+    mod tail;
 
     use super::*;
 

@@ -83,10 +83,28 @@ that the target is a real record boundary, that all required trie edges
 exist, or that the flat index and trie agree. The latter is a runtime
 comparison against the saved root.
 
-These statements apply to the pure functions. They do not establish correctness of
-file selection, I/O, crash recovery, RLP extraction, the complete scanner or the
-absence of writes. [Offline inspection](docs/OPERATING.md#offline-inspection)
-describes the operational checks. A label is treated as bytes in the proofs.
+### Rebuilding the unmerged index
+
+Both recovery and [offline inspection](docs/OPERATING.md#offline-inspection)
+scan the committed tail. The [contracts](crates/disk/src/layout.rt) check
+which 36-byte prefix fits in a window. On success, `scan_one` advances
+to the next aligned boundary and, if requested, appends exactly the slot
+for this record. Rejection changes neither the cursor nor the slot list.
+
+[The tail lemmas](crates/disk/proofs/Tail.antt) compose these steps over
+the prefixes observed at successive cursors. For a valid contiguous
+sequence from the indexed boundary to the committed end, `rebuild`
+returns one slot per physical occurrence in file order. It ignores
+anything beyond that end. `reject` and `torn` rule out accepting just a
+valid prefix of an incomplete scan. Given a permutation from sorting,
+`indexed` preserves the multiplicity of every key and position pair.
+The key uses only eight bytes of the name. Lookup still has to check
+the full name.
+
+These results assume faithful reads at the specified offsets and a
+sort that permutes its input. They do not prove file selection, the
+I/O loop, the sort implementation, subsequent lookups, RLP extraction,
+absence of writes or crash durability. The label is opaque here.
 
 ### Trie nodes and flat reads
 

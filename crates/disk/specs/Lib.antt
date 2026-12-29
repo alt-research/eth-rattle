@@ -1,9 +1,9 @@
 from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
-from Rattle.core.specs.Numbers.Bits use of_little_endian, little_endian
+from Rattle.core.specs.Numbers.Bits use of_big_endian, of_little_endian, little_endian
 from native.List use length, take, drop
-from std.List use List, ◌++◌
-from std.Bool use Bool, ◌||◌
-from Prim.Native.Nat use ◌%◌
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use Bool, true, false, ◌||◌
+from Prim.Native.Nat use ◌%◌, ◌-◌
 from RattleGenerated.Prelude use None, Option, Some, cond, eqb, leb, ℕ, ◌&&◌, ◌+◌, ◌*◌, ◌/◌
 
 -- v1 and v2 carry bucket bits. v3 and v4 have a separate eighth word.
@@ -117,3 +117,29 @@ extract bytes at place hash =
   cond (eqb (length bytes) (at + 36 + size place)
         && matches place (take 36 (drop at bytes)) hash)
     (Some (drop (at + 36) bytes)) None
+
+abbrev pub Slot : Type 0
+Slot = ℕ × ℕ
+
+abbrev pub key_of : List ℕ → ℕ
+key_of name = of_big_endian (take 8 name)
+
+abbrev pub prefix_at : List ℕ → ℕ → ℕ → List ℕ
+prefix_at bytes first at =
+  cond (leb first at && leb (at + 36) (first + length bytes))
+    (take 36 (drop (at - first) bytes)) []
+
+abbrev pub scan_one : ℕ → ℕ → List ℕ → Bool → List Slot → Bool × ℕ × List Slot
+scan_one at end prefix collect slots =
+  let bad : Bool × ℕ × List Slot = (false, at, slots) in
+  let n = of_little_endian (take 4 prefix) in
+  cond (eqb (length prefix) 36)
+    (elim (piece_end at n end) [
+      None ↦ bad
+    | Some next ↦ elim (position at n) [
+        None ↦ bad
+      | Some place ↦
+          let slot : Slot = (key_of (drop 4 prefix), place) in
+          (true, next, cond collect (slots ++ [ slot ]) slots)
+      ]
+    ]) bad
