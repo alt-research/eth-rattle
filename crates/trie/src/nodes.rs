@@ -177,6 +177,9 @@ pub(crate) fn plain(raw: &[u8]) -> &[u8] {
 
 /// A node with these places after it, one for each hash in it, instead of those that it has.
 pub fn with_places(raw: &[u8], places: &[u64]) -> Vec<u8> {
+    if matches!(raw.first(), Some(0xc0..=0xfa)) {
+        return codec::relocate(raw, places);
+    }
     let mut out = plain(raw).to_vec();
     put_places(&mut out, places);
     out
@@ -298,23 +301,6 @@ pub fn state_links(raw: &[u8], depth: usize, branch: bool) -> Result<StateLinks,
 /// Whether some bytes are the encoding of a node.
 pub fn is_node(raw: &[u8]) -> bool {
     decode_node(raw).is_ok()
-}
-
-/// Puts the places that a node knows after it, one for each hash in it, if it knows any.
-fn put_known(out: &mut Vec<u8>, node: &Node) {
-    let links = match node {
-        Node::Leaf(_, _, near) => return put_places(out, &[near.0]),
-        Node::Extension(_, link) => std::slice::from_ref(link),
-        Node::Branch(links) => links,
-    };
-    let (mut places, mut count) = ([0; 16], 0);
-    for link in links {
-        if let Link::Hash(_, near) = link {
-            places[count] = near.0;
-            count += 1;
-        }
-    }
-    put_places(out, &places[..count]);
 }
 
 pub(crate) fn link_to(root: &Hash) -> Link {
@@ -1942,14 +1928,14 @@ mod tests {
                 assert!(decode_node(&raw[..end]).is_err());
             }
             let mut stored = raw.clone();
-            put_known(&mut stored, &node);
+            change::put_known(&mut stored, &node);
             assert!(raw.len() < stored.len());
             assert!(decode_node(&stored).is_err());
             let (held, size) = decode_with_size(&stored).unwrap();
             assert_eq!(size, raw.len());
             assert_eq!(encode_node(&held), raw);
             let mut restored = raw;
-            put_known(&mut restored, &held);
+            change::put_known(&mut restored, &held);
             assert_eq!(restored, stored);
             stored.pop();
             assert!(decode_held(&stored).is_err());

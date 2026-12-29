@@ -174,6 +174,16 @@ pub fn put_places(out: &mut Vec<u8>, places: &[u64])
     }
 }
 
+/// Replacing v4 position words first removes the previous suffix.
+#[total]
+pub fn relocate(raw: &[u8], places: &[u64]) -> Vec<u8>
+    ensures { result ≡ specs.placed (specs.canonical raw.now) places.now }
+{
+    let mut record = canonical(raw).to_vec();
+    put_places(&mut record, places);
+    record
+}
+
 /// The common path consumed by an extension or by a split during an update.
 #[total]
 pub fn shared(a: &[u8], b: &[u8]) -> usize

@@ -104,7 +104,7 @@ diverged digest n depth p x y xs apart =
   let body = encode (fork digest n depth (x ∷ y ∷ xs)) in
   grind (apart, tab-fields digest n depth (x ∷ y ∷ xs) 16, links.in-parent digest body)
 
-empty-prefix : (depth : ℕ) (xs : List Binding) → covers depth [] xs
+pub empty-prefix : (depth : ℕ) (xs : List Binding) → covers depth [] xs
 empty-prefix _ [] = tt
 empty-prefix depth (_ ∷ xs) = (refl, empty-prefix depth xs)
 
@@ -125,27 +125,52 @@ longer depth start d p prev (x ∷ xs) align room ok path shared-path =
   (ap (λ j. take j suffix) total ∙ more ∙ ap₂ (λ a b. a ++ [ b ]) path.0 same-digit,
    longer depth start d p x.key xs align room ok.5 path.1 (grind shared-path))
 
--- A record-by-record read-back condition: the address of each canonical
--- form resolves, with no obligation on records outside this state.
-abbrev pub Saved : Digest → Store → ℕ → ℕ → ℕ → Bytes → List Binding → Type 0
-Saved _ _ _ _ _ _ [] = ⊤
-Saved digest store _ depth start _ (x ∷ []) =
+-- Lay out the reachable records once. The obligation on each record
+-- can describe a write, retained backing or a resolved read.
+abbrev pub Layout : Digest → (Reference → Form → Type 0) → ℕ → ℕ → ℕ → Bytes → List Binding → Type 0
+Layout _ _ _ _ _ _ [] = ⊤
+Layout digest witness _ depth start _ (x ∷ []) =
   (start ≡ depth) ×
   let form = leaf (drop depth (nibbles x.key)) x.value in
-  Written store (address digest depth [ x ] (encode form)) form
-Saved _ _ zero _ _ _ (_ ∷ _ ∷ _) = Empty
-Saved digest store (suc n) depth start p (x ∷ y ∷ xs) =
+  witness (address digest depth [ x ] (encode form)) form
+Layout _ _ zero _ _ _ (_ ∷ _ ∷ _) = Empty
+Layout digest witness (suc n) depth start p (x ∷ y ∷ xs) =
   let rows = x ∷ y ∷ xs in
   let d = digit x depth in
   let test = shared depth d (y ∷ xs) in
   let form = fork digest n depth rows in
   let body = encode form in
   let ext = extension p (links.store digest body) in
-  (test ≡ true → Saved digest store n (suc depth) start (p ++ [ d ]) rows)
+  (test ≡ true → Layout digest witness n (suc depth) start (p ++ [ d ]) rows)
   × (test ≡ false →
-     Written store (address digest depth rows body) form
-     × (0 < length p → Written store (address digest start rows (encode ext)) ext)
-     × ((i : ℕ) → i < 16 → Saved digest store n (suc depth) (suc depth) [] (group depth i rows)))
+     witness (address digest depth rows body) form
+     × (0 < length p → witness (address digest start rows (encode ext)) ext)
+     × ((i : ℕ) → i < 16 → Layout digest witness n (suc depth) (suc depth) [] (group depth i rows)))
+
+abbrev pub Saved : Digest → Store → ℕ → ℕ → ℕ → Bytes → List Binding → Type 0
+Saved digest store = Layout digest (Written store)
+
+pub transfer : (digest : Digest) (a b : Reference → Form → Type 0) →
+  ((ref : Reference) (form : Form) → a ref form → b ref form) →
+  (fuel depth start : ℕ) (p : Bytes) (xs : List Binding) →
+  Layout digest a fuel depth start p xs → Layout digest b fuel depth start p xs
+transfer _ _ _ _ _ _ _ _ [] _ = tt
+transfer digest a b lift fuel depth start p (x ∷ []) given =
+  let form = leaf (drop depth (nibbles x.key)) x.value in
+  (given.0, lift (address digest depth [ x ] (encode form)) form given.1)
+transfer _ _ _ _ zero _ _ _ (_ ∷ _ ∷ _) bad = elim bad [ ]
+transfer digest a b lift (suc n) depth start p (x ∷ y ∷ xs) given =
+  let rows = x ∷ y ∷ xs in
+  let d = digit x depth in
+  let form = fork digest n depth rows in
+  let body = encode form in
+  let ext = extension p (links.store digest body) in
+  (λ follow. transfer digest a b lift n (suc depth) start (p ++ [ d ]) rows (given.0 follow),
+   λ split.
+    let here = given.1 split in
+    (lift (address digest depth rows body) form here.0,
+     λ more. lift (address digest start rows (encode ext)) ext (here.1 more),
+     λ i bound. transfer digest a b lift n (suc depth) (suc depth) [] (group depth i rows) (here.2 i bound)))
 
 abbrev Here : Digest → Store → ℕ → ℕ → ℕ → Bytes → List Binding → ℕ → Type 0
 Here digest store fuel depth start p xs budget =
@@ -226,7 +251,7 @@ materialize digest store (suc n) depth start p (x ∷ y ∷ xs) room align ok pa
     grind (direct, via) in
   grind (follow, split)
 
-top : (digest : Digest) (xs : List Binding) (hash : Bytes) → hash ≡ root (encoding digest) xs →
+pub top : (digest : Digest) (xs : List Binding) (hash : Bytes) → hash ≡ root (encoding digest) xs →
   address digest 0 xs (raw digest 64 0 [] xs) ≡ updates.top xs hash
 top _ [] _ _ = refl
 top digest (x ∷ xs) hash ok = ap hashed (sym ok)

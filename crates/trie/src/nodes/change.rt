@@ -2,8 +2,9 @@
 // has returned. Only storage access needs the mutable Nodes receiver.
 use super::{
     Entry, Link, Near, Node, Nodes, TrieError, codec, decode_held, decode_node, decode_with_size,
-    encode_node, keccak256, put_known, rewrite,
+    encode_node, keccak256, rewrite,
 };
+ghost { from Rattle.trie.specs.Wire use encode };
 ghost { from Rattle.trie.specs.Build use Trace, returned, formed, Rejected };
 ghost { from Rattle.trie.specs.Change use same, merge, Swept, Prefix, deleted, empty, Stored, Fork, Placed, Attached, Collapsed, Seed, blanks, Split };
 
@@ -89,6 +90,50 @@ fn suffix(tail: &[u8], next: Link) -> Node
     Node::Extension(tail.to_vec(), next)
 }
 
+/// Only hashed edges carry position words. A valid branch has 16 slots.
+/// Positions are optional, so omit them on a wider malformed form.
+#[total]
+pub(super) fn put_known(out: &mut Vec<u8>, node: &Node)
+    ensures appended { (ps : _) × (out.new ≡ specs.placed out.old ps) }
+{
+    match node {
+        Node::Leaf(_, _, near) | Node::Extension(_, Link::Hash(_, near)) => {
+            codec::put_places(out, &[near.0]);
+        }
+        Node::Extension(_, _) => {}
+        Node::Branch(links) => {
+            if links.len() > 16 {
+                return;
+            }
+            let mut places = [0u64; 16];
+            let mut count = 0usize;
+            for link in links {
+                if let Link::Hash(_, near) = link {
+                    places[count] = near.0;
+                    count += 1;
+                }
+            }
+            codec::put_places(out, places.split_at(count).0);
+        }
+    }
+}
+
+/// The first component goes either into the parent or into the node map.
+/// Compute the key before adding placement information.
+fn prepare(node: &Node) -> (Vec<u8>, Option<[u8; 32]>)
+    ensures small { (result.1 ≡ None) ↔ (specs.inline (length (encode node.now)) ≡ true) }
+    ensures inline_bytes { result.1 ≡ None → result.0 ≡ encode node.now }
+    ensures physical { (ps : _) × (result.0 ≡ specs.placed (encode node.now) ps) }
+{
+    let mut raw = encode_node(node);
+    if codec::inline(raw.len()) {
+        return (raw, None);
+    }
+    let hash = keccak256(&raw);
+    put_known(&mut raw, node);
+    (raw, Some(hash))
+}
+
 impl Nodes {
     /// Decode without recording a witness use, e.g. for a newly built child.
     pub(super) fn node(&mut self, link: &Link) -> Result<Option<Node>, TrieError>
@@ -137,14 +182,14 @@ impl Nodes {
         ensures { result ≢ None }
         ensures stored { Stored node.now result }
     {
-        let mut raw = encode_node(node);
-        if codec::inline(raw.len()) {
-            return Link::Inline(raw);
+        let (raw, key) = prepare(node);
+        match key {
+            None => Link::Inline(raw),
+            Some(hash) => {
+                self.keep(hash, raw);
+                Link::Hash(hash, Near(0))
+            }
         }
-        let hash = keccak256(&raw);
-        put_known(&mut raw, node);
-        self.keep(hash, raw);
-        Link::Hash(hash, Near(0))
     }
 
     /// Reuse an unchanged branch, collapse a singleton, or store the
