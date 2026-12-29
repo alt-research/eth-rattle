@@ -1,0 +1,89 @@
+-- Follow one key, one nibble at a time (including those in a compressed
+-- extension). At a leaf only the remaining suffix must be checked.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌
+from native.Bool use eqb
+from native.List use length, take, drop, get_or, take-suc, take-append-drop
+from Rattle.trie.specs use nibbles
+from Rattle.trie.specs use before
+from Rattle.trie.specs.State use Binding, Bytes, bytes, digit, group, lookup, ordered
+from Rattle.trie.crate.proofs.Paths use earlier, full-prefix, irreflexive, key-back, no-earlier, state-depth, tied
+from Rattle.trie.crate.proofs.Buckets use sorted
+from RattleGenerated.Prelude use ⊤
+from std.Bool use Bool, cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, ◌∙◌
+
+abbrev pub way : Bytes → ℕ → ℕ
+way key depth = get_or (nibbles key) depth 0
+
+abbrev pub follows : ℕ → Bytes → List Binding → Type 0
+follows _ _ [] = ⊤
+follows depth prefix (x ∷ xs) =
+  (take depth (nibbles x.key) ≡ prefix) × follows depth prefix xs
+
+pub start : (xs : List Binding) → follows 0 [] xs
+start [] = tt
+start (_ ∷ xs) = (refl, start xs)
+
+-- Every entry of the selected child agrees on one more nibble.
+pub descend : (depth d : ℕ) (prev prefix : Bytes) (xs : List Binding) →
+  depth < 64 → ordered prev xs → follows depth prefix xs →
+  follows (suc depth) (prefix ++ [ d ]) (group depth d xs)
+descend _ _ _ _ [] _ _ _ = tt
+descend depth d prev prefix (x ∷ xs) room ok path =
+  let rest = descend depth d x.key prefix xs room ok.5 path.1 in
+  let step : digit x depth ≡ d → take (suc depth) (nibbles x.key) ≡ prefix ++ [ d ] = λ equal.
+    let a = take-suc (nibbles x.key) depth 0 (omega (room, state-depth x.key ok.0)) in
+    grind (a, equal, path.0) in
+  let keep : digit x depth ≡ d → follows (suc depth) (prefix ++ [ d ])
+        (x ∷ group depth d xs) = λ yes. (step yes, rest) in
+  grind (keep, rest)
+
+pub under : (depth : ℕ) (prev k : Bytes) (xs : List Binding) → ordered prev xs →
+  lookup k (group depth (way k depth) xs) ≡ lookup k xs
+under _ _ _ [] _ = refl
+under depth prev k (x ∷ xs) ok =
+  let skip : before k x.key ≡ true → lookup k xs ≡ [] =
+    λ lt. no-earlier k xs (earlier k x.key xs lt ok.5) in
+  grind (skip, under depth x.key k xs ok.5, tied k x.key)
+
+abbrev pub same : Bytes → Bytes → Bool
+same a b = cond (before a b) false (cond (before b a) false true)
+
+abbrev pub seek : ℕ → ℕ → Bytes → List Binding → Bytes
+seek _ _ _ [] = []
+seek _ depth k (x ∷ []) =
+  cond (same (drop depth (nibbles k)) (drop depth (nibbles x.key))) x.value []
+seek zero _ _ (_ ∷ _ ∷ _) = []
+seek (suc fuel) depth k (x ∷ y ∷ xs) =
+  seek fuel (suc depth) k (group depth (way k depth) (x ∷ y ∷ xs))
+
+suffix : (depth : ℕ) (k key : Bytes) → bytes k → bytes key →
+  take depth (nibbles key) ≡ take depth (nibbles k) →
+  same (drop depth (nibbles k)) (drop depth (nibbles key)) ≡ true → k ≡ key
+suffix depth k key a b path hit =
+  let last = tied (drop depth (nibbles k)) (drop depth (nibbles key)) (grind hit) (grind hit) in
+  let whole = sym (take-append-drop depth (nibbles k))
+        ∙ ap₂ (λ x y. x ++ y) (sym path) last ∙ take-append-drop depth (nibbles key) in
+  grind (whole, key-back k a, key-back key b)
+
+pub correct : (fuel depth : ℕ) (k : Bytes) (xs : List Binding) → fuel + depth ≡ 64 →
+  length k ≡ 32 → bytes k → ordered [] xs → follows depth (take depth (nibbles k)) xs → seek fuel depth k xs ≡ lookup k xs
+correct _ _ _ [] _ _ _ _ _ = refl
+correct _ depth k (x ∷ []) _ _ valid ok path =
+  grind (suffix depth k x.key valid ok.1 path.0, tied k x.key,
+    irreflexive k, irreflexive (drop depth (nibbles k)))
+correct zero depth k (x ∷ y ∷ xs) budget _ _ ok path =
+  let equal = full-prefix x.key y.key ok.1 ok.5.1 ok.0 ok.5.0 (grind (budget, path.0, path.1.0)) in
+  absurd (grind (equal, ok.5.4, irreflexive x.key))
+correct (suc fuel) depth k (x ∷ y ∷ tail) budget size valid ok path =
+  let xs = x ∷ y ∷ tail in
+  correct fuel (suc depth) k (group depth (way k depth) xs) (omega budget) size valid
+    (sorted depth (way k depth) [] xs ok)
+    (rw (take-suc (nibbles k) depth 0 (omega (budget, state-depth k size)))
+      (descend depth (way k depth) [] (take depth (nibbles k)) xs (omega budget) ok path))
+  ∙ under depth [] k xs ok
+
+pub find : (k : Bytes) (xs : List Binding) → length k ≡ 32 → bytes k → ordered [] xs →
+  seek 64 0 k xs ≡ lookup k xs
+find k xs size valid ok = correct 64 0 k xs refl size valid ok (start xs)

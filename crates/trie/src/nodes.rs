@@ -26,7 +26,8 @@ use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
 use threads::{Crew, Work, processors, share_out};
 
-use crate::codec::put_places;
+pub(crate) use crate::codec::{joined, shared};
+use crate::codec::{put_link, put_places};
 use crate::map::{AllNodes, Layers, NodeMap};
 use crate::{Entry, codec, compact, listed, nibbles};
 
@@ -332,14 +333,6 @@ pub fn is_node(raw: &[u8]) -> bool {
     decode_node(raw).is_ok()
 }
 
-fn put_link(out: &mut Vec<u8>, link: &Link) {
-    match link {
-        Link::Empty => put_bytes(out, &[]),
-        Link::Hash(hash, _) => codec::put_hash(out, hash),
-        Link::Inline(raw) => out.extend_from_slice(raw),
-    }
-}
-
 /// Puts the places that a node knows after it, one for each hash in it, if it knows any.
 fn put_known(out: &mut Vec<u8>, node: &Node) {
     let links = match node {
@@ -368,29 +361,9 @@ fn encode_node(node: &Node) -> Vec<u8> {
             put_bytes(&mut payload, &compact(path, false));
             put_link(&mut payload, link);
         }
-        Node::Branch(links) => {
-            for link in links {
-                put_link(&mut payload, link);
-            }
-            put_bytes(&mut payload, &[]);
-        }
+        Node::Branch(links) => codec::put_branch(&mut payload, links),
     }
     listed(&payload)
-}
-
-/// How many nibbles two paths share at their start.
-pub(crate) fn shared(a: &[u8], b: &[u8]) -> usize {
-    let mut count = 0;
-    while count < a.len() && count < b.len() && a[count] == b[count] {
-        count += 1;
-    }
-    count
-}
-
-pub(crate) fn joined(a: &[u8], b: &[u8]) -> Vec<u8> {
-    let mut out = a.to_vec();
-    out.extend_from_slice(b);
-    out
 }
 
 pub(crate) fn link_to(root: &Hash) -> Link {
@@ -438,16 +411,23 @@ const MOST_ROOTS: usize = 1 << 12;
 /// Keys with their new values.
 pub type Changes = Vec<(Vec<u8>, Vec<u8>)>;
 
-fn sorted(changes: Changes) -> Vec<Entry> {
+fn sorted(changes: Changes, part: Option<(usize, usize)>) -> Result<Vec<Entry>, TrieError> {
+    let (size, nibble) = match part {
+        Some((size, d)) => (size, Some(d)),
+        None => (changes.first().map_or(0, |(key, _)| key.len()), None),
+    };
     let mut sorted = BTreeMap::new();
     for (key, value) in changes {
+        if !codec::fits(&key, size, nibble) {
+            return Err(TrieError::Node);
+        }
         sorted.insert(nibbles(&key), value);
     }
     let mut entries = Vec::with_capacity(sorted.len());
     for (path, value) in sorted {
         entries.push(Entry { path, value });
     }
-    entries
+    Ok(entries)
 }
 
 const MOST_THREADS: usize = 16;
@@ -1569,10 +1549,10 @@ impl Nodes {
         }
     }
 
-    /// Puts each value at its key, or removes what is there if the value is
-    /// empty. Returns the new root.
+    /// Puts each value at its key or removes it for an empty value.
+    /// All keys must have the same width. The last write to each key wins.
     pub fn update(&mut self, root: &Hash, changes: Changes) -> Result<Hash, TrieError> {
-        let link = self.change(&self.top(root), &sorted(changes), 0)?;
+        let link = self.change(&self.top(root), &sorted(changes, None)?, 0)?;
         Ok(self.root_of(link))
     }
 
@@ -1606,7 +1586,9 @@ impl Nodes {
         let Some(links) = &opened.links else {
             return Err(TrieError::Node);
         };
-        let link = self.change(&links[nibble], &sorted(changes), 1)?;
+        let child = links.get(nibble).ok_or(TrieError::Node)?;
+        let entries = sorted(changes, Some((opened.size, nibble)))?;
+        let link = self.change(child, &entries, 1)?;
         Ok(Part { nibble, link })
     }
 
@@ -1677,7 +1659,7 @@ impl Nodes {
         let mut plan = ChangePlan::default();
         for (trie, (root, changes)) in tries.into_iter().enumerate() {
             let link = self.top(&root);
-            let entries = sorted(changes);
+            let entries = sorted(changes, None)?;
             let mut links = None;
             if entries.len() >= CHANGES_PER_THREAD {
                 if let Some(Node::Branch(found)) = self.checked(&link, 0, entries[0].path.len())? {
@@ -1687,9 +1669,7 @@ impl Nodes {
             let mut at = 0;
             while links.is_some() && at < entries.len() {
                 let (start, nibble) = (at, entries[at].path[0]);
-                while at < entries.len() && entries[at].path[0] == nibble {
-                    at += 1;
-                }
+                at += codec::span(&entries[start..], 0, nibble);
                 plan.parts.push(ToChange {
                     trie,
                     nibble: nibble as usize,
@@ -1844,9 +1824,7 @@ impl Nodes {
         let mut nibble = 0;
         while nibble < 16 {
             let start = at;
-            while at < changes.len() && changes[at].path[depth] as usize == nibble {
-                at += 1;
-            }
+            at += codec::span(&changes[start..], depth, nibble as u8);
             if start < at {
                 let new = self.change(&links[nibble], &changes[start..at], depth + 1)?;
                 if new != links[nibble] {
@@ -1872,14 +1850,7 @@ impl Nodes {
         if let (Some(link), 0) = (link, changed) {
             return Ok(link.clone());
         }
-        let mut count = 0;
-        let mut last = 0;
-        for (nibble, next) in links.iter().enumerate() {
-            if *next != Link::Empty {
-                count += 1;
-                last = nibble;
-            }
-        }
+        let (count, last) = codec::occupied(&links);
         if count == 0 {
             return Ok(Link::Empty);
         }
@@ -1937,9 +1908,7 @@ impl Nodes {
         let mut nibble = 0;
         while nibble < 16 {
             let start = at;
-            while at < entries.len() && entries[at].path[depth] == nibble {
-                at += 1;
-            }
+            at += codec::span(&entries[start..], depth, nibble);
             links.push(self.build(&entries[start..at], depth + 1));
             nibble += 1;
         }
@@ -2126,6 +2095,43 @@ mod tests {
         assert_eq!(after, reference.root());
         assert_eq!(nodes.get(&after, &a), Ok(None));
         assert_eq!(nodes.get(&before, &a), Ok(Some(vec![7])));
+    }
+
+    #[test]
+    fn rejects_a_change_for_a_different_part() {
+        let mut nodes = Nodes::new();
+        let left = vec![0; 32];
+        let mut right = left.clone();
+        right[0] = 0x10;
+        let entries = vec![(left.clone(), vec![1]), (right.clone(), vec![2])];
+        let root = nodes.update(&EMPTY_ROOT, entries).unwrap();
+        let opened = nodes.open(&root, 32).unwrap();
+        assert!(opened.has_parts());
+        assert!(matches!(
+            nodes.change_part(&opened, 0, vec![(right, vec![3])]),
+            Err(TrieError::Node)
+        ));
+        assert!(nodes.change_part(&opened, 16, Vec::new()).is_err());
+        assert!(
+            nodes
+                .change_part(&opened, 0, vec![(vec![0; 31], vec![1])])
+                .is_err()
+        );
+        assert_eq!(nodes.get(&root, &left), Ok(Some(vec![1])));
+    }
+
+    #[test]
+    fn rejects_mixed_key_lengths_before_partitioning() {
+        let mut nodes = Nodes::new();
+        let edits = vec![(vec![0; 32], vec![1]), (vec![0x10; 31], vec![2])];
+        assert_eq!(
+            nodes.update(&EMPTY_ROOT, edits.clone()),
+            Err(TrieError::Node)
+        );
+        assert_eq!(
+            nodes.update_all(vec![(EMPTY_ROOT, edits); 32]),
+            Err(TrieError::Node)
+        );
     }
 
     fn next(seed: &mut u64) -> u64 {

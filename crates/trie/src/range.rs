@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use hashes::keccak256;
 
+use crate::codec::{earlier, packed};
 use crate::nodes::plain;
 use crate::nodes::{Link, Near, Node, Nodes, TrieError, decode_held, decode_node, joined, link_to};
 use crate::{Entry, compact, nibbles};
@@ -15,15 +16,6 @@ type Hash = [u8; 32];
 /// More nodes than this never prove a range: there are two ways down, each of which has
 /// at most one node for each nibble of a key.
 const MOST_PROOF: usize = 256;
-
-/// Packs nibbles, of which there is an even number.
-fn packed(path: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(path.len() / 2);
-    for pair in path.chunks(2) {
-        out.push(pair[0] << 4 | pair[1]);
-    }
-    out
-}
 
 /// The nibbles of a way to a node, as another one has packed them.
 pub fn read_path(packed: &[u8]) -> Option<Vec<u8>> {
@@ -124,7 +116,7 @@ impl Walk {
                     if path.len() != self.start.len() {
                         return Err(TrieError::Node);
                     }
-                    if path >= self.start {
+                    if !earlier(&path, &self.start) {
                         return Ok(Some((packed(&path), value, near.0)));
                     }
                 }
@@ -147,7 +139,7 @@ impl Walk {
             return Err(TrieError::Node);
         }
         // All of it comes before the start.
-        if path[..] < self.start[..path.len()] {
+        if earlier(&path, &self.start[..path.len()]) {
             return Ok(());
         }
         self.left.push((path, link));

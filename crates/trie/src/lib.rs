@@ -7,10 +7,15 @@
 #[rustfmt::skip]
 #[cfg(not(cargo_build))]
 mod codec;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
 #[cfg(cargo_build)]
 mod codec {
     include!(concat!(env!("OUT_DIR"), "/codec.rs"));
 }
+#[cfg(test)]
+mod consistency;
 mod map;
 mod nodes;
 mod range;

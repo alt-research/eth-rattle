@@ -1,0 +1,62 @@
+-- Connect executable path decisions to the ordered-map model.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌≤◌, ◌<◌
+from native.List use length, get_or, take, take-length
+from Rattle.trie.specs use common, fits, nibbles
+from Rattle.trie.specs.State use Binding, Bytes, apply, bytes, digit, ordered, lookup, write
+from Rattle.trie.crate.proofs.Paths use changes, last-write, ordered-write, nonempty, untouched, tied, irreflexive
+from Rattle.trie.crate.proofs.Walk use find, seek, same
+from std.Bool use true, cond
+from std.List use List, [], ◌∷◌
+from std.Option use some, none
+from std.Path use ◌≡◌, refl
+
+pub width : (k : Bytes) (size : ℕ) → fits k size none ≡ true → length k ≡ size
+width k size ok = grind ok
+
+pub routed : (b : Binding) (size d : ℕ) → fits b.key size (some d) ≡ true →
+  (length b.key ≡ size) × (digit b 0 ≡ d)
+routed b size d ok = step b.key ok
+  where
+    step : (key : Bytes) → fits key size (some d) ≡ true →
+      (length key ≡ size) × (get_or (nibbles key) 0 0 ≡ d)
+    step [] bad = absurd (grind bad)
+    step (_ ∷ _) hit = grind hit
+
+-- No extension can consume a mismatching nibble, and splitting at
+-- common(a,b) leaves distinct first digits unless one side ends there.
+pub prefix : (a b : Bytes) → let n = common a b in
+  (n ≤ length a) × (n ≤ length b) × (take n a ≡ take n b)
+prefix [] _ = (omega, omega, refl)
+prefix (_ ∷ _) [] = (omega, omega, refl)
+prefix (x ∷ xs) (y ∷ ys) =
+  let rest = prefix xs ys in
+  let more : 1 + common xs ys ≡ suc (common xs ys) = omega in
+  grind (rest.0, rest.1, rest.2, more)
+
+pub split : (a b : Bytes) → let n = common a b in n < length a → n < length b →
+  ¬ (get_or a n 0 ≡ get_or b n 0)
+split [] _ bad _ = absurd (omega bad)
+split (_ ∷ _) [] _ bad = absurd (omega bad)
+split (x ∷ xs) (y ∷ ys) left right =
+  let more : 1 + common xs ys ≡ suc (common xs ys) = omega in
+  grind (left, right, split xs ys, more)
+
+pub followed : (part path : Bytes) → common part path ≡ length part →
+  take (length part) path ≡ part
+followed part path hit = grind (hit, (prefix part path).2, take-length part)
+
+-- What a later read must see, without building a trie or sorting a batch.
+abbrev pub latest : Bytes → Bytes → List Binding → Bytes
+latest _ old [] = old
+latest k old (b ∷ batch) =
+  latest k (cond (same k b.key) b.value old) batch
+
+pub after : (k : Bytes) (xs edits : List Binding) → length k ≡ 32 → bytes k →
+  ordered [] xs → changes edits → seek 64 0 k (apply xs edits) ≡ latest k (lookup k xs) edits
+after k xs [] size valid ok _ = find k xs size valid ok
+after k xs (b ∷ bs) size valid ok edits =
+  let next = ordered-write [] b xs (nonempty b.key edits.0.0) edits.0 ok in
+  let ih = after k (write b xs) bs size valid next edits.1 in
+  let hit : k ≡ b.key → lookup k (write b xs) ≡ b.value =
+    λ eq. rw eq (last-write [] b xs ok) in
+  grind (ih, hit, untouched [] k b xs ok, tied k b.key, irreflexive k)

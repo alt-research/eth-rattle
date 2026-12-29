@@ -1,0 +1,58 @@
+-- A branch partitions both its previous entries and its writes by the
+-- next nibble. The order inside each partition is the original order.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from Rattle.trie.specs use before
+from Rattle.trie.specs.State use Binding, Bytes, apply, digit, emit, group, lookup, ordered, write
+from Rattle.trie.crate.proofs.Paths use changes, earlier, nonempty, ordered-write, irreflexive, tied
+from std.Bool use cond, true, false
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Path use ◌≡◌, refl
+
+pub sorted : (depth d : ℕ) (prev : Bytes) (xs : List Binding) →
+  ordered prev xs → ordered prev (group depth d xs)
+sorted _ _ _ [] ok = ok
+sorted depth d prev (x ∷ xs) ok =
+  let rest = sorted depth d x.key xs ok.5 in
+  let keep : ordered prev (x ∷ group depth d xs) =
+    (ok.0, ok.1, ok.2, ok.3, ok.4, rest) in
+  grind (keep, earlier prev x.key (group depth d xs) ok.4 rest)
+
+pub edits : (depth d : ℕ) (xs : List Binding) → changes xs → changes (group depth d xs)
+edits _ _ [] ok = ok
+edits depth d (x ∷ xs) ok =
+  let rest = edits depth d xs ok.1 in
+  let keep : changes (x ∷ group depth d xs) = (ok.0, rest) in
+  grind (keep, rest)
+
+-- Inserting before a whole subtree still inserts before any of its buckets.
+front : (b : Binding) (xs : List Binding) → ordered b.key xs → write b xs ≡ emit b xs
+front _ [] _ = refl
+front b (x ∷ xs) ok = grind ok.4
+
+first : (depth d : ℕ) (b : Binding) (xs : List Binding) → ordered b.key xs →
+  group depth d (emit b xs) ≡ cond (eqb (digit b depth) d)
+    (write b (group depth d xs)) (group depth d xs)
+first depth d b xs ok = grind (front b (group depth d xs) (sorted depth d b.key xs ok))
+
+pub one : (depth d : ℕ) (prev : Bytes) (b : Binding) (xs : List Binding) →
+  ordered prev xs → group depth d (write b xs) ≡ cond (eqb (digit b depth) d)
+    (write b (group depth d xs)) (group depth d xs)
+one depth d _ b [] _ = first depth d b [] tt
+one depth d prev b (x ∷ xs) ok =
+  let head : before b.key x.key ≡ true → group depth d (emit b (x ∷ xs)) ≡
+        cond (eqb (digit b depth) d) (write b (group depth d (x ∷ xs))) (group depth d (x ∷ xs)) =
+    λ yes. first depth d b (x ∷ xs) (ok.0, ok.1, ok.2, ok.3, yes, ok.5) in
+  let replace : b.key ≡ x.key → group depth d (emit b xs) ≡
+        cond (eqb (digit b depth) d) (write b (group depth d (x ∷ xs))) (group depth d (x ∷ xs)) =
+    λ same. grind (first depth d b xs (rw same ok.5), same, irreflexive x.key) in
+  grind (one depth d x.key b xs ok.5, head, replace, tied b.key x.key)
+
+-- Filtering commutes with an entire batch, including repeated keys and
+-- deletions. In particular, a child receiving no edits is unchanged.
+pub distribute : (depth d : ℕ) (xs batch : List Binding) → ordered [] xs → changes batch →
+  group depth d (apply xs batch) ≡ apply (group depth d xs) (group depth d batch)
+distribute _ _ _ [] _ _ = refl
+distribute depth d xs (b ∷ bs) ok valid =
+  let next = ordered-write [] b xs (nonempty b.key valid.0.0) valid.0 ok in
+  grind (distribute depth d (write b xs) bs next valid.1, one depth d [] b xs ok)

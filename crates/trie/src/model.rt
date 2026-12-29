@@ -1,0 +1,14 @@
+use super::Entry;
+use std::marker::Model;
+
+impl Model for Entry {
+    ghost Value = { specs.Row };
+    ghost Entry = { λ path value. record { path = path; value = value } };
+}
+
+impl Model for super::nodes::Link {
+    ghost Value = { specs.Reference };
+    ghost Empty = { specs.empty };
+    ghost Hash = { λ hash _. specs.hashed hash };
+    ghost Inline = { λ raw. specs.small raw };
+}

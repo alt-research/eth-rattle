@@ -1,0 +1,63 @@
+-- Equality of reads determines the ordered map. This is why sorting and
+-- deduplication only need to preserve the final write to each key.
+from Prim.Native.Nat use ℕ
+from native.List use length
+from Rattle.trie.specs.State use Binding, Bytes, Encoding, apply, before, bytes, lookup, ordered, root
+from Rattle.trie.crate.proofs.Paths use changes, earlier, irreflexive, no-earlier, normalized, tied
+from Rattle.trie.crate.proofs.Roots use Cache, Sound, next-root, root-agrees
+from Rattle.trie.crate.proofs.Steps use latest, after
+from Rattle.trie.crate.proofs.Walk use find
+from std.List use List, [], ◌∷◌
+from std.Bool use true, false
+from std.Path use ◌≡◌, refl, sym, ap, ap₂, ◌∙◌
+
+abbrev Reads : List Binding → List Binding → Type 0
+Reads xs ys = (k : Bytes) → length k ≡ 32 → bytes k → lookup k xs ≡ lookup k ys
+
+pub unique : (prev : Bytes) (xs ys : List Binding) →
+  ordered prev xs → ordered prev ys → Reads xs ys → xs ≡ ys
+unique _ [] [] _ _ _ = refl
+unique _ [] (y ∷ _) _ b same =
+  absurd (grind (same y.key b.0 b.1, irreflexive y.key, b.2))
+unique _ (x ∷ _) [] a _ same =
+  absurd (grind (same x.key a.0 a.1, irreflexive x.key, a.2))
+unique prev (x ∷ xs) (y ∷ ys) a b same =
+  let one = same x.key a.0 a.1 in
+  let two = same y.key b.0 b.1 in
+  let keys : x.key ≡ y.key = grind (tied x.key y.key, one, two, a.2, b.2,
+    irreflexive x.key, irreflexive y.key) in
+  let values : x.value ≡ y.value = grind (keys, one, irreflexive x.key) in
+  let head : x ≡ y = ap₂ (λ k v. record { key = k; value = v; }) keys values in
+  let rest : ordered x.key ys = rw keys b.5 in
+  let tail : Reads xs ys = λ k size valid.
+    let left : before k x.key ≡ true → lookup k xs ≡ [] =
+      λ lt. no-earlier k xs (earlier k x.key xs lt a.5) in
+    let right : before k x.key ≡ true → lookup k ys ≡ [] =
+      λ lt. no-earlier k ys (earlier k x.key ys lt rest) in
+    grind (keys, same k size valid, tied k x.key, left, right,
+      no-earlier x.key xs a.5, no-earlier x.key ys rest) in
+  ap₂ (λ h t. h ∷ t) head (unique x.key xs ys a.5 rest tail)
+
+abbrev pub SameWrites : List Binding → List Binding → Type 0
+SameWrites a b = (k old : Bytes) → length k ≡ 32 → bytes k → latest k old a ≡ latest k old b
+
+pub applied : (xs a b : List Binding) → ordered [] xs → changes a → changes b → SameWrites a b →
+  apply xs a ≡ apply xs b
+applied xs a b ok good valid same =
+  let left = normalized xs a ok good in
+  let right = normalized xs b ok valid in
+  unique [] (apply xs a) (apply xs b) left right (λ k size key.
+    sym (find k (apply xs a) size key left) ∙ after k xs a size key ok good
+    ∙ same k (lookup k xs) size key ∙ sym (after k xs b size key ok valid)
+    ∙ find k (apply xs b) size key right)
+
+-- A batch result names exactly the map a fresh traversal would observe.
+abbrev pub RootIs : Encoding → List Binding → Bytes → Type 0
+RootIs enc xs hash = ordered [] xs × (hash ≡ root enc xs)
+
+pub update : (enc : Encoding) (cache : Cache) → Sound enc cache →
+  (xs input sorted : List Binding) → ordered [] xs → changes input → changes sorted →
+  SameWrites input sorted → RootIs enc (apply xs input) (next-root enc cache xs sorted)
+update enc cache sound xs input sorted ok edits valid same =
+  (normalized xs input ok edits, root-agrees enc cache sound xs sorted ok valid
+    ∙ ap (root enc) (sym (applied xs input sorted ok edits valid same)))

@@ -105,7 +105,7 @@ tied (a ∷ xs) (b ∷ ys) left right =
   let larger : before ys xs ≡ false = grind in
   rw (same, tied xs ys smaller larger) refl
 
-no-earlier : (k : Bytes) (xs : List Binding) → ordered k xs → lookup k xs ≡ []
+pub no-earlier : (k : Bytes) (xs : List Binding) → ordered k xs → lookup k xs ≡ []
 no-earlier _ [] _ = refl
 no-earlier k (x ∷ xs) ok = grind ok.4
 
@@ -129,7 +129,7 @@ transitive (_ ∷ _) [] _ bad _ = absurd (grind bad)
 transitive (_ ∷ _) (_ ∷ _) [] _ bad = absurd (grind bad)
 transitive (a ∷ xs) (b ∷ ys) (c ∷ zs) first second = grind (transitive xs ys zs)
 
-earlier : (x y : Bytes) (xs : List Binding) → before x y ≡ true → ordered y xs → ordered x xs
+pub earlier : (x y : Bytes) (xs : List Binding) → before x y ≡ true → ordered y xs → ordered x xs
 earlier _ _ [] _ ok = ok
 earlier x y (b ∷ xs) lt ok =
   (ok.0, ok.1, ok.2, ok.3, transitive x y b.key lt ok.4, ok.5)
