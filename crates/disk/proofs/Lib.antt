@@ -4,7 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use with_elements
 from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
 from std.Bool use true
-from native.List use length, drop, take, length-drop, elements, lengths
+from native.List use take-append-drop, take-length, length-take_of_le, length, drop, take, length-drop, elements, lengths
 from std.List use append-nil, append_assoc
 from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌%◌, ◌+◌
 from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
@@ -13,14 +13,17 @@ from RattleGenerated.Prelude use Some, ◌≤◌
 from std.List use List, ◌++◌
 from std.Path use ◌≡◌
 from Rattle.disk.crate.needs use layout-first_at-loop-low-preserved-goal
+from Rattle.disk.crate.needs use layout-split-returns-clause-cut-goal
+from std.Logic use inl, inr
 pub mod Tail
 pub mod Lookup
+pub mod Migration
 
 -- All eight bytes of a stored word survive, irrespective of the suffix.
 pub stored_word : (n : ℕ) (xs : List ℕ) → n < 2 ^ 64 → word (little_endian 8 n ++ xs) 0 ≡ n
 stored_word n xs small = grind
 
-pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)
+pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc, take-append-drop, take-length, length-take_of_le)
 
 -- The v4 encoder preserves all eight fields and the entire label.
 pub round_trip : (pieces table count end base merged buckets : ℕ) (label : List ℕ)
@@ -98,3 +101,11 @@ layout-first_at-loop-low-preserved known =
   let inv = known.loop-low.invariant in
   (grind (known), grind (known), λ cut split.
     grind (known, inv.2 cut split, split.1 known.middle.result known.element-list.value known.element-list.is))
+
+pub layout-split-returns-clause-cut {𝓁} : layout-split-returns-clause-cut-goal {𝓁}
+layout-split-returns-clause-cut known small i cut =
+  elim known.if-limit.branch [
+    inl last ↦ absurd (omega (last.if-limit.is, small))
+  | inr part ↦ grind (known.split_at.ensures.front, part.cut-is,
+      part.first_at-cut.ensures.lower i cut, length-take_of_le i known.args.slots.now cut.0)
+  ]

@@ -394,3 +394,104 @@ pub(super) fn probe(slot: &super::Slot, key: u64) -> super::Probe
         super::Probe::Skip
     }
 }
+
+/// Both table and spill-run records use the same little-endian pair.
+#[total]
+pub(super) fn put_slot(bytes: &mut [u8], slot: &super::Slot)
+    ensures { length bytes.old ≡ 16 → bytes.new ≡ specs.stored_slot slot.now }
+{
+    if bytes.len() == 16 {
+        let (key, place) = bytes.split_at_mut(8);
+        key.copy_from_slice(&slot.key.to_le_bytes());
+        place.copy_from_slice(&slot.place.to_le_bytes());
+    }
+}
+
+#[total]
+fn before(x: &super::Slot, y: &super::Slot) -> bool
+    ensures { result ≡ specs.before x.now y.now }
+{
+    x.key < y.key || (x.key == y.key && x.place <= y.place)
+}
+
+/// Merge the recent lists in (short key, position) order. A repeated
+/// key or even a repeated pair still contributes one slot per input.
+#[total]
+pub(super) fn merged(a: &[super::Slot], b: &[super::Slot]) -> Vec<super::Slot>
+    ensures { result ≡ specs.merged a.now b.now }
+{
+    let mut out = Vec::with_capacity(a.len().saturating_add(b.len()));
+    let mut left = a;
+    let mut right = b;
+    while !left.is_empty() && !right.is_empty() {
+        if before(&left[0], &right[0]) {
+            out.push(left[0]);
+            left = left.split_at(1).1;
+        } else {
+            out.push(right[0]);
+            right = right.split_at(1).1;
+        }
+    }
+    out.extend_from_slice(left);
+    out.extend_from_slice(right);
+    out
+}
+
+/// Keep the exclusive upper end in 128 bits, including the final 2^64.
+#[total]
+pub(super) fn limit(part: u64, parts: u64) -> u128
+    ensures { result ≡ specs.limit part parts }
+    ensures last { 0 < parts → part ≡ parts → result ≡ specs.beyond }
+{
+    if parts == 0 { 0 } else { ((part as u128) << 64) / parts as u128 }
+}
+
+#[total]
+pub(super) fn move_bucket(i: u64, n: u64, limit: u128) -> bool
+    ensures { result ≡ specs.move_bucket i n limit }
+{
+    if limit >= (1u128 << 64) {
+        i < n
+    } else {
+        ((i as u128) << 64) < limit * n as u128
+    }
+}
+
+#[total]
+pub(super) fn below(key: u64, limit: u128) -> bool
+    ensures { result ≡ specs.below key limit }
+{
+    (key as u128) < limit
+}
+
+/// Move a prefix and carry the exact suffix to the next round.
+#[total]
+pub(super) fn split(slots: &[super::Slot], limit: u128) -> (&[super::Slot], &[super::Slot])
+    ensures preserves { result.0.now ++ result.1.now ≡ slots.now }
+    ensures last { specs.beyond ≤ limit → result.0.now ≡ slots.now }
+    ensures cut { limit < specs.beyond → (i : ℕ) → specs.Cut slots.now limit i → length result.0.now ≡ i }
+{
+    let cut = if limit >= (1u128 << 64) {
+        slots.len()
+    } else {
+        first_at(slots, limit as u64)
+    };
+    slots.split_at(cut)
+}
+
+/// A shared short key, including zero, never makes a slot free.
+#[total]
+pub(super) fn used_slots(bytes: &[u8]) -> usize
+    ensures bound { result ≤ 256 }
+    ensures full { specs.Full bytes.now result }
+    ensures gap { result < 256 → specs.place_at bytes.now result ≡ 0 }
+{
+    let mut used = 0usize;
+    while used < super::SLOTS {
+        if word(bytes, used * super::SLOT_SIZE + 8) == 0 {
+            break;
+        }
+        used += 1;
+    }
+    used
+}

@@ -34,7 +34,7 @@ mod inspect;
 #[cfg(not(cargo_build))]
 mod model;
 
-use layout::{first_at, key_of};
+use layout::{first_at, key_of, merged, used_slots};
 
 pub use inspect::{Hint, Inspection, Piece, ReadIndex, inspect, inspect_with_index};
 pub use layout::{extras_fit, record_end};
@@ -150,6 +150,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     number
 }
 
+#[cfg(test)]
 fn put_u64(bytes: &mut [u8], at: usize, number: u64) {
     let mut i = 0;
     while i < 8 {
@@ -378,22 +379,14 @@ impl Table {
     }
 }
 
-fn used_slots(bytes: &[u8]) -> usize {
-    let mut used = 0;
-    while used < SLOTS && u64_at(bytes, used * SLOT_SIZE + 8) != 0 {
-        used += 1;
-    }
-    used
-}
-
 fn slot_at(bytes: &[u8], i: usize) -> Slot {
     let at = i * SLOT_SIZE;
     layout::slot(&bytes[at..at + SLOT_SIZE])
 }
 
 fn put_slot(bytes: &mut [u8], i: usize, slot: &Slot) {
-    put_u64(bytes, i * SLOT_SIZE, slot.key);
-    put_u64(bytes, i * SLOT_SIZE + 8, slot.place);
+    let at = i * SLOT_SIZE;
+    layout::put_slot(&mut bytes[at..at + SLOT_SIZE], slot);
 }
 
 /// Places in memory, in sorted lists. Each has at least twice as many as the next, so
@@ -427,23 +420,6 @@ impl Lists {
         self.count = 0;
         all
     }
-}
-
-fn merged(a: &[Slot], b: &[Slot]) -> Vec<Slot> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] <= b[j] {
-            out.push(a[i]);
-            i += 1;
-        } else {
-            out.push(b[j]);
-            j += 1;
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
 }
 
 /// Sorted places of a copy in a file, until its next table has them. Copies share the file.
@@ -533,7 +509,7 @@ impl Reader<'_> {
                 self.at = 0;
             }
             let slot = slot_at(&self.bytes, self.at);
-            if slot.key as u128 >= limit {
+            if !layout::below(slot.key, limit) {
                 return Ok(());
             }
             out.push(slot);
@@ -756,29 +732,32 @@ pub struct Merge {
 impl Merge {
     /// This can take long, and doesn't need the `Disk`.
     pub fn run(&self) -> Result<(), String> {
-        self.try_run().map_err(|error| {
+        // Each part of all possible keys has about as many entries.
+        let parts = self.count / MOVED_AT_ONCE as u64 + 1;
+        self.try_run(parts).map_err(|error| {
             // If the disk is full, others need the room.
             let _ = std::fs::remove_file(table_path(&self.folder, self.new.0));
             format!("{}: {error}", self.folder)
         })
     }
 
-    fn try_run(&self) -> Result<(), Error> {
+    fn try_run(&self, parts: u64) -> Result<(), Error> {
+        if parts == 0 {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
         let old = Table::open(&table_path(&self.folder, self.old.0), self.old.1)?;
         let new = Table::new(&table_path(&self.folder, self.new.0), self.new.1)?;
         let at_once = std::cmp::min(MANY_BUCKETS, old.buckets);
         let mut bytes = vec![0; BUCKET_SIZE * at_once as usize];
         let mut runs: Vec<Reader> = self.runs.iter().map(Reader::new).collect();
         let mut entries = Vec::new();
-        let mut next = 0;
+        let mut remaining = self.entries.as_slice();
         let mut bucket = 0;
-        // Each part of all possible keys has about as many entries.
-        let parts = self.count / MOVED_AT_ONCE as u64 + 1;
         let mut part = 0;
         while part < parts {
             part += 1;
-            let limit = ((part as u128) << 64) / parts as u128;
-            while (bucket as u128) << 64 < limit * old.buckets as u128 {
+            let limit = layout::limit(part, parts);
+            while layout::move_bucket(bucket, old.buckets, limit) {
                 old.read(bucket, &mut bytes)?;
                 let mut i = 0;
                 while i < SLOTS * at_once as usize {
@@ -790,10 +769,9 @@ impl Merge {
                 }
                 bucket += at_once;
             }
-            while next < self.entries.len() && (self.entries[next].key as u128) < limit {
-                entries.push(self.entries[next]);
-                next += 1;
-            }
+            let (batch, rest) = layout::split(remaining, limit);
+            entries.extend_from_slice(batch);
+            remaining = rest;
             for run in &mut runs {
                 run.take_below(limit, &mut entries)?;
             }
@@ -1641,6 +1619,7 @@ impl Disk {
 mod tests {
     mod cuts;
     mod lookup;
+    mod migration;
     mod positions;
     mod tail;
 

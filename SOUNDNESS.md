@@ -128,6 +128,34 @@ These proofs assume the supplied observations. They do not establish
 file integrity, the layout of a table built by insertion, the I/O loops
 or the contents of the pending in-memory hash map.
 
+### Moving the disk index
+
+The [recent list merge](crates/disk/src/layout.rt) has a decreasing
+measure and a contract on the exact result. The [migration lemmas](crates/disk/proofs/Migration.antt)
+prove that it preserves every input occurrence and the key order needed
+by the lower bound. They also cover slot encoding and decoding. The
+free-slot search checks the occupied prefix, including zero keys.
+
+Each round splits the remaining ordered list at an exclusive limit.
+The two slices reassemble to the input and the last round takes the
+entire suffix. Its limit is 2^64, so even the largest key in a spill
+run and every remaining source bucket are included.
+
+For a fixed committed view, `rehashed` compares the logical lookup
+before and after reordering and placing records. It allows a newer
+tail in front of both indices. The model takes the occupied slots in
+probe order. It assumes the transfer supplies each slot once, sorting
+only reorders the batch, and each installation adds a slot without
+overwriting an occupied one. Readable copies of a name must agree on
+the logical payload, even if their locations differ. The theorem
+excludes read errors because reordering can change which read fails.
+
+Actual file reads, batched table writes, synchronization and the switch
+between generations are outside this proof. [Tests](crates/disk/src/tests/migration.rs)
+compare the full slot multiset and reads across table resizing, an
+overlapping save, a failed merge and retry, spill runs, old views and
+reopening a relocated copy.
+
 ### Trie nodes and flat reads
 
 The [trie codec](crates/trie/src/codec.rt) has total contracts for splitting
