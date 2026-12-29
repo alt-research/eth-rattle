@@ -1,0 +1,11 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.flat.crate.given use visible-newest-given
+from Rattle.flat.specs use visible
+from std.Path use ◌≡◌
+
+abbrev pub visible-newest {𝓁} : visible-newest-given {𝓁, _}
+visible-newest = record {
+  loop-version = λ now. visible now.args.number now.version-iterator ≡ visible now.args.number now.args.versions.now;
+}

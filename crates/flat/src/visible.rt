@@ -1,0 +1,42 @@
+use super::Version;
+
+/// Look through this key's versions from newest to oldest. A deletion
+/// is a hit: only an empty search falls through to the base.
+// The reverse loop carries the invariant in proofs/Invariants.antt.
+#[allow(clippy::manual_find)]
+#[total]
+pub(super) fn newest(versions: &[Version], number: u64) -> Option<&Version>
+    ensures found { (v : _) → result ≡ Some v → specs.visible number versions.now ≡ Some v.now }
+    ensures missing { result ≡ None → specs.visible number versions.now ≡ None }
+{
+    for version in versions.iter().rev() {
+        if version.number <= number {
+            return Some(version);
+        }
+    }
+    None
+}
+
+/// An outer miss asks the base. A known deletion must stop the search.
+#[total]
+pub(super) fn overlay(versions: &[Version], number: u64) -> Option<&Option<Vec<u8>>>
+    ensures found { (v : _) → result ≡ Some v → specs.overlay (specs.visible number versions.now) ≡ Some v.now }
+    ensures missing { result ≡ None → specs.overlay (specs.visible number versions.now) ≡ None }
+{
+    let version = newest(versions, number)?;
+    Some(&version.value)
+}
+
+/// Only a known answer outside comparison mode may bypass the trie.
+/// For accounts T is itself optional: a known absence is still a hit.
+#[total]
+pub fn fast<T>(checked: bool, found: &Option<T>) -> Option<&T>
+    ensures hit { (v : _) → result ≡ Some v → specs.fast checked found.now ≡ Some v.now }
+    ensures miss { result ≡ None → specs.fast checked found.now ≡ None }
+{
+    if checked {
+        None
+    } else {
+        found.as_ref()
+    }
+}

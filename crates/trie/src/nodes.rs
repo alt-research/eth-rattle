@@ -26,8 +26,9 @@ use hashes::keccak256;
 use rlp::{Reader, RlpError, put_bytes};
 use threads::{Crew, Work, processors, share_out};
 
+use crate::codec::put_places;
 use crate::map::{AllNodes, Layers, NodeMap};
-use crate::{Entry, compact, listed, nibbles};
+use crate::{Entry, codec, compact, listed, nibbles};
 
 type Hash = [u8; 32];
 
@@ -112,7 +113,7 @@ fn decode_link(raw: &[u8]) -> Result<Link, TrieError> {
         hash.copy_from_slice(&raw[1..]);
         return Ok(Link::Hash(hash, Near::default()));
     }
-    if raw.len() < 32 && raw[0] >= 0xc0 {
+    if codec::inline(raw.len()) && raw[0] >= 0xc0 {
         return Ok(Link::Inline(raw.to_vec()));
     }
     Err(TrieError::Node)
@@ -154,16 +155,7 @@ fn decode(mut items: Reader, mut places: &[u8]) -> Result<Node, TrieError> {
         return Err(TrieError::Node);
     }
     let packed = Reader::new(all[0]).bytes()?;
-    if packed.is_empty() || packed[0] >= 0x40 {
-        return Err(TrieError::Node);
-    }
-    let mut path = nibbles(packed);
-    let is_leaf = path[0] >= 2;
-    let skipped = if path[0] % 2 == 1 { 1 } else { 2 };
-    if skipped == 2 && path[1] != 0 {
-        return Err(TrieError::Node);
-    }
-    path = path[skipped..].to_vec();
+    let (is_leaf, path) = codec::decode(packed).ok_or(TrieError::Node)?;
     let mut near = Near::default();
     let node = if is_leaf {
         if has_places {
@@ -207,7 +199,12 @@ pub(crate) fn decode_held(raw: &[u8]) -> Result<Node, TrieError> {
 
 /// A node without the places after it.
 pub(crate) fn plain(raw: &[u8]) -> &[u8] {
-    Reader::new(raw).raw().unwrap_or(raw)
+    match raw.first() {
+        Some(0xc0..=0xfa) => codec::canonical(raw),
+        // Arbitrary code and inputs larger than a disk piece retain the
+        // general RLP reader's behavior.
+        _ => Reader::new(raw).raw().unwrap_or(raw),
+    }
 }
 
 /// A node with these places after it, one for each hash in it, instead of those that it has.
@@ -243,14 +240,6 @@ pub fn without_places(hash: &Hash, mut raw: Vec<u8>) -> Vec<u8> {
         raw.truncate(size);
     }
     raw
-}
-
-fn put_places(out: &mut Vec<u8>, places: &[u64]) {
-    if places.iter().any(|place| *place != 0) {
-        for place in places {
-            out.extend_from_slice(&place.to_le_bytes());
-        }
-    }
 }
 
 /// The hashes of the nodes right below one that can have places after it, and the values there.
@@ -293,7 +282,7 @@ pub struct StateLinks {
 /// key). A short encoded child must be inline, except at a trie root.
 pub fn state_links(raw: &[u8], depth: usize, branch: bool) -> Result<StateLinks, TrieError> {
     let (root, size) = decode_with_size(raw)?;
-    if depth > 64 || (depth != 0 && size < 32) {
+    if depth > 64 || (depth != 0 && codec::inline(size)) {
         return Err(TrieError::Node);
     }
     let mut out = StateLinks {
@@ -346,7 +335,7 @@ pub fn is_node(raw: &[u8]) -> bool {
 fn put_link(out: &mut Vec<u8>, link: &Link) {
     match link {
         Link::Empty => put_bytes(out, &[]),
-        Link::Hash(hash, _) => put_bytes(out, hash),
+        Link::Hash(hash, _) => codec::put_hash(out, hash),
         Link::Inline(raw) => out.extend_from_slice(raw),
     }
 }
@@ -1439,7 +1428,7 @@ impl Nodes {
                 self.note_use(hash);
                 let (node, size) = decode_with_size(self.raw(hash, *near)?)?;
                 // A short one belongs inside of the one above it, if there is one.
-                if depth > 0 && size < 32 {
+                if depth > 0 && codec::inline(size) {
                     return Err(TrieError::Node);
                 }
                 node
@@ -1467,7 +1456,7 @@ impl Nodes {
 
     fn store(&mut self, node: &Node) -> Link {
         let mut raw = encode_node(node);
-        if raw.len() < 32 {
+        if codec::inline(raw.len()) {
             return Link::Inline(raw);
         }
         let hash = keccak256(&raw);
@@ -1962,6 +1951,182 @@ impl Nodes {
 mod tests {
     use super::*;
     use crate::whole::Trie;
+
+    #[test]
+    fn list_prefix_matches_the_rlp_reader() {
+        for tag in 0..=255u8 {
+            for digit in [0, 1, 55, 56, 255] {
+                let mut raw = vec![tag, digit, 0, 1];
+                raw.resize(264, 0);
+                for size in [0, 1, 2, 3, 4, 56, 57, 58, 257, 264] {
+                    let bytes = &raw[..size];
+                    assert_eq!(plain(bytes), Reader::new(bytes).raw().unwrap_or(bytes));
+                }
+            }
+        }
+        for size in [0, 30, 31, 32, 55, 56, 255, 256, 65535, 65536] {
+            let node = listed(&vec![0x80; size]);
+            let stored = with_places(&node, &[0, u64::MAX]);
+            assert_eq!(
+                &stored[node.len()..],
+                &[0u64.to_le_bytes(), u64::MAX.to_le_bytes()].concat()
+            );
+            assert_eq!(plain(&stored), node);
+            assert_eq!(with_places(&stored, &[0, 0]), node);
+            assert_eq!(with_places(&stored, &[42]), with_places(&node, &[42]));
+            assert_eq!(without_places(&keccak256(&node), stored.clone()), node);
+            // The same bytes under their own hash could be contract code.
+            assert_eq!(without_places(&keccak256(&stored), stored.clone()), stored);
+        }
+    }
+
+    #[test]
+    fn moving_children_keeps_proofs_and_witnesses() {
+        let dir = std::env::temp_dir().join(format!("trie-positions-{}", std::process::id()));
+        let folder = dir.to_str().unwrap();
+        let mut memory = Nodes::new();
+        let key = [0x12; 32];
+        let changes = vec![(key.to_vec(), vec![3; 50]), (vec![0x45; 32], vec![4; 50])];
+        let root = memory.update(&EMPTY_ROOT, changes).unwrap();
+        let proof = memory.proof(&root, &key).unwrap();
+        let (mut disk, _) = Disk::open(folder).unwrap();
+        memory.write(&mut disk, &root, None).unwrap();
+        disk.commit(b"first").unwrap();
+        let parent = disk.get(&root).unwrap().unwrap();
+        let (children, _) = parts_below(&parent).unwrap();
+        assert_eq!(children.len(), 2);
+        let mut moved = Vec::new();
+        for (hash, place) in children {
+            let raw = disk.get(&hash).unwrap().unwrap();
+            let new = disk.add_again(&hash, &raw).unwrap();
+            assert_ne!(new, place);
+            moved.push(new);
+        }
+        let next = with_places(&parent, &moved);
+        assert_ne!(parent, next);
+        assert_eq!(plain(&next), proof[0]);
+        let copy = disk.add_again(&root, &next).unwrap();
+        disk.commit(b"second").unwrap();
+        drop(disk);
+
+        let (disk, _) = Disk::open(folder).unwrap();
+        assert_eq!(disk.get(&root).unwrap(), Some(parent));
+        assert_eq!(disk.get_near(&root, copy).unwrap(), Some(next));
+        let mut reopened = Nodes::on(disk);
+        reopened.roots.insert(root, Near(copy));
+        reopened.start_uses();
+        assert_eq!(reopened.get(&root, &key), Ok(Some(vec![3; 50])));
+        let witness = reopened.take_uses().unwrap();
+        assert_eq!(reopened.proof(&root, &key).unwrap(), proof);
+        assert_eq!(witness.len(), proof.len());
+        let mut replay = Nodes::new();
+        for raw in witness {
+            assert!(proof.contains(&raw));
+            replay.add(raw);
+        }
+        assert_eq!(replay.proof(&root, &key).unwrap(), proof);
+        drop(reopened);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn compact_paths_keep_the_flag_and_every_nibble() {
+        assert_eq!(nibbles(&[0x01, 0xab, 0xf0]), vec![0, 1, 10, 11, 15, 0]);
+        assert_eq!(compact(&[], true), vec![0x20]);
+        assert_eq!(compact(&[1, 2, 3], false), vec![0x11, 0x23]);
+        assert_eq!(compact(&[1, 2, 3, 4], true), vec![0x20, 0x12, 0x34]);
+        let mut path = Vec::new();
+        for i in 0..=64 {
+            for leaf in [true, false] {
+                let encoded = compact(&path, leaf);
+                assert_eq!(codec::decode(&encoded), Some((leaf, path.clone())));
+            }
+            path.push((i % 16) as u8);
+        }
+        assert_eq!(codec::decode(&[]), None);
+        for byte in 0..=255u8 {
+            let valid = byte < 64 && (byte & 0x10 != 0 || byte & 15 == 0);
+            assert_eq!(codec::decode(&[byte]).is_some(), valid);
+        }
+    }
+
+    #[test]
+    fn child_references_change_at_32_bytes() {
+        let mut nodes = Nodes::new();
+        for size in [31, 32, 33] {
+            let leaf = Node::Leaf(vec![], vec![1; size - 3], Near::default());
+            let encoded = encode_node(&leaf);
+            assert_eq!(encoded.len(), size);
+            let mut expected = Vec::new();
+            if size < 32 {
+                expected.extend_from_slice(&encoded);
+            } else {
+                expected.push(0xa0);
+                expected.extend_from_slice(&keccak256(&encoded));
+            }
+            let mut full = Vec::new();
+            crate::put_child(&mut full, &encoded);
+            assert_eq!(full, expected);
+            let link = nodes.store(&leaf);
+            assert_eq!(decode_link(&expected), Ok(link.clone()));
+            let mut incremental = Vec::new();
+            put_link(&mut incremental, &link);
+            assert_eq!(incremental, expected);
+        }
+    }
+
+    #[test]
+    fn even_a_short_root_is_hashed() {
+        let mut nodes = Nodes::new();
+        assert_eq!(Trie::new().root(), EMPTY_ROOT);
+        assert_eq!(nodes.update(&EMPTY_ROOT, vec![]), Ok(EMPTY_ROOT));
+        // Keccak of the RLP c4 82 20 12 01, a leaf with key 0x12 and value 1.
+        let expected = [
+            0x2d, 0xe3, 0x32, 0x53, 0x8c, 0x25, 0x59, 0x46, 0xed, 0x20, 0x04, 0xd4, 0xff, 0xd7,
+            0x07, 0xd8, 0x95, 0x2b, 0xfe, 0x28, 0xbd, 0x6a, 0x3e, 0x5d, 0xc5, 0x68, 0x0b, 0x63,
+            0xa4, 0x98, 0xf6, 0x2c,
+        ];
+        let mut full = Trie::new();
+        full.insert(&[0x12], vec![1]);
+        assert_eq!(full.root(), expected);
+        let incremental = nodes.update(&EMPTY_ROOT, vec![(vec![0x12], vec![1])]);
+        assert_eq!(incremental, Ok(expected));
+    }
+
+    #[test]
+    fn state_keys_and_last_writes_match_a_fresh_root() {
+        let a = vec![0; 32];
+        let mut b = a.clone();
+        b[31] = 1;
+        let mut c = a.clone();
+        c[0] = 0xf0;
+        let mut nodes = Nodes::new();
+        let before = nodes
+            .update(
+                &EMPTY_ROOT,
+                vec![(a.clone(), vec![7]), (b.clone(), vec![9])],
+            )
+            .unwrap();
+        let after = nodes
+            .update(
+                &before,
+                vec![
+                    (a.clone(), vec![8]),
+                    (a.clone(), vec![]),
+                    (b.clone(), vec![10]),
+                    (c.clone(), vec![11]),
+                    (c.clone(), vec![]),
+                    (c.clone(), vec![12]),
+                ],
+            )
+            .unwrap();
+        let mut reference = Trie::new();
+        reference.insert(&c, vec![12]);
+        reference.insert(&b, vec![10]);
+        assert_eq!(after, reference.root());
+        assert_eq!(nodes.get(&after, &a), Ok(None));
+        assert_eq!(nodes.get(&before, &a), Ok(Some(vec![7])));
+    }
 
     fn next(seed: &mut u64) -> u64 {
         *seed ^= *seed << 13;

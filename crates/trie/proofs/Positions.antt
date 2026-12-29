@@ -1,0 +1,64 @@
+-- A valid v4 node starts with a complete list whose length fits a disk
+-- piece. The payload and the hash function can be arbitrary here.
+from Prim.Native.Nat use ℕ, ◌≤◌
+from native.List use length, length-append, take_left
+from Rattle.trie.specs use extent, canonical, placed, any_place, words, child
+from Rattle.trie.specs.State use Bytes
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Bool use cond
+from RattleGenerated.Prelude use ⊤
+from std.Path use ◌≡◌, refl, ap, sym, ◌∙◌
+
+abbrev pub Complete : Bytes → Type 0
+Complete node = (1 ≤ extent node) × (extent node ≡ length node)
+
+-- Even for a short header, appending bytes cannot supply missing
+-- length digits of a complete list.
+same-extent : (node tail : Bytes) → Complete node → extent (node ++ tail) ≡ extent node
+same-extent [] _ bad = absurd (grind bad)
+same-extent (a ∷ []) tail good = grind good
+same-extent (a ∷ b ∷ []) tail good = grind good
+same-extent (a ∷ b ∷ c ∷ []) tail good = grind good
+same-extent (a ∷ b ∷ c ∷ d ∷ rest) _ _ = refl
+
+pub strip : (node tail : Bytes) → Complete node → canonical (node ++ tail) ≡ node
+strip node tail good =
+  grind (same-extent node tail good, good, length-append node tail, take_left node tail)
+
+pub roundtrip : (node places : Bytes) → Complete node → canonical (placed node places) ≡ node
+roundtrip node places ok = strip node (cond (any_place places) (words places) []) ok
+
+pub relocate : (node old new : Bytes) → Complete node →
+  canonical (placed (canonical (placed node old)) new) ≡ node
+relocate node old new ok = rw (roundtrip node old ok) (roundtrip node new ok)
+
+-- Includes hashing, the inline threshold, and an entire witness item.
+-- Equality is on the actual input bytes, without a hash injectivity axiom.
+pub same-observation {ℓ} : {A : Type ℓ} → (observe : Bytes → A) (node left right : Bytes) →
+  Complete node → observe (canonical (placed node left)) ≡ observe (canonical (placed node right))
+same-observation observe node left right ok =
+  ap observe (roundtrip node left ok ∙ sym (roundtrip node right ok))
+
+pub same-child : (digest : Bytes → Bytes) (node left right : Bytes) → Complete node →
+  child digest (canonical (placed node left)) ≡ child digest (canonical (placed node right))
+same-child digest = same-observation (child digest)
+
+pub same-root : (digest : Bytes → Bytes) (node places : Bytes) → Complete node →
+  digest (canonical (placed node places)) ≡ digest node
+same-root digest node places ok = ap digest (roundtrip node places ok)
+
+-- Lift byte equality to a whole proof or witness in traversal order.
+-- The caller supplies the same sequence of logical nodes in both views.
+abbrev pub complete-path : List Bytes → Type 0
+complete-path [] = ⊤
+complete-path (node ∷ rest) = Complete node × complete-path rest
+
+abbrev pub exported : (Bytes → Bytes) → List Bytes → List Bytes
+exported _ [] = []
+exported hints (node ∷ rest) = canonical (placed node (hints node)) ∷ exported hints rest
+
+pub same-path : (hints : Bytes → Bytes) (nodes : List Bytes) → complete-path nodes →
+  exported hints nodes ≡ nodes
+same-path _ [] _ = refl
+same-path hints (node ∷ rest) ok =
+  grind (roundtrip node (hints node) ok.0, same-path hints rest ok.1)

@@ -1,0 +1,27 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.trie.crate.given use codec-nibbles-given, codec-compact-given, codec-any_place-given, codec-put_words-given
+from Rattle.trie.specs use nibbles, compact, pack, any_place, words
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+
+abbrev pub codec-nibbles {𝓁} : codec-nibbles-given {𝓁, _}
+codec-nibbles = record {
+  loop-byte = λ now. now.out ++ nibbles now.byte-iterator ≡ nibbles now.bytes.now;
+}
+
+abbrev pub codec-compact {𝓁} : codec-compact-given {𝓁, _}
+codec-compact = record {
+  loop-digit = λ now. now.out ++ pack now.pending now.digit-iterator ≡ compact now.path.now now.args.is_leaf;
+}
+
+abbrev pub codec-any_place {𝓁} : codec-any_place-given {𝓁, _}
+codec-any_place = record {
+  loop-place = λ now. any_place now.place-iterator ≡ any_place now.args.places.now;
+}
+
+abbrev pub codec-put_words {𝓁} : codec-put_words-given {𝓁, _}
+codec-put_words = record {
+  loop-place = λ now. now.out.old ++ words now.place-iterator ≡ now.args.out.old ++ words now.args.places.now;
+}

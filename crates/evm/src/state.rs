@@ -191,7 +191,7 @@ pub(crate) fn read_account(
 ) -> Result<Option<Encoded>, TrieError> {
     let hash = keccak256(address);
     let found = find_account(nodes, root, &hash);
-    if let (Some(account), false) = (&found, nodes.is_checked()) {
+    if let Some(account) = flat::fast(nodes.is_checked(), &found) {
         return Ok(account.clone());
     }
     let account = read_account_in_tries(nodes, root, &hash)?;
@@ -237,7 +237,7 @@ pub(crate) fn read_slot(
     }
     let hash = keccak256(&key.to_be_bytes());
     let found = find_slot(nodes, root, address, &hash);
-    if let (Some(value), false) = (found, nodes.is_checked()) {
+    if let Some(&value) = flat::fast(nodes.is_checked(), &found) {
         return Ok(value);
     }
     let value = match nodes.get(storage, &hash)? {

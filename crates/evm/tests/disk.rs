@@ -202,6 +202,78 @@ fn disk_and_memory_agree() {
     std::fs::remove_dir_all(&place).unwrap();
 }
 
+/// Query through the normal EVM interface with empty account caches. Keep a
+/// second slot populated so that deleting the first still tests a real read.
+#[test]
+fn flat_and_trie_reads_across_branches() {
+    let dir = std::env::temp_dir().join(format!("evm-flat-reads-{}", std::process::id()));
+    let folder = dir.to_str().unwrap();
+    let mut state = State::new();
+    let a = address(1);
+    let b = address(2);
+    let key = U256::from_u64(42);
+    let other = U256::from_u64(43);
+    let change = |state: &mut State, value: u64| {
+        state.set_nonce(&a, 1);
+        state.set_nonce(&b, value);
+        state.set_slot(&a, key, U256::from_u64(value));
+        state.set_slot(&a, other, U256::from_u64(9));
+        state.finish_transaction(Fork::Osaka);
+        let root = state.commit().unwrap();
+        state.publish();
+        root
+    };
+    let read = |state: &mut State, root, value| {
+        state.go_to(root);
+        assert_eq!(state.exists(&b), value != 0);
+        assert_eq!(state.nonce(&b), value);
+        assert_eq!(state.slot(&a, &key), U256::from_u64(value));
+        assert_eq!(state.slot(&a, &other), U256::from_u64(9));
+        assert_eq!(state.problem(), None);
+    };
+    let base = change(&mut state, 1);
+    let flat = state.make_flat(folder, [5; 16]).unwrap();
+    let deleted = change(&mut state, 0);
+    let latest = change(&mut state, 3);
+    state.go_to(base);
+    let branch = change(&mut state, 7);
+    for (root, value) in [(base, 1), (deleted, 0), (latest, 3), (branch, 7)] {
+        state.set_flat(None);
+        read(&mut state, root, value);
+        state.set_flat(Some(Arc::clone(&flat)));
+        read(&mut state, root, value);
+    }
+
+    // The side branch is unknown until selected. Checked mode counts
+    // misses separately from matching tombstones and mismatches.
+    flat.check();
+    read(&mut state, branch, 7);
+    assert!(flat.counts()[2] > 0);
+    assert!(flat.lead(&branch));
+    let misses = flat.counts()[2];
+    read(&mut state, branch, 7);
+    assert!(flat.lead(&latest));
+    read(&mut state, deleted, 0);
+    read(&mut state, latest, 3);
+    let [right, wrong, unknown] = flat.counts();
+    assert!(right >= 12);
+    assert_eq!((wrong, unknown), (0, misses));
+
+    flat.save(&deleted).unwrap();
+    flat.has_saved(&deleted);
+    state.set_flat(None);
+    drop(flat);
+    let flat = Arc::new(Flat::open(folder, &deleted).unwrap().unwrap());
+    state.set_flat(Some(Arc::clone(&flat)));
+    read(&mut state, deleted, 0);
+    flat.check();
+    read(&mut state, deleted, 0);
+    assert_eq!(flat.counts(), [4, 0, 0]);
+    drop(state);
+    drop(flat);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// A flat state beside the tries, which has to say the same.
 struct Flats {
     folder: String,

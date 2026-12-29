@@ -1,0 +1,7 @@
+use super::Version;
+use std::marker::Model;
+
+impl Model for Version {
+    ghost Value = { specs.Version };
+    ghost Version = { λ number value. record { number = number; value = value } };
+}
