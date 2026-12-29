@@ -278,7 +278,7 @@ fn after(hash: &Hash) -> Hash {
 #[test]
 fn gives_parts_of_its_states() {
     let genesis = genesis("parts");
-    let client = Client::start_with(folder("parts"), &genesis, &["--listen", &next_address()]);
+    let client = Client::start_with(folder("parts"), &genesis, &["--listen", "127.0.0.1:0"]);
     grow(&client, 1..=40, 30);
     let root = state_root(&client, "latest");
     // The numbers of the messages depend on the version of `eth`.
@@ -496,7 +496,7 @@ fn gives_parts_of_its_states() {
 #[test]
 fn gives_access_lists() {
     let genesis = genesis("lists");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let client = Client::start_with(folder("snap-lists"), &genesis, &options);
     grow(&client, 1..=5, 10);
     let mut other = Other::call(&client, &[("snap", 2), ("snap", 1), ("eth", 70)], 34);
@@ -660,7 +660,7 @@ fn start_new(folder: &Path, genesis: &str, peers: &[&str]) -> Client {
         "--sync",
         "snap",
         "--listen",
-        &next_address(),
+        "127.0.0.1:0",
         "--peers",
         &peers,
     ];
@@ -702,7 +702,7 @@ fn compare(one: &Client, other: &Client, blocks: u64, accounts: u64) {
 #[test]
 fn gets_a_state_from_others() {
     let genesis = genesis("whole");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let maker = Client::start_with(folder("snap-maker"), &genesis, &options);
     let last = grow(&maker, 1..=200, 100);
     let place = folder("new");
@@ -753,8 +753,7 @@ fn gets_a_state_from_others() {
     for options in [&["--sync", "snap"][..], &[]] {
         client.stop();
         let peers = enode(&maker);
-        let address = next_address();
-        let mut all = vec!["--listen", &address, "--peers", &peers];
+        let mut all = vec!["--listen", "127.0.0.1:0", "--peers", &peers];
         all.extend(options);
         let new = Client::start_with(place.clone(), &genesis, &all);
         // The old one would remove the folder.
@@ -782,7 +781,7 @@ fn gets_a_state_from_others() {
 #[test]
 fn leaves_out_old_blocks() {
     let genesis = genesis("history");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let maker = Client::start_with(folder("history-maker"), &genesis, &options);
     let last = grow(&maker, 1..=400, 5);
     let peers = enode(&maker);
@@ -817,7 +816,7 @@ fn leaves_out_old_blocks() {
 #[test]
 fn runs_a_short_chain() {
     let genesis = genesis("short");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let maker = Client::start_with(folder("short-maker"), &genesis, &options);
     let last = grow(&maker, 1..=64, 5);
     let client = start_new(&folder("short-new"), &genesis, &[&enode(&maker)]);
@@ -896,7 +895,7 @@ fn falsify(kind: u64, count: usize, answer: &[u8]) -> Vec<u8> {
 #[test]
 fn takes_nothing_wrong() {
     let genesis = genesis("lies");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let maker = Client::start_with(folder("lies-maker"), &genesis, &options);
     let last = grow(&maker, 1..=130, 50);
     let mut all = Vec::new();
@@ -935,7 +934,7 @@ fn takes_nothing_wrong() {
 #[test]
 fn goes_on_with_a_newer_state() {
     let genesis = genesis("newer");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let maker = Client::start_with(folder("newer-maker"), &genesis, &options);
     let mut last = grow(&maker, 1..=200, 40);
     for (i, most) in [1usize, 15, 35].into_iter().enumerate() {
@@ -1005,7 +1004,7 @@ fn saved_blocks(folder: &Path) -> usize {
 #[test]
 fn starts_again_after_a_crash() {
     let genesis = genesis("crash");
-    let options = ["--listen", &next_address()];
+    let options = ["--listen", "127.0.0.1:0"];
     let maker = Client::start_with(folder("crash-maker"), &genesis, &options);
     let last = grow(&maker, 1..=200, 100);
     let place = folder("crash");

@@ -33,6 +33,32 @@ fn program() -> String {
     std::env::var("CLIENT").unwrap_or(String::from(env!("CARGO_BIN_EXE_client")))
 }
 
+/// The first RPC can be sent as soon as the client announces its ports.
+#[test]
+fn no_ready_message_when_a_peer_port_is_taken() {
+    let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    for address in [tcp.local_addr().unwrap(), udp.local_addr().unwrap()] {
+        let path = folder("busy-peer-port");
+        let output = Command::new(program())
+            .args(["--genesis", GENESIS, "--data", path.to_str().unwrap()])
+            .args(["--engine", "127.0.0.1:0", "--rpc", "127.0.0.1:0"])
+            .args(["--listen", &address.to_string()])
+            .output()
+            .unwrap();
+        std::fs::remove_dir_all(path).unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let error = String::from_utf8(output.stderr).unwrap();
+        assert!(error.contains(&address.to_string()), "{error}");
+        let log = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            !log.contains("the consensus client can connect to"),
+            "{log}"
+        );
+        assert!(!log.contains("other nodes can connect to"), "{log}");
+    }
+}
+
 /// A second client would destroy what the first one writes.
 #[test]
 fn keeps_others_from_its_folder() {
