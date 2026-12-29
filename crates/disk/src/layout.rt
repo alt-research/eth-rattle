@@ -495,3 +495,23 @@ pub(super) fn used_slots(bytes: &[u8]) -> usize
     }
     used
 }
+
+/// Both the batch cursor and the wraparound probe must find the
+/// destination empty. Never trust an earlier scan for the next slot.
+#[total]
+pub(super) fn install(bytes: &mut [u8], i: usize, slot: &super::Slot) -> bool
+    ensures accept { result ≡ specs.vacant bytes.old i slot.now }
+    ensures write { result ≡ true → bytes.new ≡ specs.insert_bytes bytes.old i slot.now }
+    ensures reject { result ≡ false → bytes.new ≡ bytes.old }
+{
+    if bytes.len() != super::BUCKET_SIZE || i >= super::SLOTS || slot.place == 0 {
+        return false;
+    }
+    let at = i * super::SLOT_SIZE;
+    if word(bytes, at + 8) != 0 {
+        return false;
+    }
+    let tail = bytes.split_at_mut(at).1;
+    put_slot(tail.split_at_mut(super::SLOT_SIZE).0, slot);
+    true
+}

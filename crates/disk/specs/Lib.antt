@@ -203,3 +203,12 @@ place_at bytes i = word bytes (i * 16 + 8)
 
 abbrev pub Full : List ℕ → ℕ → Type 0
 Full bytes n = (i : ℕ) → i < n → 0 < place_at bytes i
+
+-- The position, not the short key, identifies an unused cell.
+abbrev pub vacant : List ℕ → ℕ → Slot → Bool
+vacant bytes i s = eqb (length bytes) 4096 && ltb i 256 &&
+  ltb 0 s.1 && eqb (place_at bytes i) 0
+
+abbrev pub insert_bytes : List ℕ → ℕ → Slot → List ℕ
+insert_bytes bytes i s = take (i * 16) bytes ++
+  (stored_slot s ++ drop 16 (drop (i * 16) bytes))

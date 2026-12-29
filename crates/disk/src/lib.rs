@@ -344,7 +344,7 @@ impl Table {
                 let mut used = used_slots(bytes);
                 while i < entries.len() && self.bucket_of(entries[i].key) == bucket {
                     if used < SLOTS {
-                        put_slot(bytes, used, &entries[i]);
+                        install(bytes, used, &entries[i])?;
                         used += 1;
                     } else {
                         left.push(entries[i]);
@@ -363,7 +363,7 @@ impl Table {
                 self.read(bucket, &mut bytes)?;
                 let used = used_slots(&bytes);
                 if used < SLOTS {
-                    put_slot(&mut bytes, used, entry);
+                    install(&mut bytes, used, entry)?;
                     self.write(bucket, &bytes)?;
                     break;
                 }
@@ -376,6 +376,14 @@ impl Table {
             }
         }
         Ok(())
+    }
+}
+
+fn install(bytes: &mut [u8], i: usize, slot: &Slot) -> Result<(), Error> {
+    if layout::install(bytes, i, slot) {
+        Ok(())
+    } else {
+        Err(Error::from(ErrorKind::InvalidData))
     }
 }
 
@@ -1620,6 +1628,7 @@ mod tests {
     mod cuts;
     mod lookup;
     mod migration;
+    mod placement;
     mod positions;
     mod tail;
 
