@@ -29,7 +29,8 @@ pub use changes::{AccountChange, BlockChange, Changes};
 pub use config::{BLOB_GAS, Config, MAINNET_DEPOSIT_CONTRACT, Rules};
 pub use error::{ChangeError, Error, TransactionError};
 pub use execute::{
-    BLOB_CAP, GAS_CAP, Limits, Trial, Usage, check_alone, execute_transaction, try_transaction,
+    BLOB_CAP, CALL_GAS_CAP, GAS_CAP, Limits, Trial, Usage, check_alone, execute_transaction,
+    try_transaction,
 };
 pub use expected::Next;
 pub use frames::{frame_gas_price, most_frame_gas};

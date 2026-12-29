@@ -231,9 +231,12 @@ fn callers_leave_places_for_others() {
     while let Some((caller, _)) = Other::try_to_call(&name, &ETH, START) {
         callers.push(caller);
         assert!(callers.len() <= 25, "callers get all places");
+        // It greets the next one before it knows that this one has a place.
+        wait_until("it is there", &|| {
+            count_peers(&client) == callers.len() as u64
+        });
     }
     assert_eq!(callers.len(), 25);
-    wait_until("they are there", &|| count_peers(&client) == 25);
 
     // It calls the node that its user names, and takes a call from one that is named.
     let wanted = start_open("places-wanted");
@@ -246,6 +249,27 @@ fn callers_leave_places_for_others() {
     std::thread::sleep(Duration::from_secs(1));
     let _named = Other::try_to_call_as(&key, &name, &ETH, START).unwrap();
     wait_until("it isn't there", &|| count_peers(&client) == 27);
+}
+
+/// The same when they all come at once, and are greeted before any of them has a place.
+#[test]
+fn many_callers_at_once_leave_places() {
+    let client = start_open("at-once");
+    let name = enode(&client);
+    let call = || Other::try_to_call(&name, &ETH, START);
+    let callers: Vec<_> = std::thread::scope(|scope| {
+        let calls: Vec<_> = (0..60).map(|_| scope.spawn(call)).collect();
+        let mut most = 0;
+        while !calls.iter().all(|call| call.is_finished()) {
+            most = most.max(count_peers(&client));
+        }
+        assert!(most <= 25, "{most} callers have places");
+        calls.into_iter().map(|call| call.join().unwrap()).collect()
+    });
+    wait_until("the places are taken", &|| count_peers(&client) == 25);
+    std::thread::sleep(Duration::from_secs(1));
+    assert_eq!(count_peers(&client), 25);
+    drop(callers);
 }
 
 /// Only one of the nodes that announce a transaction is asked for it. If it gives something

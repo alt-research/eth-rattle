@@ -60,6 +60,64 @@ fn stops_for_more_urgent_things() {
     std::fs::remove_dir_all(&folder).unwrap();
 }
 
+/// Since Amsterdam, a byte of new code costs 1530 gas, so that the largest contract needs
+/// more gas than a call may use for anything else.
+#[test]
+fn calls_can_make_the_largest_contract() {
+    let (mut node, folder) = open("largest");
+    // Returns so many zeros as its code.
+    let create = |size: usize, more: &str| {
+        let gas = r#""gas":"0xbebc200","#;
+        format!(r#"{{{}"data":"0x62{size:06x}5ff3"{more}}}"#, gas)
+    };
+    let used = |answer: &Json| {
+        let text = answer.get("result").unwrap().text().unwrap();
+        u64::from_str_radix(&text[2..], 16).unwrap()
+    };
+    let largest = create(65_536, "");
+    let answer = respond(&mut node, "eth_call", &format!("[{largest}]"));
+    assert_eq!(
+        answer.get("result").unwrap().text().unwrap().len(),
+        2 + 2 * 65_536
+    );
+    let gas = used(&respond(
+        &mut node,
+        "eth_estimateGas",
+        &format!("[{largest}]"),
+    ));
+    assert!(gas > 65_536 * 1530 && gas < 105_000_000, "{gas}");
+    // What it says is enough, and half of it isn't.
+    for (gas, is_enough) in [(gas, true), (gas / 2, false)] {
+        let call = format!(r#"[{{"gas":"{gas:#x}","data":"0x620100005ff3"}}]"#);
+        let answer = respond(&mut node, "eth_call", &call);
+        assert_eq!(answer.get("result").is_some(), is_enough, "{answer:?}");
+    }
+    let larger = create(65_537, "");
+    for method in ["eth_call", "eth_estimateGas"] {
+        let answer = respond(&mut node, method, &format!("[{larger}]"));
+        assert!(answer.get("error").is_some(), "{answer:?}");
+    }
+    // Simulated calls stay at 50 million, which is in their hashes if they name no gas.
+    let block = r#"[{"returnFullTransactions":true,"blockStateCalls":[
+        {"blockOverrides":{"gasLimit":"0xbebc200"},"calls":[{"data":"0x"},{"data":"0x"}]}]}]"#;
+    let answer = respond(&mut node, "eth_simulateV1", block);
+    let block = &answer.get("result").unwrap().items()[0];
+    let gas_of = |list: &str, i: usize, name: &str| {
+        let text = block.get(list).unwrap().items()[i].get(name).unwrap();
+        u64::from_str_radix(&text.text().unwrap()[2..], 16).unwrap()
+    };
+    assert_eq!(gas_of("transactions", 0, "gas"), 50_000_000);
+    let rest = 50_000_000 - gas_of("calls", 0, "gasUsed");
+    assert_eq!(gas_of("transactions", 1, "gas"), rest);
+
+    // All else has as much gas as before: this returns what is left at its start.
+    let left = r#"[{"gas":"0xbebc200","to":"0x00000000000000000000000000000000000000aa"},
+        "latest",{"0x00000000000000000000000000000000000000aa":{"code":"0x5a5f5260205ff3"}}]"#;
+    let gas = used(&respond(&mut node, "eth_call", left));
+    assert!(gas < 50_000_000 && gas > 49_900_000, "{gas}");
+    std::fs::remove_dir_all(&folder).unwrap();
+}
+
 /// Showing what calls do can take longer than the calls.
 #[test]
 fn traces_stop_for_more_urgent_things() {
