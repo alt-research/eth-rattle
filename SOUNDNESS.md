@@ -356,6 +356,36 @@ block transition. The [regressions](crates/trie/src/consistency.rs)
 exercise the Rust walk, witness collection, old roots and reopened
 files. Termination of the full update remains open.
 
+### Publishing a batch of trie nodes
+
+The [eligibility check](crates/trie/src/access.rt) uses the number of
+worker records before deduplication. It requires at least 1,000 and
+excludes trials, witness recording and reclamation tracking. The caller
+also requires a crew and multiple processors. The same file checks that
+the two digits used in [partitioning](crates/trie/src/map.rs) are in
+range and reassemble to the original first byte.
+
+[Publication.equivalent](crates/trie/proofs/Publication.antt) compares
+serial insertion with a stable partition of the worker records in plan
+order. Both keep the resident record or the first incoming record for
+the full hash. Settlement preserves that choice. This comparison holds
+even for conflicting records and makes no assumption about Keccak.
+
+For a root to remain readable, each reachable form must be valid and
+backed by a prior record or supplied by the batch. A retained duplicate
+and any record that can shadow a disk-only node must agree on the
+canonical encoding. Position words can differ. Under these local
+conditions and the root correspondence, `read-after` gives the ordered
+map answer after settlement and after a successful save and cold reopen.
+It applies separately to each retained root.
+
+The proof assumes the observed worker records, their order and the map
+and file operations. It does not verify the crew scheduler, hash table
+implementation, I/O or crash recovery. The [boundary tests](crates/trie/src/consistency.rs)
+observe the actual publication path, hold an older reader across repeated
+publication, and compare roots, walks, proofs and witnesses to serial
+execution with the old nodes both resident and evicted.
+
 For stable Rust, the disk, flat, RLP and trie build scripts strip the
 Rattle annotations from the same sources. Only Rattle builds carry the
 proofs.

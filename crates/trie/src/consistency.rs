@@ -468,3 +468,195 @@ fn fresh_inline_boundary_survives_leaf_replacement() {
     );
     assert!(crate::check_range(&EMPTY_ROOT, &[0; 32], &[], &[]).is_ok());
 }
+
+// Each top digit has sixteen children, each with two or three hashed
+// leaves. Workers make 16 + 256 branches. The parent makes the root later.
+fn publication_rows(count: usize, changed: bool) -> Changes {
+    (0..count - 16 - 256)
+        .map(|i| {
+            let mut key = vec![0; 32];
+            key[0] = i as u8;
+            key[1] = ((i / 256) as u8) << 4;
+            // Two workers make the same leaf. Another reuses a leaf from
+            // the old tree. Both still count when selecting the path.
+            let id = match (changed, i) {
+                (true, 16) => 10000,
+                (true, 17) => 3,
+                (true, _) => 10000 + i,
+                (false, _) => i,
+            };
+            let mut value = vec![7; 40];
+            value[..4].copy_from_slice(&(id as u32).to_be_bytes());
+            (key, value)
+        })
+        .collect()
+}
+
+type Records = Vec<Vec<u8>>;
+
+fn read_batch(nodes: &mut Nodes, root: Root, state: &Map) -> (Records, Records) {
+    check(nodes, &root, state, &[0; 32]);
+    // Recording during update_all would force sequential updates.
+    nodes.start_uses();
+    for (key, value) in state {
+        assert_eq!(nodes.get(&root, key), Ok(Some(value.clone())));
+    }
+    let witness = nodes.take_uses().unwrap();
+    let mut replay = Nodes::new();
+    for raw in &witness {
+        replay.add(raw.clone());
+    }
+    check(&mut replay, &root, state, &[0; 32]);
+    let mut key = [0; 32];
+    key[0] = 16;
+    (nodes.proof(&root, &key).unwrap(), witness)
+}
+
+#[test]
+fn publication_boundary_preserves_both_roots() {
+    use std::sync::Arc;
+    use threads::{Crew, processors};
+
+    let crew = Arc::new(Crew::new());
+    for count in [999, 1000, 1001] {
+        let initial = publication_rows(count, false);
+        let edits = publication_rows(count, true);
+        let mut serial = Nodes::new();
+        let mut old = Map::new();
+        let base = edit(&mut serial, EMPTY_ROOT, &mut old, initial.clone());
+        let mut current = old.clone();
+        let root = edit(&mut serial, base, &mut current, edits.clone());
+        let before = read_batch(&mut serial, base, &old);
+        let after = read_batch(&mut serial, root, &current);
+
+        for evict in [false, true] {
+            let dir = std::env::temp_dir()
+                .join(format!("trie-batch-{}-{count}-{evict}", std::process::id()));
+            let path = dir.to_str().unwrap();
+            let (mut disk, _) = Disk::open(path).unwrap();
+            let mut nodes = Nodes::new();
+            assert_eq!(nodes.update(&EMPTY_ROOT, initial.clone()), Ok(base));
+            let mut saved = nodes.write(&mut disk, &base, None).unwrap();
+            disk.commit(&base).unwrap();
+            if evict {
+                nodes.forget(&saved);
+                assert!(nodes.is_empty());
+            }
+            nodes.set_disk(disk);
+            nodes.set_crew(&crew);
+            let mut observer = nodes.share().unwrap();
+            let held = nodes.len();
+            assert_eq!(
+                nodes.update_all(vec![(base, edits.clone())]),
+                Ok(vec![root])
+            );
+            let expected = (processors() > 1).then_some((count, count >= 1000));
+            assert_eq!(nodes.last_batch, expected);
+            // A new root offsets the cross-worker duplicate. The leaf shared
+            // with the old root takes a slot only if it was evicted.
+            let unique = held + count - usize::from(!evict);
+            assert_eq!(nodes.len(), unique);
+            // Repeat the same publication while an old reader prevents the
+            // deferred layer from being folded into the base.
+            assert_eq!(
+                nodes.update_all(vec![(base, edits.clone())]),
+                Ok(vec![root])
+            );
+            assert_eq!(nodes.len(), unique);
+            nodes.settle();
+            assert_eq!(read_batch(&mut nodes, root, &current), after);
+            assert_eq!(read_batch(&mut observer, base, &old), before);
+            assert_eq!(
+                observer.get(&root, &[0; 32]),
+                Err(crate::TrieError::Missing(root))
+            );
+            drop(observer);
+            nodes.settle();
+            assert_eq!(read_batch(&mut nodes, base, &old), before);
+            assert_eq!(read_batch(&mut nodes, root, &current), after);
+
+            let mut disk = nodes.take_disk().unwrap();
+            saved.extend(nodes.write(&mut disk, &root, None).unwrap());
+            disk.commit(&root).unwrap();
+            nodes.forget(&saved);
+            assert!(nodes.is_empty());
+            drop((nodes, disk));
+            let (disk, label) = Disk::open(path).unwrap();
+            assert_eq!(label, Some(root.to_vec()));
+            let mut cold = Nodes::on(disk);
+            assert_eq!(read_batch(&mut cold, root, &current), after);
+            assert_eq!(read_batch(&mut cold, base, &old), before);
+            drop(cold);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
+#[test]
+fn publication_respects_tracking_and_rollback() {
+    use std::sync::Arc;
+    use threads::{Crew, processors};
+
+    let mut seed = Nodes::new();
+    let mut old = Map::new();
+    let base = edit(
+        &mut seed,
+        EMPTY_ROOT,
+        &mut old,
+        publication_rows(1000, false),
+    );
+    let mut current = old.clone();
+    let mut serial = seed.clone();
+    let root = edit(
+        &mut serial,
+        base,
+        &mut current,
+        publication_rows(1000, true),
+    );
+    let update = |nodes: &mut Nodes| {
+        let batch = publication_rows(1000, true);
+        assert_eq!(nodes.update_all(vec![(base, batch)]), Ok(vec![root]));
+    };
+    let serial_batch = (processors() > 1).then_some((1000, false));
+    let mut alone = seed.clone();
+    update(&mut alone);
+    assert_eq!(alone.last_batch, serial_batch);
+    check(&mut alone, &root, &current, &[0; 32]);
+
+    let crew = Arc::new(Crew::new());
+    let mut trial = seed.clone();
+    trial.set_crew(&crew);
+    trial.start_trial();
+    update(&mut trial);
+    assert_eq!(trial.last_batch, serial_batch);
+    trial.end_trial();
+    assert_eq!(trial.len(), seed.len());
+    assert_eq!(
+        trial.get(&root, &[0; 32]),
+        Err(crate::TrieError::Missing(root))
+    );
+    check(&mut trial, &base, &old, &[0; 32]);
+
+    let mut collecting = seed.clone();
+    collecting.set_crew(&crew);
+    let mut reach = collecting.start_forgetting();
+    reach.reach(&base).unwrap();
+    update(&mut collecting);
+    assert_eq!(collecting.last_batch, serial_batch);
+    collecting.end_forgetting(Some(&mut reach.end()));
+    check(&mut collecting, &base, &old, &[0; 32]);
+    check(&mut collecting, &root, &current, &[0; 32]);
+
+    // Recording bypasses the worker plan altogether. Its witness alone
+    // must suffice to reproduce the same update.
+    let mut recording = seed;
+    recording.set_crew(&crew);
+    recording.start_uses();
+    update(&mut recording);
+    assert_eq!(recording.last_batch, None);
+    let mut replay = Nodes::new();
+    for raw in recording.take_uses().unwrap() {
+        replay.add(raw);
+    }
+    assert_eq!(replay.update(&base, publication_rows(1000, true)), Ok(root));
+}

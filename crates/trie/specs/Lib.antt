@@ -202,3 +202,11 @@ abbrev pub at_depth : Form → ℕ → ℕ → Bool
 at_depth (leaf p _) depth width = eqb (depth + length p) width
 at_depth (extension p _) depth width = ltb 0 (length p) && ltb (depth + length p) width
 at_depth (branch _) depth width = ltb depth width
+
+-- Eligibility given a crew. The caller also checks the available CPUs.
+abbrev pub bulk : ℕ → Bool → Bool → Bool → Bool
+bulk count trial witness collecting =
+  cond trial false (cond witness false (cond collecting false (leb 1000 count)))
+
+abbrev pub bucket : ℕ → ℕ × ℕ
+bucket first = (first / 16, first % 16)

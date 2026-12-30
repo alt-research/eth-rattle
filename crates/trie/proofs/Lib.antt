@@ -41,5 +41,6 @@ pub mod Accepted
 pub mod Storage
 pub mod Readback
 pub mod Retained
+pub mod Publication
 
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)
