@@ -1,0 +1,17 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌+◌, ℕ
+from native.List use length
+from std.Path use ◌≡◌
+from Rattle.node.specs use whole_prefix
+from Rattle.node.crate.given use restart-whole_prefix-given
+
+-- The lines gone over so far were all whole, so what is kept of them is
+-- their number, and with those left they are all there are.
+abbrev pub restart-whole_prefix {𝓁} : restart-whole_prefix-given {𝓁, _}
+restart-whole_prefix = record {
+  loop-is_whole = λ now.
+    (now.kept + whole_prefix now.is_whole-iterator ≡ whole_prefix now.whole.now) ×
+    (now.kept + length now.is_whole-iterator ≡ length now.whole.now);
+}

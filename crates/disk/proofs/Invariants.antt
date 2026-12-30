@@ -1,0 +1,28 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌≤◌, ◌-◌, ◌+◌, ℕ
+from native.List use length
+from std.List use ◌++◌
+from std.Path use ◌≡◌
+from Rattle.disk.crate.given use layout-first_at-given, layout-merged-given, layout-used_slots-given
+from Rattle.disk.specs use Cut, merged, Full
+
+abbrev pub layout-first_at {𝓁} : layout-first_at-given {𝓁, _}
+layout-first_at = record {
+  loop-low = λ it. (it.low ≤ it.high) × (it.high ≤ length it.list.now) ×
+    ((cut : ℕ) → Cut it.list.now it.key cut → (it.low ≤ cut) × (cut ≤ it.high));
+  loop-low-measure = λ it. it.high - it.low;
+}
+
+abbrev pub layout-merged {𝓁} : layout-merged-given {𝓁, _}
+layout-merged = record {
+  loop-left = λ it. it.out ++ merged it.left.now it.right.now ≡ merged it.args.a.now it.args.b.now;
+  loop-left-measure = λ it. length it.left + length it.right;
+}
+
+abbrev pub layout-used_slots {𝓁} : layout-used_slots-given {𝓁, _}
+layout-used_slots = record {
+  loop-used = λ it. (it.used ≤ 256) × Full it.bytes.now it.used;
+  loop-used-measure = λ it. 256 - it.used;
+}

@@ -1609,12 +1609,34 @@ bazel test //crates/disk:disk_test
   and an interrupted removal. They check which files the head names, read
   the surviving keys, commit again and reopen. Separate failure tests cover
   short writes, missing files, bad boundaries and a forced merge that fails.
+- Images of [a commit that also makes a new table](../crates/disk/src/tests/publication.rs)
+  cover a torn, whole and oversized tail under the old head, a finished
+  candidate head beside it, the new head before and after the cleanup, and
+  the previous name beside the new one. A head whose table or tail is
+  missing is refused and leaves the files as they are. A retry after a
+  failed save cuts the abandoned tail, so that a restart has nothing to
+  repair.
 - [Node tests](../crates/node/tests/chains/cuts.rs) stop only their own child
   with SIGKILL at nine barriers. They use real block execution, a flat index
   and, for the two table switches, enough pieces to trigger the production
   merge threshold. The parent compares the recovered state with an in-memory
   chain, continues through block 192, re-executes that block from its witness
-  alone, saves and restarts again.
+  alone, saves and restarts again. After the barrier at the start of a save,
+  the same test cuts the block files of a copy as a power cut would: inside a
+  block or a line after the block of the state on disk, which the node keeps
+  while it goes on from the last whole block, and before it, which the node
+  refuses to start from.
+- [Images of the block store](../crates/node/src/store.rs) around the block
+  whose state is on disk: a block file that ends inside a block after it, a
+  torn line there, or a block that isn't whole, each cut at that line; the
+  same damage before it, refused with the files as they are; and a state
+  whose block lies before the last thousand lines, which a start looks for in
+  the whole index.
+- [The safe mark](../crates/node/src/store.rs) of the block store: what a
+  wait for the disk leaves of it when the sync works or fails, alone or
+  with the files unsure, and when so many blocks have come that the next
+  one waits for the disk. Two waits that end in either order, a failed
+  one after a good one and the other way round, are in the same tests.
 
 On Linux with a recent `strace`, also run the optional syscall tests.
 
@@ -1624,14 +1646,27 @@ python3 tools/power_cuts/faults.py target/release/examples/power_cut
 ```
 
 The [driver](../tools/power_cuts/faults.py) creates its own test folders
-under the temporary directory. For each of the three operations it traces
+under the temporary directory. For each of the five operations it traces
 one successful run, then injects EIO or SIGKILL at each fsync and at the
-head rename, and ENOSPC at the first positional write. It expects a failed
-rename to leave the previous head. A failed directory sync **after** the
-rename must stop the writer and preserve both generations. The new name
-is visible to a restarted process, but an actual power loss before that
-sync could leave either name. A process kill does not discard the kernel's
-page cache. The image tests model selected lost writes separately.
+head rename, and ENOSPC at the first positional write. The operations are
+a save, a merge, a copy, a commit that also makes a new table, and a save
+retried after one that failed. It expects a failed rename to leave the
+previous head. A failed directory sync **after** the rename must stop the
+writer and preserve both generations. The new name is visible to a
+restarted process, but an actual power loss before that sync could leave
+either name. A process kill does not discard the kernel's page cache. The
+image tests model selected lost writes separately.
+
+For the retried save the driver also checks the order of the cut: the
+abandoned tail goes after the last write and before the data sync, and a
+restart then has nothing to repair.
+
+The driver also takes the image after that failed directory sync, for
+every operation, adds an uncommitted tail and a table that no head names,
+and interrupts recovery itself. It checks EIO and SIGKILL at directory
+sync, truncation and unlink. No cleanup may precede the sync. After each
+interruption the selected index must open, accept another commit and open
+again.
 
 ### A second review
 

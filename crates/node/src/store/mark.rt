@@ -1,0 +1,44 @@
+// The safe mark says how far the block files are surely on the disk.
+// Whoever saves a state waits for the disk first: after a power cut
+// the state on disk has to be after a block that is there.
+
+/// What a wait for the disk leaves of the safe mark. A sync that
+/// failed takes it back to what it was when the last wait began, since
+/// another wait may have moved it since, and nothing may count on the
+/// files until they are written again. A sync that worked moves it to
+/// the mark of this wait, if that is newer, unless the system may have
+/// lost something: then no state goes to the disk before a restart.
+#[total]
+pub(super) fn settled(
+    synced: bool,
+    unsure: bool,
+    safe: &super::Mark,
+    before: &super::Mark,
+    mark: &super::Mark,
+) -> Option<(super::Mark, bool)>
+    ensures { result ≡ specs.settled synced unsure safe.now before.now mark.now }
+    ensures failed { (next : specs.Mark) (lost : Bool) → result ≡ Some (next, lost) → synced ≡ false → next ≡ before.now × lost ≡ true }
+    ensures moved { (next : specs.Mark) (lost : Bool) → result ≡ Some (next, lost) → synced ≡ true → lost ≡ false × next ≡ cond (leb safe.now.2 mark.now.2) mark.now safe.now }
+    ensures refuses { synced ≡ true → unsure ≡ true → result ≡ None }
+{
+    if !synced {
+        Some((*before, true))
+    } else if unsure {
+        None
+    } else if mark.written >= safe.written {
+        Some((*mark, false))
+    } else {
+        Some((*safe, false))
+    }
+}
+
+/// Whether so many blocks have come since the safe mark that the next
+/// one has to wait for the disk. A start checks the last `checked`
+/// lines, which so always cover all that may not be on the disk.
+#[total]
+pub(super) fn must_sync(written: u64, safe: u64, checked: u64) -> bool
+    ensures { result ≡ specs.must_sync written safe checked }
+    ensures window { 2 ≤ checked → result ≡ false → written - safe < checked }
+{
+    written.saturating_sub(safe) >= checked / 2
+}

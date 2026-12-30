@@ -1,0 +1,180 @@
+-- Moving records may reorder equal keys. Keep the multiplicity of full
+-- (short key, position) pairs and the ordering needed for binary search.
+from Prim.Native.Nat use ℕ, suc, zero, ◌+◌, ◌<◌, ◌≤◌, ◌^◌
+from native.List use length, get_elem?
+from RattleGenerated.Prelude use Some, None, cond, ⊤, Option, eqb
+from Rattle.disk.specs use Slot, stored_slot, slot, before, combine, merged, Cut, key_of, below, limit, beyond, move_bucket
+from Rattle.disk.crate.proofs.Tail use Reorder, unchanged, under, exchange, chain
+from Rattle.disk.crate.proofs.Lookup use Sorted, partition, lower, File, Answer, miss, found, failed, candidate, scan
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil
+from std.Bool use Bool, true, false
+from std.Path use ◌≡◌, refl, ◌∙◌
+
+-- Spill files and table buckets share the same representation.
+pub round-trip : (key place : ℕ) → key < 2 ^ 64 → place < 2 ^ 64 →
+  slot (stored_slot (key, place)) ≡ (key, place)
+round-trip key place k p = grind (k, p)
+
+front : (x : Slot) (xs ys : List Slot) → Reorder (xs ++ (x ∷ ys)) (x ∷ (xs ++ ys))
+front _ [] _ = unchanged
+front x (y ∷ xs) ys = chain _ _ _
+  (under y _ _ (front x xs ys)) (exchange y x (xs ++ ys))
+
+choose : (b : Bool) (xs ys zs : List Slot) →
+  Reorder xs ys → Reorder xs zs → Reorder xs (cond b ys zs)
+choose true _ _ _ l _ = l
+choose false _ _ _ _ r = r
+
+all-slots : (n : ℕ) (xs ys : List Slot) → length xs + length ys ≤ n →
+  Reorder (xs ++ ys) (combine n xs ys)
+all-slots _ [] _ _ = unchanged
+all-slots _ (x ∷ xs) [] _ = rw (append-nil (x ∷ xs)) unchanged
+all-slots zero (_ ∷ _) (_ ∷ _) bad = absurd (omega bad)
+all-slots (suc n) (x ∷ xs) (y ∷ ys) room =
+  let a = all-slots n xs (y ∷ ys) (omega room) in
+  let b = all-slots n (x ∷ xs) ys (omega room) in
+  choose (before x y) _ _ _ (under x _ _ a)
+    (chain _ _ _ (front y (x ∷ xs) ys) (under y _ _ b))
+
+pub permutation : (xs ys : List Slot) → Reorder (xs ++ ys) (merged xs ys)
+permutation xs ys = all-slots (length xs + length ys) xs ys (omega)
+
+abbrev pub Ordered : ℕ → List Slot → Type 0
+Ordered _ [] = ⊤
+Ordered k (s ∷ xs) = (k ≤ s.0) × Ordered s.0 xs
+
+nondecreasing : (k : ℕ) (xs : List Slot) → Ordered k xs →
+  (i : ℕ) (s : Slot) → get_elem? xs i ≡ Some s → k ≤ s.0
+nondecreasing _ [] _ _ _ bad = absurd (grind bad)
+nondecreasing k (x ∷ xs) ok zero s here = grind (here, ok.0)
+nondecreasing k (x ∷ xs) ok (suc i) s here = omega (ok.0, nondecreasing x.0 xs ok.1 i s here)
+
+sorted : (k : ℕ) (xs : List Slot) → Ordered k xs → Sorted xs
+sorted _ [] _ = tt
+sorted _ (x ∷ xs) ok = (nondecreasing x.0 xs ok.1, sorted x.0 xs ok.1)
+
+in-order : (n k : ℕ) (xs ys : List Slot) → length xs + length ys ≤ n →
+  Ordered k xs → Ordered k ys → Ordered k (combine n xs ys)
+in-order _ _ [] _ _ _ right = right
+in-order _ _ (_ ∷ _) [] _ left _ = left
+in-order zero _ (_ ∷ _) (_ ∷ _) bad _ _ = absurd (omega bad)
+in-order (suc n) k (x ∷ xs) (y ∷ ys) room left right =
+  let a : before x y ≡ true → Ordered k (x ∷ combine n xs (y ∷ ys)) =
+    λ le. (left.0, in-order n x.0 xs (y ∷ ys) (omega room) left.1 (grind le, right.1)) in
+  let b : before x y ≡ false → Ordered k (y ∷ combine n (x ∷ xs) ys) =
+    λ gt. (right.0, in-order n y.0 (x ∷ xs) ys (omega room) (grind gt, left.1) right.1) in
+  grind (a, b)
+
+pub searchable : (xs ys : List Slot) (key : ℕ) → Ordered 0 xs → Ordered 0 ys →
+  Cut (merged xs ys) key (lower (merged xs ys) key)
+searchable xs ys key a b = partition (merged xs ys) key
+  (sorted 0 (merged xs ys) (in-order (length xs + length ys) 0 xs ys (omega) a b))
+
+-- Every stream is drained at the last exclusive limit. The preceding
+-- limits need not coincide with bucket boundaries.
+pub last-round : (parts buckets key i : ℕ) → 0 < parts → key < 2 ^ 64 → i < buckets →
+  (below key (limit parts parts) ≡ true) × (move_bucket i buckets (limit parts parts) ≡ true)
+last-round parts buckets key i positive fits pending =
+  let last : limit parts parts ≡ beyond = grind positive in
+  grind (last, fits, pending)
+
+-- A permutation can choose another physical copy. Compare the logical
+-- payload that the caller associates with the selected position.
+pub record Query : Type 0 where
+  pub file : File
+  pub end : ℕ
+  pub name : List ℕ
+  pub read : ℕ → List ℕ
+  pub expected : List ℕ
+
+abbrev observe : Query → Answer → Option (Option (List ℕ))
+observe _ failed = None
+observe _ miss = Some None
+observe q (found p) = Some (Some (q.read p))
+
+abbrev pub reply : Query → List Slot → Option (Option (List ℕ))
+reply q xs = observe q (scan q.file q.end q.name xs)
+
+abbrev check : Query → Slot → Answer
+check q s = candidate q.file q.end q.name s.1
+
+-- Occupied slots only. For this query candidate I/O must succeed and
+-- matching copies must agree. Different short keys impose no read.
+abbrev eligible : Query → Slot → Type 0
+eligible q s = (0 < s.1) ×
+  (s.0 ≡ key_of q.name → ¬ (check q s ≡ failed)) ×
+  ((p : ℕ) → s.0 ≡ key_of q.name → check q s ≡ found p → q.read p ≡ q.expected)
+
+abbrev pub Ready : Query → List Slot → Type 0
+Ready _ [] = ⊤
+Ready q (s ∷ xs) = eligible q s × Ready q xs
+
+abbrev hit : Answer → Bool
+hit miss = false
+hit failed = false
+hit (found _) = true
+
+abbrev selects : Query → Slot → Bool
+selects q s = cond (eqb s.0 (key_of q.name)) (hit (check q s)) false
+
+step : (q : Query) (s : Slot) (xs : List Slot) → eligible q s →
+  reply q (s ∷ xs) ≡ cond (selects q s) (Some (Some q.expected)) (reply q xs)
+step q s xs ok = grind (ok.0, ok.1, ok.2 s.1)
+
+-- Compare the same committed view in the original and rebuilt indices.
+-- In particular, short-key collisions may move across one another.
+pub transport : (q : Query) (xs ys : List Slot) → Reorder xs ys →
+  Ready q xs → Ready q ys × (reply q xs ≡ reply q ys)
+transport _ _ _ unchanged ok = (ok, refl)
+transport q _ _ (exchange a b xs) (x, (y, rest)) =
+  ((y, (x, rest)), grind (step q a (b ∷ xs) x, step q b xs y,
+    step q b (a ∷ xs) y, step q a xs x))
+transport q _ _ (under a xs ys sorted) (x, rest) =
+  let moved = transport q xs ys sorted rest in
+  ((x, moved.0), grind (step q a xs x, step q a ys x, moved.1))
+transport q _ _ (chain xs ys zs a b) ok =
+  let first = transport q xs ys a ok in
+  let second = transport q ys zs b first.0 in
+  (second.0, first.1 ∙ second.1)
+
+pub merge-answer : (q : Query) (xs ys : List Slot) → Ready q (xs ++ ys) →
+  reply q (xs ++ ys) ≡ reply q (merged xs ys)
+merge-answer q xs ys ok = (transport q _ _ (permutation xs ys) ok).1
+
+-- An index merge can finish after a newer save. Preserve that tail on
+-- both sides of the switch, in front of all the records being moved.
+keep : (tail xs ys : List Slot) → Reorder xs ys → Reorder (tail ++ xs) (tail ++ ys)
+keep [] _ _ move = move
+keep (s ∷ tail) xs ys move = under s _ _ (keep tail xs ys move)
+
+pub with-tail : (q : Query) (tail xs ys : List Slot) →
+  Reorder xs ys → Ready q (tail ++ xs) → reply q (tail ++ xs) ≡ reply q (tail ++ ys)
+with-tail q tail xs ys move ok = (transport q _ _ (keep tail xs ys move) ok).1
+
+-- The caller takes complete slots from the old table, sorted batches
+-- and spill runs. Model inserting each once into a free position among
+-- the slots already installed. The gap can be anywhere after rehashing.
+pub data Placed : List Slot → List Slot → Type 0 where
+  empty : Placed [] []
+  put : (s : Slot) (rest left right : List Slot) → Placed rest (left ++ right) →
+    Placed (s ∷ rest) (left ++ (s ∷ right))
+
+placement : (source table : List Slot) → Placed source table → Reorder table source
+placement _ _ empty = unchanged
+placement _ _ (put s rest left right more) =
+  chain _ _ _ (front s left right) (under s _ _ (placement rest _ more))
+
+reverse : (xs ys : List Slot) → Reorder xs ys → Reorder ys xs
+reverse _ _ unchanged = unchanged
+reverse _ _ (exchange a b xs) = exchange b a xs
+reverse _ _ (under s xs ys move) = under s _ _ (reverse xs ys move)
+reverse _ _ (chain xs ys zs a b) = chain _ _ _ (reverse ys zs b) (reverse xs ys a)
+
+-- The transfer may sort before placing. The new tail is unaffected
+-- and still has precedence after installing the new table.
+pub rehashed : (q : Query) (tail source batches table : List Slot) →
+  Reorder source batches → Placed batches table → Ready q (tail ++ source) →
+  reply q (tail ++ source) ≡ reply q (tail ++ table)
+rehashed q tail source batches table sorted built ok =
+  let move = chain _ _ _ sorted (reverse table batches (placement batches table built)) in
+  with-tail q tail source table move ok

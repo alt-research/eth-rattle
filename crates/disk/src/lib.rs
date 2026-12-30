@@ -30,6 +30,11 @@ mod layout {
 }
 
 mod inspect;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod model;
+
+use layout::{first_at, key_of, merged, used_slots};
 
 pub use inspect::{Hint, Inspection, Piece, ReadIndex, inspect, inspect_with_index};
 pub use layout::{extras_fit, record_end};
@@ -110,24 +115,21 @@ struct Slot {
     place: u64,
 }
 
+/// An equal short key requires a read of the complete name.
+enum Probe {
+    Stop,
+    Skip,
+    Check,
+}
+
 impl Slot {
     fn start(&self) -> u64 {
-        (self.place >> 24) * STEP
+        layout::start(self.place)
     }
 
     fn size(&self) -> usize {
-        self.place as usize & MAX_SIZE
+        layout::size(self.place) as usize
     }
-}
-
-fn key_of(hash: &Hash) -> u64 {
-    let mut key = 0;
-    let mut i = 0;
-    while i < 8 {
-        key = key << 8 | hash[i] as u64;
-        i += 1;
-    }
-    key
 }
 
 /// Where a piece may be. Nobody has to be right about that.
@@ -148,6 +150,7 @@ fn u64_at(bytes: &[u8], at: usize) -> u64 {
     number
 }
 
+#[cfg(test)]
 fn put_u64(bytes: &mut [u8], at: usize, number: u64) {
     let mut i = 0;
     while i < 8 {
@@ -272,11 +275,11 @@ impl Table {
     /// Larger keys never come before smaller ones. With 2 to the power of n buckets, this is
     /// the first n bits of the key.
     fn bucket_of(&self, key: u64) -> u64 {
-        ((key as u128 * self.buckets as u128) >> 64) as u64
+        layout::home(key, self.buckets)
     }
 
     fn after(&self, bucket: u64) -> u64 {
-        (bucket + 1) % self.buckets
+        layout::after(bucket, self.buckets)
     }
 
     /// Reads one or more buckets.
@@ -286,6 +289,35 @@ impl Table {
 
     fn write(&self, bucket: u64, bytes: &[u8]) -> Result<(), Error> {
         write_at(&self.file, bucket * BUCKET_SIZE as u64, bytes)
+    }
+
+    /// Live and read-only lookups follow the same bounded probe. Only an
+    /// empty place ends the chain. A candidate can have the wrong name.
+    fn look<T, E>(
+        &self,
+        key: u64,
+        take: impl Fn(&Slot) -> Result<Option<T>, E>,
+        fail: impl Fn(Error) -> E,
+    ) -> Result<Option<T>, E> {
+        let mut bucket = self.bucket_of(key);
+        let mut bytes = vec![0; BUCKET_SIZE];
+        for _ in 0..self.buckets {
+            self.read(bucket, &mut bytes).map_err(&fail)?;
+            for i in 0..SLOTS {
+                let slot = slot_at(&bytes, i);
+                match layout::probe(&slot, key) {
+                    Probe::Stop => return Ok(None),
+                    Probe::Skip => (),
+                    Probe::Check => {
+                        if let Some(found) = take(&slot)? {
+                            return Ok(Some(found));
+                        }
+                    }
+                }
+            }
+            bucket = self.after(bucket);
+        }
+        Ok(None)
     }
 
     /// Adds entries, which have to be sorted.
@@ -312,7 +344,7 @@ impl Table {
                 let mut used = used_slots(bytes);
                 while i < entries.len() && self.bucket_of(entries[i].key) == bucket {
                     if used < SLOTS {
-                        put_slot(bytes, used, &entries[i]);
+                        install(bytes, used, &entries[i])?;
                         used += 1;
                     } else {
                         left.push(entries[i]);
@@ -331,7 +363,7 @@ impl Table {
                 self.read(bucket, &mut bytes)?;
                 let used = used_slots(&bytes);
                 if used < SLOTS {
-                    put_slot(&mut bytes, used, entry);
+                    install(&mut bytes, used, entry)?;
                     self.write(bucket, &bytes)?;
                     break;
                 }
@@ -347,24 +379,22 @@ impl Table {
     }
 }
 
-fn used_slots(bytes: &[u8]) -> usize {
-    let mut used = 0;
-    while used < SLOTS && u64_at(bytes, used * SLOT_SIZE + 8) != 0 {
-        used += 1;
+fn install(bytes: &mut [u8], i: usize, slot: &Slot) -> Result<(), Error> {
+    if layout::install(bytes, i, slot) {
+        Ok(())
+    } else {
+        Err(Error::from(ErrorKind::InvalidData))
     }
-    used
 }
 
 fn slot_at(bytes: &[u8], i: usize) -> Slot {
-    Slot {
-        key: u64_at(bytes, i * SLOT_SIZE),
-        place: u64_at(bytes, i * SLOT_SIZE + 8),
-    }
+    let at = i * SLOT_SIZE;
+    layout::slot(&bytes[at..at + SLOT_SIZE])
 }
 
 fn put_slot(bytes: &mut [u8], i: usize, slot: &Slot) {
-    put_u64(bytes, i * SLOT_SIZE, slot.key);
-    put_u64(bytes, i * SLOT_SIZE + 8, slot.place);
+    let at = i * SLOT_SIZE;
+    layout::put_slot(&mut bytes[at..at + SLOT_SIZE], slot);
 }
 
 /// Places in memory, in sorted lists. Each has at least twice as many as the next, so
@@ -398,23 +428,6 @@ impl Lists {
         self.count = 0;
         all
     }
-}
-
-fn merged(a: &[Slot], b: &[Slot]) -> Vec<Slot> {
-    let mut out = Vec::with_capacity(a.len() + b.len());
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i] <= b[j] {
-            out.push(a[i]);
-            i += 1;
-        } else {
-            out.push(b[j]);
-            j += 1;
-        }
-    }
-    out.extend_from_slice(&a[i..]);
-    out.extend_from_slice(&b[j..]);
-    out
 }
 
 /// Sorted places of a copy in a file, until its next table has them. Copies share the file.
@@ -504,27 +517,13 @@ impl Reader<'_> {
                 self.at = 0;
             }
             let slot = slot_at(&self.bytes, self.at);
-            if slot.key as u128 >= limit {
+            if !layout::below(slot.key, limit) {
                 return Ok(());
             }
             out.push(slot);
             self.at += 1;
         }
     }
-}
-
-/// The index of the first entry with this key or a larger one.
-fn first_at(list: &[Slot], key: u64) -> usize {
-    let (mut low, mut high) = (0, list.len());
-    while low < high {
-        let middle = low + (high - low) / 2;
-        if list[middle].key < key {
-            low = middle + 1;
-        } else {
-            high = middle;
-        }
-    }
-    low
 }
 
 /// What `head` says.
@@ -725,6 +724,12 @@ impl Drop for Leftover {
     }
 }
 
+enum Switch {
+    Stale,
+    Restore,
+    Publish,
+}
+
 /// Makes a table that has more places than the last one.
 pub struct Merge {
     folder: String,
@@ -741,29 +746,32 @@ pub struct Merge {
 impl Merge {
     /// This can take long, and doesn't need the `Disk`.
     pub fn run(&self) -> Result<(), String> {
-        self.try_run().map_err(|error| {
+        // Each part of all possible keys has about as many entries.
+        let parts = self.count / MOVED_AT_ONCE as u64 + 1;
+        self.try_run(parts).map_err(|error| {
             // If the disk is full, others need the room.
             let _ = std::fs::remove_file(table_path(&self.folder, self.new.0));
             format!("{}: {error}", self.folder)
         })
     }
 
-    fn try_run(&self) -> Result<(), Error> {
+    fn try_run(&self, parts: u64) -> Result<(), Error> {
+        if parts == 0 {
+            return Err(Error::from(ErrorKind::InvalidInput));
+        }
         let old = Table::open(&table_path(&self.folder, self.old.0), self.old.1)?;
         let new = Table::new(&table_path(&self.folder, self.new.0), self.new.1)?;
         let at_once = std::cmp::min(MANY_BUCKETS, old.buckets);
         let mut bytes = vec![0; BUCKET_SIZE * at_once as usize];
         let mut runs: Vec<Reader> = self.runs.iter().map(Reader::new).collect();
         let mut entries = Vec::new();
-        let mut next = 0;
+        let mut remaining = self.entries.as_slice();
         let mut bucket = 0;
-        // Each part of all possible keys has about as many entries.
-        let parts = self.count / MOVED_AT_ONCE as u64 + 1;
         let mut part = 0;
         while part < parts {
             part += 1;
-            let limit = ((part as u128) << 64) / parts as u128;
-            while (bucket as u128) << 64 < limit * old.buckets as u128 {
+            let limit = layout::limit(part, parts);
+            while layout::move_bucket(bucket, old.buckets, limit) {
                 old.read(bucket, &mut bytes)?;
                 let mut i = 0;
                 while i < SLOTS * at_once as usize {
@@ -775,10 +783,9 @@ impl Merge {
                 }
                 bucket += at_once;
             }
-            while next < self.entries.len() && (self.entries[next].key as u128) < limit {
-                entries.push(self.entries[next]);
-                next += 1;
-            }
+            let (batch, rest) = layout::split(remaining, limit);
+            entries.extend_from_slice(batch);
+            remaining = rest;
             for run in &mut runs {
                 run.take_below(limit, &mut entries)?;
             }
@@ -840,7 +847,7 @@ fn remove_others(folder: &str, summary: &Summary) -> Result<(), Error> {
             let is_mine = ["pieces-", "table-", "run-"]
                 .iter()
                 .any(|start| name.starts_with(start));
-            if is_mine && name != pieces && name != table {
+            if layout::obsolete(is_mine, name == pieces, name == table) {
                 std::fs::remove_file(format!("{folder}/{name}"))?;
             }
         }
@@ -863,9 +870,28 @@ fn read_pieces(
     pieces: &File,
     at: &mut u64,
     end: u64,
-    mut slots: Option<&mut Vec<Slot>>,
-    mut marks: Option<&mut inspect::Marks>,
+    slots: Option<&mut Vec<Slot>>,
+    marks: Option<&mut inspect::Marks>,
 ) -> Result<u64, Error> {
+    scan_pieces(at, end, slots, marks, READ_SIZE, |from, size| {
+        threads::read_part(pieces, from, size)
+    })
+}
+
+fn scan_pieces(
+    at: &mut u64,
+    end: u64,
+    slots: Option<&mut Vec<Slot>>,
+    mut marks: Option<&mut inspect::Marks>,
+    window: u64,
+    read: impl Fn(u64, usize) -> Result<Vec<u8>, Error>,
+) -> Result<u64, Error> {
+    if *at > end || window < PREFIX as u64 {
+        return Err(Error::from(ErrorKind::InvalidData));
+    }
+    let collect = slots.is_some();
+    let mut unused = Vec::new();
+    let slots = slots.unwrap_or(&mut unused);
     let mut bytes = Vec::new();
     let mut first = *at;
     let mut count = 0;
@@ -873,28 +899,24 @@ fn read_pieces(
         if end - *at < PREFIX as u64 {
             return Err(Error::from(ErrorKind::InvalidData));
         }
-        let mut i = (*at - first) as usize;
-        if i + PREFIX > bytes.len() {
-            bytes = threads::read_part(pieces, *at, std::cmp::min(end - *at, READ_SIZE) as usize)?;
+        let mut prefix = layout::prefix_at(&bytes, first, *at);
+        if prefix.is_empty() {
+            let n = std::cmp::min(end - *at, window) as usize;
+            bytes = read(*at, n)?;
+            if bytes.len() != n {
+                return Err(Error::from(ErrorKind::UnexpectedEof));
+            }
             first = *at;
-            i = 0;
+            prefix = layout::prefix_at(&bytes, first, *at);
         }
-        let size = u32::from_le_bytes([bytes[i], bytes[i + 1], bytes[i + 2], bytes[i + 3]]);
-        let next =
-            layout::piece_end(*at, size, end).ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        let start = *at;
+        if !layout::scan_one(at, end, prefix, collect, slots) {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
         if let Some(starts) = &mut marks {
-            starts.insert(*at);
-        }
-        if let Some(items) = &mut slots {
-            let mut hash = [0; 32];
-            hash.copy_from_slice(&bytes[i + 4..i + PREFIX]);
-            items.push(Slot {
-                key: key_of(&hash),
-                place: (*at / STEP) << 24 | size as u64,
-            });
+            starts.insert(start);
         }
         count += 1;
-        *at = next;
     }
     Ok(count)
 }
@@ -932,18 +954,26 @@ impl Disk {
         let table =
             Table::open(&table_path(folder, summary.table), summary.buckets).map_err(fail)?;
         let size = size_of(&pieces).map_err(fail)?;
-        let end = layout::recovery_end(summary.merged, summary.end, size)
-            .ok_or_else(|| format!("{folder}: invalid committed piece range"))?;
-        if Some(size_of(&table.file).map_err(fail)?) != layout::table_size(summary.buckets) {
-            return Err(format!("{folder}: wrong table length"));
-        }
+        let bytes = size_of(&table.file).map_err(fail)?;
+        let (from, end, trim) = layout::restart(&summary, size, bytes).ok_or_else(|| {
+            if layout::table_size(summary.buckets) != Some(bytes) {
+                format!("{folder}: wrong table length")
+            } else {
+                format!("{folder}: invalid committed piece range")
+            }
+        })?;
         // Parse the pending index before changing either generation. If the
         // committed records are damaged, keep all the evidence for recovery.
         let mut recent = Lists::default();
-        if summary.merged < end {
-            recent.add(places_in(&pieces, summary.merged, end).map_err(fail)?);
+        if from < end {
+            recent.add(places_in(&pieces, from, end).map_err(fail)?);
         }
-        if size > end {
+        // A process can die between rename and directory sync. Make the
+        // observed name durable before retiring either generation.
+        File::open(folder)
+            .and_then(|dir| dir.sync_all())
+            .map_err(fail)?;
+        if trim {
             pieces.set_len(end).map_err(fail)?;
         }
         remove_others(folder, &summary).map_err(fail)?;
@@ -1145,28 +1175,7 @@ impl Disk {
                 i += 1;
             }
         }
-        let mut bucket = self.table.bucket_of(key);
-        let mut bytes = vec![0; BUCKET_SIZE];
-        let mut tried = 0;
-        while tried < self.table.buckets {
-            self.table.read(bucket, &mut bytes)?;
-            let mut i = 0;
-            while i < SLOTS {
-                let slot = slot_at(&bytes, i);
-                if slot.place == 0 {
-                    return Ok(None);
-                }
-                if slot.key == key {
-                    if let Some(found) = take(&slot)? {
-                        return Ok(Some(found));
-                    }
-                }
-                i += 1;
-            }
-            bucket = self.table.after(bucket);
-            tried += 1;
-        }
-        Ok(None)
+        self.table.look(key, take, |error| error)
     }
 
     /// A slot can be stale after a crash, and a hint can be wrong.
@@ -1251,7 +1260,12 @@ impl Disk {
         if self.is_saving {
             return Err(format!("{}: somebody else saves something", self.folder));
         }
-        let place = (self.end / STEP) << 24 | piece.len() as u64;
+        let place = layout::position(self.end, piece.len() as u64).ok_or_else(|| {
+            format!(
+                "{}: invalid piece position at byte {}",
+                self.folder, self.end
+            )
+        })?;
         self.buffer
             .extend_from_slice(&(piece.len() as u32).to_le_bytes());
         self.buffer.extend_from_slice(hash);
@@ -1337,13 +1351,9 @@ impl Disk {
         self.flush()?;
         // A failed background save may have written more than this retry.
         let size = size_of(&self.pieces).map_err(|e| self.fail(e))?;
-        if layout::recovery_end(self.summary.merged, self.end, size).is_none() {
-            return Err(format!(
-                "{}: invalid piece range before commit",
-                self.folder
-            ));
-        }
-        if size > self.end {
+        let cut = layout::spare(self.summary.merged, self.end, size)
+            .ok_or_else(|| format!("{}: invalid piece range before commit", self.folder))?;
+        if cut {
             self.pieces.set_len(self.end).map_err(|e| self.fail(e))?;
         }
         self.pieces.sync_all().map_err(|e| self.fail(e))?;
@@ -1410,7 +1420,9 @@ impl Disk {
         self.recent = other.recent;
         self.is_copy = other.is_copy;
         // A merge that wanted to end meanwhile has given its places back.
-        if let (None, Some((entries, _))) = (&self.merging, other.merging) {
+        if layout::give_back(self.merging.is_some(), other.merging.is_some())
+            && let Some((entries, _)) = other.merging
+        {
             self.recent.add(entries.to_vec());
         }
     }
@@ -1446,7 +1458,13 @@ impl Disk {
     /// Starts to make a new table if many places are in memory and nobody does that yet.
     /// The result has to go to `end_merge`.
     pub fn start_merge(&mut self) -> Option<Merge> {
-        if self.is_saving || self.merging.is_some() || self.recent.count < self.most_recent() {
+        if !layout::may_merge(
+            self.is_saving,
+            self.is_apart,
+            self.merging.is_some(),
+            self.recent.count,
+            self.most_recent(),
+        ) {
             return None;
         }
         Some(self.merge())
@@ -1473,23 +1491,32 @@ impl Disk {
         merge: Merge,
         result: Result<(), String>,
     ) -> Result<Leftover, String> {
-        let is_mine = match &self.merging {
-            Some((entries, _)) => Arc::ptr_eq(entries, &merge.entries),
-            None => false,
+        let (owner, captured) = match &self.merging {
+            Some((entries, end)) => (Arc::ptr_eq(entries, &merge.entries), *end),
+            None => (false, 0),
         };
-        if !is_mine {
-            // There are other files now.
-            return Ok(Leftover {
-                paths: vec![table_path(&merge.folder, merge.new.0)],
-                table: None,
-                _runs: Vec::new(),
-                _merge: merge,
-            });
-        }
-        let result = match result {
-            Ok(()) if self.is_saving => Err(format!("{}: somebody saves something", self.folder)),
-            Ok(()) => self.use_table(&merge).map_err(|error| self.fail(error)),
-            Err(problem) => Err(problem),
+        let result = match layout::decide(owner, self.is_saving, result.is_ok()) {
+            Switch::Stale => {
+                // A replacement can leave a worker behind. After reopening,
+                // even the name of its output may already be in use again.
+                let mut paths = Vec::new();
+                if layout::retire(self.folder == merge.folder, self.summary.table, merge.new.0) {
+                    paths.push(table_path(&merge.folder, merge.new.0));
+                }
+                return Ok(Leftover {
+                    paths,
+                    table: None,
+                    _runs: Vec::new(),
+                    _merge: merge,
+                });
+            }
+            Switch::Restore => Err(match result {
+                Err(problem) => problem,
+                Ok(()) => format!("{}: somebody saves something", self.folder),
+            }),
+            Switch::Publish => self
+                .use_table(&merge, captured)
+                .map_err(|error| self.fail(error)),
         };
         self.merging = None;
         match result {
@@ -1512,14 +1539,20 @@ impl Disk {
     }
 
     /// Returns the last table.
-    fn use_table(&mut self, merge: &Merge) -> Result<Table, Error> {
-        let (number, buckets) = merge.new;
-        let table = Table::open(&table_path(&self.folder, number), buckets)?;
-        let mut next = self.summary.clone();
-        next.table = number;
-        next.buckets = buckets;
-        next.count = merge.count;
-        next.merged = merge.end;
+    fn use_table(&mut self, merge: &Merge, captured: u64) -> Result<Table, Error> {
+        let next = layout::next_index(
+            &self.summary,
+            merge.old,
+            merge.new,
+            merge.count,
+            merge.end,
+            captured,
+        )
+        .ok_or_else(|| Error::from(ErrorKind::InvalidData))?;
+        let table = Table::open(&table_path(&self.folder, next.table), next.buckets)?;
+        if layout::restart(&next, size_of(&self.pieces)?, size_of(&table.file)?).is_none() {
+            return Err(Error::from(ErrorKind::InvalidData));
+        }
         if !self.is_copy {
             write_head(&self.folder, &next, &self.label)?;
         }
@@ -1626,6 +1659,14 @@ impl Disk {
 #[cfg(test)]
 mod tests {
     mod cuts;
+    mod lookup;
+    mod migration;
+    mod placement;
+    mod positions;
+    mod publication;
+    mod recovery;
+    mod switching;
+    mod tail;
 
     use super::*;
 
@@ -2183,18 +2224,23 @@ mod tests {
         disk.commit(b"").unwrap();
         let merge = disk.start_merge().unwrap();
         let result = merge.run();
-        disk.merging = None;
+        let unused = table_path(&folder, merge.new.0);
+        let mut copy = disk.start_copy().unwrap();
+        add(&mut copy, 0, 2000);
+        copy.finish(b"copy").unwrap();
+        let retired = disk.replace(copy).unwrap();
         let leftover = disk.end_merge(merge, result).unwrap();
-        let unused = table_path(&folder, disk.summary.table + 1);
         assert!(is_there(&unused) && !leftover.is_in_use());
         drop(leftover);
         assert!(!is_there(&unused) && is_there(&new));
+        retired.remove();
+        let current = table_path(&folder, disk.summary.table);
 
         // If the client ends before the old one has gone, the next start removes it.
         std::fs::write(&old, b"old").unwrap();
         drop(disk);
         let (disk, _) = Disk::open(&folder).unwrap();
-        assert!(!is_there(&old) && is_there(&new));
+        assert!(!is_there(&old) && !is_there(&new) && is_there(&current));
         check(&disk, 0, 2000);
         std::fs::remove_dir_all(&folder).unwrap();
     }

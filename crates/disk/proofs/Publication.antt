@@ -1,0 +1,144 @@
+-- A commit appends pieces, syncs the file, stages a new head under
+-- another name, renames it and syncs the folder. A copy fills other
+-- files, and its head names them at its end in the same way. A
+-- restart reads `head` only, so until the folder is synced it may
+-- find either name. The OS must keep whole pieces up to a sync it
+-- reports as done.
+from RattleGenerated.Prelude use ℕ, ◌≤◌, ◌<◌, Bool, true, false, cond, Some, None, [], eqb, leb, ltb
+from Prim.Native.Nat use ◌%◌
+from std.List use List, ◌++◌
+from std.Path use ◌≡◌, refl, ap, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from Rattle.disk.specs use IndexHead, table_size, restart, spare
+from Rattle.disk.crate.proofs.Recovery use both
+from Rattle.disk.crate.proofs.Tail use Piece, entries, headers, finish, valid, scan, rebuild
+
+-- Where a commit was when the process stopped.
+pub data Step : Type 0 where
+  writing : Step
+  synced : Step
+  staged : Step
+  renamed : Step
+  sealed : Step
+
+-- Whether a restart finds the new head. Until the folder is synced,
+-- the rename may or may not have lasted.
+abbrev pub visible : Step → Bool → Bool
+visible writing _ = false
+visible synced _ = false
+visible staged _ = false
+visible renamed seen = seen
+visible sealed _ = true
+
+-- The least the pieces file can have kept. The old head's file keeps
+-- the old extent always. The new head's file keeps the new extent once
+-- the data is synced, and only the old one before that.
+abbrev pub kept : Step → ℕ → ℕ → ℕ
+kept writing old _ = old
+kept _ _ new = new
+
+-- Before the rename a restart never finds the new head, after the
+-- folder is synced it always does, and in between it may.
+pub finds : (seen : Bool) →
+  (visible writing seen ≡ false) × (visible synced seen ≡ false) × (visible staged seen ≡ false) ×
+  (visible renamed seen ≡ seen) × (visible sealed seen ≡ true)
+finds seen = grind
+
+-- A head that keeps to the rules, on a file that kept its extent,
+-- always has the same plan: its own extent, and a cut only when the
+-- file is longer.
+pub plan : (w : IndexHead) (d bytes : ℕ) → 16 ≤ w.4 → w.4 ≤ w.5 →
+  eqb (w.4 % 16) 0 ≡ true → eqb (w.5 % 16) 0 ≡ true → w.5 ≤ d → table_size w.2 ≡ Some bytes →
+  restart w d bytes ≡ Some (w.4, w.5, ltb w.5 d)
+plan w d bytes lo hi left right room table = grind (lo, hi, left, right, room, table)
+
+-- At any stop and for either outcome of the rename, the head a
+-- restart finds names an extent that the file it names kept, and the
+-- plan is that head's own: its table, its extent, and a cut only if
+-- that file is longer. A copy names other files than the old head
+-- does. A commit that keeps them gives the same lengths twice.
+pub observed : (step : Step) (seen : Bool) (h next : IndexHead) (before after old new : ℕ) →
+  h.5 ≤ next.5 → leb h.5 before ≡ true → leb (kept step h.5 next.5) after ≡ true →
+  16 ≤ h.4 → h.4 ≤ h.5 → eqb (h.4 % 16) 0 ≡ true → eqb (h.5 % 16) 0 ≡ true →
+  16 ≤ next.4 → next.4 ≤ next.5 → eqb (next.4 % 16) 0 ≡ true → eqb (next.5 % 16) 0 ≡ true →
+  table_size h.2 ≡ Some old → table_size next.2 ≡ Some new →
+  restart (cond (visible step seen) next h) (cond (visible step seen) after before)
+    (cond (visible step seen) new old) ≡
+    Some ((cond (visible step seen) next h).4, (cond (visible step seen) next h).5,
+      ltb (cond (visible step seen) next h).5 (cond (visible step seen) after before))
+observed writing seen h next before after old new later least more a b c e f g i j k l = grind
+observed synced seen h next before after old new later least more a b c e f g i j k l = grind
+observed staged seen h next before after old new later least more a b c e f g i j k l = grind
+observed renamed seen h next before after old new later least more a b c e f g i j k l = grind
+observed sealed seen h next before after old new later least more a b c e f g i j k l = grind
+
+-- What a restart reads into its index are the pieces of the interval
+-- the found head names: all of those, none of what lies before it in
+-- the file and none of what lies beyond it.
+pub reads : (step : Step) (seen : Bool) (h next : IndexHead) (inside : List Piece)
+  (around : List (List ℕ)) →
+  valid (cond (visible step seen) next h).4 inside →
+  finish (cond (visible step seen) next h).4 inside ≡ (cond (visible step seen) next h).5 →
+  scan (cond (visible step seen) next h).4 (cond (visible step seen) next h).5 true []
+    (headers inside ++ around) ≡ Some (entries (cond (visible step seen) next h).4 inside)
+reads step seen h next inside around before fence =
+  rw fence at (rebuild (cond (visible step seen) next h).4 inside around before)
+
+-- A commit that keeps the table moves only the end. From one look at
+-- the file, the old interval gives the old pieces and the new one the
+-- old pieces followed by the new. Nothing of the other commit and
+-- nothing beyond either end is read.
+pub plain : (h next : IndexHead) (pending added : List Piece) (around : List (List ℕ)) →
+  next.4 ≡ h.4 → h.5 ≤ next.5 →
+  valid h.4 pending → finish h.4 pending ≡ h.5 →
+  valid h.5 added → finish h.5 added ≡ next.5 →
+  (scan h.4 h.5 true [] (headers pending ++ (headers added ++ around)) ≡ Some (entries h.4 pending)) ×
+  (scan next.4 next.5 true [] (headers pending ++ (headers added ++ around)) ≡
+    Some (entries h.4 pending ++ entries h.5 added))
+plain h next pending added around same room before fence after last =
+  ( rw fence at (rebuild h.4 pending (headers added ++ around) before)
+  , ap (λ x. scan x next.5 true [] (headers pending ++ (headers added ++ around))) same
+      ∙ (both h.4 h.5 next.5 pending added around before fence after last room).0 )
+
+-- What `spare` accepts, and what the cut it names means.
+pub accepted : (merged end available : ℕ) (trim : Bool) → spare merged end available ≡ Some trim →
+  (16 ≤ merged) × (merged ≤ end) × (end ≤ available) × (eqb (merged % 16) 0 ≡ true) ×
+  (eqb (end % 16) 0 ≡ true) × (trim ≡ true → end < available) × (trim ≡ false → end ≡ available)
+accepted merged end available trim ok = grind ok
+
+-- A commit publishes an extent only after `spare` accepted the file,
+-- and cuts the file when told. So a restart that finds the new head
+-- has nothing to repair.
+pub agrees : (w : IndexHead) (available bytes : ℕ) (trim : Bool) → spare w.4 w.5 available ≡ Some trim →
+  table_size w.2 ≡ Some bytes →
+  restart w (cond trim w.5 available) bytes ≡ Some (w.4, w.5, false)
+agrees w available bytes trim ok table = grind (ok, table)
+
+-- Once the file is cut back to the extent the head names, the same
+-- plan returns with nothing to cut, and the next commit's check
+-- passes on such a file.
+pub settled : (w : IndexHead) (bytes : ℕ) → 16 ≤ w.4 → w.4 ≤ w.5 → eqb (w.4 % 16) 0 ≡ true →
+  eqb (w.5 % 16) 0 ≡ true → table_size w.2 ≡ Some bytes →
+  (restart w w.5 bytes ≡ Some (w.4, w.5, false)) × (spare w.4 w.5 w.5 ≡ Some false)
+settled w bytes lo hi left right table = grind (lo, hi, left, right, table)
+
+-- A publication that stops before the rename is in one of the first
+-- three steps, and a restart then cannot find the new head.
+pub stopped : (step : Step) (seen : Bool) →
+  (step ≡ writing) ⊎ (step ≡ synced) ⊎ (step ≡ staged) → visible step seen ≡ false
+stopped step seen (inl first) = rw first
+stopped step seen (inr (inl second)) = rw second
+stopped step seen (inr (inr third)) = rw third
+
+-- It leaves the old head, however much of the new tail the file
+-- already holds, and a restart cuts back to the old extent.
+pub aborted : (step : Step) (seen : Bool) (h next : IndexHead) (before after old new : ℕ) →
+  visible step seen ≡ false → h.5 ≤ next.5 → leb (kept step h.5 next.5) after ≡ true →
+  ltb h.5 before ≡ true →
+  16 ≤ h.4 → h.4 ≤ h.5 → eqb (h.4 % 16) 0 ≡ true → eqb (h.5 % 16) 0 ≡ true →
+  16 ≤ next.4 → next.4 ≤ next.5 → eqb (next.4 % 16) 0 ≡ true → eqb (next.5 % 16) 0 ≡ true →
+  table_size h.2 ≡ Some old → table_size next.2 ≡ Some new →
+  restart h before old ≡ Some (h.4, h.5, true)
+aborted step seen h next before after old new hidden later least beyond a b c e f g i j k l =
+  grind (hidden, beyond,
+    observed step seen h next before after old new later (grind beyond) least a b c e f g i j k l)

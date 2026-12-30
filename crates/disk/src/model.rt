@@ -1,0 +1,25 @@
+use std::marker::Model;
+
+impl Model for super::Slot {
+    ghost Value = { specs.Slot };
+    ghost Slot = { λ key place. (key, place) };
+}
+
+impl Model for super::Probe {
+    ghost Value = { specs.Probe };
+    ghost Stop = { specs.stop };
+    ghost Skip = { specs.skip };
+    ghost Check = { specs.check };
+}
+
+impl Model for super::Summary {
+    ghost Value = { specs.IndexHead };
+    ghost Summary = { λ pieces table buckets count merged end base. (pieces, table, buckets, count, merged, end, base) };
+}
+
+impl Model for super::Switch {
+    ghost Value = { specs.Switch };
+    ghost Stale = { specs.stale };
+    ghost Restore = { specs.restore };
+    ghost Publish = { specs.publish };
+}

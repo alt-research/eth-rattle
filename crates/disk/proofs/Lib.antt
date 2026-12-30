@@ -4,20 +4,30 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use with_elements
 from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
 from std.Bool use true
-from native.List use length, drop, take, length-drop, elements, lengths
+from native.List use take-append-drop, take-length, length-take_of_le, length, drop, take, length-drop, elements, lengths
 from std.List use append-nil, append_assoc
 from Prim.Native.Nat use ℕ, ◌^◌, ◌<◌, ◌%◌, ◌+◌
 from Rattle.core.specs.Numbers.Bits use little_endian, of_little_endian
-from Rattle.disk.specs use encode, decode, word, matches, extract
+from Rattle.disk.specs use encode, decode, word, matches, extract, position, start, size, hint_start, piece_end
 from RattleGenerated.Prelude use Some, ◌≤◌
 from std.List use List, ◌++◌
 from std.Path use ◌≡◌
+from Rattle.disk.crate.needs use layout-first_at-loop-low-preserved-goal
+from Rattle.disk.crate.needs use layout-split-returns-clause-cut-goal
+from std.Logic use inl, inr
+pub mod Tail
+pub mod Lookup
+pub mod Migration
+pub mod Placement
+pub mod Switching
+pub mod Recovery
+pub mod Publication
 
 -- All eight bytes of a stored word survive, irrespective of the suffix.
 pub stored_word : (n : ℕ) (xs : List ℕ) → n < 2 ^ 64 → word (little_endian 8 n ++ xs) 0 ≡ n
 stored_word n xs small = grind
 
-pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc)
+pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc, take-append-drop, take-length, length-take_of_le)
 
 -- The v4 encoder preserves all eight fields and the entire label.
 pub round_trip : (pieces table count end base merged buckets : ℕ) (label : List ℕ)
@@ -71,3 +81,35 @@ exact-piece bytes at place hash raw ok =
   let hit : matches place prefix hash ≡ true = grind ok in
   let identity = identifies place prefix hash hit in
   grind (ok, length-drop (at + 36) bytes, identity.1, identity.2)
+
+-- The packed position identifies exactly one offset and payload length.
+pub position_unique : (a b n m p : ℕ) → position a n ≡ Some p → position b m ≡ Some p →
+  (a ≡ b) × (n ≡ m)
+position_unique a b n m p left right = grind (left, right)
+
+-- A committed complete piece is readable at the position used on append
+-- and when rebuilding the index, even if its end exceeds 16 TiB.
+pub position_round_trip : (at n end p next : ℕ) →
+  position at n ≡ Some p → piece_end at n end ≡ Some next →
+  (start p ≡ at) × (size p ≡ n) × (hint_start p end ≡ Some at) × (p < 2 ^ 64)
+position_round_trip at n end p next packed fits = grind (packed, fits)
+
+-- The prefix written at this position passes the same check on lookup.
+pub written_prefix : (at n p : ℕ) (name : List ℕ) →
+  position at n ≡ Some p → length name ≡ 32 →
+  matches p (little_endian 4 n ++ name) name ≡ true
+written_prefix at n p name packed full = grind (packed, full, same_bytes name name)
+
+pub layout-first_at-loop-low-preserved {𝓁} : layout-first_at-loop-low-preserved-goal {𝓁}
+layout-first_at-loop-low-preserved known =
+  let inv = known.loop-low.invariant in
+  (grind (known), grind (known), λ cut split.
+    grind (known, inv.2 cut split, split.1 known.middle.result known.element-list.value known.element-list.is))
+
+pub layout-split-returns-clause-cut {𝓁} : layout-split-returns-clause-cut-goal {𝓁}
+layout-split-returns-clause-cut known small i cut =
+  elim known.if-limit.branch [
+    inl last ↦ absurd (omega (last.if-limit.is, small))
+  | inr part ↦ grind (known.split_at.ensures.front, part.cut-is,
+      part.first_at-cut.ensures.lower i cut, length-take_of_le i known.args.slots.now cut.0)
+  ]

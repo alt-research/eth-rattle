@@ -1,0 +1,122 @@
+-- A start of the block store after the node was stopped. The lines
+-- before a sync that the system reported as done are on the disk, and
+-- the state was saved only after such a sync, for a block before it.
+-- So a start keeps that block, whatever the files hold beyond it, or
+-- refuses. It never goes on from a state whose block it cut off.
+--
+-- The model sees the last `lines` of the index. `whole` has a flag for
+-- each line after the safe mark, and `found` says how many of the last
+-- lines are whole lines of the index at all: the rest is cut off
+-- there. `Some s` says that the block of the state on disk is line s
+-- of the last lines, so there are `suc s` lines up to and including
+-- it; `None` that it isn't among them, and then `before` says whether
+-- it is before the damaged place, and `first` that it is the first
+-- block, which the caller adds again.
+from RattleGenerated.Prelude use
+    ℕ, Bool, true, false, None, Option, Some, length, ◌+◌, ◌-◌, ◌<◌, ◌≤◌, ◌||◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌∙◌
+from std.Logic use inl, inr, ◌⊎◌
+from native.List use take, get_elem?, length, length-take_of_le
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_take
+from Rattle.node.specs use safe_at, whole_prefix, may_cut, plan, start, finds
+
+-- The cut of a start that finds the block of the state among the last
+-- lines is after that block, whatever the lines after it hold.
+pub after_state : (s : ℕ) (whole : List Bool) →
+  plan (Some s) (suc s + length whole) whole ≡ (suc s, suc s + whole_prefix whole)
+after_state s whole = grind
+
+-- Every line a start keeps after the safe mark is whole, and the first
+-- it lets go isn't.
+pub whole_kept : (whole : List Bool) (i : ℕ) → i < whole_prefix whole → get_elem? whole i ≡ Some true
+whole_kept [] i impossible = absurd (omega impossible)
+whole_kept (true ∷ rest) zero _ = refl
+whole_kept (false ∷ rest) zero impossible = absurd (omega impossible)
+whole_kept (true ∷ rest) (suc i) less = whole_kept rest i (omega less)
+whole_kept (false ∷ rest) (suc i) impossible = absurd (omega impossible)
+
+pub stops_at : (whole : List Bool) → whole_prefix whole < length whole →
+  get_elem? whole (whole_prefix whole) ≡ Some false
+stops_at [] impossible = absurd (omega impossible)
+stops_at (true ∷ rest) within = stops_at rest (omega within)
+stops_at (false ∷ rest) _ = refl
+
+-- A run of whole lines at the start is kept, however long it is.
+pub whole_lower : (whole : List Bool) (n : ℕ) → n ≤ length whole →
+  ((i : ℕ) → i < n → get_elem? whole i ≡ Some true) → n ≤ whole_prefix whole
+whole_lower [] n at_most _ = omega (at_most)
+whole_lower (is_whole ∷ rest) zero _ _ = omega
+whole_lower (true ∷ rest) (suc n) at_most all =
+  omega (whole_lower rest n (omega at_most) (λ i less. all (suc i) (omega less)))
+whole_lower (false ∷ rest) (suc n) _ all = absurd (grind (all zero (omega)))
+
+-- The block of the state on disk was made safe by a sync before the
+-- state was saved, so its line and those before it are whole however
+-- the node was stopped. A start keeps them, and the whole ones after
+-- them, and cuts at the first that isn't.
+pub intact : (s d : ℕ) (whole : List Bool) (found : ℕ) (first : Bool) →
+  s < d → d ≤ suc s + length whole → d ≤ found →
+  ((i : ℕ) → i < d - suc s → get_elem? whole i ≡ Some true) →
+  start (Some s) (suc s + length whole) whole found first false ≡
+    Some (suc s, suc s + whole_prefix whole) × d ≤ suc s + whole_prefix whole
+intact s d whole found first safe within reached all =
+  let kept : d - suc s ≤ whole_prefix whole = whole_lower whole (d - suc s) (omega within) all in
+  grind (safe, kept, reached)
+
+-- Whatever a start keeps, it keeps the block of the state on disk too,
+-- unless that is the first block, which the caller adds again, or it is
+-- before the last lines and so before both cuts.
+pub keeps : (synced : Option ℕ) (lines : ℕ) (whole : List Bool) (found : ℕ) (first before : Bool) (safe kept : ℕ) →
+  start synced lines whole found first before ≡ Some (safe, kept) →
+  ((s : ℕ) → synced ≡ Some s → s < kept) × (synced ≡ None → (first ≡ true) ⊎ (before ≡ true))
+keeps None lines whole found first before safe kept opened =
+  (λ s later. absurd (grind later), grind opened)
+keeps (Some s) lines whole found first before safe kept opened =
+  (grind opened, λ none. absurd (grind none))
+
+-- A start that would lose the block of the state refuses, and only then.
+pub refuses : (synced : Option ℕ) (lines : ℕ) (whole : List Bool) (found : ℕ) (first before : Bool) →
+  (may_cut synced found first before ≡ false) ⊎ (may_cut synced (plan synced lines whole).1 first before ≡ false) →
+  start synced lines whole found first before ≡ None
+refuses synced lines whole found first before (inl first_cut) = grind first_cut
+refuses synced lines whole found first before (inr second_cut) = grind second_cut
+
+pub opens : (synced : Option ℕ) (lines : ℕ) (whole : List Bool) (found : ℕ) (first before : Bool) (safe kept : ℕ) →
+  start synced lines whole found first before ≡ Some (safe, kept) →
+  may_cut synced found first before ≡ true × may_cut synced kept first before ≡ true
+opens synced lines whole found first before safe kept opened = grind opened
+
+-- The block of the state is before the last lines, with its line among
+-- those the start reads: it finds it, and may cut the files at the
+-- first line that isn't whole.
+pub finds_it : (index : List Bool) (s : ℕ) → s < length index → get_elem? index s ≡ Some true →
+  finds index ≡ true
+finds_it [] s beyond _ = absurd (omega beyond)
+finds_it (true ∷ rest) zero _ _ = refl
+finds_it (false ∷ rest) zero _ here = absurd (grind here)
+finds_it (true ∷ rest) (suc s) _ _ = refl
+finds_it (false ∷ rest) (suc s) less here = finds_it rest s (omega less) here
+
+pub before_lines : (index : List Bool) (s found : ℕ) → s < found → found ≤ length index →
+  get_elem? index s ≡ Some true → finds (take found index) ≡ true
+before_lines index s found before at_most here =
+  finds_it (take found index) s (grind (length-take_of_le found index at_most, before))
+    (at_take index found s before ∙ here)
+
+pub earlier : (index : List Bool) (whole : List Bool) (s found : ℕ) →
+  s < found → found ≤ length index → get_elem? index s ≡ Some true →
+  start None (length whole) whole found false (finds (take found index)) ≡ Some (zero, whole_prefix whole)
+earlier index whole s found before at_most here =
+  grind (before_lines index s found before at_most here)
+
+-- The block of the state isn't before the damaged place and isn't the
+-- first block: nothing may be cut off, so the store isn't opened.
+pub lost : (whole : List Bool) (found : ℕ) → start None (length whole) whole found false false ≡ None
+lost whole found = refl
+
+-- The first block comes back through the caller, so any cut is fine.
+pub first_block : (whole : List Bool) (found : ℕ) →
+  start None (length whole) whole found true false ≡ Some (zero, whole_prefix whole)
+first_block whole found = grind
