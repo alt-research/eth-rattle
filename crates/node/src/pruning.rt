@@ -11,3 +11,18 @@ pub(super) fn covered(saves: &[(u64, bool)], head: u64) -> bool
     }
     false
 }
+
+/// The first pass takes just the newest save. Later passes may skip
+/// only the leading stretch already copied, even after saves rotate.
+#[total]
+pub(super) fn resume(seen: &[bool], first: bool) -> usize
+    ensures { result ≡ specs.resume seen.now first }
+    ensures bound { result ≤ length seen.now }
+    ensures newest { first ≡ true → 0 < length seen.now → result + 1 ≡ length seen.now }
+{
+    if first {
+        seen.len().saturating_sub(1)
+    } else {
+        super::restart::whole_prefix(seen)
+    }
+}

@@ -988,3 +988,33 @@ fn a_saved_sibling_does_not_cover_the_head() {
     tester.follow(old);
     tester.grow(old, 2);
 }
+
+/// Each save arrives after the previous workers finish. The window
+/// eventually loses its oldest entry, but must still gain every new one.
+#[test]
+fn copy_catches_new_saves_in_successive_rounds() {
+    let mut t = alone(1016);
+    let mut head = t.grow(0, KEPT);
+    t.copy(true);
+    assert!(t.copier.is_some());
+    for _ in 0..3 {
+        let previous = t.node().saved();
+        head = t.grow(head, SURE / 2);
+        assert!(t.node().saved() > previous);
+        t.copy(true);
+        assert!(t.copier.is_some());
+        assert_eq!(t.counts[2], 0);
+    }
+    let newest = t.node().saved();
+    t.copy(true);
+    assert!(t.copier.is_none());
+    assert_eq!(t.counts[2], 1);
+    let path = format!("{}/{}/tries", t.folder, t.turn);
+    let hash = t.node().at_number(newest).unwrap();
+    assert_eq!(disk::Disk::label(&path).unwrap(), Some(hash.to_vec()));
+    // Restoring later blocks can itself advance the save mark.
+    t.restart();
+    assert!(t.node().saved() >= newest);
+    t.follow(head);
+    t.grow(head, 2);
+}

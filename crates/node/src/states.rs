@@ -481,30 +481,32 @@ impl Node {
 
     /// What somebody who copies has to do next, with so many threads.
     pub fn next_round(&mut self, copier: &Copier, threads: usize) -> Result<Round, String> {
-        let mut copied = self.copied.take().unwrap_or_default();
-        let before = copied.len();
-        // The first round takes long if the state is large, and those before the newest state may
-        // be too old after it.
-        let skipped = match before {
-            0 => self.saves.len().saturating_sub(1),
-            _ => 0,
+        let Some((_, newest)) = self.saves.last().copied() else {
+            return Err(String::from("no state is on disk"));
         };
-        for (_, hash) in &self.saves[skipped..] {
-            if !copied.contains(hash) {
-                if let Some(known) = self.block(hash) {
+        let Some(mut copied) = self.copied.take() else {
+            return Err(String::from("no copy in progress"));
+        };
+        // The first pass can take long enough to age out older saves.
+        // Recompute membership by full block hash on each new window.
+        let seen: Vec<bool> = self.saves.iter().map(|(_, h)| copied.contains(h)).collect();
+        let start = crate::pruning::resume(&seen, copied.is_empty());
+        if start < self.saves.len() {
+            for (index, (_, hash)) in self.saves.iter().enumerate().skip(start) {
+                if !seen[index] {
+                    // A gap is not evidence of convergence. In particular
+                    // never label the new disk with a root we skipped.
+                    let Some(known) = self.block(hash) else {
+                        return Err(String::from("missing block for a saved state"));
+                    };
                     copier.add(&known.header.state_root);
                     copied.push(*hash);
                 }
             }
-        }
-        if copied.len() > before {
             self.copied = Some(copied);
             return Ok(Round::Copy(self.runner.state.views(threads)));
         }
-        let newest = match self.saves.last() {
-            Some((_, last)) => *last,
-            None => return Err(String::from("no state is on disk")),
-        };
+        self.copied = Some(copied);
         self.check_saves()?;
         // Until `use_copy`, nothing else may write to the disk.
         self.is_going_over = true;

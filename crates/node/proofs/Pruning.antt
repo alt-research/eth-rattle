@@ -1,10 +1,12 @@
 -- Replay depends on the current canonical hash at each saved height,
 -- not just on how recently the corresponding files were written.
-from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, cond, leb, ◌&&◌, ◌≤◌, ◌≡◌
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, cond, leb, ◌&&◌, ◌≤◌, ◌<◌, ◌≡◌
 from Prim.Native.Nat use suc, zero
-from native.List use get_elem?
+from native.List use get_elem?, length
+from std.Path use refl
 from std.List use List, [], ◌∷◌
-from Rattle.node.specs use covered
+from Rattle.node.specs use covered, resume, whole_prefix
+from Rattle.node.crate.proofs.Restart use whole_kept
 
 -- Construct a witness to the actual scan. It is only used when
 -- covered is true, so no sentinel can be taken for a real save.
@@ -31,3 +33,28 @@ pub accepts : (xs : List (ℕ × Bool)) (h i n : ℕ) →
 accepts [] _ _ _ bad _ = absurd (grind bad)
 accepts (s ∷ rest) h zero n here le = grind (here, le)
 accepts (s ∷ rest) h (suc i) n here le = grind (accepts rest h i n here le)
+
+-- The observations are recomputed by hash from the current saves.
+-- In particular there is no assumption about a stable window.
+pub caught_up : (seen : List Bool) (first : Bool) → resume seen first ≡ length seen →
+  (i : ℕ) → i < length seen → get_elem? seen i ≡ Some true
+caught_up seen true done i within = absurd (grind (done, within))
+caught_up seen false done i within = whole_kept seen i (omega (done, within))
+
+-- After a successful catch-up pass, all entries from the old gap
+-- onwards have been copied. Earlier entries keep their status.
+abbrev pub copied : List Bool → ℕ → List Bool
+copied [] _ = []
+copied (_ ∷ rest) zero = true ∷ copied rest zero
+copied (x ∷ rest) (suc n) = x ∷ copied rest n
+
+filled : (xs : List Bool) → whole_prefix (copied xs 0) ≡ length (copied xs 0)
+filled [] = refl
+filled (x ∷ xs) = grind (filled xs)
+
+-- If no new saves arrive, the next pass finishes.
+pub quiescent : (xs : List Bool) →
+  resume (copied xs (resume xs false)) false ≡ length (copied xs (resume xs false))
+quiescent [] = refl
+quiescent (false ∷ xs) = grind (filled xs)
+quiescent (true ∷ xs) = grind (quiescent xs)

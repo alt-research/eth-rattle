@@ -1,4 +1,4 @@
-from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌
+from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌, length
 from Prim.Native.Nat use suc, zero
 from std.List use List, [], ◌∷◌
 
@@ -61,3 +61,7 @@ must_sync written safe checked = leb (checked / 2) (written - safe)
 abbrev pub covered : List (ℕ × Bool) → ℕ → Bool
 covered [] _ = false
 covered (s ∷ rest) h = (leb s.0 h && s.1) || covered rest h
+
+-- A round starts at this offset. Just the end means no more work.
+abbrev pub resume : List Bool → Bool → ℕ
+resume seen first = cond first (length seen - 1) (whole_prefix seen)
