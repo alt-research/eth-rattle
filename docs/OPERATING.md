@@ -15,10 +15,11 @@ nobody has made blocks with it for a live network. Don't let a validator with re
 | Disk | 55 to 81 GB | It grows by what blocks change until the old states are removed. **Keep twice the size free**, see below. An SSD, since the state is read in small pieces all over the files. |
 | Blocks | 16 kB each on average, so about 0.1 GB a day | They are never removed. |
 
-Mainnet's state is several times as large: [513 GB of files](TESTS.md#mainnet). There, the client needs
-much more memory too. Version 0.3.0 with a flat state had 9 GB one hour after it had caught up, and
-10 GB a day later. It still went up by 1 to 2 GB a day, and we don't know yet where that ends. So use a
-machine with at least 32 GB, watch `memory_bytes`, and start the client again if it takes too much.
+Mainnet's state is several times as large, with [513 GB of files](TESTS.md#mainnet) in an earlier test.
+When version 0.3.0 [followed mainnet with a flat state](TESTS.md#following-mainnet-with-a-flat-state),
+its resident memory grew from 9.0 GB one hour after catching up to 10.1 GB after a day, 10.8 GB after
+two days and 11.5 GB after 71 hours. We don't know where it levels off. Use a machine with at least
+32 GB, watch `memory_bytes`, and start the client again if it takes too much.
 
 ## A flat state
 

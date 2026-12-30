@@ -532,6 +532,36 @@ over 8, and the slowest 13. The eight slowest are full of large transactions to 
 six of them that were looked at more closely, one account sends several of these. The client now
 runs all of them ahead, but no such block came while that was measured.
 
+### Following mainnet with a flat state
+
+Version 0.3.0 ran beside Lighthouse for 72 hours and 2 minutes, from 27 December 2026 at 18:47 UTC
+until the scheduled stop on 30 December at 18:50 UTC. The client ran in one process and exited
+with status 0. Its log had no invalid blocks or panics.
+
+The client opened a [flat state](#a-flat-state) at block 26,713,621. At the first check it was
+9,933 blocks behind a public node. The heads were first level 16 minutes and 1 second after
+startup, at block 26,723,629. That time includes opening the files.
+
+Every five minutes the watcher took the lower of the two head numbers, went back eight blocks and
+compared both the block hash and the state root there. **All 864 comparisons agreed on both values.**
+Starting with the first equal heads, the two nodes reported the same height at 823 of 861 checks.
+The client was one block behind at 37 checks and five blocks ahead once. At the last check both
+were at 26,745,000.
+
+From the first check with equal heads until shutdown the client logged 21,391 calls to
+`newPayload` that returned `VALID`. They covered all 21,380 heights from 26,723,630 through
+26,745,009. Eleven heights had two calls with different block hash prefixes. Both calls count.
+The client timed reading and inserting the payload. These times exclude `forkchoiceUpdated`.
+The [offline replay](#beside-ethrex-on-mainnet) times the answer from outside the client.
+
+| Live validation | Mean | Median | 95th percentile | 99th percentile | Slowest |
+|---|---:|---:|---:|---:|---:|
+| Time inside the client | 44.35 ms | 36 ms | 95 ms | 179 ms | 870 ms |
+
+The slowest call was for block 26,739,358 with 40,242,288 gas. The mean was 30,361,973 gas per call.
+The highest sampled resident memory was 11.64 GB. At the last check it was 11.49 GB. The client's
+files grew from 548 to 593 GB and reached 648 GB during the run.
+
 ### A smaller table
 
 The table that says where each node of the state is on the disk only grew to twice its size. With
@@ -1291,7 +1321,7 @@ for which ethrex took more than 0.3 seconds in each turn, and 0.56 on average. W
 47.9.
 
 After 1,900 blocks without a pause, both have more in memory. This comparison has one turn each, and eth-rattle is version
-0.3.0:
+0.3.0. The times below measure the answer to `newPayload`. The following call to `forkchoiceUpdated` was timed separately.
 
 | Blocks 26,713,322 to 26,713,621 | eth-rattle | ethrex |
 |---|---|---|
@@ -1303,8 +1333,9 @@ After 1,900 blocks without a pause, both have more in memory. This comparison ha
 | Reads from the disk for a block, with those after it | 995 | **619** |
 | Memory of its own | **5.1 GB** | 34.6 GB |
 
-eth-rattle was faster on 248 of these 300 blocks. The day before, version 0.2.0 took 55.4 ms for them on average, and
-ethrex 45.3.
+eth-rattle answered `newPayload` sooner on 248 of these 300 blocks. Adding the time for `forkchoiceUpdated` on each
+block gives averages of 36.6 ms for eth-rattle and 48.1 ms for ethrex, with eth-rattle faster on 257 blocks. The day
+before, version 0.2.0 took 55.4 ms on average for `newPayload` on the same blocks, and ethrex 45.3 ms.
 
 On 26 December, version 0.2.0 of eth-rattle was still slower on the same computer:
 
