@@ -62,6 +62,14 @@ transaction count N up to 2^30, the extras length predicate accepts exactly 0,
 20N, 32N or 52N bytes. The contract covers this length calculation. Counting
 transactions and checking their hashes are separate operations.
 
+The writer and the recovery scan use the same `position` function.
+The upper 40 bits hold the start in 16-byte steps and the lower 24 the
+payload length. The start must be nonzero, aligned and below 16 TiB.
+The last piece can still end beyond that boundary. The contracts and
+[lemmas](crates/disk/proofs/Lib.antt) prove that each accepted position
+recovers both inputs uniquely, that its complete piece passes the range
+check and that the encoded length and name pass the prefix check.
+
 Four total contracts support deep inspection. `fits_piece` checks a committed
 prefix and payload against an end offset using unbounded addition in its
 specification. `hint_start` decodes a packed position and proves that an accepted

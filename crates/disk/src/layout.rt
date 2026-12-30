@@ -191,6 +191,34 @@ pub fn probe_reaches(home: u64, bucket: u64, buckets: u64, full: u64) -> bool
     }
 }
 
+/// Store a nonzero 40-bit step and a 24-bit length. Only the start
+/// needs to fit: the final piece can extend beyond the last step.
+#[total]
+pub fn position(at: u64, size: u64) -> Option<u64>
+    ensures { result ≡ specs.position at size }
+    ensures start { (p : ℕ) → result ≡ Some p → specs.start p ≡ at }
+    ensures size { (p : ℕ) → result ≡ Some p → specs.size p ≡ size }
+{
+    if at < 16 || !at.is_multiple_of(16) || at >= (1u64 << 44) || size > 0xff_ffff {
+        return None;
+    }
+    Some((at / 16) * 16777216 + size)
+}
+
+#[total]
+pub fn start(place: u64) -> u64
+    ensures { result ≡ specs.start place }
+{
+    (place / 16777216) * 16
+}
+
+#[total]
+pub fn size(place: u64) -> u64
+    ensures { result ≡ specs.size place }
+{
+    place % 16777216
+}
+
 /// Decode the 40-bit offset in steps and the 24-bit length. A zero
 /// position and a reference outside the committed file cannot be used.
 #[total]
@@ -198,9 +226,8 @@ pub fn hint_start(place: u64, end: u64) -> Option<u64>
     ensures { result ≡ specs.hint_start place end }
     ensures bounded { (at : ℕ) → result ≡ Some at → (16 ≤ at) × (at + 36 ≤ end) }
 {
-    let at = (place / 16777216) * 16;
-    let size = place % 16777216;
-    if fits_piece(at, size, end) {
+    let at = start(place);
+    if fits_piece(at, size(place), end) {
         Some(at)
     } else {
         None
@@ -213,7 +240,7 @@ pub fn hint_start(place: u64, end: u64) -> Option<u64>
 pub fn hint_length(place: u64, stored: u32) -> bool
     ensures { result ≡ specs.hint_length place stored }
 {
-    place % 16777216 == stored as u64
+    size(place) == stored as u64
 }
 
 /// A candidate from a hint or a table is usable only with the full
@@ -237,7 +264,7 @@ pub fn matches(place: u64, prefix: &[u8], hash: &[u8; 32]) -> bool
 pub fn extract(mut bytes: Vec<u8>, at: usize, place: u64, hash: &[u8; 32]) -> Option<Vec<u8>>
     ensures { result ≡ specs.extract bytes at place hash.now }
 {
-    if at > bytes.len() || bytes.len() - at != 36 + (place % 16777216) as usize {
+    if at > bytes.len() || bytes.len() - at != 36 + size(place) as usize {
         return None;
     }
     if !matches(place, bytes.split_at(at).1.split_at(36).0, hash) {

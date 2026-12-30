@@ -86,13 +86,24 @@ probe_reaches home bucket buckets full =
   leb (home + 1) buckets && leb (bucket + 1) buckets &&
     leb (cond (leb home bucket) bucket (buckets + bucket)) (home + full)
 
+-- Arithmetic here is unbounded. The first 16 bytes are reserved.
+abbrev pub position : ℕ → ℕ → Option ℕ
+position at n =
+  cond (leb 16 at && eqb (at % 16) 0 && leb (at + 1) 17592186044416 && leb n 16777215)
+    (Some ((at / 16) * 16777216 + n)) None
+
+abbrev pub start : ℕ → ℕ
+start p = (p / 16777216) * 16
+
+abbrev pub size : ℕ → ℕ
+size p = p % 16777216
+
 abbrev pub hint_start : ℕ → ℕ → Option ℕ
 hint_start place end =
-  let at = (place / 16777216) * 16 in
-  cond (fits_piece at (place % 16777216) end) (Some at) None
+  cond (fits_piece (start place) (size place) end) (Some (start place)) None
 
 abbrev pub hint_length : ℕ → ℕ → Bool
-hint_length place stored = eqb (place % 16777216) stored
+hint_length place stored = eqb (size place) stored
 
 abbrev pub same : List ℕ → List ℕ → Bool
 same = list_eq (λ x y. is_eq (nat_cmp x y))
@@ -103,6 +114,6 @@ matches place prefix hash = eqb (length prefix) 36 &&
 
 abbrev pub extract : List ℕ → ℕ → ℕ → List ℕ → Option (List ℕ)
 extract bytes at place hash =
-  cond (eqb (length bytes) (at + 36 + place % 16777216)
+  cond (eqb (length bytes) (at + 36 + size place)
         && matches place (take 36 (drop at bytes)) hash)
     (Some (drop (at + 36) bytes)) None
