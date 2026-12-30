@@ -460,8 +460,14 @@ impl Node {
     /// The saved states can all be those of a chain that was left. The copy wouldn't have the ones
     /// that the head needs, and nobody could go on from there.
     fn check_saves(&self) -> Result<(), String> {
-        let mut saves = self.saves.iter();
-        match saves.any(|(_, save)| self.is_before(save, &self.head)) {
+        // Take a fresh snapshot even at handoff. An equally high block
+        // of another fork cannot serve as a starting point.
+        let head = self.head_header().number;
+        let mut saves = Vec::with_capacity(self.saves.len());
+        for &(height, hash) in &self.saves {
+            saves.push((height, self.at_number(height) == Some(hash)));
+        }
+        match crate::pruning::covered(&saves, head) {
             true => Ok(()),
             false => Err(String::from("no saved state comes before the head")),
         }

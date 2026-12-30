@@ -17,6 +17,13 @@ mod pages;
 mod parity;
 mod places;
 mod pool;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod pruning;
+#[cfg(cargo_build)]
+mod pruning {
+    include!(concat!(env!("OUT_DIR"), "/pruning.rs"));
+}
 mod quick;
 #[rustfmt::skip]
 #[cfg(not(cargo_build))]

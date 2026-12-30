@@ -6,6 +6,7 @@ fn main() {
     println!("cargo::rustc-cfg=cargo_build");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     for (source, rust) in [
+        ("src/pruning.rt", "pruning.rs"),
         ("src/restart.rt", "restart.rs"),
         ("src/store/mark.rt", "mark.rs"),
     ] {

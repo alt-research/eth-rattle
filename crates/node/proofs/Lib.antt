@@ -2,8 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.node.specs use may_cut, safe_at, whole_prefix
+from Rattle.node.specs use may_cut, safe_at, whole_prefix, covered
 from Rattle.node.crate.needs use
+    pruning-covered-returns-goal,
     restart-may_cut-returns-clause-state-goal, restart-may_cut-returns-clause-elsewhere-goal,
     restart-safe_at-returns-goal, restart-safe_at-returns-clause-within-goal,
     restart-whole_prefix-returns-goal, restart-whole_prefix-returns-clause-bound-goal,
@@ -11,6 +12,7 @@ from Rattle.node.crate.needs use
     store-mark-settled-returns-clause-moved-goal, store-mark-settled-returns-clause-refuses-goal,
     store-mark-must_sync-returns-goal, store-mark-must_sync-returns-clause-window-goal
 
+pub mod Pruning
 pub mod Restart
 pub mod Save
 
@@ -61,3 +63,6 @@ store-mark-must_sync-returns known = grind
 
 pub store-mark-must_sync-returns-clause-window {𝓁} : store-mark-must_sync-returns-clause-window-goal {𝓁}
 store-mark-must_sync-returns-clause-window known two few = grind (two, few)
+
+pub pruning-covered-returns {𝓁} : pruning-covered-returns-goal {𝓁}
+pruning-covered-returns known = grind (known.loop-save.invariant)

@@ -1,0 +1,33 @@
+-- Replay depends on the current canonical hash at each saved height,
+-- not just on how recently the corresponding files were written.
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, cond, leb, ◌&&◌, ◌≤◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?
+from std.List use List, [], ◌∷◌
+from Rattle.node.specs use covered
+
+-- Construct a witness to the actual scan. It is only used when
+-- covered is true, so no sentinel can be taken for a real save.
+abbrev pub witness : List (ℕ × Bool) → ℕ → ℕ
+witness [] _ = 0
+witness (s ∷ rest) h = cond (leb s.0 h && s.1) 0 (suc (witness rest h))
+
+abbrev get_height : List (ℕ × Bool) → ℕ → ℕ
+get_height [] _ = 0
+get_height (s ∷ _) zero = s.0
+get_height (_ ∷ rest) (suc i) = get_height rest i
+
+pub recoverable : (xs : List (ℕ × Bool)) (h : ℕ) → covered xs h ≡ true →
+  (k : ℕ) → k ≡ witness xs h →
+  get_elem? xs k ≡ Some ((get_height xs k), true) × get_height xs k ≤ h
+recoverable [] _ bad _ _ = absurd (grind bad)
+recoverable (s ∷ rest) h admitted zero first = grind (admitted, first)
+recoverable (s ∷ rest) h admitted (suc i) next =
+  recoverable rest h (grind (admitted, next)) i (grind next)
+
+-- No usable save can be hidden by an earlier stale one.
+pub accepts : (xs : List (ℕ × Bool)) (h i n : ℕ) →
+  get_elem? xs i ≡ Some (n, true) → n ≤ h → covered xs h ≡ true
+accepts [] _ _ _ bad _ = absurd (grind bad)
+accepts (s ∷ rest) h zero n here le = grind (here, le)
+accepts (s ∷ rest) h (suc i) n here le = grind (accepts rest h i n here le)

@@ -968,3 +968,23 @@ fn a_node_knows_what_a_chain_without_a_disk_knows() {
         }
     }
 }
+
+/// The same height on two forks is not enough to recover the chosen head.
+/// A refused request can go ahead when the original branch returns.
+#[test]
+fn a_saved_sibling_does_not_cover_the_head() {
+    let mut tester = alone(1015);
+    let common = tester.grow(0, 10);
+    let old = tester.grow(common, 2 * KEPT);
+    tester.restart();
+    let saved = tester.node().saved();
+    tester.grow(common, saved - 10);
+    assert_eq!(tester.node().head_header().number, saved);
+    assert!(tester.node().want_copy());
+    assert!(tester.node().start_copy().unwrap().is_none());
+    tester.follow(old);
+    tester.copy_all();
+    tester.restart();
+    tester.follow(old);
+    tester.grow(old, 2);
+}

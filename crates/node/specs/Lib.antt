@@ -1,4 +1,4 @@
-from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌
+from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌
 from Prim.Native.Nat use suc, zero
 from std.List use List, [], ◌∷◌
 
@@ -56,3 +56,8 @@ settled synced unsure safe before mark =
 -- one has to wait for the disk.
 abbrev pub must_sync : ℕ → ℕ → ℕ → Bool
 must_sync written safe checked = leb (checked / 2) (written - safe)
+
+-- At least one saved state can be replayed up to this head.
+abbrev pub covered : List (ℕ × Bool) → ℕ → Bool
+covered [] _ = false
+covered (s ∷ rest) h = (leb s.0 h && s.1) || covered rest h
