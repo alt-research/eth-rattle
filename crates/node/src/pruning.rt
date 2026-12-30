@@ -26,3 +26,23 @@ pub(super) fn resume(seen: &[bool], first: bool) -> usize
         super::restart::whole_prefix(seen)
     }
 }
+
+/// Last check under exclusive node access, before publishing a new
+/// disk head. Both vectors describe the same current save window.
+#[total]
+pub(super) fn publish(
+    frozen: bool,
+    latest: bool,
+    seen: &[bool],
+    saves: &[(u64, bool)],
+    head: u64,
+) -> bool
+    ensures { result ≡ specs.publish frozen latest seen.now saves.now head }
+    ensures current { result ≡ true → frozen ≡ true × latest ≡ true }
+{
+    frozen
+        && latest
+        && seen.len() == saves.len()
+        && resume(seen, false) == seen.len()
+        && covered(saves, head)
+}

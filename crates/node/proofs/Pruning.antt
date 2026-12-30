@@ -5,7 +5,7 @@ from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, length
 from std.Path use refl
 from std.List use List, [], ◌∷◌
-from Rattle.node.specs use covered, resume, whole_prefix
+from Rattle.node.specs use covered, resume, whole_prefix, publish
 from Rattle.node.crate.proofs.Restart use whole_kept
 
 -- Construct a witness to the actual scan. It is only used when
@@ -58,3 +58,32 @@ pub quiescent : (xs : List Bool) →
 quiescent [] = refl
 quiescent (false ∷ xs) = grind (filled xs)
 quiescent (true ∷ xs) = grind (quiescent xs)
+
+within_window : (xs : List (ℕ × Bool)) (i : ℕ) (s : ℕ × Bool) →
+  get_elem? xs i ≡ Some s → i < length xs
+within_window [] _ _ bad = absurd (grind bad)
+within_window (x ∷ rest) zero _ _ = omega
+within_window (x ∷ rest) (suc i) s here = omega (within_window rest i s here)
+
+-- The ancestor found at the last check is itself among the copied
+-- saves. No hypothesis about the head at prepare time is needed.
+pub published_ancestor : (f l : Bool) (seen : List Bool) (xs : List (ℕ × Bool)) (h : ℕ) →
+  publish f l seen xs h ≡ true → (i : ℕ) → i ≡ witness xs h →
+  get_elem? seen i ≡ Some true × get_elem? xs i ≡ Some (get_height xs i, true) × get_height xs i ≤ h
+published_ancestor f l seen xs h allowed i at =
+  let found = recoverable xs h (grind allowed) i at in
+  let bound = within_window xs i (get_height xs i, true) found.0 in
+  (caught_up seen false (grind allowed) i (grind (allowed, bound)), found.0, found.1)
+
+-- Model the result of the final atomic disk-head write: the old
+-- generation remains on rejection or an I/O error before rename.
+abbrev pub restart_copy : Bool → Bool → ℕ → ℕ → ℕ
+restart_copy allowed written old new = cond allowed (cond written new old) old
+
+pub retry : (allowed : Bool) (old new : ℕ) → restart_copy allowed false old new ≡ old
+retry allowed old new = grind
+
+pub reorganized : (f l : Bool) (seen : List Bool) (xs : List (ℕ × Bool)) (h : ℕ)
+  (written : Bool) (old new : ℕ) → covered xs h ≡ false →
+  restart_copy (publish f l seen xs h) written old new ≡ old
+reorganized f l seen xs h written old new lost = grind lost

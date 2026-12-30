@@ -1,4 +1,4 @@
-from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌, length
+from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌, length, eqb
 from Prim.Native.Nat use suc, zero
 from std.List use List, [], ◌∷◌
 
@@ -65,3 +65,10 @@ covered (s ∷ rest) h = (leb s.0 h && s.1) || covered rest h
 -- A round starts at this offset. Just the end means no more work.
 abbrev pub resume : List Bool → Bool → ℕ
 resume seen first = cond first (length seen - 1) (whole_prefix seen)
+
+-- The file switch needs both a complete copy and a usable ancestor
+-- at publication time, even if the copy began on a different fork.
+abbrev pub publish : Bool → Bool → List Bool → List (ℕ × Bool) → ℕ → Bool
+publish frozen latest seen saves h =
+  frozen && latest && eqb (length seen) (length saves) &&
+  eqb (resume seen false) (length seen) && covered saves h

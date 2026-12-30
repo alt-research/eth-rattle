@@ -1018,3 +1018,91 @@ fn copy_catches_new_saves_in_successive_rounds() {
     t.follow(head);
     t.grow(head, 2);
 }
+
+/// Stop just before publishing the new disk head, after the work that
+/// can run without exclusive access to the node.
+fn pending_copy(t: &mut Tester) -> (Copier, Hash, evm::Prepared) {
+    let _ = t.node().take_filler(1);
+    assert!(t.node().want_copy());
+    let copier = t.node().start_copy().unwrap().unwrap();
+    loop {
+        match t.node().next_round(&copier, 1).unwrap() {
+            Round::Copy(views) => {
+                copier.work(&views[0]);
+                copier.end_round().unwrap();
+            }
+            Round::Finish(label) => {
+                let prepared = copier.prepare(t.node().start_moving()).unwrap();
+                return (copier, label, prepared);
+            }
+        }
+    }
+}
+
+#[test]
+fn reorg_before_publication() {
+    let mut t = alone(1017);
+    let common = t.grow(0, 10);
+    let old = t.grow(common, 2 * KEPT);
+    t.restart();
+    t.follow(old);
+    let (copier, label, mut prepared) = pending_copy(&mut t);
+    let path = format!("{}/{}/tries/head", t.folder, t.turn);
+    let before = std::fs::read(&path).unwrap();
+    t.grow(common, KEPT);
+    assert!(!t.node().save().unwrap());
+    assert!(
+        t.node()
+            .finish_copy(&copier, &label, &mut prepared)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    t.node().end_copy();
+    copier.remove();
+    assert!(!t.node().is_saving());
+    t.follow(old);
+    t.restart();
+    t.follow(old);
+    t.grow(old, 1);
+}
+
+#[test]
+fn failed_publication_can_retry() {
+    let mut t = alone(1018);
+    let head = t.grow(0, KEPT);
+    let path = format!("{}/{}/tries/head", t.folder, t.turn);
+    let before = std::fs::read(&path).unwrap();
+    let (copier, label, mut prepared) = pending_copy(&mut t);
+    let mut wrong = label;
+    wrong[31] ^= 1;
+    assert!(
+        t.node()
+            .finish_copy(&copier, &wrong, &mut prepared)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Fail the temporary head creation, before the atomic rename.
+    let temporary = format!("{path}.new");
+    std::fs::create_dir(&temporary).unwrap();
+    assert!(
+        t.node()
+            .finish_copy(&copier, &label, &mut prepared)
+            .is_err()
+    );
+    std::fs::remove_dir(&temporary).unwrap();
+    t.node().end_copy();
+    copier.remove();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!t.node().is_saving());
+    let (copier, label, mut prepared) = pending_copy(&mut t);
+    let old = t
+        .node()
+        .finish_copy(&copier, &label, &mut prepared)
+        .unwrap();
+    t.node().end_copy();
+    old.remove();
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    t.restart();
+    t.follow(head);
+    t.grow(head, 1);
+}
