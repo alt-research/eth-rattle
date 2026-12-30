@@ -1093,6 +1093,17 @@ fn gets_rid_of_old_states() {
             let last = grow(&one, slot..=slot, 20);
             assert_eq!(status(&other.insert(&last)), "VALID");
             other.choose(&hash_of(&last), "null");
+            // With no finalized block the client saves 128 blocks behind the head,
+            // at least 64 blocks apart. Stop at each opportunity so both files
+            // reflect the same saves, regardless of when the background threads run.
+            let saved = slot.saturating_sub(128);
+            if saved != 0 && saved.is_multiple_of(64) {
+                for client in [&one, other] {
+                    wait_until(&format!("state at block {saved} was not saved"), &|| {
+                        gauge(client, "saved_block") == saved
+                    });
+                }
+            }
         }
     };
     let wait_for_file = |other: &Client, name: &str, what: &str| {
@@ -1134,8 +1145,8 @@ fn gets_rid_of_old_states() {
             compare(&one, &other, blocks, 20);
         }
     }
-    // The last copy has only the saved states from which the chain may still change. With one of
-    // them, it is about 40% of the old files, and with two about 50%.
+    // Both clients have saved through block 1024. Only the last copy has
+    // discarded the older checkpoints that a chain change can no longer need.
     let sizes = (size(&one, "pieces-0"), size(&other, "pieces-4"));
     assert!(sizes.1 < sizes.0 * 3 / 5, "{sizes:?}");
 }
