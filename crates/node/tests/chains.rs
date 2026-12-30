@@ -1106,3 +1106,95 @@ fn failed_publication_can_retry() {
     t.follow(head);
     t.grow(head, 1);
 }
+
+/// Supply a complete trie from the reference chain on a separate disk. Its
+/// nodes arrive in the same bottom-up order as in the network healer.
+fn fill_recovery(t: &mut Tester, repair: &mut node::Recovery) {
+    let mut healer = node::Healer::new(node::Part::Accounts, repair.root());
+    while !healer.is_done() {
+        let batch = healer.take(32);
+        let found = repair.has(&batch).unwrap();
+        for (item, there) in batch.into_iter().zip(found) {
+            if there {
+                healer.has(&item);
+            } else {
+                let state = &mut t.chain.head.state;
+                let raw = match item.part {
+                    node::Part::Code => state.find_code(&item.hash).unwrap(),
+                    _ => state.nodes().read(&item.hash).unwrap(),
+                };
+                assert_eq!(keccak256(&raw), item.hash);
+                healer.add(item, raw).unwrap();
+            }
+        }
+        let (nodes, codes) = healer.complete();
+        repair.put(&nodes, &codes).unwrap();
+    }
+}
+
+#[test]
+fn recovery_rechecks_the_head_and_rolls_back_on_failure() {
+    let mut t = alone(1019);
+    let common = t.grow(0, 10);
+    let old = t.grow(common, 2 * KEPT);
+    t.restart();
+    let saved = t.node().saved();
+    let sibling = t.grow(common, saved - 10);
+    let folder = format!("{}/reference", t.folder);
+    let root = t.chain.blocks[sibling].header.state_root;
+    t.chain
+        .head
+        .state
+        .set_disk(disk::Disk::open(&folder).unwrap().0);
+    t.chain.head.state.save(&root, b"reference").unwrap();
+    t.follow(old);
+    t.copy_all();
+    t.restart();
+    t.follow(old);
+    let hash = t.chain.hash(sibling);
+    let select = Forkchoice {
+        head: hash,
+        safe: NO_BLOCK,
+        finalized: NO_BLOCK,
+    };
+    let path = format!("{}/{}/tries/head", t.folder, t.turn);
+    let before = std::fs::read(&path).unwrap();
+    for attempt in 0..4 {
+        assert_eq!(t.node().choose(&select), Choice::Taken);
+        assert_eq!(t.node().missing_head(), Some(hash));
+        let mut repair = t.node().start_recovery().unwrap().unwrap();
+        assert!(t.node().start_recovery().unwrap().is_none());
+        assert!(t.node().start_save().unwrap().is_none());
+        let root = repair.root();
+        if attempt != 0 {
+            fill_recovery(&mut t, &mut repair);
+        }
+        assert!(t.node().view().unwrap().find(&root).unwrap().is_none());
+        match attempt {
+            0 => assert!(!t.node().end_recovery(repair, false).unwrap()),
+            1 => {
+                t.follow(old);
+                assert!(!t.node().end_recovery(repair, true).unwrap());
+            }
+            2 => {
+                let temporary = format!("{path}.new");
+                std::fs::create_dir(&temporary).unwrap();
+                assert!(t.node().end_recovery(repair, true).is_err());
+                std::fs::remove_dir(&temporary).unwrap();
+            }
+            _ => {
+                assert!(t.node().end_recovery(repair, true).unwrap());
+                break;
+            }
+        }
+        assert!(!t.node().is_saving());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(t.node().view().unwrap().find(&root).unwrap().is_none());
+    }
+    assert!(!t.node().is_saving());
+    assert!(t.node().missing_head().is_none());
+    t.follow(sibling);
+    t.restart();
+    t.follow(sibling);
+    t.grow(sibling, 2);
+}

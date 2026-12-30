@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hashes::keccak256;
-use node::{Healer, Missing, Part, Parts, has_all};
+use node::{Healer, Missing, Part, Parts, Recovery, has_all};
 use p2p::PublicKey;
 use p2p::snap::{self, AccountRequest, Entries, NodeRequest, SlotRequest};
 use trie::{Checked, check_range, write_path};
@@ -245,20 +245,7 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
         headers[pivot.place].header.number
     )]);
     let shares = shares_from(shared.node().progress());
-    let task = Task {
-        network,
-        shared,
-        pivot: Mutex::new(pivot),
-        shares: Mutex::new(shares),
-        spare: Mutex::new(Spare::default()),
-        resting: Mutex::new(BTreeMap::new()),
-        paces: Mutex::new(BTreeMap::new()),
-        last: Mutex::new(Instant::now()),
-        is_over: AtomicBool::new(false),
-        accounts: AtomicUsize::new(0),
-        slots: AtomicUsize::new(0),
-        healed: AtomicUsize::new(0),
-    };
+    let task = Task::new(network, shared, pivot, shares);
     let percent = task.percent();
     if percent > 0 {
         tell(&[format!("{percent} % of the accounts are here already")]);
@@ -293,7 +280,56 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
     Some(pivot.place)
 }
 
+/// A known head with no replayable ancestor needs only its missing
+/// trie paths. No initial-sync ranges, header downloads or pivot moves.
+pub fn recover(network: &Network, shared: &Shared, mut repair: Recovery) -> Result<(), String> {
+    let root = repair.root();
+    let pivot = Pivot {
+        place: 0,
+        hash: repair.block(),
+        root,
+    };
+    let task = Task::new(network, shared, pivot, Vec::new());
+    let healer = Mutex::new(Healer::new(Part::Accounts, root));
+    task.heal_some(&healer, &root, Some(&mut repair));
+    let complete = !task.is_over() && lock(&healer).is_done();
+    let flushed = if complete {
+        repair.flush().and_then(|path| sync_file(&path))
+    } else {
+        Ok(())
+    };
+    // Even a failed flush must give the private disk back.
+    let installed = shared
+        .node_after_others()
+        .end_recovery(repair, complete && flushed.is_ok())?;
+    flushed?;
+    if installed {
+        tell(&[format!(
+            "recovered the state of the selected block from {} parts",
+            task.healed.load(Ordering::SeqCst)
+        )]);
+    }
+    Ok(())
+}
+
 impl<'a> Task<'a> {
+    fn new(network: &'a Network, shared: &'a Shared, pivot: Pivot, shares: Vec<Share>) -> Self {
+        Self {
+            network,
+            shared,
+            pivot: Mutex::new(pivot),
+            shares: Mutex::new(shares),
+            spare: Mutex::new(Spare::default()),
+            resting: Mutex::new(BTreeMap::new()),
+            paces: Mutex::new(BTreeMap::new()),
+            last: Mutex::new(Instant::now()),
+            is_over: AtomicBool::new(false),
+            accounts: AtomicUsize::new(0),
+            slots: AtomicUsize::new(0),
+            healed: AtomicUsize::new(0),
+        }
+    }
+
     fn pivot(&self) -> Pivot {
         lock(&self.pivot).clone()
     }
@@ -829,11 +865,11 @@ impl<'a> Task<'a> {
     fn heal(&self, part: Part, top: &Hash, root: &Hash, threads: usize) -> Option<()> {
         let healer = Mutex::new(Healer::new(part, *top));
         if threads == 1 {
-            self.heal_some(&healer, root);
+            self.heal_some(&healer, root, None);
         } else {
             thread::scope(|scope| {
                 for _ in 0..threads {
-                    scope.spawn(|| self.heal_some(&healer, root));
+                    scope.spawn(|| self.heal_some(&healer, root, None));
                 }
             });
         }
@@ -847,8 +883,17 @@ impl<'a> Task<'a> {
     }
 
     /// Takes part in that until it is done, or nobody wants this state any more.
-    fn heal_some(&self, shared: &Mutex<Healer>, root: &Hash) {
+    fn heal_some(&self, shared: &Mutex<Healer>, root: &Hash, mut repair: Option<&mut Recovery>) {
         while self.wants(root) {
+            if let Some(state) = &repair {
+                let selected = self.shared.node().missing_head();
+                if selected != Some(state.block())
+                    || lock(&self.last).elapsed().as_secs() >= MOST_IDLE
+                    || self.network.peers_for_states(|_| true).is_empty()
+                {
+                    return;
+                }
+            }
             let batch = {
                 let mut healer = lock(shared);
                 if healer.is_done() {
@@ -862,19 +907,14 @@ impl<'a> Task<'a> {
                 continue;
             }
             // Looking on the disk takes long, and others can do it at the same time.
-            let view = self.shared.node_after_others().view();
-            let found = view.and_then(|view| has_all(&view, &batch));
-            let mut found = match found {
+            let found = match &repair {
+                Some(state) => state.has(&batch),
+                None => self.local_parts(&batch),
+            };
+            let found = match found {
                 Ok(found) => found,
                 Err(problem) => return self.fail(&problem),
             };
-            let fresh = self
-                .shared
-                .node_after_others()
-                .add_fresh(&batch, &mut found);
-            if let Err(problem) = fresh {
-                return self.fail(&problem);
-            }
             let mut wanted: BTreeMap<Hash, Missing> = BTreeMap::new();
             let mut healer = lock(shared);
             for (one, is_here) in batch.into_iter().zip(found) {
@@ -905,8 +945,23 @@ impl<'a> Task<'a> {
             }
             // They have to come to the disk in the order in which they are complete.
             let (nodes, codes) = healer.complete();
-            self.put(&nodes, &codes);
+            if let Some(state) = &mut repair {
+                if let Err(problem) = state.put(&nodes, &codes) {
+                    return self.fail(&problem);
+                }
+            } else {
+                self.put(&nodes, &codes);
+            }
         }
+    }
+
+    fn local_parts(&self, batch: &[Missing]) -> Result<Vec<bool>, String> {
+        let view = self.shared.node_after_others().view()?;
+        let mut found = has_all(&view, batch)?;
+        self.shared
+            .node_after_others()
+            .add_fresh(batch, &mut found)?;
+        Ok(found)
     }
 
     fn add(&self, healer: &mut Healer, one: Missing, raw: Vec<u8>) {

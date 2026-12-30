@@ -16,6 +16,7 @@ use trie::{EMPTY_ROOT, check_range, read_path, write_path};
 use super::*;
 
 mod hostile;
+mod recovery;
 
 type Hash = [u8; 32];
 

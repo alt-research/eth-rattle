@@ -717,7 +717,13 @@ impl Network {
 
     // The start of a connection.
 
-    fn call(&self, shared: &Shared, key: &PublicKey, address: &SocketAddr) -> std::io::Result<()> {
+    fn call(
+        &self,
+        shared: &Shared,
+        key: &PublicKey,
+        address: &SocketAddr,
+        wants_nodes: bool,
+    ) -> std::io::Result<()> {
         let mut stream = TcpStream::connect_timeout(address, Duration::from_secs(5))?;
         let end = in_seconds(START_TIME);
         stream.set_nodelay(true)?;
@@ -728,7 +734,7 @@ impl Network {
         let session = opening
             .finish(&self.key, &answer, &mut lock(&self.random))
             .ok_or(broken("its handshake is wrong"))?;
-        self.talk(shared, stream, session, key, true, end)
+        self.talk(shared, stream, session, key, true, wants_nodes, end)
     }
 
     fn take_call(&self, shared: &Shared, mut stream: TcpStream) -> std::io::Result<()> {
@@ -738,7 +744,7 @@ impl Network {
         let taken = p2p::accept(&self.key, &message, &mut lock(&self.random));
         let (key, answer, session) = taken.ok_or(broken("its handshake is wrong"))?;
         write_in_time(&mut stream, &answer, end)?;
-        self.talk(shared, stream, session, &key, false, end)
+        self.talk(shared, stream, session, &key, false, false, end)
     }
 
     /// Runs a connection until it ends. The other node has to send its status until `end`.
@@ -749,6 +755,7 @@ impl Network {
         session: p2p::Session,
         key: &PublicKey,
         was_called: bool,
+        wants_nodes: bool,
         end: Instant,
     ) -> std::io::Result<()> {
         let p2p::Session {
@@ -760,7 +767,7 @@ impl Network {
             sender,
         };
         // The nodes of tries, which only version 1 has, are needed for a state.
-        let versions: &[u64] = if self.is_snap && shared.node().is_new() {
+        let versions: &[u64] = if wants_nodes || self.is_snap && shared.node().is_new() {
             &snap::VERSIONS_TO_SYNC
         } else {
             &snap::VERSIONS
@@ -1275,6 +1282,10 @@ impl Network {
 
     fn call_more(self: &Arc<Network>, shared: &Arc<Shared>) {
         let peers = self.peers();
+        // An already running node can also need trie nodes after a
+        // reorg. Keep one outbound snap/1 peer for that. The remaining
+        // connections can still negotiate snap/2 for access lists.
+        let mut needs_nodes = !peers.iter().any(|peer| peer.agreed.snap == Some(1));
         let mut count = peers.iter().filter(|peer| peer.was_called).count();
         let mut contacts = lock(&self.contacts);
         count += contacts
@@ -1303,11 +1314,13 @@ impl Network {
             count += 1;
             old += !contact.is_new as usize;
             let (key, address, is_fixed) = (contact.key, contact.address, contact.is_fixed);
+            let wants_nodes = needs_nodes;
+            needs_nodes = false;
             let network = Arc::clone(self);
             let shared = Arc::clone(shared);
             thread::spawn(move || {
                 let start = Instant::now();
-                let result = network.call(&shared, &key, &address);
+                let result = network.call(&shared, &key, &address, wants_nodes);
                 if let (Err(error), true) = (&result, is_fixed) {
                     tell(&[format!(
                         "no connection to {} at {address}: {error}",
@@ -1385,6 +1398,21 @@ impl Network {
         let mut kept = Vec::new();
         loop {
             pause(200);
+            let missing = shared.node().missing_head().is_some();
+            if missing && !self.peers_for_states(|_| true).is_empty() {
+                let recovery = shared.node_after_others().start_recovery();
+                match recovery {
+                    Ok(Some(repair)) => {
+                        if let Err(problem) = sync::recover(&self, &shared, repair) {
+                            tell(&[problem]);
+                            pause(2000);
+                        }
+                        continue;
+                    }
+                    Err(problem) => tell(&[problem]),
+                    Ok(None) => (),
+                }
+            }
             let wanted = shared.node().wanted();
             let target = match wanted {
                 Some(target) => target,

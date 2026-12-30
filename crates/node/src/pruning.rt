@@ -46,3 +46,19 @@ pub(super) fn publish(
         && resume(seen, false) == seen.len()
         && covered(saves, head)
 }
+
+/// A peer may supply parts only for the state of the exact block
+/// selected when the download began. Recheck after the last answer.
+#[total]
+pub(super) fn recover(
+    selected: &[u8; 32],
+    block: &[u8; 32],
+    expected: &[u8; 32],
+    root: &[u8; 32],
+    complete: bool,
+    present: bool,
+) -> bool
+    ensures { result ≡ specs.recover selected.now block.now expected.now root.now complete present }
+{
+    complete && present && selected == block && expected == root
+}
