@@ -534,20 +534,33 @@ runs all of them ahead, but no such block came while that was measured.
 
 ### Following mainnet with a flat state
 
-On 27 December 2026, version 0.3.0 started beside Lighthouse with a [flat state](#a-flat-state) and
-a saved head at block 26,713,621. At the first check it was 9,933 blocks behind a public node.
-The first check at which the two heads were level came 16 minutes after the start, at block
-26,723,629. These times include opening the files and catching up from the saved head.
+Version 0.3.0 ran beside Lighthouse for 72 hours and 2 minutes, from 27 December 2026 at 18:47 UTC
+until the scheduled stop on 30 December at 18:50 UTC. The client ran in one process and exited
+with status 0. Its log had no invalid blocks or panics.
+
+The client opened a [flat state](#a-flat-state) at block 26,713,621. At the first check it was
+9,933 blocks behind a public node. The heads were first level 16 minutes and 1 second after
+startup, at block 26,723,629. That time includes opening the files.
 
 Every five minutes the watcher took the lower of the two head numbers, went back eight blocks and
-compared both the block hash and the state root there. This checks a common block even when a new
-one has reached only one of the nodes. For each `newPayload` request that returned `VALID`, the
-client logged the time it took to read and insert the payload. These times include repeated requests
-at the same height and exclude the separate call to `forkchoiceUpdated`.
+compared both the block hash and the state root there. **All 864 comparisons agreed on both values.**
+Starting with the first equal heads, the two nodes reported the same height at 823 of 861 checks.
+The client was one block behind at 37 checks and five blocks ahead once. At the last check both
+were at 26,745,000.
 
-The run was still in progress on 30 December at 15:07 UTC. All 820 comparisons through that sample
-agreed on both values. The local and reference heads were both at 26,743,909. The client had run
-in one process since startup.
+From the first check with equal heads until shutdown the client logged 21,391 calls to
+`newPayload` that returned `VALID`. They covered all 21,380 heights from 26,723,630 through
+26,745,009. Eleven heights had two calls with different block hash prefixes. Both calls count.
+The client timed reading and inserting the payload. These times exclude `forkchoiceUpdated`.
+The [offline replay](#beside-ethrex-on-mainnet) times the answer from outside the client.
+
+| Live validation | Mean | Median | 95th percentile | 99th percentile | Slowest |
+|---|---:|---:|---:|---:|---:|
+| Time inside the client | 44.35 ms | 36 ms | 95 ms | 179 ms | 870 ms |
+
+The slowest call was for block 26,739,358 with 40,242,288 gas. The mean was 30,361,973 gas per call.
+The highest sampled resident memory was 11.64 GB. At the last check it was 11.49 GB. The client's
+files grew from 548 to 593 GB and reached 648 GB during the run.
 
 ### A smaller table
 
