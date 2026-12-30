@@ -532,6 +532,23 @@ over 8, and the slowest 13. The eight slowest are full of large transactions to 
 six of them that were looked at more closely, one account sends several of these. The client now
 runs all of them ahead, but no such block came while that was measured.
 
+### Following mainnet with a flat state
+
+On 27 December 2026, version 0.3.0 started beside Lighthouse with a [flat state](#a-flat-state) and
+a saved head at block 26,713,621. At the first check it was 9,933 blocks behind a public node.
+The first check at which the two heads were level came 16 minutes after the start, at block
+26,723,629. These times include opening the files and catching up from the saved head.
+
+Every five minutes the watcher took the lower of the two head numbers, went back eight blocks and
+compared both the block hash and the state root there. This checks a common block even when a new
+one has reached only one of the nodes. For each `newPayload` request that returned `VALID`, the
+client logged the time it took to read and insert the payload. These times include repeated requests
+at the same height and exclude the separate call to `forkchoiceUpdated`.
+
+The run was still in progress on 30 December at 15:07 UTC. All 820 comparisons through that sample
+agreed on both values. The local and reference heads were both at 26,743,909. The client had run
+in one process since startup.
+
 ### A smaller table
 
 The table that says where each node of the state is on the disk only grew to twice its size. With
@@ -1291,7 +1308,7 @@ for which ethrex took more than 0.3 seconds in each turn, and 0.56 on average. W
 47.9.
 
 After 1,900 blocks without a pause, both have more in memory. This comparison has one turn each, and eth-rattle is version
-0.3.0:
+0.3.0. The times below measure the answer to `newPayload`. The following call to `forkchoiceUpdated` was timed separately.
 
 | Blocks 26,713,322 to 26,713,621 | eth-rattle | ethrex |
 |---|---|---|
@@ -1303,8 +1320,9 @@ After 1,900 blocks without a pause, both have more in memory. This comparison ha
 | Reads from the disk for a block, with those after it | 995 | **619** |
 | Memory of its own | **5.1 GB** | 34.6 GB |
 
-eth-rattle was faster on 248 of these 300 blocks. The day before, version 0.2.0 took 55.4 ms for them on average, and
-ethrex 45.3.
+eth-rattle answered `newPayload` sooner on 248 of these 300 blocks. Adding the time for `forkchoiceUpdated` on each
+block gives averages of 36.6 ms for eth-rattle and 48.1 ms for ethrex, with eth-rattle faster on 257 blocks. The day
+before, version 0.2.0 took 55.4 ms on average for `newPayload` on the same blocks, and ethrex 45.3 ms.
 
 On 26 December, version 0.2.0 of eth-rattle was still slower on the same computer:
 
