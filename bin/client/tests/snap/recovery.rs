@@ -29,6 +29,10 @@ fn compare_head(client: &Client, peer: &Client, number: u64) {
 }
 
 fn pruned_fork(backup: Option<&Client>) -> (Client, Client, Json) {
+    make_fork(backup, 1)
+}
+
+fn make_fork(backup: Option<&Client>, accounts: u64) -> (Client, Client, Json) {
     let peer = Client::start_with(folder("retained"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let mut client = Client::start("pruned");
     for i in 1..=10 {
@@ -46,7 +50,7 @@ fn pruned_fork(backup: Option<&Client>) -> (Client, Client, Json) {
     // outside the window of saved states kept on the original fork.
     let mut branch = Json::Null;
     for slot in 1011..=1384 {
-        branch = grow(&peer, slot..=slot, 1);
+        branch = grow(&peer, slot..=slot, if slot == 1384 { 1 } else { accounts });
         accept(&client, &branch);
         if let Some(other) = backup {
             accept(other, &branch);
@@ -173,4 +177,129 @@ fn switches_peers_during_recovery() {
         assert!(is_at(&client, &block));
         compare_head(&client, &backup, n);
     }
+}
+
+#[test]
+fn uses_a_retained_peer_when_the_first_has_pruned_the_root() {
+    let (client, backup, branch) = pruned_fork(None);
+    let (primary, other, old) = pruned_fork(None);
+    assert_eq!(hash_of(&branch), hash_of(&old));
+    drop(other);
+    let root = state_root(&backup, "latest");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    let first = Between::start(
+        &primary,
+        Box::new(move |kind, question, _, answer| {
+            if kind == snap::GET_NODES {
+                let mut message = Reader::of_list(question).unwrap();
+                message.raw().unwrap();
+                assert_eq!(message.hash().unwrap(), root);
+                assert!(snap::read_answer_strings(&answer).unwrap().is_empty());
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(answer)
+        }),
+    );
+    client.engine("admin_addPeer", &format!("[\"{}\"]", first.name));
+    wait_until("first not connected", &|| {
+        client.text("net_peerCount", "[]") == "0x1"
+    });
+    client.engine("admin_addPeer", &format!("[\"{}\"]", enode(&backup)));
+    wait_until("backup not connected", &|| {
+        client.text("net_peerCount", "[]") == "0x2"
+    });
+    let child = grow(&backup, 1385..=1385, 1);
+    assert!(is_at(&client, &branch));
+    assert_eq!(status(&client.insert(&child)), "SYNCING");
+    assert!(!is_at(&client, &child));
+    wait_until("pruned peer not asked", &|| {
+        asked.load(Ordering::SeqCst) > 0
+    });
+    wait_until("backup did not supply the missing state", &|| {
+        client.text("eth_blockNumber", "[]") == "0x181"
+    });
+    assert_eq!(client.text("net_peerCount", "[]"), "0x2");
+    assert_eq!(status(&client.insert(&child)), "VALID");
+    compare_head(&client, &backup, 385);
+    for n in 386..=640 {
+        let slot = 1000 + n;
+        let block = grow(&backup, slot..=slot, 1);
+        assert_eq!(status(&client.insert(&block)), "VALID");
+        assert!(is_at(&client, &block));
+        compare_head(&client, &backup, n);
+    }
+}
+
+/// Stop after a private write has reached the file but before the root
+/// is published. On a cold start only the last committed state may win.
+#[test]
+fn restarts_after_a_partial_recovery_write() {
+    // Build more than one buffer of missing trie nodes.
+    let (mut client, peer, branch) = make_fork(None, 64);
+    let root = state_root(&peer, "latest");
+    let saved = state_root(&client, "latest");
+    let head = client.folder.join("tries/head");
+    let committed = std::fs::read(&head).unwrap();
+    // The head names the active pieces file even during a generation change.
+    let id = u64::from_le_bytes(committed[8..16].try_into().unwrap());
+    let pieces = client.folder.join(format!("tries/pieces-{id}"));
+    let end = pieces.metadata().unwrap().len();
+    let reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cut = Arc::clone(&reached);
+    let (send, receive) = std::sync::mpsc::channel::<()>();
+    let hold = std::sync::Mutex::new(receive);
+    let first = Between::serve(
+        &peer,
+        Box::new(move |kind, request, _, answer| {
+            if kind == snap::GET_NODES {
+                let mut message = Reader::of_list(request).unwrap();
+                message.raw().unwrap();
+                assert_eq!(message.hash().unwrap(), root);
+                if pieces.metadata().unwrap().len() > end {
+                    cut.store(true, Ordering::SeqCst);
+                    let _ = hold.lock().unwrap().recv_timeout(Duration::from_secs(60));
+                    return None;
+                }
+            }
+            Some(answer)
+        }),
+        1,
+    );
+    let child = grow(&peer, 1385..=1385, 1);
+    assert!(is_at(&client, &branch));
+    assert_eq!(status(&client.insert(&child)), "SYNCING");
+    assert!(!is_at(&client, &child));
+    client.engine("admin_addPeer", &format!("[\"{}\"]", first.name));
+    wait_until("no partial disk write", &|| reached.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read(&head).unwrap(), committed);
+    client.stop();
+    drop(send);
+    let path = std::mem::take(&mut client.folder);
+    drop(client);
+    let mut client =
+        Client::start_with(path, GENESIS, &["--listen", "127.0.0.1:0", "--flat", "on"]);
+    assert_eq!(state_root(&client, "latest"), saved);
+    assert_eq!(client.text("net_peerCount", "[]"), "0x0");
+    assert_eq!(std::fs::read(&head).unwrap(), committed);
+    // The consensus client repeats its choice and queued child after a crash.
+    assert!(is_at(&client, &branch));
+    assert_eq!(status(&client.insert(&child)), "SYNCING");
+    assert!(!is_at(&client, &child));
+    client.engine("admin_addPeer", &format!("[\"{}\"]", enode(&peer)));
+    wait_until("child did not execute after restart", &|| {
+        client.text("eth_blockNumber", "[]") == "0x181"
+    });
+    assert_eq!(status(&client.insert(&child)), "VALID");
+    compare_head(&client, &peer, 385);
+    for n in 386..=640 {
+        let slot = 1000 + n;
+        let next = grow(&peer, slot..=slot, 1);
+        assert_eq!(status(&client.insert(&next)), "VALID");
+        assert!(is_at(&client, &next));
+        compare_head(&client, &peer, n);
+    }
+    client.restart(&["--flat", "on"]);
+    assert_eq!(client.text("net_peerCount", "[]"), "0x0");
+    compare_head(&client, &peer, 640);
 }
