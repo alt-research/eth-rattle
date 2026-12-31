@@ -5,3 +5,17 @@ impl Model for Version {
     ghost Value = { specs.Version };
     ghost Version = { λ number value. record { number = number; value = value } };
 }
+
+impl Model for super::Found {
+    ghost Value = { specs.Result };
+    ghost make_Value = { specs.present };
+    ghost Absent = { specs.absent };
+    ghost Unknown = { specs.unknown };
+}
+
+impl Model for super::Answer {
+    ghost Value = { specs.Result };
+    ghost make_Value = { specs.present };
+    ghost Absent = { specs.absent };
+    ghost Unknown = { specs.unknown };
+}

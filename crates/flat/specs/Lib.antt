@@ -1,7 +1,8 @@
-from Prim.Native.Nat use ℕ
-from native.Bool use leb
+from native.List use get_elem?, length, take, drop
+from Prim.Native.Nat use ℕ, ◌-◌, ◌+◌
+from native.Bool use leb, eqb
 from std.Bool use Bool, cond
-from std.List use List, [], ◌∷◌, reverse
+from std.List use List, [], ◌∷◌, reverse, ◌++◌
 from std.Option use Option, some, none
 
 pub record Version : Type 0 where
@@ -22,3 +23,42 @@ overlay (some v) = some v.value
 
 abbrev pub fast {ℓ} : {A : Type ℓ} → Bool → Option A → Option A
 fast checked found = cond checked none found
+
+abbrev pub Result : Type 0
+Result = Option (Option (List ℕ))
+abbrev pub present : List ℕ → Result
+present bytes = some (some bytes)
+abbrev pub absent : Result
+absent = some none
+abbrev pub unknown : Result
+unknown = none
+
+-- An outer none means we still need the base. Deletion is a known answer.
+abbrev pub changed : Option Version → Option Result
+changed none = none
+changed (some v) = some (some v.value)
+
+-- none asks for another read. Some unknown asks the trie instead.
+abbrev pub publish : Bool → ℕ → ℕ → Result → Option Result
+publish off before after answer =
+  cond off (some unknown) (cond (eqb before after) (some answer) none)
+
+abbrev pub last : List Version → Option Version
+last vs = get_elem? vs (length vs - 1)
+
+abbrev pub matching : ℕ → Option Version → Option Version
+matching n none = none
+matching n (some v) = cond (eqb n v.number) (some v) none
+
+abbrev pub prior : ℕ → List Version → List Version
+prior n vs = elim (matching n (last vs)) [ none ↦ vs | some _ ↦ take (length vs - 1) vs ]
+
+abbrev pub put : Version → List Version → List Version
+put v vs = prior v.number vs ++ (v ∷ [])
+
+abbrev pub prefix : ℕ → List Version → ℕ
+prefix n [] = 0
+prefix n (v ∷ vs) = cond (leb v.number n) (1 + prefix n vs) 0
+
+abbrev pub trim : ℕ → List Version → List Version
+trim n vs = drop (prefix n vs - 1) vs

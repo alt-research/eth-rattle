@@ -5,4 +5,7 @@ from Rattle.core.specs.Lemmas.Auto use with_elements
 from native.List use elements, lengths
 from std.List use append-nil, append_assoc, reverse-append, reverse-cons
 
+pub mod History
+pub mod Writes
+
 pub ruleset default_tactic = (with_elements, elements, lengths, append-nil, append_assoc, reverse-append, reverse-cons)

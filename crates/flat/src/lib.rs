@@ -686,23 +686,14 @@ impl Flat {
             self.keys.fetch_add(1, Ordering::Relaxed);
         }
         // Of those up to the first state, only the newest is of use.
-        let old = versions
-            .iter()
-            .take_while(|version| version.number <= first)
-            .count();
-        if old > 1 {
-            versions.drain(..old - 1);
-        }
-        if versions
-            .last()
-            .is_some_and(|version| version.number == number)
-        {
-            versions.pop();
-        }
-        versions.push(Version {
-            number,
-            value: change.value,
-        });
+        visible::write(
+            versions,
+            first,
+            Version {
+                number,
+                value: change.value,
+            },
+        );
     }
 
     fn turn(&self) -> u64 {
@@ -725,19 +716,12 @@ impl Flat {
             .read()
             .unwrap_or_else(PoisonError::into_inner);
         if let Some(versions) = part.get(key) {
-            if let Some(value) = visible::overlay(versions, number) {
-                return match value {
-                    Some(value) => Answer::Value(value.clone()),
-                    None => Answer::Absent,
-                };
+            if let Some(answer) = visible::changed(versions, number) {
+                return answer;
             }
         }
         drop(part);
-        match base.get(key) {
-            Found::Value(value) => Answer::Value(value),
-            Found::Absent => Answer::Absent,
-            Found::Unknown => Answer::Unknown,
-        }
+        visible::from_base(base.get(key))
     }
 
     /// Adds the state after a block, with all that is different from the one before it.
@@ -787,16 +771,11 @@ impl Flat {
             let Some(versions) = part.get_mut(&key) else {
                 continue;
             };
-            if versions
-                .last()
-                .is_some_and(|version| version.number == step.number)
-            {
-                if let Some(version) = versions.pop() {
-                    changes.push(Change {
-                        key,
-                        value: version.value,
-                    });
-                }
+            if let Some(version) = visible::undo(versions, step.number) {
+                changes.push(Change {
+                    key,
+                    value: version.value,
+                });
             }
             if versions.is_empty() {
                 part.remove(&key);
@@ -1137,7 +1116,7 @@ impl Asker {
         for _ in 0..TRIES {
             let turn = self.flat.turn();
             let place = match self.place {
-                Some(place) if place.root == *root && place.turn == turn => place,
+                Some(place) if visible::reusable(&place.root, root, place.turn, turn) => place,
                 _ => {
                     // If the file changes after this, then so does the turn.
                     let place = self.flat.place(root);
@@ -1150,12 +1129,12 @@ impl Asker {
                 return Answer::Unknown;
             };
             let answer = self.flat.get(base, key, number);
-            if self.flat.is_off() {
+            let off = self.flat.is_off();
+            if off {
                 self.base = None;
-                return Answer::Unknown;
             }
-            if self.flat.turn() == place.turn {
-                return answer;
+            if let Some(ready) = visible::publish(answer, off, place.turn, self.flat.turn()) {
+                return ready;
             }
         }
         Answer::Unknown
@@ -1181,6 +1160,67 @@ mod tests {
             if is_wanted(&name) {
                 std::fs::copy(entry.path(), format!("{to}/{name}")).unwrap();
             }
+        }
+    }
+
+    #[test]
+    fn trim_overwrite_and_undo_preserve_older_answers() {
+        // Six blocks, each with no change, a deletion, or a value.
+        for choices in 0..729 {
+            for first in 0..=6 {
+                let mut versions = Vec::new();
+                let mut expected = Vec::new();
+                let mut answer = None;
+                let mut digits = choices;
+                for number in 1..=6 {
+                    let digit = digits % 3;
+                    digits /= 3;
+                    if digit != 0 {
+                        let value = if digit == 1 {
+                            None
+                        } else {
+                            Some(vec![number as u8])
+                        };
+                        answer = Some(match &value {
+                            None => Answer::Absent,
+                            Some(bytes) => Answer::Value(bytes.clone()),
+                        });
+                        versions.push(Version { number, value });
+                    }
+                    expected.push(answer.clone());
+                }
+                visible::trim(&mut versions, first);
+                for value in [Some(vec![42]), None] {
+                    visible::write(&mut versions, first, Version { number: 7, value });
+                }
+                assert_eq!(visible::changed(&versions, 7), Some(Answer::Absent));
+                assert!(visible::undo(&mut versions, 7).unwrap().value.is_none());
+                assert!(visible::undo(&mut versions, 7).is_none());
+                for n in first.max(1)..=6 {
+                    assert_eq!(visible::changed(&versions, n), expected[n as usize - 1]);
+                }
+                assert_eq!(visible::changed(&versions, 7), answer);
+            }
+        }
+    }
+
+    #[test]
+    fn stale_reads_retry_and_unknown_never_means_deleted() {
+        assert!(visible::reusable(&[1; 32], &[1; 32], 9, 9));
+        assert!(!visible::reusable(&[1; 32], &[2; 32], 9, 9));
+        assert!(!visible::reusable(&[1; 32], &[1; 32], 8, 9));
+        for (entry, expected) in [
+            (Found::Unknown, Answer::Unknown),
+            (Found::Absent, Answer::Absent),
+            (Found::Value(vec![1]), Answer::Value(vec![1])),
+        ] {
+            let got = visible::from_base(entry);
+            assert_eq!(visible::publish(got.clone(), false, 1, 2), None);
+            assert_eq!(
+                visible::publish(got.clone(), true, 2, 2),
+                Some(Answer::Unknown)
+            );
+            assert_eq!(visible::publish(got, false, 2, 2), Some(expected));
         }
     }
 

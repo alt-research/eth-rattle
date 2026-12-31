@@ -1,0 +1,107 @@
+-- A version immediately followed by one visible to the reader can be
+-- dropped, even if later versions are all too new or represent deletions.
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌-◌, ◌≤◌, ◌<◌
+from native.List use drop, length, take, get_elem?, length-append
+from Rattle.flat.specs use Version, first, visible, prefix, trim, put, prior, changed, Result, publish, last, matching
+from std.Bool use true, false
+from std.List use List, [], ◌∷◌, ◌++◌, reverse, reverse-append, reverse-cons, append_assoc
+from std.Path use ◌≡◌, refl, sym, ap, ◌∙◌
+from std.Option use some, none
+
+shadow : (n : ℕ) (x y : Version) (rest : List Version) → y.number ≤ n →
+  first n (rest ++ (y ∷ x ∷ [])) ≡ first n (rest ++ (y ∷ []))
+shadow n x y [] ok = grind ok
+shadow n x y (v ∷ vs) ok = grind (shadow n x y vs ok)
+
+skip : (n : ℕ) (x y : Version) (rest : List Version) → y.number ≤ n →
+  visible n (x ∷ y ∷ rest) ≡ visible n (y ∷ rest)
+skip n x y rest ok = grind (reverse-cons, append_assoc, shadow n x y (reverse rest) ok)
+
+drop-older : (k low n : ℕ) (vs : List Version) → low ≤ n → k < prefix low vs →
+  visible n (drop k vs) ≡ visible n vs
+drop-older zero _ _ _ _ _ = refl
+drop-older (suc _) _ _ [] _ bad = absurd (grind bad)
+drop-older (suc _) _ _ (_ ∷ []) _ bad = absurd (grind bad)
+drop-older (suc k) low n (x ∷ y ∷ vs) ok enough =
+  drop-older k low n (y ∷ vs) ok (grind enough)
+    ∙ sym (skip n x y vs (grind (ok, enough)))
+
+drop-count : (k low n : ℕ) (vs : List Version) → low ≤ n → k ≡ prefix low vs →
+  visible n (drop (k - 1) vs) ≡ visible n vs
+drop-count zero _ _ _ _ _ = refl
+drop-count (suc k) low n vs ok same =
+  grind (drop-older k low n vs ok (grind same))
+
+-- No sortedness or uniqueness assumption is needed.
+pub preserves : (low n : ℕ) (vs : List Version) → low ≤ n →
+  visible n (trim low vs) ≡ visible n vs
+preserves low n vs ok = drop-count (prefix low vs) low n vs ok refl
+
+-- The last write for a block always wins, including a tombstone.
+pub latest : (v : Version) (vs : List Version) (n : ℕ) → v.number ≤ n →
+  visible n (put v vs) ≡ some v
+latest v vs n ok = grind (ok, reverse-append, reverse-cons)
+
+pub earlier : (v : Version) (vs : List Version) (n : ℕ) → n < v.number →
+  visible n (put v vs) ≡ visible n (prior v.number vs)
+earlier v vs n ok = grind (ok, reverse-append, reverse-cons)
+
+-- The overlay takes priority. A damaged base is unknown, never absence.
+abbrev pub lookup : ℕ → List Version → Result → Result
+lookup n vs base = elim (changed (visible n vs)) [ none ↦ base | some value ↦ value ]
+
+pub read-retained : (low n : ℕ) (vs : List Version) (base : Result) →
+  low ≤ n → lookup n (trim low vs) base ≡ lookup n vs base
+read-retained low n vs base ok = grind (preserves low n vs ok)
+
+pub read-write : (low n : ℕ) (vs : List Version) (base : Result) (v : Version) →
+  v.number ≤ n → lookup n (put v (trim low vs)) base ≡ some v.value
+read-write low n vs base v ok = grind (latest v (trim low vs) n ok)
+
+-- A stable read preserves every known answer of the reference state.
+pub stable-read : (low n turn : ℕ) (vs : List Version) (base : Result)
+  (value : _) → low ≤ n → lookup n vs base ≡ some value →
+  publish false turn turn (lookup n (trim low vs) base) ≡ some (some value)
+stable-read low n turn vs base value ok same =
+  grind (same, read-retained low n vs base ok)
+
+-- Popping a block removes exactly its new binding and leaves the earlier history.
+tail-value : (vs : List Version) (v : Version) →
+  last (vs ++ (v ∷ [])) ≡ some v
+tail-value [] v = refl
+tail-value (x ∷ xs) v = grind (tail-value xs v, length-append xs (v ∷ []))
+
+tail-rest : (vs : List Version) (v : Version) →
+  take (length (vs ++ (v ∷ [])) - 1) (vs ++ (v ∷ [])) ≡ vs
+tail-rest [] v = refl
+tail-rest (x ∷ xs) v = grind (tail-rest xs v, length-append xs (v ∷ []))
+
+pub undo-write : (vs : List Version) (v : Version) →
+  (matching v.number (last (put v vs)) ≡ some v)
+  × (prior v.number (put v vs) ≡ prior v.number vs)
+undo-write vs v =
+  grind (tail-value (prior v.number vs) v, tail-rest (prior v.number vs) v)
+
+-- If the last entry belongs to the block being undone, an older reader
+-- would have skipped it anyway. Other entries remain untouched.
+before-end : (number n : ℕ) (xs : List Version) (v : Version) → n < number →
+  visible n (prior number (xs ++ (v ∷ []))) ≡ visible n (xs ++ (v ∷ []))
+before-end number n xs v lt =
+  grind (lt, tail-value xs v, tail-rest xs v, reverse-append, reverse-cons)
+
+split-last : (number n : ℕ) → n < number → (xs left : List Version) (v : Version) →
+  visible n (prior number (left ++ (v ∷ xs))) ≡ visible n (left ++ (v ∷ xs))
+split-last number n lt [] left v = before-end number n left v lt
+split-last number n lt (u ∷ xs) left v =
+  grind (append_assoc, split-last number n lt xs (left ++ (v ∷ [])) u)
+
+pub rewind : (number n : ℕ) (vs : List Version) → n < number →
+  visible n (prior number vs) ≡ visible n vs
+rewind number n [] lt = refl
+rewind number n (v ∷ vs) lt = split-last number n lt vs [] v
+
+pub read-earlier : (low n : ℕ) (vs : List Version) (base : Result) (v : Version) →
+  low ≤ n → n < v.number → lookup n (put v (trim low vs)) base ≡ lookup n vs base
+read-earlier low n vs base v ok lt =
+  grind (earlier v (trim low vs) n lt, rewind v.number n (trim low vs) lt,
+         read-retained low n vs base ok)
