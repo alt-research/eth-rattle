@@ -2,8 +2,10 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.client.specs use reconnect, immediate
+from Rattle.client.specs use reconnect, immediate, covers
 from Rattle.client.crate.needs use
+    failover-covers-returns-goal, failover-covers-returns-clause-retry-goal,
+    failover-covers-returns-clause-other-goal,
     failover-reconnect-returns-goal, failover-reconnect-returns-clause-eligible-goal,
     failover-immediate-returns-goal, failover-immediate-returns-clause-bounded-goal
 
@@ -20,3 +22,12 @@ failover-immediate-returns known = grind
 
 pub failover-immediate-returns-clause-bounded {𝓁} : failover-immediate-returns-clause-bounded-goal {𝓁}
 failover-immediate-returns-clause-bounded known started = grind started
+
+pub failover-covers-returns {𝓁} : failover-covers-returns-goal {𝓁}
+failover-covers-returns known = grind
+
+pub failover-covers-returns-clause-retry {𝓁} : failover-covers-returns-clause-retry-goal {𝓁}
+failover-covers-returns-clause-retry known v late = grind (v, late)
+
+pub failover-covers-returns-clause-other {𝓁} : failover-covers-returns-clause-other-goal {𝓁}
+failover-covers-returns-clause-other known v different = grind (v, different)

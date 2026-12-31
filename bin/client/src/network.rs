@@ -147,6 +147,8 @@ pub struct Peer {
     agreed: Agreed,
     /// The remote hello can offer snap/1 even if snap/2 won.
     offers_nodes: bool,
+    /// A recent empty reply while recovering this particular block.
+    unavailable: Mutex<Option<(Hash, Instant)>>,
     /// The connection, for ending it.
     stream: TcpStream,
     outbox: Mutex<Outbox>,
@@ -347,6 +349,18 @@ fn short(key: &PublicKey) -> String {
 }
 
 impl Peer {
+    pub fn lacks_state(&self, block: Hash, rest: Duration) {
+        *lock(&self.unavailable) = Some((block, Instant::now() + rest));
+    }
+
+    fn covers(&self, missing: Option<Hash>) -> bool {
+        let (same, recent) = match *lock(&self.unavailable) {
+            Some((block, until)) => (missing == Some(block), Instant::now() < until),
+            None => (false, false),
+        };
+        failover::covers(self.agreed.snap, same, recent)
+    }
+
     /// Has a message sent after those that wait. Returns false if that can't be, such as for
     /// a node that takes nothing.
     fn send(&self, kind: u64, payload: &[u8]) -> bool {
@@ -836,6 +850,7 @@ impl Network {
             key: *key,
             name: hello.name,
             agreed,
+            unavailable: Mutex::new(None),
             offers_nodes: hello
                 .protocols
                 .iter()
@@ -1294,10 +1309,9 @@ impl Network {
         // An already running node can also need trie nodes after a
         // reorg. Keep one outbound snap/1 peer for that. The remaining
         // connections can still negotiate snap/2 for access lists.
-        let mut needs_nodes = !peers
-            .iter()
-            .any(|peer| peer.is_here() && peer.agreed.snap == Some(1));
-        let missing = needs_nodes && shared.node().missing_head().is_some();
+        let head = shared.node().missing_head();
+        let mut needs_nodes = !peers.iter().any(|peer| peer.is_here() && peer.covers(head));
+        let missing = needs_nodes && head.is_some();
         let mut count = peers.iter().filter(|peer| peer.was_called).count();
         let mut contacts = lock(&self.contacts);
         count += contacts
@@ -1371,8 +1385,8 @@ impl Network {
             });
         }
 
-        // All remaining peers can be using snap/2 when the sole
-        // snap/1 peer leaves. A connected contact is skipped above.
+        // The last usable snap/1 peer may have left or pruned this
+        // state. A connected snap/2 contact is skipped above.
         // Change at most one, and let a pending call finish first.
         if missing && needs_nodes {
             let pending = contacts.iter().any(|c| {
@@ -2333,6 +2347,17 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_local_to_the_block_and_retry_interval() {
+        for same in [false, true] {
+            for recent in [false, true] {
+                assert_eq!(failover::covers(Some(1), same, recent), !same || !recent);
+                assert!(!failover::covers(Some(2), same, recent));
+                assert!(!failover::covers(None, same, recent));
+            }
+        }
+    }
 
     #[test]
     fn only_switch_an_eligible_spare_once() {

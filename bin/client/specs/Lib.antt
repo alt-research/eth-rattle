@@ -7,3 +7,7 @@ reconnect missing covered outbound version offered =
 
 abbrev pub immediate : Bool → Bool → Bool
 immediate started requested = cond started false requested
+
+abbrev pub covers : Option ℕ → Bool → Bool → Bool
+covers version same recent =
+  elim version [ None ↦ false | Some v ↦ cond (same && recent) false (eqb v 1) ]

@@ -23,3 +23,13 @@ pub(crate) fn immediate(started: bool, requested: bool) -> bool
 {
     !started && requested
 }
+
+/// A refusal is evidence about one block for one retry interval.
+#[total]
+pub(crate) fn covers(version: Option<u64>, same: bool, recent: bool) -> bool
+    ensures { result ≡ specs.covers version same recent }
+    ensures retry { version ≡ Some 1 → recent ≡ false → result ≡ true }
+    ensures other { version ≡ Some 1 → same ≡ false → result ≡ true }
+{
+    version == Some(1) && !(same && recent)
+}

@@ -174,3 +174,55 @@ fn switches_peers_during_recovery() {
         compare_head(&client, &backup, n);
     }
 }
+
+#[test]
+fn uses_a_retained_peer_when_the_first_has_pruned_the_root() {
+    let (client, backup, branch) = pruned_fork(None);
+    let (primary, other, old) = pruned_fork(None);
+    assert_eq!(hash_of(&branch), hash_of(&old));
+    drop(other);
+    let root = state_root(&backup, "latest");
+    let asked = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&asked);
+    let first = Between::start(
+        &primary,
+        Box::new(move |kind, question, _, answer| {
+            if kind == snap::GET_NODES {
+                let mut message = Reader::of_list(question).unwrap();
+                message.raw().unwrap();
+                assert_eq!(message.hash().unwrap(), root);
+                assert!(snap::read_answer_strings(&answer).unwrap().is_empty());
+                seen.fetch_add(1, Ordering::SeqCst);
+            }
+            Some(answer)
+        }),
+    );
+    client.engine("admin_addPeer", &format!("[\"{}\"]", first.name));
+    wait_until("first not connected", &|| {
+        client.text("net_peerCount", "[]") == "0x1"
+    });
+    client.engine("admin_addPeer", &format!("[\"{}\"]", enode(&backup)));
+    wait_until("backup not connected", &|| {
+        client.text("net_peerCount", "[]") == "0x2"
+    });
+    let child = grow(&backup, 1385..=1385, 1);
+    assert!(is_at(&client, &branch));
+    assert_eq!(status(&client.insert(&child)), "SYNCING");
+    assert!(!is_at(&client, &child));
+    wait_until("pruned peer not asked", &|| {
+        asked.load(Ordering::SeqCst) > 0
+    });
+    wait_until("backup did not supply the missing state", &|| {
+        client.text("eth_blockNumber", "[]") == "0x181"
+    });
+    assert_eq!(client.text("net_peerCount", "[]"), "0x2");
+    assert_eq!(status(&client.insert(&child)), "VALID");
+    compare_head(&client, &backup, 385);
+    for n in 386..=640 {
+        let slot = 1000 + n;
+        let block = grow(&backup, slot..=slot, 1);
+        assert_eq!(status(&client.insert(&block)), "VALID");
+        assert!(is_at(&client, &block));
+        compare_head(&client, &backup, n);
+    }
+}
