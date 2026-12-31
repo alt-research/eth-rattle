@@ -2,8 +2,9 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.node.specs use may_cut, safe_at, whole_prefix, covered, resume, publish
+from Rattle.node.specs use may_cut, safe_at, whole_prefix, covered, resume, publish, recover
 from Rattle.node.crate.needs use
+    pruning-recover-returns-goal,
     pruning-covered-returns-goal,
     pruning-publish-returns-goal, pruning-publish-returns-clause-current-goal,
     pruning-resume-returns-goal, pruning-resume-returns-clause-bound-goal,
@@ -84,3 +85,6 @@ pruning-publish-returns known = grind
 
 pub pruning-publish-returns-clause-current {𝓁} : pruning-publish-returns-clause-current-goal {𝓁}
 pruning-publish-returns-clause-current known allowed = grind allowed
+
+pub pruning-recover-returns {𝓁} : pruning-recover-returns-goal {𝓁}
+pruning-recover-returns known = grind

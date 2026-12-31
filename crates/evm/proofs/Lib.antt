@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.evm.specs use write, keep
+from Rattle.evm.crate.needs use
+    retention-write-returns-goal, retention-keep-returns-goal,
+    retention-keep-returns-clause-eviction-goal, retention-keep-returns-clause-stays-goal
+
+pub mod Retention
+
+pub ruleset default_tactic = (auto)
+
+pub retention-write-returns {𝓁} : retention-write-returns-goal {𝓁}
+retention-write-returns known = grind
+
+pub retention-keep-returns {𝓁} : retention-keep-returns-goal {𝓁}
+retention-keep-returns known = grind
+
+pub retention-keep-returns-clause-eviction {𝓁} : retention-keep-returns-clause-eviction-goal {𝓁}
+retention-keep-returns-clause-eviction known complete dropped = grind (complete, dropped)
+
+pub retention-keep-returns-clause-stays {𝓁} : retention-keep-returns-clause-stays-goal {𝓁}
+retention-keep-returns-clause-stays known complete pending = grind (complete, pending)

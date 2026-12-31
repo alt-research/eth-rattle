@@ -749,13 +749,17 @@ fn forgets_codes_of_the_old_files() {
     // Now the code is only on the disk.
     tester.restart();
     assert_eq!(tester.add_block(12), 0);
-    let ask = |node: &mut Node, method: &str| {
+    let request = |node: &mut Node, method: &str| {
         let contract = json::to_hex(&[0xaa; 20]);
         let text =
             format!("{{\"id\":1,\"method\":\"{method}\",\"params\":[\"{contract}\",\"latest\"]}}");
         let request = parse(text.as_bytes()).unwrap();
-        json::write(&begin(node, &request, None).finish().unwrap())
+        begin(node, &request, None)
     };
+    // Keep a genuine deferred read alive across the file switch.
+    let delayed = request(&mut tester.node, "eth_getCode");
+    assert!(matches!(delayed, node::Reply::Planned(..)));
+    let ask = |node: &mut Node, method: &str| json::write(&request(node, method).finish().unwrap());
     assert!(ask(&mut tester.node, "eth_getCode").contains("0x5f5450"));
     assert!(tester.node.want_copy());
     let copier = tester.node.start_copy().unwrap().unwrap();
@@ -769,6 +773,9 @@ fn forgets_codes_of_the_old_files() {
     copier.finish(&newest).unwrap();
     tester.node.use_copy(&copier).unwrap().remove();
     tester.node.end_copy();
+    // A late answer may return its bytes, but must not make the new
+    // cache treat code from the old files as present in the new ones.
+    assert!(json::write(&delayed.finish().unwrap()).contains("0x5f5450"));
     // The next question brings what others have read.
     assert!(ask(&mut tester.node, "eth_getBalance").contains("0x1"));
     tester.send_with(0, 0, GWEI, 10 * GWEI, 50_000).unwrap();

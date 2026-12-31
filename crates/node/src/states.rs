@@ -143,7 +143,7 @@ impl Node {
         Ok(true)
     }
 
-    fn disk(&mut self) -> Result<&mut Disk, String> {
+    pub(crate) fn disk(&mut self) -> Result<&mut Disk, String> {
         match self.runner.state.nodes().disk() {
             Some(disk) => Ok(disk),
             None => Err(String::from("there is no disk for the state")),
@@ -604,7 +604,7 @@ pub fn has_all(view: &View, wanted: &[Missing]) -> Result<Vec<bool>, String> {
     Ok(out)
 }
 
-fn add_parts(
+pub(crate) fn add_parts(
     disk: &mut Disk,
     nodes: &[(Hash, Vec<u8>)],
     codes: &[(Hash, Vec<u8>)],

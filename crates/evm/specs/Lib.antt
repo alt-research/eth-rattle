@@ -1,0 +1,8 @@
+from RattleGenerated.Prelude use Bool, false, true, Some, None, Option, ℕ, ltb, cond, ◌-◌
+
+abbrev pub write : Bool → Bool → Bool
+write missing saved = cond missing false (cond saved false true)
+
+abbrev pub keep : Bool → Bool → ℕ → ℕ → Option ℕ
+keep missing saved size left =
+  cond missing None (cond saved (cond (ltb left size) None (Some (left - size))) (Some (left - size)))

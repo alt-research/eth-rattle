@@ -1,11 +1,12 @@
 -- Replay depends on the current canonical hash at each saved height,
 -- not just on how recently the corresponding files were written.
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
 from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, cond, leb, ◌&&◌, ◌≤◌, ◌<◌, ◌≡◌
 from Prim.Native.Nat use suc, zero
 from native.List use get_elem?, length
 from std.Path use refl
 from std.List use List, [], ◌∷◌
-from Rattle.node.specs use covered, resume, whole_prefix, publish
+from Rattle.node.specs use covered, resume, whole_prefix, publish, recover
 from Rattle.node.crate.proofs.Restart use whole_kept
 
 -- Construct a witness to the actual scan. It is only used when
@@ -87,3 +88,14 @@ pub reorganized : (f l : Bool) (seen : List Bool) (xs : List (ℕ × Bool)) (h :
   (written : Bool) (old new : ℕ) → covered xs h ≡ false →
   restart_copy (publish f l seen xs h) written old new ≡ old
 reorganized f l seen xs h written old new lost = grind lost
+
+-- Equal heights or even equal state roots do not identify the branch.
+-- Both the selected block and its own root must match in full.
+pub exact_recovery : (s b e r : List ℕ) (done present : Bool) →
+  recover s b e r done present ≡ true →
+  s ≡ b × e ≡ r × done ≡ true × present ≡ true
+exact_recovery s b e r done present accepted =
+  grind (same_bytes s b, same_bytes e r, accepted)
+
+pub ready_to_resume : (b r : List ℕ) → recover b b r r true true ≡ true
+ready_to_resume b r = grind (same_bytes b b, same_bytes r r)
