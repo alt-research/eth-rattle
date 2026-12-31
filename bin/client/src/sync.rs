@@ -938,7 +938,12 @@ impl<'a> Task<'a> {
             }
             let mut healer = lock(shared);
             for (peer, answer, asked) in answers {
-                self.take(&mut healer, &mut wanted, root, &peer, &answer, asked);
+                let empty = self.take(&mut healer, &mut wanted, root, &peer, &answer, asked);
+                if let (true, Some(state)) = (empty, &repair) {
+                    // The dialer also needs to know that this connected
+                    // peer cannot currently cover the selected head.
+                    peer.lacks_state(state.block(), Duration::from_secs(REST));
+                }
             }
             for (_, one) in wanted {
                 healer.give_back(one);
@@ -1021,6 +1026,7 @@ impl<'a> Task<'a> {
     }
 
     /// Takes what is wanted out of an answer to a request for so many nodes or codes.
+    /// Returns true for a well-formed reply with no pieces.
     fn take(
         &self,
         healer: &mut Healer,
@@ -1029,7 +1035,7 @@ impl<'a> Task<'a> {
         peer: &Peer,
         answer: &[u8],
         asked: usize,
-    ) {
+    ) -> bool {
         let pieces = snap::read_answer_strings(answer).unwrap_or(vec![vec![0]]);
         let (mut count, mut size, mut is_right) = (0, 0, true);
         for raw in pieces {
@@ -1051,11 +1057,13 @@ impl<'a> Task<'a> {
             peer.blame();
         } else if count == 0 {
             self.let_rest(peer, root);
+            return true;
         } else {
             // It may lack some of them.
             let is_cut = count < asked / 4;
             self.praise(peer, is_cut && is_stingy(size, MOST_SIZE as u64));
         }
+        false
     }
 }
 

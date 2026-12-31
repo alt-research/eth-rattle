@@ -21,7 +21,7 @@ use p2p::{FRAME_START, Key, MOST_HANDSHAKE, MOST_MESSAGE, Opening, PublicKey, Ra
 
 use crate::announced::{Announced, Source};
 use crate::serve::Turns;
-use crate::{Shared, serve, sync, tell};
+use crate::{Shared, failover, serve, sync, tell};
 
 type Hash = [u8; 32];
 
@@ -145,6 +145,10 @@ pub struct Peer {
     pub key: PublicKey,
     name: String,
     agreed: Agreed,
+    /// The remote hello can offer snap/1 even if snap/2 won.
+    offers_nodes: bool,
+    /// A recent empty reply while recovering this particular block.
+    unavailable: Mutex<Option<(Hash, Instant)>>,
     /// The connection, for ending it.
     stream: TcpStream,
     outbox: Mutex<Outbox>,
@@ -178,6 +182,8 @@ pub struct Contact {
     next: Instant,
     failures: u32,
     is_called: bool,
+    /// This call requested snap/1, or should be reopened to request it.
+    wants_nodes: bool,
 }
 
 pub struct Network {
@@ -343,6 +349,18 @@ fn short(key: &PublicKey) -> String {
 }
 
 impl Peer {
+    pub fn lacks_state(&self, block: Hash, rest: Duration) {
+        *lock(&self.unavailable) = Some((block, Instant::now() + rest));
+    }
+
+    fn covers(&self, missing: Option<Hash>) -> bool {
+        let (same, recent) = match *lock(&self.unavailable) {
+            Some((block, until)) => (missing == Some(block), Instant::now() < until),
+            None => (false, false),
+        };
+        failover::covers(self.agreed.snap, same, recent)
+    }
+
     /// Has a message sent after those that wait. Returns false if that can't be, such as for
     /// a node that takes nothing.
     fn send(&self, kind: u64, payload: &[u8]) -> bool {
@@ -567,6 +585,7 @@ impl Contact {
             next: Instant::now(),
             failures: 0,
             is_called: false,
+            wants_nodes: false,
         }
     }
 }
@@ -831,6 +850,11 @@ impl Network {
             key: *key,
             name: hello.name,
             agreed,
+            unavailable: Mutex::new(None),
+            offers_nodes: hello
+                .protocols
+                .iter()
+                .any(|(name, version)| name == "snap" && *version == 1),
             stream: stream.try_clone()?,
             outbox: Mutex::new(Outbox::default()),
             writer: Mutex::new(None),
@@ -1285,7 +1309,9 @@ impl Network {
         // An already running node can also need trie nodes after a
         // reorg. Keep one outbound snap/1 peer for that. The remaining
         // connections can still negotiate snap/2 for access lists.
-        let mut needs_nodes = !peers.iter().any(|peer| peer.agreed.snap == Some(1));
+        let head = shared.node().missing_head();
+        let mut needs_nodes = !peers.iter().any(|peer| peer.is_here() && peer.covers(head));
+        let missing = needs_nodes && head.is_some();
         let mut count = peers.iter().filter(|peer| peer.was_called).count();
         let mut contacts = lock(&self.contacts);
         count += contacts
@@ -1315,6 +1341,7 @@ impl Network {
             old += !contact.is_new as usize;
             let (key, address, is_fixed) = (contact.key, contact.address, contact.is_fixed);
             let wants_nodes = needs_nodes;
+            contact.wants_nodes = wants_nodes;
             needs_nodes = false;
             let network = Arc::clone(self);
             let shared = Arc::clone(shared);
@@ -1336,6 +1363,10 @@ impl Network {
                 for contact in contacts.iter_mut() {
                     if contact.key == key {
                         contact.is_called = false;
+                        if failover::immediate(wants_nodes, contact.wants_nodes) {
+                            contact.next = Instant::now();
+                            continue;
+                        }
                         if is_full {
                             contact.next = Instant::now() + Duration::from_secs(FULL_WAIT);
                             continue;
@@ -1352,6 +1383,35 @@ impl Network {
                 // It can be found again later.
                 contacts.retain(|contact| contact.is_fixed || contact.failures < 6);
             });
+        }
+
+        // The last usable snap/1 peer may have left or pruned this
+        // state. A connected snap/2 contact is skipped above.
+        // Change at most one, and let a pending call finish first.
+        if missing && needs_nodes {
+            let pending = contacts.iter().any(|c| {
+                c.is_called && c.wants_nodes && !peers.iter().any(|p| p.key == c.key && p.is_here())
+            });
+            for peer in &peers {
+                if peer.is_here()
+                    && failover::reconnect(
+                        missing,
+                        pending,
+                        peer.was_called,
+                        peer.agreed.snap,
+                        peer.offers_nodes,
+                    )
+                {
+                    if let Some(contact) = contacts
+                        .iter_mut()
+                        .find(|c| c.is_called && c.key == peer.key)
+                    {
+                        contact.wants_nodes = true;
+                        peer.leave();
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -2287,6 +2347,33 @@ fn transactions_for(shared: &Shared, peer: &Peer, hashes: &[Hash]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refusal_is_local_to_the_block_and_retry_interval() {
+        for same in [false, true] {
+            for recent in [false, true] {
+                assert_eq!(failover::covers(Some(1), same, recent), !same || !recent);
+                assert!(!failover::covers(Some(2), same, recent));
+                assert!(!failover::covers(None, same, recent));
+            }
+        }
+    }
+
+    #[test]
+    fn only_switch_an_eligible_spare_once() {
+        let dual = Some(2);
+        assert!(failover::reconnect(true, false, true, dual, true));
+        assert!(!failover::reconnect(false, false, true, dual, true));
+        assert!(!failover::reconnect(true, true, true, dual, true));
+        assert!(!failover::reconnect(true, false, false, dual, true));
+        assert!(!failover::reconnect(true, false, true, dual, false));
+        assert!(!failover::reconnect(true, false, true, Some(1), true));
+        assert!(!failover::reconnect(true, false, true, None, false));
+        assert!(failover::immediate(false, true));
+        assert!(!failover::immediate(false, false));
+        assert!(!failover::immediate(true, true));
+        assert!(!failover::immediate(true, false));
+    }
 
     fn contact(number: usize, ip: &str, is_fixed: bool) -> Contact {
         let mut key = [0; 64];

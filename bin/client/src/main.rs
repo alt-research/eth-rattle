@@ -33,6 +33,13 @@ mod announced;
 mod discovery;
 mod discovery5;
 mod door;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod failover;
+#[cfg(cargo_build)]
+mod failover {
+    include!(concat!(env!("OUT_DIR"), "/failover.rs"));
+}
 mod http;
 mod lists;
 mod network;

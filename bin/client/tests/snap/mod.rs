@@ -563,6 +563,11 @@ const GET_BODIES: u64 = p2p::eth::GET_BODIES;
 
 impl Between {
     fn start(server: &Client, change: Box<Change>) -> Between {
+        Self::serve(server, change, usize::MAX)
+    }
+
+    /// A finite limit lets a test retire a peer after it hangs up.
+    fn serve(server: &Client, change: Box<Change>, connections: usize) -> Between {
         static SEED: AtomicU16 = AtomicU16::new(1);
         let mut seed = [0xaa; 32];
         seed[0] = SEED.fetch_add(1, Ordering::Relaxed) as u8;
@@ -575,7 +580,7 @@ impl Between {
         let count = Arc::new(AtomicUsize::new(0));
         let counter = Arc::clone(&count);
         std::thread::spawn(move || {
-            for stream in listener.incoming() {
+            for stream in listener.incoming().take(connections) {
                 // It ends when either side has had enough.
                 let _ = pass_on(
                     &server,
