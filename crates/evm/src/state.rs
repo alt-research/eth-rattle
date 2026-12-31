@@ -1665,7 +1665,7 @@ impl State {
         // All code goes there, also that of other states.
         let mut codes = Vec::new();
         for held in &self.codes {
-            if !held.is_saved && !held.code.is_missing {
+            if crate::retention::write(held.code.is_missing, held.is_saved) {
                 codes.push(Arc::clone(&held.code));
             }
         }
@@ -1743,10 +1743,12 @@ impl State {
         for held in others {
             let size = held.code.size();
             // Nobody has asked for the bytes of a missing one, or it is what `drop_code` has left.
-            if held.code.is_missing || held.is_saved && size > left {
+            let Some(room) =
+                crate::retention::keep(held.code.is_missing, held.is_saved, size, left)
+            else {
                 continue;
-            }
-            left = left.saturating_sub(size);
+            };
+            left = room;
             let hash = held.code.hash;
             self.places.insert(hash, self.codes.len());
             shelf.insert(hash, Arc::clone(&held.code));

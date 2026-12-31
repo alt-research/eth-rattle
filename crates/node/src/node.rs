@@ -1,5 +1,8 @@
 // The blocks that a node knows, and what it does with them.
 
+mod recovery;
+pub use recovery::Recovery;
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1212,9 +1215,11 @@ impl Node {
         }
         match self.block(&payload.parent_hash) {
             Some(known) if known.has_state => self.run(&payload),
-            Some(_) => {
+            Some(known) => {
                 let parent = payload.parent_hash;
-                if self.want_state(&parent) {
+                // Remember the child even if fork choice requested it
+                // first. The missing parent state can come from a peer.
+                if self.want_state(&parent) || (parent == self.head && known.was_run()) {
                     self.wait(payload);
                 }
                 Status::Waiting

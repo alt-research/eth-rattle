@@ -1,0 +1,22 @@
+/// Codes from a replaced disk are unsaved until a later save commits.
+#[total]
+pub(super) fn write(missing: bool, saved: bool) -> bool
+    ensures { result ≡ specs.write missing saved }
+{
+    !missing && !saved
+}
+
+/// The remaining allowance, or None to evict. A complete, unsaved
+/// code stays even if it alone exceeds the whole allowance.
+#[total]
+pub(super) fn keep(missing: bool, saved: bool, size: usize, left: usize) -> Option<usize>
+    ensures { result ≡ specs.keep missing saved size left }
+    ensures eviction { missing ≡ false → result ≡ None → saved ≡ true × left < size }
+    ensures stays { missing ≡ false → saved ≡ false → result ≡ Some (left - size) }
+{
+    if missing || saved && size > left {
+        None
+    } else {
+        Some(left.saturating_sub(size))
+    }
+}

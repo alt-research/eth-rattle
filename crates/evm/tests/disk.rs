@@ -1189,3 +1189,78 @@ fn reads_for_all_threads() {
     }
     let _ = std::fs::remove_dir_all(&place);
 }
+
+/// The new files contain neither contract. One is referenced by a
+/// branch in memory at prepare time and one by a later branch. A
+/// reader of the old files outlives unlink and a second open.
+#[test]
+fn a_reader_survives_copy_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("copy-readers-{}", std::process::id()));
+    let folder = dir.to_str().unwrap();
+    let mut state = State::new();
+    state.set_disk(Disk::open(folder).unwrap().0);
+    state.limit_codes(0);
+    let codes = [vec![0x60, 0x11, 0x00], vec![0x60, 0x22, 0x00]];
+    let hashes = codes.each_ref().map(|bytes| keccak256(bytes));
+    let mut previous = Vec::new();
+    for (i, code) in codes.iter().enumerate() {
+        state.go_to(EMPTY_ROOT);
+        state.set_code(&address(i as u64), code.clone());
+        state.finish_transaction(Fork::Osaka);
+        let root = state.commit().unwrap();
+        state.save(&root, b"before").unwrap();
+        previous.push(root);
+        assert!(state.held_code(&hashes[i]).is_none());
+    }
+    state.go_to(EMPTY_ROOT);
+    state.set_nonce(&address(9), 1);
+    state.finish_transaction(Fork::Osaka);
+    let base = state.commit().unwrap();
+    state.save(&base, b"base").unwrap();
+    let reader = state.views(1).pop().unwrap();
+    let copier = state.start_copy().unwrap();
+    copy(&mut state, &copier, &base);
+    let change = |state: &mut State, i: usize| {
+        state.go_to(previous[i]);
+        state.set_nonce(&address(i as u64), 2);
+        state.finish_transaction(Fork::Osaka);
+        state.commit().unwrap()
+    };
+    let first = change(&mut state, 0);
+    let mut prepared = copier.prepare(state.nodes().start_moving()).unwrap();
+    let second = change(&mut state, 1);
+    for hash in &hashes {
+        assert!(state.held_code(hash).is_none());
+    }
+    copier.finish(b"copied").unwrap();
+    state
+        .use_copy_apart(&copier, &mut prepared)
+        .unwrap()
+        .remove();
+    let current = state.views(1).pop().unwrap();
+    for hash in &hashes {
+        assert!(current.get(hash).unwrap().is_none());
+    }
+    drop(state.start_save(&second).unwrap());
+    assert!(state.end_save(Err(String::from("interrupted"))).is_err());
+    for (i, root) in [first, second].into_iter().enumerate() {
+        state.go_to(root);
+        state.trim_new_codes();
+        assert_eq!(state.held_code(&hashes[i]).unwrap().bytes, codes[i]);
+        let index = state.code_of(&address(i as u64));
+        assert_eq!(state.code(index).bytes, codes[i]);
+    }
+    state.save(&second, b"after").unwrap();
+    drop(state);
+    let (disk, label) = Disk::open(folder).unwrap();
+    assert_eq!(label.unwrap(), b"after");
+    let mut reopened = State::at_root(second, Nodes::on(disk), Vec::new());
+    for (i, hash) in hashes.iter().enumerate() {
+        assert_eq!(reader.get(hash).unwrap().unwrap(), codes[i]);
+        assert_eq!(reopened.find_code(hash).unwrap(), codes[i]);
+    }
+    let index = reopened.code_of(&address(1));
+    assert_eq!(reopened.code(index).bytes, codes[1]);
+    assert_eq!(reopened.problem(), None);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

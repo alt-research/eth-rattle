@@ -1,0 +1,179 @@
+-- The table and pieces sizes below are observations on the files named
+-- by the decoded head. The OS must supply an atomic rename and honour a
+-- successful directory sync. An incomplete candidate is never selected.
+from RattleGenerated.Prelude use ℕ, ◌≤◌, ◌<◌, ◌+◌, Bool, true, false, cond, Some, None, Option, ◌⊎◌, inl, inr
+from std.List use List, [], ◌∷◌, ◌++◌, append-nil, append_assoc
+from std.Path use ◌≡◌, refl, sym, ◌∙◌, ap
+from Rattle.disk.specs use IndexHead, Slot, table_size, recovery_end, restart, obsolete, next_index
+from Rattle.disk.crate.proofs.Switching use fence
+from Rattle.disk.crate.proofs.Tail use Piece, entries, headers, finish, valid, scan, consume, rebuild, Reorder, unchanged, under, exchange, chain
+from Rattle.disk.crate.proofs.Migration use Query, Ready, reply, transport
+from Rattle.disk.crate.proofs.Placement use Table, occupied, Writes, rebuilt
+
+pub bounds : (h : IndexHead) (size bytes a b : ℕ) (trim : Bool) →
+  restart h size bytes ≡ Some (a, b, trim) →
+  (table_size h.2 ≡ Some bytes) × (a ≡ h.4) × (a ≤ b) × (b ≡ h.5) × (b ≤ size) ×
+  (trim ≡ true → b < size) × (trim ≡ false → b ≡ size)
+bounds h size bytes a b trim ok = grind ok
+
+-- A second restart, even halfway through removing old files, has
+-- exactly the same interval to reconstruct and nothing left to trim.
+pub repeat : (h : IndexHead) (size bytes a b : ℕ) (trim : Bool) →
+  restart h size bytes ≡ Some (a, b, trim) →
+  restart h b bytes ≡ Some (a, b, false)
+repeat h size bytes a b trim ok = grind ok
+
+pub reject : (h : IndexHead) (size bytes : ℕ) →
+  ¬ (table_size h.2 ≡ Some bytes) → restart h size bytes ≡ None
+reject h size bytes bad = grind bad
+
+pub keep : (managed pieces table : Bool) → obsolete managed pieces table ≡ true →
+  (managed ≡ true) × (pieces ≡ false) × (table ≡ false)
+keep managed pieces table remove = grind remove
+
+-- The old table is retained until the rename is durable. After a
+-- process crash a new opener must stabilize the observed directory
+-- entry before cleanup. A second crash can happen at either boundary.
+pub data Phase : Type 0 where
+  building : Phase
+  prepared : Phase
+  renamed : Phase
+  sealed : Phase
+  retired : Phase
+
+abbrev pub selects : Phase → Bool → Bool
+selects building _ = false
+selects prepared _ = false
+selects renamed observed = observed
+selects sealed _ = true
+selects retired _ = true
+
+abbrev old_present : Phase → Bool
+old_present retired = false
+old_present _ = true
+
+abbrev new_complete : Phase → Bool
+new_complete building = false
+new_complete _ = true
+
+pub survives : (phase : Phase) (seen : Bool) →
+  cond (selects phase seen) (new_complete phase) (old_present phase) ≡ true
+survives building _ = refl
+survives prepared _ = refl
+survives renamed seen = grind
+survives sealed _ = refl
+survives retired _ = refl
+
+-- Index publication changes the replay boundary, never the pieces
+-- generation or end. Only replay after the selected generation's fence.
+pub chosen : (before after : IndexHead) (old new : ℕ × ℕ) (count bound captured : ℕ)
+  (phase : Phase) (seen : Bool) (size bytes a b : ℕ) (trim : Bool) →
+  next_index before old new count bound captured ≡ Some after →
+  restart (cond (selects phase seen) after before) size bytes ≡ Some (a, b, trim) →
+  (a ≡ cond (selects phase seen) captured before.4) × (b ≡ before.5) ×
+  ((cond (selects phase seen) after before).0 ≡ before.0)
+chosen before after old new count bound captured phase seen size bytes a b trim switched accepted =
+  let h = cond (selects phase seen) after before in
+  grind only (fence before after old new count bound captured switched, bounds h size bytes a b trim accepted)
+
+-- On the old side, scan both the batch being moved and the newer tail.
+-- On the new side, scan only the tail. Bytes past end are never used.
+pub both : (start cut end : ℕ) (batch tail : List Piece) (extra : List (List ℕ)) →
+  valid start batch → finish start batch ≡ cut → valid cut tail → finish cut tail ≡ end → cut ≤ end →
+  (scan start end true [] (headers batch ++ (headers tail ++ extra)) ≡
+    Some (entries start batch ++ entries cut tail)) ×
+  (scan cut end true [] (headers tail ++ extra) ≡ Some (entries cut tail))
+both start cut end batch tail extra pre fence post limit size =
+  let p = entries start batch in
+  let a = consume start end batch true [] (headers tail ++ extra) pre (omega (fence, size)) in
+  let b = consume cut end tail true p extra post (omega limit) in
+  let c : (xs : List Slot) → scan end end true xs extra ≡ Some xs = stop end extra in
+  (grind only (fence, limit, a, b, c (p ++ entries cut tail)),
+    grind only (limit, rebuild cut tail extra post))
+  where
+    stop : (end : ℕ) (extra : List (List ℕ)) (xs : List Slot) → scan end end true xs extra ≡ Some xs
+    stop _ [] _ = grind
+    stop _ (_ ∷ _) _ = grind
+
+-- The recovery sorter permutes the reconstructed recent list.
+abbrev Slots : Type 0
+Slots = List Slot
+
+append : (xs ys zs : Slots) → Reorder xs ys → Reorder (xs ++ zs) (ys ++ zs)
+append _ _ _ unchanged = unchanged
+append _ _ zs (exchange x y xs) = exchange x y (xs ++ zs)
+append _ _ zs (under x xs ys move) = under x _ _ (append xs ys zs move)
+append _ _ zs (chain xs ys ws a b) = chain _ _ _ (append xs ys zs a) (append ys ws zs b)
+
+rotate : (xs ys zs : Slots) → Reorder (xs ++ (ys ++ zs)) (ys ++ (xs ++ zs))
+rotate [] _ _ = unchanged
+rotate (x ∷ xs) ys zs =
+  let moved = under x _ _ (rotate xs ys zs) in
+  chain _ _ _ moved (push ys x (xs ++ zs))
+  where
+    push : (ys : Slots) (x : Slot) (rest : Slots) → Reorder (x ∷ (ys ++ rest)) (ys ++ (x ∷ rest))
+    push [] _ _ = unchanged
+    push (y ∷ ys) x rest = chain _ _ _ (exchange x y (ys ++ rest)) (under y _ _ (push ys x rest))
+
+-- Read through either generation. All occurrences, including colliding
+-- short keys, survive. The placement proof accounts for the new table.
+pub equivalent : (q : Query) (batch tail base xs previous recent : Slots) (table : Table) →
+  Reorder (batch ++ tail) previous → Reorder tail recent →
+  Reorder (batch ++ base) xs → Writes xs table →
+  Ready q (tail ++ (batch ++ base)) →
+  reply q (previous ++ base) ≡ reply q (recent ++ occupied table)
+equivalent q batch tail base xs previous recent table pre post order writes ready =
+  let old : Reorder (tail ++ (batch ++ base)) (previous ++ base) =
+    chain _ _ _ (rotate tail batch base) (rw (← append_assoc batch tail base) (append _ _ _ pre)) in
+  let sorted : Reorder (tail ++ (batch ++ base)) (recent ++ (batch ++ base)) =
+    append _ _ _ post in
+  let prev = transport q _ _ old ready in
+  let next = transport q _ _ sorted ready in
+  sym prev.1 ∙ next.1 ∙ rebuilt q recent (batch ++ base) xs table order writes next.0
+
+-- Apply the comparison to the actual model of a prefix scan and an
+-- ordered run on each side, rather than assuming equal scan outputs.
+pub replay : (q : Query) (start cut end : ℕ) (batch tail : List Piece)
+  (extra : List (List ℕ)) (base xs left right previous recent : Slots) (table : Table) →
+  valid start batch → finish start batch ≡ cut → valid cut tail → finish cut tail ≡ end → cut ≤ end →
+  scan start end true [] (headers batch ++ (headers tail ++ extra)) ≡ Some left →
+  scan cut end true [] (headers tail ++ extra) ≡ Some right →
+  Reorder left previous → Reorder right recent →
+  Reorder (entries start batch ++ base) xs → Writes xs table →
+  Ready q (entries cut tail ++ (entries start batch ++ base)) →
+  reply q (previous ++ base) ≡ reply q (recent ++ occupied table)
+replay q start cut end batch tail extra base xs left right previous recent table
+    pre boundary post limit room scanned rescanned sort resort order writes ready =
+  let scans = both start cut end batch tail extra pre boundary post limit room in
+  let l : left ≡ entries start batch ++ entries cut tail = grind only (scanned, scans.0) in
+  let r : right ≡ entries cut tail = grind only (rescanned, scans.1) in
+  equivalent q (entries start batch) (entries cut tail) base xs previous recent table
+    (rw (← l) sort) (rw (← r) resort) order writes ready
+
+-- A restart may itself lose power. Before the directory sync succeeds,
+-- neither name may be removed. Afterwards the selected name is stable
+-- even if cleanup is interrupted between two unlink operations.
+pub data Retry : Type 0 where
+  not_synced : Retry
+  synced : Retry
+  trimmed : Retry
+  cleaned : Retry
+
+abbrev pub second : Retry → Phase → Bool → Bool → Bool
+second not_synced phase _ later = selects phase later
+second _ phase seen _ = selects phase seen
+
+abbrev available : Phase → Bool → Bool
+available phase chosen = cond chosen (new_complete phase) (old_present phase)
+
+abbrev pub remains : Retry → Phase → Bool → Bool → Bool
+remains cleaned phase seen name = cond name (selects phase seen)
+  (cond (selects phase seen) false true)
+remains _ phase _ name = available phase name
+
+pub interruption : (retry : Retry) (phase : Phase) (seen later : Bool) →
+  remains retry phase seen (second retry phase seen later) ≡ true
+interruption not_synced phase _ later = survives phase later
+interruption synced phase seen _ = survives phase seen
+interruption trimmed phase seen _ = survives phase seen
+interruption cleaned phase seen _ = grind

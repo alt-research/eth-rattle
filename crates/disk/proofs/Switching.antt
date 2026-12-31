@@ -1,0 +1,90 @@
+-- The owner serializes the two completion calls. A worker's build
+-- and save I/O can overlap, but the calls can return in either order.
+from RattleGenerated.Prelude use ℕ, ◌≤◌, ◌<◌, ◌+◌, Bool, true, false, cond, Some
+from Rattle.disk.specs use IndexHead, Slot, Switch, stale, restore, publish, start_merge, decide, retire, give_back, next_index
+from Rattle.disk.crate.proofs.Migration use Query, Ready, reply
+from Rattle.disk.crate.proofs.Placement use Table, occupied, Writes, rebuilt
+from Rattle.disk.crate.proofs.Tail use Reorder
+from std.List use List, ◌++◌, append_assoc
+from std.Path use ◌≡◌, refl, ◌∙◌
+
+pub exclusive : (saving apart active : Bool) (n minimum : ℕ) →
+  start_merge saving apart active n minimum ≡ true →
+  (saving ≡ false) × (apart ≡ false) × (active ≡ false) × (minimum ≤ n)
+exclusive saving apart active n minimum ok = grind ok
+
+pub authorized : (owner saving built : Bool) → decide owner saving built ≡ publish →
+  (owner ≡ true) × (saving ≡ false) × (built ≡ true)
+authorized owner saving built ok = grind ok
+
+-- An out-of-date completion cannot mutate the visible index, and a
+-- deferred unlink is safe even after a later switch or name reuse.
+pub delayed : (saving built same : Bool) (current candidate later : ℕ) →
+  current ≤ later → (decide false saving built ≡ stale) ×
+  (retire same current candidate ≡ true → (same ≡ true) × (candidate < later))
+delayed saving built same current candidate later monotone =
+  (refl, λ drop. grind (monotone, drop))
+
+pub fence : (h next : IndexHead) (old new : ℕ × ℕ) (count bound captured : ℕ) →
+  next_index h old new count bound captured ≡ Some next →
+  (old ≡ (h.1, h.2)) × (next.1 ≡ h.1 + 1) × (next.2 ≡ new.1) ×
+  (next.3 ≡ count) × (h.3 ≤ next.3) × (next.4 ≡ captured) ×
+  (h.4 ≤ next.4) × (next.4 ≤ h.5) × (next.0 ≡ h.0) × (next.5 ≡ h.5) × (next.6 ≡ h.6)
+fence h next old new count bound captured ok = grind ok
+
+-- Lists here represent occurrences before the permutation made by
+-- Lists.add. pending records are either in the worker, in recent, or
+-- in the published table. Each change of ownership moves them once.
+abbrev Slots : Type 0
+Slots = List Slot
+
+record State : Type 0 where
+  recent : Slots
+  pending : Bool
+  index : Slots
+
+abbrev initial : Slots → Slots → State
+initial xs old = record { recent = xs; pending = true; index = old }
+
+abbrev finish : Switch → Bool → Slots → Slots → State → State
+finish stale _ _ _ state = state
+finish publish true _ table state = record { recent = state.recent; pending = false; index = table }
+finish publish false batch _ state = record state { recent = state.recent ++ batch; pending = false }
+finish restore _ batch _ state = record state { recent = state.recent ++ batch; pending = false }
+
+-- A failed save discards only uncommitted data. The successful save
+-- returns its snapshot of the merge and a possibly longer recent list.
+abbrev save : Bool → Slots → Slots → State → State
+save false _ _ state = state
+save true newer batch state = record state {
+  recent = cond (give_back state.pending true) (newer ++ batch) newer;
+}
+
+abbrev pub visible : Bool → Bool → Bool → Bool → Slots → Slots → Slots → Slots → Slots → Slots
+visible save_first saved built installed old newer batch base table =
+  let start = initial old base in
+  let final = cond save_first
+    (finish (decide true false built) installed batch table (save saved newer batch start))
+    (save saved newer batch (finish (decide true true built) installed batch table start)) in
+  final.recent ++ final.index
+
+-- For every pair of outcomes, including failure to install a built
+-- file, keep exactly the selected tail and one copy of the batch.
+pub orders : (first saved built installed : Bool) (old newer batch base table : Slots) →
+  visible first saved built installed old newer batch base table ≡
+  cond saved newer old ++ cond first (cond built (cond installed table (batch ++ base))
+    (batch ++ base)) (batch ++ base)
+orders true saved true true old newer batch base table = grind
+orders true saved true false old newer batch base table = grind (append_assoc)
+orders true saved false _ old newer batch base table = grind (append_assoc)
+orders false saved _ _ old newer batch base table = grind (append_assoc)
+
+pub reads : (q : Query) (first saved built installed : Bool) (old newer batch base xs : Slots)
+  (table : Table) → Reorder (batch ++ base) xs → Writes xs table →
+  Ready q (cond saved newer old ++ (batch ++ base)) →
+  reply q (visible first saved built installed old newer batch base (occupied table)) ≡
+    reply q (cond saved newer old ++ (batch ++ base))
+reads q first saved built installed old newer batch base xs table order writes ready =
+  let result = orders first saved built installed old newer batch base (occupied table) in
+  let same = rebuilt q (cond saved newer old) (batch ++ base) xs table order writes ready in
+  grind only (result, same)

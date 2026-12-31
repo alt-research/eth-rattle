@@ -56,11 +56,21 @@ bound of 2^52 bytes. A successful piece step advances within the supplied limit.
 Before publishing or recovering a pieces file, `recovery_end` accepts an
 aligned index boundary and committed end only when they fit the file. Its
 total contract proves the exact predicate and bounds the retained end
-between the indexed prefix and the available bytes.
+between the indexed prefix and the available bytes. `spare` builds on it
+before a commit publishes an extent, and says whether to cut the file
+back; see [Publishing a commit](#publishing-a-commit).
 Record extents must start at the expected offset and fit their limit. For a
 transaction count N up to 2^30, the extras length predicate accepts exactly 0,
 20N, 32N or 52N bytes. The contract covers this length calculation. Counting
 transactions and checking their hashes are separate operations.
+
+The writer and the recovery scan use the same `position` function.
+The upper 40 bits hold the start in 16-byte steps and the lower 24 the
+payload length. The start must be nonzero, aligned and below 16 TiB.
+The last piece can still end beyond that boundary. The contracts and
+[lemmas](crates/disk/proofs/Lib.antt) prove that each accepted position
+recovers both inputs uniquely, that its complete piece passes the range
+check and that the encoded length and name pass the prefix check.
 
 Four total contracts support deep inspection. `fits_piece` checks a committed
 prefix and payload against an end offset using unbounded addition in its
@@ -75,10 +85,239 @@ that the target is a real record boundary, that all required trie edges
 exist, or that the flat index and trie agree. The latter is a runtime
 comparison against the saved root.
 
-These statements apply to the pure functions. They do not establish correctness of
-file selection, I/O, crash recovery, RLP extraction, the complete scanner or the
-absence of writes. [Offline inspection](docs/OPERATING.md#offline-inspection)
-describes the operational checks. A label is treated as bytes in the proofs.
+### Rebuilding the unmerged index
+
+Both recovery and [offline inspection](docs/OPERATING.md#offline-inspection)
+scan the committed tail. The [contracts](crates/disk/src/layout.rt) check
+which 36-byte prefix fits in a window. On success, `scan_one` advances
+to the next aligned boundary and, if requested, appends exactly the slot
+for this record. Rejection changes neither the cursor nor the slot list.
+
+[The tail lemmas](crates/disk/proofs/Tail.antt) compose these steps over
+the prefixes observed at successive cursors. For a valid contiguous
+sequence from the indexed boundary to the committed end, `rebuild`
+returns one slot per physical occurrence in file order. It ignores
+anything beyond that end. `reject` and `torn` rule out accepting just a
+valid prefix of an incomplete scan. Given a permutation from sorting,
+`indexed` preserves the multiplicity of every key and position pair.
+The key uses only eight bytes of the name. Lookup still has to check
+the full name.
+
+These results assume faithful reads at the specified offsets and a
+sort that permutes its input. They do not prove file selection, the
+I/O loop, the sort implementation, RLP extraction,
+absence of writes or crash durability. The label is opaque here.
+
+### Finding a piece
+
+The in-memory [lower bound](crates/disk/src/layout.rt) keeps the cut
+inside the search interval. The interval shrinks on each iteration.
+[Lookup.partition](crates/disk/proofs/Lookup.antt) supplies the cut for a
+list ordered by short key, including repeated keys. A run on disk still
+uses its own binary search over file reads.
+
+Live and offline lookups share the table probe. The contracts cover
+the home bucket, wraparound, slot decoding and the choice to stop,
+skip or check a candidate. A zero key is valid. A zero position ends
+the chain. The ring lemmas connect the full-bucket distance check to a
+walk that reaches the destination within one revolution.
+
+Given the observed slots in probe order and the file prefixes at their
+positions, a successful candidate matches the full name and length.
+A reachable match after occupied, nonmatching slots is found. A stale
+hint falls through, while an attempted read that fails ends the search.
+These proofs assume the supplied observations. They do not establish
+file integrity, the layout of a table built by insertion, the I/O loops
+or the contents of the pending in-memory hash map.
+
+### Moving the disk index
+
+The [recent list merge](crates/disk/src/layout.rt) has a decreasing
+measure and a contract on the exact result. The [migration lemmas](crates/disk/proofs/Migration.antt)
+prove that it preserves every input occurrence and the key order needed
+by the lower bound. They also cover slot encoding and decoding. The
+free-slot search checks the occupied prefix, including zero keys.
+
+Each round splits the remaining ordered list at an exclusive limit.
+The two slices reassemble to the input and the last round takes the
+entire suffix. Its limit is 2^64, so even the largest key in a spill
+run and every remaining source bucket are included.
+
+For a fixed committed view, `rehashed` compares the logical lookup
+before and after reordering and placing records. It allows a newer
+tail in front of both indices. The model takes the occupied slots in
+probe order. It assumes the transfer supplies each slot once, sorting
+only reorders the batch, and each installation adds a slot without
+overwriting an occupied one. Readable copies of a name must agree on
+the logical payload, even if their locations differ. The theorem
+excludes read errors because reordering can change which read fails.
+
+The [placement proof](crates/disk/proofs/Placement.antt) discharges the
+no-overwrite premise for a sequence of successful bucket writes starting
+with an empty table. The batch and overflow paths call the same checked
+`install`. A rejected write leaves the bucket unchanged. A successful
+one replaces exactly 16 bytes at an empty position, reads back as the
+input pair and preserves every other cell. Induction over writes to any
+buckets, including wraparound, yields `Placed` and thus `rebuilt`.
+This still requires that the transfer supplies the intended multiset and
+that subsequent reads observe the current bucket. The proof does not
+establish the absence of gaps in a damaged table, probe reachability
+from the write trace, or rollback of previously completed batches.
+
+Actual file reads, batched table writes and synchronization are outside
+this proof. [Tests](crates/disk/src/tests/migration.rs)
+compare the full slot multiset and reads across table resizing, an
+overlapping save, a failed merge and retry, spill runs, old views and
+reopening a relocated copy.
+
+### Publishing an index during a save
+
+The [switching lemmas](crates/disk/proofs/Switching.antt) cover admission,
+the decision to publish, restore or ignore a result, the new header and
+the decision to return entries from a saved snapshot. Only the owner
+can start a merge. Only its own successful build can publish while no
+save is active. Publication uses the captured boundary and retains the
+latest committed end and base. A stale result can schedule removal only
+in the same directory and strictly below the current generation. This
+relies on generation numbers not going backwards during delayed cleanup.
+
+The model takes the two owner callbacks in either order. For every
+combination of save, build and publication success it keeps exactly the
+selected tail and one copy of the batch, in the recent lists or the
+installed table. The lookup theorem uses the placement proof above.
+Lists represent occurrences before sorting. The result assumes faithful
+worker identity, a matching save snapshot, serialized owner callbacks,
+and the same read and ordering premises as migration. It does not verify
+the file system, the thread scheduler or the surrounding node locks.
+[Tests](crates/disk/src/tests/switching.rs) race building with saving
+and deliver results in both orders, including after a directory reopens.
+
+### Restarting an index switch
+
+The candidate table and the table selected by the published head go
+through the same [checked restart plan](crates/disk/src/layout.rt). It
+requires the exact table size, validates the committed range, and says
+which suffix to read and whether to trim. A failed scan or directory
+sync returns before any recovery truncation or unlink.
+
+The [recovery lemmas](crates/disk/proofs/Recovery.antt) show that the
+plan is idempotent after trimming and that cleanup excludes both live
+names. In the publication model the rename can leave either head
+until directory sync. The old files must survive until then. Reopening
+syncs the observed directory before cleanup, so the model also covers a
+second interruption. For a merge with a newer saved tail, `replay`
+composes the two prefix scans with placement. Both tables give the same
+logical answers even though their replay intervals differ.
+
+These are conditional guarantees about a single migration. The model
+assumes ordered file operations, atomic replacement, working syncs,
+faithful names and bytes, valid committed records, and the sorting and
+read premises above. Length checks do not detect same-size corruption.
+[Crash images](crates/disk/src/tests/recovery.rs) and [syscall
+injection](tools/power_cuts/faults.py) exercise the I/O implementation.
+The proofs do not establish filesystem or device behaviour.
+
+### Publishing a commit
+
+A commit appends pieces to the file, syncs it, writes a new head as
+`head.new`, syncs that, renames it over `head` and syncs the folder.
+Before the data is synced, [`spare`](crates/disk/src/layout.rt) checks
+that the file holds the whole new extent, and says whether to cut off
+what an aborted writer left beyond it. Its contract proves the exact
+predicate. The fields of a head and its label are written and decoded
+together, as the [header lemma](crates/disk/proofs/Lib.antt) shows.
+
+The [publication lemmas](crates/disk/proofs/Publication.antt) model
+where a commit was when the process stopped: writing, after the data
+sync, after the new head is staged, after the rename and after the
+folder sync. A restart reads `head` only, so until the folder is synced
+it may find either name. For every stop and either outcome, the head a
+restart finds names an extent that the file it names kept, and the
+restart plan is that head's own: its table, its extent, and a cut only
+when that file is longer. A copy names other files than the old head
+does, each with its own kept length. What it reads into the index are
+the pieces of that interval
+alone. For a commit that keeps the table, one look at the file gives
+the old pieces for the old interval, and the old pieces followed by the
+new for the new one. A publication that stops before the rename leaves
+the old head, however much of the new tail is in the file, and the
+restart cuts back to the old extent. After the cut the same plan comes
+back with nothing to cut. What `spare` accepted leaves a restart with
+nothing to repair.
+
+The model assumes that pieces before an extent are durable once their
+sync is reported, that a rename replaces the name as a whole, that a
+folder sync makes the name last, that nothing else writes to the
+folder, and the same faithful reads as the tail lemmas. It says nothing
+about the order of the file operations, which [tests](crates/disk/src/tests/publication.rs)
+and [syscall injection](tools/power_cuts/faults.py) check for a commit
+with and without a new table, or about what a device does when it loses
+power.
+
+### Starting the block store
+
+`blocks/index` has a line for each block, which says where its block is in
+`blocks/all`. A start reads the lines until one is torn or names bytes that
+the block file doesn't hold, and cuts the rest off. Then it trusts only what a
+sync made safe: [`safe_at`](crates/node/src/restart.rt) is the first line
+after the block whose state is on the disk, and from there
+[`whole_prefix`](crates/node/src/restart.rt) counts the lines whose blocks
+are whole. Before either cut, [`may_cut`](crates/node/src/restart.rt) says
+whether the block of the state on disk stays: it is among the last lines
+before the cut, or it is before them, or all there is to a start is the first
+block. The three contracts prove exactly these predicates.
+
+The [restart lemmas](crates/node/proofs/Restart.antt) show what that gives.
+Every line a start keeps after the safe mark is whole, and the first it lets
+go isn't. A start that finds the block of the state among the last lines cuts
+after it, whatever the lines after it hold. That block was made safe by a sync
+before the state was saved, so its line and those before it are whole however
+the node was stopped: a start keeps them and the whole ones after them.
+Whatever a start keeps, it keeps the block of the state too, unless that is
+the first block or lies before the last lines, and a start that would lose it
+refuses. When the block lies before the last lines, a start finds it in the
+whole index and cuts at the first line after it that isn't whole.
+
+The model takes which lines are whole and where the index is damaged as
+observations on the files, and the search for a block before the last lines as
+faithful. It says nothing about the order of the file operations, about what a
+device does when it loses power, or about the blocks before the safe mark,
+which a start doesn't read. [Images](crates/node/src/store.rs) and the
+[node tests](crates/node/tests/chains/cuts.rs) cut the files as a power cut
+would.
+
+### The order of a save
+
+A state goes to the disk only after the block files were synced:
+`Save::run` waits first, and `start_from` synces the store before it
+commits. The safe mark says how far the files are surely on the disk,
+and [`settled`](crates/node/src/store/mark.rt) is what a wait leaves of
+it. A sync that failed takes it back to what it was when the last wait
+began, since another wait may have moved it since, and marks the files
+unsure. A sync that worked takes it to the newer of the two marks,
+unless the files are unsure: then the wait fails and no state is saved
+before a restart. [`must_sync`](crates/node/src/store/mark.rt) makes
+the store sync itself once half as many blocks as a start checks have
+come since the safe mark, so the last lines a start checks always
+cover what may not be on the disk. Both contracts prove exactly these
+predicates, and `Files::sync` and `Waiting::run` go through the first.
+
+The [save lemmas](crates/node/proofs/Save.antt) model the store while
+blocks come and waits begin and end. The safe mark never passes the
+newest sync that worked, nor does what it was when the last wait
+began; and unless the system may have lost something, it is that
+sync's mark. Every step keeps this, so any run does. The wait before a
+save begins after the block whose state it saves has come, and ends
+well: its mark is past that block and becomes the safe mark. So the
+block is before a sync that worked, which is what the restart lemmas
+need: after a crash that leaves whole what a sync made safe, a start
+keeps it.
+
+The model takes a sync that worked to make every block before its mark
+whole, however the power fails, and a failed one to say so. It says
+nothing about a device that loses data it called written, or about the
+order of the file operations, which [tests](crates/node/src/store.rs)
+check for two waits that end in either order.
 
 ### Trie nodes and flat reads
 

@@ -33,6 +33,13 @@ mod announced;
 mod discovery;
 mod discovery5;
 mod door;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod failover;
+#[cfg(cargo_build)]
+mod failover {
+    include!(concat!(env!("OUT_DIR"), "/failover.rs"));
+}
 mod http;
 mod lists;
 mod network;
@@ -770,10 +777,9 @@ fn copy_to(shared: &Shared, copier: &Copier) -> Result<(), String> {
             Round::Finish(newest) => {
                 let nodes = shared.node_after_others().start_moving();
                 let mut prepared = copier.prepare(nodes)?;
-                copier.finish(&newest)?;
                 let mut node = shared.node_after_others();
                 let start = Instant::now();
-                let old = node.use_copy_apart(copier, &mut prepared)?;
+                let old = node.finish_copy(copier, &newest, &mut prepared)?;
                 drop(node);
                 let milliseconds = start.elapsed().as_millis();
                 drop(prepared);

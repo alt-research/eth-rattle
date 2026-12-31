@@ -1,0 +1,82 @@
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
+from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌, length, eqb
+from Prim.Native.Nat use suc, zero
+from std.List use List, [], ◌∷◌
+
+-- The first of the last lines that may not be on the disk yet: after
+-- the block whose state is on the disk, if that is one of them.
+abbrev pub safe_at : Option ℕ → ℕ → ℕ
+safe_at None _ = 0
+safe_at (Some at) lines = cond (ltb at lines) (suc at) 0
+
+-- How many lines a start keeps from the safe one on.
+abbrev pub whole_prefix : List Bool → ℕ
+whole_prefix [] = 0
+whole_prefix (is_whole ∷ rest) = cond is_whole (suc (whole_prefix rest)) 0
+
+-- Whether the files may be cut off before a line.
+abbrev pub may_cut : Option ℕ → ℕ → Bool → Bool → Bool
+may_cut state cut first before =
+  elim state [ None ↦ first || before | Some at ↦ ltb at cut ]
+
+-- What a start keeps of the last `lines`: from the safe one on, those
+-- that are whole. The safe mark and the cut.
+abbrev pub plan : Option ℕ → ℕ → List Bool → ℕ × ℕ
+plan synced lines whole = (safe_at synced lines, safe_at synced lines + whole_prefix whole)
+
+-- What a start does with the files. `whole` says of each line after
+-- the safe mark whether its block is whole, and `found` is how many of
+-- the last lines are whole lines of the index at all, so that the rest
+-- is cut off there. Then the first line whose block isn't whole ends
+-- the files. Both cuts keep the block of the state on disk, or the
+-- start refuses.
+abbrev pub start : Option ℕ → ℕ → List Bool → ℕ → Bool → Bool → Option (ℕ × ℕ)
+start synced lines whole found first before =
+  cond (may_cut synced found first before)
+    (cond (may_cut synced (plan synced lines whole).1 first before) (Some (plan synced lines whole)) None)
+    None
+
+-- Whether the block of the state on disk has a line before a place.
+abbrev pub finds : List Bool → Bool
+finds [] = false
+finds (is_state ∷ rest) = is_state || finds rest
+
+-- How far both files are: the end of the blocks, the end of the index,
+-- and how many blocks have come.
+abbrev pub Mark : Type 0
+Mark = ℕ × ℕ × ℕ
+
+-- What a wait for the disk leaves of the safe mark.
+abbrev pub settled : Bool → Bool → Mark → Mark → Mark → Option (Mark × Bool)
+settled synced unsure safe before mark =
+  cond synced
+    (cond unsure None (Some ((cond (leb safe.2 mark.2) mark safe), false)))
+    (Some (before, true))
+
+-- Whether so many blocks have come since the safe mark that the next
+-- one has to wait for the disk.
+abbrev pub must_sync : ℕ → ℕ → ℕ → Bool
+must_sync written safe checked = leb (checked / 2) (written - safe)
+
+-- At least one saved state can be replayed up to this head.
+abbrev pub covered : List (ℕ × Bool) → ℕ → Bool
+covered [] _ = false
+covered (s ∷ rest) h = (leb s.0 h && s.1) || covered rest h
+
+-- A round starts at this offset. Just the end means no more work.
+abbrev pub resume : List Bool → Bool → ℕ
+resume seen first = cond first (length seen - 1) (whole_prefix seen)
+
+-- The file switch needs both a complete copy and a usable ancestor
+-- at publication time, even if the copy began on a different fork.
+abbrev pub publish : Bool → Bool → List Bool → List (ℕ × Bool) → ℕ → Bool
+publish frozen latest seen saves h =
+  frozen && latest && eqb (length seen) (length saves) &&
+  eqb (resume seen false) (length seen) && covered saves h
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same = list_eq (λ x y. is_eq (nat_cmp x y))
+
+abbrev pub recover : List ℕ → List ℕ → List ℕ → List ℕ → Bool → Bool → Bool
+recover selected block expected root complete present =
+  complete && present && same selected block && same expected root
