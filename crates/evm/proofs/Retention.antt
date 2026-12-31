@@ -1,0 +1,50 @@
+from RattleGenerated.Prelude use Bool, true, false, ℕ, Some, None, ◌-◌, ◌≡◌
+from Rattle.evm.specs use write, keep
+from std.List use List, [], ◌∷◌
+from std.Path use refl
+
+-- A complete code surviving a disk switch has its saved flag cleared.
+-- Each trim sees a fresh allowance. Failed saves leave the flag clear.
+abbrev pub survives : ℕ → List ℕ → Bool
+survives size [] = write false false
+survives size (left ∷ rest) =
+  elim (keep false false size left) [ None ↦ false | Some room ↦ survives size rest ]
+
+pub until_committed : (size : ℕ) (limits : List ℕ) → survives size limits ≡ true
+until_committed size [] = refl
+until_committed size (left ∷ rest) = until_committed size rest
+
+pub eviction_is_backed : (saved : Bool) (size left : ℕ) → keep false saved size left ≡ None →
+  saved ≡ true × write false saved ≡ false
+eviction_is_backed saved size left gone = grind gone
+
+-- A visit retains the inbox captured at creation. Replacing the node's
+-- inbox does not redirect a pending visit. Model the two destinations
+-- separately, assuming the Arc identities remain distinct. Natural
+-- numbers stand for arbitrary code identities, including duplicates.
+pub data Event : Type 0 where
+  previous : ℕ → Event
+  current : ℕ → Event
+  drain : Event
+
+abbrev pub deliver : List Event → List ℕ → List ℕ → List ℕ × List ℕ
+deliver [] old live = (old, live)
+deliver (previous c ∷ rest) old live = deliver rest (c ∷ old) live
+deliver (current c ∷ rest) old live = deliver rest old (c ∷ live)
+deliver (drain ∷ rest) old live = deliver rest old []
+
+-- What the active generation alone would have seen.
+abbrev pub fresh : List Event → List ℕ → List ℕ
+fresh [] live = live
+fresh (previous _ ∷ rest) live = fresh rest live
+fresh (current c ∷ rest) live = fresh rest (c ∷ live)
+fresh (drain ∷ rest) live = fresh rest []
+
+-- Even interleaved completions and drains cannot put a code that
+-- arrived through an old reader into the new generation's inbox.
+pub isolated : (events : List Event) (old live : List ℕ) →
+  (deliver events old live).1 ≡ fresh events live
+isolated [] old live = refl
+isolated (previous c ∷ rest) old live = isolated rest (c ∷ old) live
+isolated (current c ∷ rest) old live = isolated rest old (c ∷ live)
+isolated (drain ∷ rest) old live = isolated rest old []

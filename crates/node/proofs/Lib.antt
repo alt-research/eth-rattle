@@ -2,8 +2,13 @@ from RattleGenerated.Prelude use ThisTarget
 mod proofs ⦃this_target : ThisTarget⦄ where
 
 from Rattle.core.specs.Lemmas.Auto use auto
-from Rattle.node.specs use may_cut, safe_at, whole_prefix
+from Rattle.node.specs use may_cut, safe_at, whole_prefix, covered, resume, publish, recover
 from Rattle.node.crate.needs use
+    pruning-recover-returns-goal,
+    pruning-covered-returns-goal,
+    pruning-publish-returns-goal, pruning-publish-returns-clause-current-goal,
+    pruning-resume-returns-goal, pruning-resume-returns-clause-bound-goal,
+    pruning-resume-returns-clause-newest-goal,
     restart-may_cut-returns-clause-state-goal, restart-may_cut-returns-clause-elsewhere-goal,
     restart-safe_at-returns-goal, restart-safe_at-returns-clause-within-goal,
     restart-whole_prefix-returns-goal, restart-whole_prefix-returns-clause-bound-goal,
@@ -12,6 +17,7 @@ from Rattle.node.crate.needs use
     store-mark-must_sync-returns-goal, store-mark-must_sync-returns-clause-window-goal
 
 pub mod Restart
+pub mod Pruning
 pub mod Save
 
 pub ruleset default_tactic = (auto)
@@ -61,3 +67,24 @@ store-mark-must_sync-returns known = grind
 
 pub store-mark-must_sync-returns-clause-window {𝓁} : store-mark-must_sync-returns-clause-window-goal {𝓁}
 store-mark-must_sync-returns-clause-window known two few = grind (two, few)
+
+pub pruning-covered-returns {𝓁} : pruning-covered-returns-goal {𝓁}
+pruning-covered-returns known = grind (known.loop-save.invariant)
+
+pub pruning-resume-returns {𝓁} : pruning-resume-returns-goal {𝓁}
+pruning-resume-returns known = grind
+
+pub pruning-resume-returns-clause-bound {𝓁} : pruning-resume-returns-clause-bound-goal {𝓁}
+pruning-resume-returns-clause-bound known = grind
+
+pub pruning-resume-returns-clause-newest {𝓁} : pruning-resume-returns-clause-newest-goal {𝓁}
+pruning-resume-returns-clause-newest known first nonempty = grind (first, nonempty)
+
+pub pruning-publish-returns {𝓁} : pruning-publish-returns-goal {𝓁}
+pruning-publish-returns known = grind
+
+pub pruning-publish-returns-clause-current {𝓁} : pruning-publish-returns-clause-current-goal {𝓁}
+pruning-publish-returns-clause-current known allowed = grind allowed
+
+pub pruning-recover-returns {𝓁} : pruning-recover-returns-goal {𝓁}
+pruning-recover-returns known = grind

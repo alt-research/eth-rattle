@@ -17,6 +17,13 @@ mod pages;
 mod parity;
 mod places;
 mod pool;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod pruning;
+#[cfg(cargo_build)]
+mod pruning {
+    include!(concat!(env!("OUT_DIR"), "/pruning.rs"));
+}
 mod quick;
 #[rustfmt::skip]
 #[cfg(not(cargo_build))]
@@ -44,7 +51,7 @@ pub use evm::{Copier, Filler, Flat};
 pub use forks::Forks;
 pub use heal::{Healer, Missing, Part, Parts};
 pub use metrics::metrics;
-pub use node::{Builder, Choice, Forget, Neighbor, Node, Save, Saved, Status};
+pub use node::{Builder, Choice, Forget, Neighbor, Node, Recovery, Save, Saved, Status};
 pub use offer::Offer;
 pub use pool::may_pass;
 pub use quick::Quick;

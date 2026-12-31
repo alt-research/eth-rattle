@@ -968,3 +968,233 @@ fn a_node_knows_what_a_chain_without_a_disk_knows() {
         }
     }
 }
+
+/// The same height on two forks is not enough to recover the chosen head.
+/// A refused request can go ahead when the original branch returns.
+#[test]
+fn a_saved_sibling_does_not_cover_the_head() {
+    let mut tester = alone(1015);
+    let common = tester.grow(0, 10);
+    let old = tester.grow(common, 2 * KEPT);
+    tester.restart();
+    let saved = tester.node().saved();
+    tester.grow(common, saved - 10);
+    assert_eq!(tester.node().head_header().number, saved);
+    assert!(tester.node().want_copy());
+    assert!(tester.node().start_copy().unwrap().is_none());
+    tester.follow(old);
+    tester.copy_all();
+    tester.restart();
+    tester.follow(old);
+    tester.grow(old, 2);
+}
+
+/// Each save arrives after the previous workers finish. The window
+/// eventually loses its oldest entry, but must still gain every new one.
+#[test]
+fn copy_catches_new_saves_in_successive_rounds() {
+    let mut t = alone(1016);
+    let mut head = t.grow(0, KEPT);
+    t.copy(true);
+    assert!(t.copier.is_some());
+    for _ in 0..3 {
+        let previous = t.node().saved();
+        head = t.grow(head, SURE / 2);
+        assert!(t.node().saved() > previous);
+        t.copy(true);
+        assert!(t.copier.is_some());
+        assert_eq!(t.counts[2], 0);
+    }
+    let newest = t.node().saved();
+    t.copy(true);
+    assert!(t.copier.is_none());
+    assert_eq!(t.counts[2], 1);
+    let path = format!("{}/{}/tries", t.folder, t.turn);
+    let hash = t.node().at_number(newest).unwrap();
+    assert_eq!(disk::Disk::label(&path).unwrap(), Some(hash.to_vec()));
+    // Restoring later blocks can itself advance the save mark.
+    t.restart();
+    assert!(t.node().saved() >= newest);
+    t.follow(head);
+    t.grow(head, 2);
+}
+
+/// Stop just before publishing the new disk head, after the work that
+/// can run without exclusive access to the node.
+fn pending_copy(t: &mut Tester) -> (Copier, Hash, evm::Prepared) {
+    let _ = t.node().take_filler(1);
+    assert!(t.node().want_copy());
+    let copier = t.node().start_copy().unwrap().unwrap();
+    loop {
+        match t.node().next_round(&copier, 1).unwrap() {
+            Round::Copy(views) => {
+                copier.work(&views[0]);
+                copier.end_round().unwrap();
+            }
+            Round::Finish(label) => {
+                let prepared = copier.prepare(t.node().start_moving()).unwrap();
+                return (copier, label, prepared);
+            }
+        }
+    }
+}
+
+#[test]
+fn reorg_before_publication() {
+    let mut t = alone(1017);
+    let common = t.grow(0, 10);
+    let old = t.grow(common, 2 * KEPT);
+    t.restart();
+    t.follow(old);
+    let (copier, label, mut prepared) = pending_copy(&mut t);
+    let path = format!("{}/{}/tries/head", t.folder, t.turn);
+    let before = std::fs::read(&path).unwrap();
+    t.grow(common, KEPT);
+    assert!(!t.node().save().unwrap());
+    assert!(
+        t.node()
+            .finish_copy(&copier, &label, &mut prepared)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    t.node().end_copy();
+    copier.remove();
+    assert!(!t.node().is_saving());
+    t.follow(old);
+    t.restart();
+    t.follow(old);
+    t.grow(old, 1);
+}
+
+#[test]
+fn failed_publication_can_retry() {
+    let mut t = alone(1018);
+    let head = t.grow(0, KEPT);
+    let path = format!("{}/{}/tries/head", t.folder, t.turn);
+    let before = std::fs::read(&path).unwrap();
+    let (copier, label, mut prepared) = pending_copy(&mut t);
+    let mut wrong = label;
+    wrong[31] ^= 1;
+    assert!(
+        t.node()
+            .finish_copy(&copier, &wrong, &mut prepared)
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    // Fail the temporary head creation, before the atomic rename.
+    let temporary = format!("{path}.new");
+    std::fs::create_dir(&temporary).unwrap();
+    assert!(
+        t.node()
+            .finish_copy(&copier, &label, &mut prepared)
+            .is_err()
+    );
+    std::fs::remove_dir(&temporary).unwrap();
+    t.node().end_copy();
+    copier.remove();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    assert!(!t.node().is_saving());
+    let (copier, label, mut prepared) = pending_copy(&mut t);
+    let old = t
+        .node()
+        .finish_copy(&copier, &label, &mut prepared)
+        .unwrap();
+    t.node().end_copy();
+    old.remove();
+    assert_ne!(std::fs::read(&path).unwrap(), before);
+    t.restart();
+    t.follow(head);
+    t.grow(head, 1);
+}
+
+/// Supply a complete trie from the reference chain on a separate disk. Its
+/// nodes arrive in the same bottom-up order as in the network healer.
+fn fill_recovery(t: &mut Tester, repair: &mut node::Recovery) {
+    let mut healer = node::Healer::new(node::Part::Accounts, repair.root());
+    while !healer.is_done() {
+        let batch = healer.take(32);
+        let found = repair.has(&batch).unwrap();
+        for (item, there) in batch.into_iter().zip(found) {
+            if there {
+                healer.has(&item);
+            } else {
+                let state = &mut t.chain.head.state;
+                let raw = match item.part {
+                    node::Part::Code => state.find_code(&item.hash).unwrap(),
+                    _ => state.nodes().read(&item.hash).unwrap(),
+                };
+                assert_eq!(keccak256(&raw), item.hash);
+                healer.add(item, raw).unwrap();
+            }
+        }
+        let (nodes, codes) = healer.complete();
+        repair.put(&nodes, &codes).unwrap();
+    }
+}
+
+#[test]
+fn recovery_rechecks_the_head_and_rolls_back_on_failure() {
+    let mut t = alone(1019);
+    let common = t.grow(0, 10);
+    let old = t.grow(common, 2 * KEPT);
+    t.restart();
+    let saved = t.node().saved();
+    let sibling = t.grow(common, saved - 10);
+    let folder = format!("{}/reference", t.folder);
+    let root = t.chain.blocks[sibling].header.state_root;
+    t.chain
+        .head
+        .state
+        .set_disk(disk::Disk::open(&folder).unwrap().0);
+    t.chain.head.state.save(&root, b"reference").unwrap();
+    t.follow(old);
+    t.copy_all();
+    t.restart();
+    t.follow(old);
+    let hash = t.chain.hash(sibling);
+    let select = Forkchoice {
+        head: hash,
+        safe: NO_BLOCK,
+        finalized: NO_BLOCK,
+    };
+    let path = format!("{}/{}/tries/head", t.folder, t.turn);
+    let before = std::fs::read(&path).unwrap();
+    for attempt in 0..4 {
+        assert_eq!(t.node().choose(&select), Choice::Taken);
+        assert_eq!(t.node().missing_head(), Some(hash));
+        let mut repair = t.node().start_recovery().unwrap().unwrap();
+        assert!(t.node().start_recovery().unwrap().is_none());
+        assert!(t.node().start_save().unwrap().is_none());
+        let root = repair.root();
+        if attempt != 0 {
+            fill_recovery(&mut t, &mut repair);
+        }
+        assert!(t.node().view().unwrap().find(&root).unwrap().is_none());
+        match attempt {
+            0 => assert!(!t.node().end_recovery(repair, false).unwrap()),
+            1 => {
+                t.follow(old);
+                assert!(!t.node().end_recovery(repair, true).unwrap());
+            }
+            2 => {
+                let temporary = format!("{path}.new");
+                std::fs::create_dir(&temporary).unwrap();
+                assert!(t.node().end_recovery(repair, true).is_err());
+                std::fs::remove_dir(&temporary).unwrap();
+            }
+            _ => {
+                assert!(t.node().end_recovery(repair, true).unwrap());
+                break;
+            }
+        }
+        assert!(!t.node().is_saving());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert!(t.node().view().unwrap().find(&root).unwrap().is_none());
+    }
+    assert!(!t.node().is_saving());
+    assert!(t.node().missing_head().is_none());
+    t.follow(sibling);
+    t.restart();
+    t.follow(sibling);
+    t.grow(sibling, 2);
+}

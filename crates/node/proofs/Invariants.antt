@@ -4,8 +4,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ◌+◌, ℕ
 from native.List use length
 from std.Path use ◌≡◌
-from Rattle.node.specs use whole_prefix
-from Rattle.node.crate.given use restart-whole_prefix-given
+from Rattle.node.specs use whole_prefix, covered
+from Rattle.node.crate.given use restart-whole_prefix-given, pruning-covered-given
 
 -- The lines gone over so far were all whole, so what is kept of them is
 -- their number, and with those left they are all there are.
@@ -14,4 +14,10 @@ restart-whole_prefix = record {
   loop-is_whole = λ now.
     (now.kept + whole_prefix now.is_whole-iterator ≡ whole_prefix now.whole.now) ×
     (now.kept + length now.is_whole-iterator ≡ length now.whole.now);
+}
+
+-- Skipping saves on other branches cannot change the answer.
+abbrev pub pruning-covered {𝓁} : pruning-covered-given {𝓁, _}
+pruning-covered = record {
+  loop-save = λ now. covered now.save-iterator now.head ≡ covered now.saves.now now.head;
 }

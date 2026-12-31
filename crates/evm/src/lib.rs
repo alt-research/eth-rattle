@@ -22,6 +22,13 @@ mod plan;
 mod precompiles;
 mod scout;
 mod starts;
+#[rustfmt::skip]
+#[cfg(not(cargo_build))]
+mod retention;
+#[cfg(cargo_build)]
+mod retention {
+    include!(concat!(env!("OUT_DIR"), "/retention.rs"));
+}
 mod state;
 mod steps;
 mod trace;

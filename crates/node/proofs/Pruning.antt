@@ -1,0 +1,101 @@
+-- Replay depends on the current canonical hash at each saved height,
+-- not just on how recently the corresponding files were written.
+from Rattle.core.specs.Lemmas.Text.Pattern use same_bytes
+from RattleGenerated.Prelude use ℕ, Bool, true, false, Some, cond, leb, ◌&&◌, ◌≤◌, ◌<◌, ◌≡◌
+from Prim.Native.Nat use suc, zero
+from native.List use get_elem?, length
+from std.Path use refl
+from std.List use List, [], ◌∷◌
+from Rattle.node.specs use covered, resume, whole_prefix, publish, recover
+from Rattle.node.crate.proofs.Restart use whole_kept
+
+-- Construct a witness to the actual scan. It is only used when
+-- covered is true, so no sentinel can be taken for a real save.
+abbrev pub witness : List (ℕ × Bool) → ℕ → ℕ
+witness [] _ = 0
+witness (s ∷ rest) h = cond (leb s.0 h && s.1) 0 (suc (witness rest h))
+
+abbrev get_height : List (ℕ × Bool) → ℕ → ℕ
+get_height [] _ = 0
+get_height (s ∷ _) zero = s.0
+get_height (_ ∷ rest) (suc i) = get_height rest i
+
+pub recoverable : (xs : List (ℕ × Bool)) (h : ℕ) → covered xs h ≡ true →
+  (k : ℕ) → k ≡ witness xs h →
+  get_elem? xs k ≡ Some ((get_height xs k), true) × get_height xs k ≤ h
+recoverable [] _ bad _ _ = absurd (grind bad)
+recoverable (s ∷ rest) h admitted zero first = grind (admitted, first)
+recoverable (s ∷ rest) h admitted (suc i) next =
+  recoverable rest h (grind (admitted, next)) i (grind next)
+
+-- No usable save can be hidden by an earlier stale one.
+pub accepts : (xs : List (ℕ × Bool)) (h i n : ℕ) →
+  get_elem? xs i ≡ Some (n, true) → n ≤ h → covered xs h ≡ true
+accepts [] _ _ _ bad _ = absurd (grind bad)
+accepts (s ∷ rest) h zero n here le = grind (here, le)
+accepts (s ∷ rest) h (suc i) n here le = grind (accepts rest h i n here le)
+
+-- The observations are recomputed by hash from the current saves.
+-- In particular there is no assumption about a stable window.
+pub caught_up : (seen : List Bool) (first : Bool) → resume seen first ≡ length seen →
+  (i : ℕ) → i < length seen → get_elem? seen i ≡ Some true
+caught_up seen true done i within = absurd (grind (done, within))
+caught_up seen false done i within = whole_kept seen i (omega (done, within))
+
+-- After a successful catch-up pass, all entries from the old gap
+-- onwards have been copied. Earlier entries keep their status.
+abbrev pub copied : List Bool → ℕ → List Bool
+copied [] _ = []
+copied (_ ∷ rest) zero = true ∷ copied rest zero
+copied (x ∷ rest) (suc n) = x ∷ copied rest n
+
+filled : (xs : List Bool) → whole_prefix (copied xs 0) ≡ length (copied xs 0)
+filled [] = refl
+filled (x ∷ xs) = grind (filled xs)
+
+-- If no new saves arrive, the next pass finishes.
+pub quiescent : (xs : List Bool) →
+  resume (copied xs (resume xs false)) false ≡ length (copied xs (resume xs false))
+quiescent [] = refl
+quiescent (false ∷ xs) = grind (filled xs)
+quiescent (true ∷ xs) = grind (quiescent xs)
+
+within_window : (xs : List (ℕ × Bool)) (i : ℕ) (s : ℕ × Bool) →
+  get_elem? xs i ≡ Some s → i < length xs
+within_window [] _ _ bad = absurd (grind bad)
+within_window (x ∷ rest) zero _ _ = omega
+within_window (x ∷ rest) (suc i) s here = omega (within_window rest i s here)
+
+-- The ancestor found at the last check is itself among the copied
+-- saves. No hypothesis about the head at prepare time is needed.
+pub published_ancestor : (f l : Bool) (seen : List Bool) (xs : List (ℕ × Bool)) (h : ℕ) →
+  publish f l seen xs h ≡ true → (i : ℕ) → i ≡ witness xs h →
+  get_elem? seen i ≡ Some true × get_elem? xs i ≡ Some (get_height xs i, true) × get_height xs i ≤ h
+published_ancestor f l seen xs h allowed i at =
+  let found = recoverable xs h (grind allowed) i at in
+  let bound = within_window xs i (get_height xs i, true) found.0 in
+  (caught_up seen false (grind allowed) i (grind (allowed, bound)), found.0, found.1)
+
+-- Model the result of the final atomic disk-head write: the old
+-- generation remains on rejection or an I/O error before rename.
+abbrev pub restart_copy : Bool → Bool → ℕ → ℕ → ℕ
+restart_copy allowed written old new = cond allowed (cond written new old) old
+
+pub retry : (allowed : Bool) (old new : ℕ) → restart_copy allowed false old new ≡ old
+retry allowed old new = grind
+
+pub reorganized : (f l : Bool) (seen : List Bool) (xs : List (ℕ × Bool)) (h : ℕ)
+  (written : Bool) (old new : ℕ) → covered xs h ≡ false →
+  restart_copy (publish f l seen xs h) written old new ≡ old
+reorganized f l seen xs h written old new lost = grind lost
+
+-- Equal heights or even equal state roots do not identify the branch.
+-- Both the selected block and its own root must match in full.
+pub exact_recovery : (s b e r : List ℕ) (done present : Bool) →
+  recover s b e r done present ≡ true →
+  s ≡ b × e ≡ r × done ≡ true × present ≡ true
+exact_recovery s b e r done present accepted =
+  grind (same_bytes s b, same_bytes e r, accepted)
+
+pub ready_to_resume : (b r : List ℕ) → recover b b r r true true ≡ true
+ready_to_resume b r = grind (same_bytes b b, same_bytes r r)

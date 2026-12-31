@@ -143,7 +143,7 @@ impl Node {
         Ok(true)
     }
 
-    fn disk(&mut self) -> Result<&mut Disk, String> {
+    pub(crate) fn disk(&mut self) -> Result<&mut Disk, String> {
         match self.runner.state.nodes().disk() {
             Some(disk) => Ok(disk),
             None => Err(String::from("there is no disk for the state")),
@@ -429,8 +429,8 @@ pub enum Round {
     /// Each of these is for a thread that does `Copier::work`. After that comes
     /// `Copier::end_round`.
     Copy(Vec<View>),
-    /// All is there. What comes next is `Copier::finish` with this name, and then
-    /// `Node::use_copy`.
+    /// All is there. After preparing the move, call `Node::finish_copy`
+    /// with this name to publish and install the copy together.
     Finish(Hash),
 }
 
@@ -457,11 +457,18 @@ impl Node {
         Ok(Some(copier))
     }
 
-    /// The saved states can all be those of a chain that was left. The copy wouldn't have the ones
-    /// that the head needs, and nobody could go on from there.
+    /// Take a fresh snapshot even at handoff. An equally high block
+    /// of another fork cannot serve as a starting point.
+    fn saved_chain(&self) -> Vec<(u64, bool)> {
+        let mut saves = Vec::with_capacity(self.saves.len());
+        for &(height, hash) in &self.saves {
+            saves.push((height, self.at_number(height) == Some(hash)));
+        }
+        saves
+    }
+
     fn check_saves(&self) -> Result<(), String> {
-        let mut saves = self.saves.iter();
-        match saves.any(|(_, save)| self.is_before(save, &self.head)) {
+        match crate::pruning::covered(&self.saved_chain(), self.head_header().number) {
             true => Ok(()),
             false => Err(String::from("no saved state comes before the head")),
         }
@@ -475,30 +482,32 @@ impl Node {
 
     /// What somebody who copies has to do next, with so many threads.
     pub fn next_round(&mut self, copier: &Copier, threads: usize) -> Result<Round, String> {
-        let mut copied = self.copied.take().unwrap_or_default();
-        let before = copied.len();
-        // The first round takes long if the state is large, and those before the newest state may
-        // be too old after it.
-        let skipped = match before {
-            0 => self.saves.len().saturating_sub(1),
-            _ => 0,
+        let Some((_, newest)) = self.saves.last().copied() else {
+            return Err(String::from("no state is on disk"));
         };
-        for (_, hash) in &self.saves[skipped..] {
-            if !copied.contains(hash) {
-                if let Some(known) = self.block(hash) {
+        let Some(mut copied) = self.copied.take() else {
+            return Err(String::from("no copy in progress"));
+        };
+        // The first pass can take long enough to age out older saves.
+        // Recompute membership by full block hash on each new window.
+        let seen: Vec<bool> = self.saves.iter().map(|(_, h)| copied.contains(h)).collect();
+        let start = crate::pruning::resume(&seen, copied.is_empty());
+        if start < self.saves.len() {
+            for (index, (_, hash)) in self.saves.iter().enumerate().skip(start) {
+                if !seen[index] {
+                    // A gap is not evidence of convergence. In particular
+                    // never label the new disk with a root we skipped.
+                    let Some(known) = self.block(hash) else {
+                        return Err(String::from("missing block for a saved state"));
+                    };
                     copier.add(&known.header.state_root);
                     copied.push(*hash);
                 }
             }
-        }
-        if copied.len() > before {
             self.copied = Some(copied);
             return Ok(Round::Copy(self.runner.state.views(threads)));
         }
-        let newest = match self.saves.last() {
-            Some((_, last)) => *last,
-            None => return Err(String::from("no state is on disk")),
-        };
+        self.copied = Some(copied);
         self.check_saves()?;
         // Until `use_copy`, nothing else may write to the disk.
         self.is_going_over = true;
@@ -509,6 +518,35 @@ impl Node {
     pub fn start_moving(&mut self) -> Moving {
         self.settle();
         self.runner.state.nodes().start_moving()
+    }
+
+    /// Prepare without the node, but check the fork again before the
+    /// disk head changes. Keep exclusive access through installation:
+    /// a reorg cannot slip between admission and publication. The caller
+    /// still ends the copy on either result and removes unused files.
+    pub fn finish_copy(
+        &mut self,
+        copier: &Copier,
+        label: &Hash,
+        prepared: &mut Prepared,
+    ) -> Result<Disk, String> {
+        self.settle();
+        let Some(copied) = &self.copied else {
+            return Err(String::from("no copy in progress"));
+        };
+        let seen: Vec<bool> = self.saves.iter().map(|(_, h)| copied.contains(h)).collect();
+        let latest = self.saves.last().is_some_and(|(_, hash)| hash == label);
+        if !crate::pruning::publish(
+            self.is_going_over,
+            latest,
+            &seen,
+            &self.saved_chain(),
+            self.head_header().number,
+        ) {
+            return Err(String::from("copy no longer covers the saved chain"));
+        }
+        copier.finish(label)?;
+        self.install_copy(copier, prepared)
     }
 
     /// Goes over to a copy after its last round and its `finish`. Returns the old files, for
@@ -526,6 +564,10 @@ impl Node {
     ) -> Result<Disk, String> {
         self.settle();
         self.check_saves()?;
+        self.install_copy(copier, prepared)
+    }
+
+    fn install_copy(&mut self, copier: &Copier, prepared: &mut Prepared) -> Result<Disk, String> {
         // What runs just now has read the old files.
         self.forget_rehearsal();
         let old = self.runner.state.use_copy_apart(copier, prepared)?;
@@ -562,7 +604,7 @@ pub fn has_all(view: &View, wanted: &[Missing]) -> Result<Vec<bool>, String> {
     Ok(out)
 }
 
-fn add_parts(
+pub(crate) fn add_parts(
     disk: &mut Disk,
     nodes: &[(Hash, Vec<u8>)],
     codes: &[(Hash, Vec<u8>)],
