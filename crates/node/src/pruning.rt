@@ -26,3 +26,39 @@ pub(super) fn resume(seen: &[bool], first: bool) -> usize
         super::restart::whole_prefix(seen)
     }
 }
+
+/// Last check under exclusive node access, before publishing a new
+/// disk head. Both vectors describe the same current save window.
+#[total]
+pub(super) fn publish(
+    frozen: bool,
+    latest: bool,
+    seen: &[bool],
+    saves: &[(u64, bool)],
+    head: u64,
+) -> bool
+    ensures { result ≡ specs.publish frozen latest seen.now saves.now head }
+    ensures current { result ≡ true → frozen ≡ true × latest ≡ true }
+{
+    frozen
+        && latest
+        && seen.len() == saves.len()
+        && resume(seen, false) == seen.len()
+        && covered(saves, head)
+}
+
+/// A peer may supply parts only for the state of the exact block
+/// selected when the download began. Recheck after the last answer.
+#[total]
+pub(super) fn recover(
+    selected: &[u8; 32],
+    block: &[u8; 32],
+    expected: &[u8; 32],
+    root: &[u8; 32],
+    complete: bool,
+    present: bool,
+) -> bool
+    ensures { result ≡ specs.recover selected.now block.now expected.now root.now complete present }
+{
+    complete && present && selected == block && expected == root
+}
