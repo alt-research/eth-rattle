@@ -40,3 +40,112 @@ pub fn fast<T>(checked: bool, found: &Option<T>) -> Option<&T>
         found.as_ref()
     }
 }
+
+#[total]
+pub(super) fn from_base(entry: super::Found) -> super::Answer
+    ensures { result ≡ entry }
+{
+    match entry {
+        super::Found::Value(raw) => super::Answer::Value(raw),
+        super::Found::Absent => super::Answer::Absent,
+        super::Found::Unknown => super::Answer::Unknown,
+    }
+}
+
+/// Returning a deletion here prevents an older value in the base from resurfacing.
+#[total]
+pub(super) fn changed(versions: &[Version], number: u64) -> Option<super::Answer>
+    ensures { result ≡ specs.changed (specs.visible number versions.now) }
+{
+    match overlay(versions, number)? {
+        Some(raw) => Some(super::Answer::Value(raw.clone())),
+        None => Some(super::Answer::Absent),
+    }
+}
+
+/// A remembered place belongs to both its root and its chain generation.
+#[total]
+pub(super) fn reusable(old: &[u8; 32], wanted: &[u8; 32], before: u64, now: u64) -> bool
+    ensures hit { result ≡ true → old.now ≡ wanted.now × before ≡ now }
+    ensures same { old.now ≡ wanted.now → before ≡ now → result ≡ true }
+{
+    old == wanted && before == now
+}
+
+/// None asks the caller to read again. Unknown falls back to the trie.
+#[total]
+pub(super) fn publish(answer: super::Answer, off: bool, before: u64, after: u64) -> Option<super::Answer>
+    ensures { result ≡ specs.publish off before after answer }
+    ensures disabled { off ≡ true → result ≡ Some specs.unknown }
+    ensures stable { off ≡ false → before ≡ after → result ≡ Some answer }
+{
+    if off {
+        Some(super::Answer::Unknown)
+    } else if before == after {
+        Some(answer)
+    } else {
+        None
+    }
+}
+
+/// A key can occur more than once in one block. Undo its last write
+/// exactly once, without taking the previous block's entry.
+#[total]
+pub(super) fn undo(versions: &mut Vec<Version>, number: u64) -> Option<Version>
+    ensures removed { result ≡ specs.matching number (specs.last versions.old) }
+    ensures rest { versions.new ≡ specs.prior number versions.old }
+{
+    let version = versions.last()?;
+    if version.number == number {
+        versions.pop()
+    } else {
+        None
+    }
+}
+
+#[total]
+fn put(versions: &mut Vec<Version>, version: Version)
+    ensures { versions.new ≡ specs.put version versions.old }
+{
+    undo(versions, version.number);
+    versions.push(version);
+}
+
+#[total]
+fn prefix(versions: &[Version], first: u64) -> usize
+    ensures count { result ≡ specs.prefix first versions.now }
+    ensures fits { result ≤ length versions.now }
+{
+    let mut count = 0;
+    for version in versions {
+        if version.number > first {
+            break;
+        }
+        count += 1;
+    }
+    count
+}
+
+/// Retain the last version visible at the oldest reachable state.
+#[total]
+pub(super) fn trim(versions: &mut Vec<Version>, first: u64)
+    ensures { versions.new ≡ specs.trim first versions.old }
+{
+    let old = prefix(versions, first);
+    if old > 1 {
+        versions.drain(..old - 1);
+    }
+}
+
+/// Single-key write, including compaction. The history is ordered by
+/// insertion. A newer write at the same number replaces the old one.
+#[total]
+pub(super) fn write(versions: &mut Vec<Version>, first: u64, version: Version)
+    ensures effect { versions.new ≡ specs.put version (specs.trim first versions.old) }
+    ensures earlier { (n : ℕ) → first ≤ n → n < version.number → specs.visible n versions.new ≡ specs.visible n versions.old }
+    ensures latest { (n : ℕ) → version.number ≤ n → specs.visible n versions.new ≡ Some version }
+    ensures undo { specs.matching version.number (specs.last versions.new) ≡ Some version × specs.prior version.number versions.new ≡ specs.prior version.number (specs.trim first versions.old) }
+{
+    trim(versions, first);
+    put(versions, version);
+}

@@ -1,11 +1,20 @@
+from Prim.Native.Nat use ◌+◌
+from native.List use length
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.flat.crate.given use visible-newest-given
-from Rattle.flat.specs use visible
+from Rattle.flat.crate.given use visible-newest-given, visible-prefix-given
+from Rattle.flat.specs use visible, prefix
 from std.Path use ◌≡◌
 
 abbrev pub visible-newest {𝓁} : visible-newest-given {𝓁, _}
 visible-newest = record {
   loop-version = λ now. visible now.args.number now.version-iterator ≡ visible now.args.number now.args.versions.now;
+}
+
+abbrev pub visible-prefix {𝓁} : visible-prefix-given {𝓁, _}
+visible-prefix = record {
+  loop-version = λ now.
+    (now.count + length now.version-iterator ≡ length now.args.versions.now)
+    × (now.count + prefix now.args.first now.version-iterator ≡ prefix now.args.first now.args.versions.now);
 }

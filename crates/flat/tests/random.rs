@@ -704,3 +704,38 @@ fn leaves_nothing_if_it_is_not_made() {
     assert!(large_files(&folder).is_empty());
     std::fs::remove_dir_all(&folder).unwrap();
 }
+
+/// Deleting and rewriting a key in sibling blocks must override the
+/// original base page across reorgs, saving, applying and reopening.
+#[test]
+fn a_deleted_key_stays_deleted_on_the_saved_branch() {
+    let (flat, folder, roots) = three("saved-delete");
+    let k = key(&flat, 1);
+    let mut reader = Asker::new(Arc::clone(&flat));
+    let mut changes = one_change(&flat, 1);
+    changes.push(Change {
+        key: k,
+        value: None,
+    });
+    flat.add(&roots[0], &roots[1], changes);
+    flat.add(&roots[0], &roots[2], one_change(&flat, 2));
+    assert_eq!(reader.get(&roots[1], &k), Answer::Absent);
+    assert!(flat.lead(&roots[2]));
+    assert_eq!(reader.get(&roots[2], &k), Answer::Value(vec![2]));
+    assert_eq!(reader.get(&roots[1], &k), Answer::Unknown);
+    assert!(flat.lead(&roots[1]));
+    assert_eq!(reader.get(&roots[1], &k), Answer::Absent);
+    flat.save(&roots[1]).unwrap();
+    flat.has_saved(&roots[1]);
+    assert_eq!(reader.get(&roots[0], &k), Answer::Unknown);
+    flat.apply().unwrap();
+    drop(reader);
+    drop(flat);
+    let saved = Arc::new(Flat::open(&folder, &roots[1]).unwrap().unwrap());
+    let mut reopened = Asker::new(Arc::clone(&saved));
+    assert_eq!(reopened.get(&roots[1], &k), Answer::Absent);
+    saved.add(&roots[1], &roots[3], one_change(&saved, 3));
+    assert_eq!(reopened.get(&roots[3], &k), Answer::Value(vec![3]));
+    assert_eq!(reopened.get(&roots[1], &k), Answer::Absent);
+    std::fs::remove_dir_all(folder).unwrap();
+}

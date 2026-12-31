@@ -1,0 +1,24 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Writes ⦃this_target : ThisTarget⦄ where
+
+from Rattle.flat.crate.needs use
+    visible-write-returns-clause-earlier-goal, visible-write-returns-clause-undo-goal,
+    visible-write-returns-clause-latest-goal
+from Rattle.flat.crate.proofs.History use earlier, latest, preserves, rewind, undo-write
+from Rattle.flat.specs use trim
+
+pub visible-write-returns-clause-earlier {𝓁} : visible-write-returns-clause-earlier-goal {𝓁}
+visible-write-returns-clause-earlier known n ok lt =
+  let vs = known.args.versions.old in
+  let kept = trim known.args.first vs in
+  let v = known.args.version in
+  grind (known, earlier v kept n lt, rewind v.number n kept lt, preserves known.args.first n vs ok)
+
+pub visible-write-returns-clause-latest {𝓁} : visible-write-returns-clause-latest-goal {𝓁}
+visible-write-returns-clause-latest known n ok =
+  grind (known, latest known.args.version (trim known.args.first known.args.versions.old) n ok)
+
+pub visible-write-returns-clause-undo {𝓁} : visible-write-returns-clause-undo-goal {𝓁}
+visible-write-returns-clause-undo known =
+  let facts = undo-write (trim known.args.first known.args.versions.old) known.args.version in
+  grind (known, facts.0, facts.1)
