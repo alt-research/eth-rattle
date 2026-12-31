@@ -1,3 +1,4 @@
+from Rattle.core.specs.Traits.Cmp use list_eq, is_eq, nat_cmp
 from RattleGenerated.Prelude use Bool, true, false, cond, Some, None, Option, ltb, leb, ℕ, ◌||◌, ◌+◌, ◌-◌, ◌/◌, ◌&&◌, length, eqb
 from Prim.Native.Nat use suc, zero
 from std.List use List, [], ◌∷◌
@@ -72,3 +73,10 @@ abbrev pub publish : Bool → Bool → List Bool → List (ℕ × Bool) → ℕ 
 publish frozen latest seen saves h =
   frozen && latest && eqb (length seen) (length saves) &&
   eqb (resume seen false) (length seen) && covered saves h
+
+abbrev pub same : List ℕ → List ℕ → Bool
+same = list_eq (λ x y. is_eq (nat_cmp x y))
+
+abbrev pub recover : List ℕ → List ℕ → List ℕ → List ℕ → Bool → Bool → Bool
+recover selected block expected root complete present =
+  complete && present && same selected block && same expected root
