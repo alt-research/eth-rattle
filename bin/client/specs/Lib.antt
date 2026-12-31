@@ -1,0 +1,9 @@
+from RattleGenerated.Prelude use Bool, false, true, Some, None, Option, ℕ, cond, eqb, ◌&&◌
+
+abbrev pub reconnect : Bool → Bool → Bool → Option ℕ → Bool → Bool
+reconnect missing covered outbound version offered =
+  cond covered false (missing && outbound && offered &&
+    elim version [ None ↦ false | Some v ↦ eqb v 2 ])
+
+abbrev pub immediate : Bool → Bool → Bool
+immediate started requested = cond started false requested

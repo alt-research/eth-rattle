@@ -1,0 +1,22 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.client.specs use reconnect, immediate
+from Rattle.client.crate.needs use
+    failover-reconnect-returns-goal, failover-reconnect-returns-clause-eligible-goal,
+    failover-immediate-returns-goal, failover-immediate-returns-clause-bounded-goal
+
+pub ruleset default_tactic = (auto)
+
+pub failover-reconnect-returns {𝓁} : failover-reconnect-returns-goal {𝓁}
+failover-reconnect-returns known = grind
+
+pub failover-reconnect-returns-clause-eligible {𝓁} : failover-reconnect-returns-clause-eligible-goal {𝓁}
+failover-reconnect-returns-clause-eligible known selected = grind selected
+
+pub failover-immediate-returns {𝓁} : failover-immediate-returns-goal {𝓁}
+failover-immediate-returns known = grind
+
+pub failover-immediate-returns-clause-bounded {𝓁} : failover-immediate-returns-clause-bounded-goal {𝓁}
+failover-immediate-returns-clause-bounded known started = grind started

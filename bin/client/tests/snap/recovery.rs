@@ -28,12 +28,15 @@ fn compare_head(client: &Client, peer: &Client, number: u64) {
     assert_eq!(client.text("eth_getBalance", &query), balance);
 }
 
-#[test]
-fn recovers_a_pruned_fork_from_a_peer() {
+fn pruned_fork(backup: Option<&Client>) -> (Client, Client, Json) {
     let peer = Client::start_with(folder("retained"), GENESIS, &["--listen", "127.0.0.1:0"]);
     let mut client = Client::start("pruned");
     for i in 1..=10 {
-        accept(&client, &grow(&peer, i..=i, 1));
+        let block = grow(&peer, i..=i, 1);
+        accept(&client, &block);
+        if let Some(other) = backup {
+            accept(other, &block);
+        }
     }
     let original = grow(&client, 11..=522, 1);
     client.restart(&[]);
@@ -45,6 +48,9 @@ fn recovers_a_pruned_fork_from_a_peer() {
     for slot in 1011..=1384 {
         branch = grow(&peer, slot..=slot, 1);
         accept(&client, &branch);
+        if let Some(other) = backup {
+            accept(other, &branch);
+        }
     }
     compare_head(&client, &peer, 384);
     assert!(is_at(&client, &original));
@@ -53,10 +59,16 @@ fn recovers_a_pruned_fork_from_a_peer() {
         !client.folder.join("tries/pieces-0").exists()
     });
 
-    // Select the pruned parent and submit the child just once,
-    // before there is any peer. Neither call is retried to make progress.
     client.restart(&["--listen", "127.0.0.1:0", "--flat", "on"]);
     assert_eq!(client.text("net_peerCount", "[]"), "0x0");
+    (client, peer, branch)
+}
+
+#[test]
+fn recovers_a_pruned_fork_from_a_peer() {
+    let (mut client, peer, branch) = pruned_fork(None);
+    // Select the pruned parent and submit the child just once,
+    // before there is any peer. Neither call is retried to make progress.
     assert!(is_at(&client, &branch));
     let root = state_root(&peer, "latest");
     let child = grow(&peer, 1385..=1385, 1);
@@ -93,4 +105,72 @@ fn recovers_a_pruned_fork_from_a_peer() {
     client.restart(&["--flat", "on"]);
     assert_eq!(client.text("net_peerCount", "[]"), "0x0");
     compare_head(&client, &peer, 400);
+}
+
+/// Both peers are connected before the reorg. Only the first one
+/// initially speaks snap/1. Lose it during healing, with a child queued.
+#[test]
+fn switches_peers_during_recovery() {
+    let backup = Client::start_with(folder("backup"), GENESIS, &["--listen", "127.0.0.1:0"]);
+    let (client, primary, branch) = pruned_fork(Some(&backup));
+    compare_head(&backup, &primary, 384);
+    let root = state_root(&backup, "latest");
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&requests);
+    let queued = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let submitted = Arc::clone(&queued);
+    let first = Between::serve(
+        &primary,
+        Box::new(move |kind, question, _, answer| {
+            if kind == snap::GET_NODES {
+                let mut message = Reader::of_list(question).unwrap();
+                message.raw().unwrap();
+                assert_eq!(message.hash().unwrap(), root);
+                assert!(
+                    snap::read_answer_strings(&answer)
+                        .unwrap()
+                        .iter()
+                        .any(|bytes| !bytes.is_empty())
+                );
+                // The first four answers went through. Close the connection
+                // on the fifth and never accept another call to this peer.
+                if seen.fetch_add(1, Ordering::SeqCst) == 4 {
+                    wait_until("child not submitted", &|| submitted.load(Ordering::SeqCst));
+                    return None;
+                }
+            }
+            Some(answer)
+        }),
+        1,
+    );
+    let connect = |name: &str, count: &str| {
+        client.engine("admin_addPeer", &format!("[\"{name}\"]"));
+        wait_until("peer not connected", &|| {
+            client.text("net_peerCount", "[]") == count
+        });
+    };
+    connect(&first.name, "0x1");
+    connect(&enode(&backup), "0x2");
+    let child = grow(&backup, 1385..=1385, 1);
+    assert!(is_at(&client, &branch));
+    assert_eq!(status(&client.insert(&child)), "SYNCING");
+    assert!(!is_at(&client, &child));
+    queued.store(true, Ordering::SeqCst);
+    wait_until("primary did not reach the cutoff", &|| {
+        requests.load(Ordering::SeqCst) == 5
+    });
+    // No further peer, payload or fork choice calls until the child runs.
+    wait_until("backup did not take over", &|| {
+        client.text("eth_blockNumber", "[]") == "0x181"
+    });
+    assert_eq!(client.text("net_peerCount", "[]"), "0x1");
+    assert_eq!(status(&client.insert(&child)), "VALID");
+    compare_head(&client, &backup, 385);
+    for n in 386..=640 {
+        let slot = 1000 + n;
+        let block = grow(&backup, slot..=slot, 1);
+        assert_eq!(status(&client.insert(&block)), "VALID");
+        assert!(is_at(&client, &block));
+        compare_head(&client, &backup, n);
+    }
 }

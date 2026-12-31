@@ -1,0 +1,25 @@
+// A live snap/2 session cannot carry GetTrieNodes. A new handshake
+// is possible only with someone we called who also offered snap/1.
+#[total]
+pub(crate) fn reconnect(
+    missing: bool,
+    covered: bool,
+    outbound: bool,
+    version: Option<u64>,
+    offered: bool,
+) -> bool
+    ensures { result ≡ specs.reconnect missing covered outbound version offered }
+    ensures eligible { result ≡ true → missing ≡ true × covered ≡ false × outbound ≡ true × version ≡ Some 2 × offered ≡ true }
+{
+    missing && !covered && outbound && version == Some(2) && offered
+}
+
+/// Only an intentional switch skips the usual connection backoff.
+/// Failure of the replacement itself always takes the normal path.
+#[total]
+pub(crate) fn immediate(started: bool, requested: bool) -> bool
+    ensures { result ≡ specs.immediate started requested }
+    ensures bounded { started ≡ true → result ≡ false }
+{
+    !started && requested
+}
