@@ -1617,6 +1617,12 @@ fn gives_numbers_to_programs_that_watch_it() {
             "block_seconds_bucket{le=\"+Inf\"} 1",
             "block_seconds_count 1",
             "reorgs_total 0",
+            "snap_phase 0",
+            "snap_accounts 0",
+            "snap_storage_slots 0",
+            "snap_trie_nodes 0",
+            "snap_account_progress_ratio 0.00",
+            "snap_last_progress_timestamp_seconds 0",
         ] {
             assert!(answer.contains(&format!("eth_rattle_{line}\n")), "{answer}");
         }
@@ -1627,13 +1633,17 @@ fn gives_numbers_to_programs_that_watch_it() {
     assert!(ask(&client.engine, &client.engine).starts_with("HTTP/1.1 401 "));
 }
 
-fn gauge(client: &Client, name: &str) -> u64 {
+fn gauge_text(client: &Client, name: &str) -> String {
     let host = &client.rpc;
     let request = format!("GET /metrics HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
     let answer = talk(host, &request);
     let name = format!("\neth_rattle_{name} ");
     let (_, rest) = answer.split_once(&name).unwrap();
-    rest.lines().next().unwrap().parse().unwrap()
+    rest.lines().next().unwrap().to_string()
+}
+
+fn gauge(client: &Client, name: &str) -> u64 {
+    gauge_text(client, name).parse().unwrap()
 }
 
 /// Whether the client's flat state is in use, 1 while it is being made, or 0 without one.

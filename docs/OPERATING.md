@@ -114,9 +114,23 @@ no TCP port. Behind a router or in a container, use `--public 203.0.113.5` or
 [`tools/monitoring`](../tools/monitoring) has a file to start Prometheus with, and alerts for most of
 the signs below. `promtool test rules alerts_test.yaml` checks those.
 
+With `--sync snap`, `head_block` can stay at zero while the state is coming in. Check
+`snap_phase`: 1 while getting account ranges, 2 while filling in what is missing, 0 outside
+that work. **Neither 0 nor a `snap_account_progress_ratio` of 1 means the client is ready.**
+The ratio estimates the fraction of the account hash space covered, in steps of 0.01.
+It includes ranges saved before a restart, not the work still needed to heal the state
+or run blocks.
+
+`snap_accounts`, `snap_storage_slots` and `snap_trie_nodes` count accounts, storage slots
+and extra trie nodes or codes received in this attempt, not unique items on disk.
+`snap_last_progress_timestamp_seconds` is the Unix time of the last useful answer, or 0
+before the first. These gauges update with the progress log (about every eight seconds)
+and at phase changes. They keep the last sample when the attempt ends, even on failure,
+and reset on a new attempt or process restart.
+
 | Sign | What it means |
 |---|---|
-| `head_block` stays the same for a minute | The consensus client says nothing, or a block is missing. `highest_block` shows whether others are ahead. |
+| `head_block` stays the same for a minute | Check `snap_phase` first. Otherwise the consensus client says nothing, or a block is missing. `highest_block` shows whether others are ahead. |
 | `invalid_blocks_total` grows | On a public network this is most likely a bug here. Keep the folder and the log, and please [report it](../SECURITY.md). The folder `bad` in the data has the last 100 such blocks with the reasons, and `debug_getBadBlocks` gives some of them. |
 | `block_seconds` grows | Blocks take longer to run. The consensus client needs them within a few seconds, so the buckets over 2 seconds should stay empty. The log has the gas and the time of each block. |
 | `reorgs_total` grows quickly | Other nodes disagree about the newest block, or this one gets blocks late. |

@@ -23,7 +23,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use hashes::keccak256;
-use node::{Healer, Missing, Part, Parts, has_all};
+use node::{Healer, Missing, Part, Parts, SnapPhase, has_all};
 use p2p::PublicKey;
 use p2p::snap::{self, AccountRequest, Entries, NodeRequest, SlotRequest};
 use trie::{Checked, check_range, write_path};
@@ -171,7 +171,7 @@ struct Task<'a> {
     resting: Mutex<BTreeMap<PublicKey, Instant>>,
     paces: Mutex<BTreeMap<PublicKey, Pace>>,
     /// When something right came last.
-    last: Mutex<Instant>,
+    last: Mutex<(Instant, u64)>,
     is_over: AtomicBool,
     accounts: AtomicUsize,
     slots: AtomicUsize,
@@ -253,13 +253,13 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
         spare: Mutex::new(Spare::default()),
         resting: Mutex::new(BTreeMap::new()),
         paces: Mutex::new(BTreeMap::new()),
-        last: Mutex::new(Instant::now()),
+        last: Mutex::new((Instant::now(), 0)),
         is_over: AtomicBool::new(false),
         accounts: AtomicUsize::new(0),
         slots: AtomicUsize::new(0),
         healed: AtomicUsize::new(0),
     };
-    let percent = task.percent();
+    let percent = task.publish(Some(SnapPhase::Ranges)).percent;
     if percent > 0 {
         tell(&[format!("{percent} % of the accounts are here already")]);
     }
@@ -276,9 +276,13 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
             }
         }
         task.save();
+        if !task.is_over() {
+            task.publish(Some(SnapPhase::Healing));
+        }
         done = task.finish();
         task.is_over.store(true, Ordering::SeqCst);
     });
+    let final_sample = task.publish(Some(SnapPhase::Idle));
     let pivot = done?;
     // Another chain may have taken the place of the one with that block just now.
     let header = &headers.get(pivot.place)?.header;
@@ -288,7 +292,7 @@ pub fn get_state(network: &Network, shared: &Shared, headers: &mut Vec<Wanted>) 
     tell(&[format!(
         "has the state after block {}: {}",
         header.number,
-        task.progress()
+        Task::progress(&final_sample)
     )]);
     Some(pivot.place)
 }
@@ -327,13 +331,29 @@ impl<'a> Task<'a> {
         done * 100 / (256 * SHARES)
     }
 
-    fn progress(&self) -> String {
+    /// Only the coordinator changes the phase. Take the node first so that the
+    /// watcher can't publish an older sample after a change of phase. Workers
+    /// release the shares and the time of the last answer before taking the node.
+    fn publish(&self, phase: Option<SnapPhase>) -> node::SnapProgress {
+        let mut node = self.shared.node_after_others();
+        if let Some(phase) = phase {
+            node.counts.snap_phase = phase;
+        }
+        let sample = node::SnapProgress {
+            percent: self.percent(),
+            accounts: self.accounts.load(Ordering::SeqCst),
+            slots: self.slots.load(Ordering::SeqCst),
+            healed: self.healed.load(Ordering::SeqCst),
+            last: lock(&self.last).1,
+        };
+        node.counts.snap = sample;
+        sample
+    }
+
+    fn progress(sample: &node::SnapProgress) -> String {
         format!(
             "{} % of the accounts ({}), {} slots and {} other nodes of tries have come",
-            self.percent(),
-            self.accounts.load(Ordering::SeqCst),
-            self.slots.load(Ordering::SeqCst),
-            self.healed.load(Ordering::SeqCst)
+            sample.percent, sample.accounts, sample.slots, sample.healed
         )
     }
 
@@ -353,9 +373,10 @@ impl<'a> Task<'a> {
             }
             if told.elapsed().as_secs() >= 8 {
                 told = Instant::now();
-                tell(&[self.progress()]);
+                let sample = self.publish(None);
+                tell(&[Self::progress(&sample)]);
             }
-            if lock(&self.last).elapsed().as_secs() >= MOST_IDLE {
+            if lock(&self.last).0.elapsed().as_secs() >= MOST_IDLE {
                 self.fail("no other node has had anything new for 5 minutes");
             }
             if looked.elapsed().as_secs() >= 1 {
@@ -490,7 +511,7 @@ impl<'a> Task<'a> {
     /// first from now on.
     fn praise(&self, peer: &Peer, is_stingy: bool) {
         peer.praise();
-        *lock(&self.last) = Instant::now();
+        *lock(&self.last) = (Instant::now(), crate::now());
         if is_stingy {
             if let Some(pace) = lock(&self.paces).get_mut(&peer.key) {
                 pace.slow_down();
