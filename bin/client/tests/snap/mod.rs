@@ -708,6 +708,12 @@ fn gets_a_state_from_others() {
     assert_eq!(status(&client.insert(&last)), "SYNCING");
     wait_until("it doesn't get the state", &|| is_at(&client, &last));
     assert_eq!(client.text("eth_blockNumber", "[]"), "0xc8");
+    // Even a sync shorter than one log interval leaves its final numbers.
+    assert_eq!(gauge(&client, "snap_phase"), 0);
+    assert_eq!(gauge_text(&client, "snap_account_progress_ratio"), "1.00");
+    assert!(gauge(&client, "snap_accounts") > 0);
+    assert!(gauge(&client, "snap_storage_slots") > 0);
+    assert!(gauge(&client, "snap_last_progress_timestamp_seconds") > 0);
     compare(&maker, &client, 200, 100);
 
     // It has all blocks, but has run only those after the one with the state.
@@ -757,6 +763,7 @@ fn gets_a_state_from_others() {
         // The old one would remove the folder.
         std::mem::forget(std::mem::replace(&mut client, new));
         assert_eq!(client.text("eth_blockNumber", "[]"), "0xd2");
+        assert_eq!(gauge(&client, "snap_accounts"), 0);
         compare(&maker, &client, 210, 100);
     }
 
@@ -976,6 +983,7 @@ fn goes_on_with_a_newer_state() {
         wait_until("it has the state too early", &|| {
             asked.load(Ordering::SeqCst) > most
         });
+        assert_eq!(gauge(&client, "snap_phase"), 1);
         let start = 201 + 130 * i as u64;
         last = grow(&maker, start..=start + 129, 40);
         assert!(!is_at(&client, &last));

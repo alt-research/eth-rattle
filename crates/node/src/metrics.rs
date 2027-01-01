@@ -11,8 +11,29 @@ use crate::node::Node;
 const BOUNDS: [u64; 9] = [25, 50, 100, 250, 500, 1000, 2000, 4000, 8000];
 const PAGE: u64 = 4096;
 
+/// Only the state download, not the blocks that follow it.
+#[derive(Clone, Copy, Default)]
+pub enum SnapPhase {
+    #[default]
+    Idle,
+    Ranges,
+    Healing,
+}
+
+/// A sample of the current or last attempt to get a state from other nodes.
+#[derive(Clone, Copy, Default)]
+pub struct SnapProgress {
+    pub accounts: usize,
+    pub slots: usize,
+    pub healed: usize,
+    pub percent: usize,
+    pub last: u64,
+}
+
 /// What the node has done since it started.
 pub struct Counts {
+    pub snap: SnapProgress,
+    pub snap_phase: SnapPhase,
     /// When it started, in seconds since 1970.
     start: u64,
     pub valid: u64,
@@ -31,6 +52,8 @@ pub struct Counts {
 impl Counts {
     pub fn new() -> Counts {
         Counts {
+            snap: SnapProgress::default(),
+            snap_phase: SnapPhase::Idle,
             start: match SystemTime::now().duration_since(UNIX_EPOCH) {
                 Ok(time) => time.as_secs(),
                 Err(_) => 0,
@@ -113,7 +136,36 @@ pub fn metrics(node: &Node) -> String {
     // Nothing, following the chain while it is made, or in use.
     let flat = node.flat();
     let flat_state = flat.as_ref().map_or(0, |flat| 1 + flat.is_ready() as u64);
-    let gauges: [(&str, &str, u64); 13] = [
+    let gauges: [(&str, &str, u64); 18] = [
+        (
+            "snap_phase",
+            "0 when idle, 1 while getting account ranges, 2 while healing the state",
+            match counts.snap_phase {
+                SnapPhase::Idle => 0,
+                SnapPhase::Ranges => 1,
+                SnapPhase::Healing => 2,
+            },
+        ),
+        (
+            "snap_accounts",
+            "Accounts received in this snap attempt",
+            counts.snap.accounts as u64,
+        ),
+        (
+            "snap_storage_slots",
+            "Storage slots received in this snap attempt",
+            counts.snap.slots as u64,
+        ),
+        (
+            "snap_trie_nodes",
+            "Extra trie nodes and codes received while healing",
+            counts.snap.healed as u64,
+        ),
+        (
+            "snap_last_progress_timestamp_seconds",
+            "Time of the last useful snap answer in seconds since 1970, or 0 before the first",
+            counts.snap.last,
+        ),
         ("head_block", "Number of the newest block", head.number),
         (
             "head_time",
@@ -175,6 +227,14 @@ pub fn metrics(node: &Node) -> String {
     for (name, help, value) in &gauges {
         add(&mut out, name, "gauge", help, &value.to_string());
     }
+    let percent = counts.snap.percent;
+    add(
+        &mut out,
+        "snap_account_progress_ratio",
+        "gauge",
+        "Fraction of account hash ranges covered, not of the whole sync",
+        &format!("{}.{:02}", percent / 100, percent % 100),
+    );
     let counters: [(&str, &str, u64); 5] = [
         (
             "valid_blocks_total",
